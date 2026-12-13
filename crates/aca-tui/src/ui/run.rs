@@ -109,7 +109,7 @@ pub(super) fn cant_fill(s: &Session) -> Option<&'static str> {
     match s.state {
         State::Ask => Some(t!("正在等待回应", "it's waiting for your choice")),
         State::Error | State::Exited | State::Stopped | State::Crashed | State::Dead => Some(t!("未运行", "it isn't running")),
-        _ if !matches!(s.agent, Agent::Claude | Agent::Codex | Agent::Pi | Agent::Opencode | Agent::Agy) => {
+        _ if !matches!(s.agent, Agent::Claude | Agent::Codex | Agent::Pi | Agent::Omp | Agent::Opencode | Agent::Agy) => {
             Some(t!("不是内置 agent", "not a built-in agent"))
         }
         _ => None,
@@ -336,7 +336,7 @@ pub fn list_keys(key: &str, prefix: &str) -> Vec<(KeyCode, KeyModifiers)> {
         let c = rest.chars().next()?;
         Some((KeyCode::Char(if mods.contains(KeyModifiers::CONTROL) { c.to_ascii_lowercase() } else { c }), mods))
     }
-    let keys = match key.strip_prefix(aca_core::tmux::PREFIX_KEY) {
+    let keys = match key.strip_prefix(aca_core::backend::tmux::PREFIX_KEY) {
         Some(after) => vec![one(prefix.trim()), one(after.trim())],
         None => vec![one(key)],
     };
@@ -395,6 +395,10 @@ fn idle_watch(tx: mpsc::Sender<IdleTick>) {
         } else {
             vec![]
         };
+        // Note which are running, for `aca restore` after a restart (after stopping: those stopped now aren't brought back)
+        if let Ok(rows) = aca_core::status::collect(&store, &cfg, false) {
+            aca_core::boot::note(&rows);
+        }
         let remove = cfg.idle.remove_after().ok().flatten().map(|after| (after, archived_sessions(&store)));
         if tx.send(IdleTick { stopped, remove }).is_err() {
             return;
@@ -452,10 +456,10 @@ fn scratch_group(dir: &str) -> Result<String, String> {
     aca_core::store::Store::open().and_then(|s| crate::groups::ensure_scratch(&s, dir))
 }
 
-pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
+pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     // Before the first read, so its group is in it. Not having one is no reason not to open: the list just has no scratch group
     let scratch = crate::config::scratch_dir();
-    if !scratch.is_empty() {
+    if accounts.is_none() && !scratch.is_empty() {
         let _ = scratch_group(&scratch);
     }
     // Draw the first screen once read (~20ms), to avoid flashing an empty list first; read in the background while switching the input
@@ -466,7 +470,8 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     crate::ime::start();
     let _ime = crate::ime::Guard;
     // Opened with keywords: show only the matches, don't restore the group it was last on
-    let view_file = aca_records::paths::state_file("view");
+    // An account tab has no list selection to restore or save over the user's workspace.
+    let view_file = if accounts.is_some() { None } else { aca_records::paths::state_file("view") };
     let restore = filter.is_empty();
     let sessions = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     let mut app = App::new(filter, sessions)
@@ -493,11 +498,13 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     app = app.with_setting(Box::new(crate::modrow::ModRow::real()));
     app = app.with_setting(Box::new(crate::trust::TrustRow::real()));
     app = app.with_setting(Box::new(crate::channels::Channels::real()));
-    // Sessions a killed / crashed interface deleted but didn't get to really delete
-    thread::spawn(crate::trash::purge);
-    // Upgraded without running install.sh (brew and the like): rewrite aca's tmux settings for this version
-    thread::spawn(crate::tmuxconf::refresh);
-    thread::spawn(aca_core::plugin::timer::refresh_locales);
+    if accounts.is_none() {
+        // Sessions a killed / crashed interface deleted but didn't get to really delete
+        thread::spawn(crate::trash::purge);
+        // Upgraded without running install.sh (brew and the like): rewrite aca's tmux settings for this version
+        thread::spawn(crate::tmuxconf::refresh);
+        thread::spawn(aca_core::plugin::timer::refresh_locales);
+    }
     if let (true, Some(p)) = (restore, &view_file) {
         app = app.restore(View::load(p));
     }
@@ -505,7 +512,7 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
         app.highlight_here(&session, &pane);
         if crate::follow::asked() {
             // Closed while on another session, so `switch_to` didn't run: set up the Ctrl+Q binding here once
-            aca_core::tmux::bind_detach(aca_core::plugin::hotkey_binds);
+            aca_core::backend::get().ensure_keys(&aca_core::plugin::hotkey_binds);
             app.follow_from(&session, &pane);
         }
     }
@@ -515,7 +522,7 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     app.preview_follows = crate::data::local_term();
     // The reference key works in the list too (no tmux in between: its prefix key arrives here as is)
     if let Ok(Some(k)) = aca_core::config::load().keys.ref_key() {
-        let prefix = aca_core::tmux::run(&["show-options", "-gv", "prefix"]).unwrap_or_default();
+        let prefix = aca_core::backend::tmux::prefix();
         app.ref_keys = list_keys(&k, &prefix);
     }
     // config.toml is broken: treat accounts and tools as unset; the settings page's Problems says where
@@ -523,8 +530,10 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     if let Some(state) = &restarted {
         app.resume(state, installed_at());
     }
-    // The last interface went away with its terminal / exited on error: say it once (see exitlog.rs)
-    if let Some(m) = crate::exitlog::take_notice() {
+    if let Some(id) = accounts {
+        let opening = App::account_for(app.all.iter().find(|s| !id.is_empty() && s.deck_id == id));
+        app.open(Box::new(crate::acctpage::Page::real(opening)));
+    } else if let Some(m) = crate::exitlog::take_notice() {
         app.flash_for(&m, NOTICE);
     }
     let mut saved = app.view_state();
@@ -567,7 +576,9 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     // Stop idle sessions when their time is up: its own thread, not paused with the refresh —
     // it keeps watch whichever session you're attached to
     let (idle_tx, idle_rx) = mpsc::channel::<IdleTick>();
-    thread::spawn(move || idle_watch(idle_tx));
+    if accounts.is_none() {
+        thread::spawn(move || idle_watch(idle_tx));
+    }
 
     // Restart / rename / move group / delete run in the background and come back when done along with the reread sessions (rereading takes
     // tens of milliseconds too, kept off the interface)
@@ -579,7 +590,7 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     let (diff_tx, diff_rx) = mpsc::channel::<(String, Mode, diff::Diff)>();
     let (plug_tx, plug_rx) = mpsc::channel::<(crate::caps::Req, bool, String)>();
     let mut diff_busy = false;
-    let (glance_tx, glance_rx) = mpsc::channel::<(String, Glance)>();
+    let (glance_tx, glance_rx) = mpsc::channel::<(u64, String, Glance)>();
     let mut glance_busy = false;
     // Session record: the first full read (the largest over a hundred MB, a fraction of a second) is in the background; later additions are
     // read in place on refresh
@@ -596,7 +607,7 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
         }
     });
 
-    let mut quiet_until = Instant::now() + startup_quiet(crate::data::in_popup() || restarted.is_some());
+    let mut quiet_until = Instant::now() + startup_quiet(accounts.is_some() || crate::data::in_popup() || restarted.is_some());
     // ratatui::init installs its own panic cleanup; take out the original one (std's default) first, and after init swap in exitlog's
     let std_hook = std::panic::take_hook();
     let mut terminal = ratatui::init();
@@ -616,7 +627,7 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     kbd(true);
     // Tell kitty the highlighted item's directory and session (see `tell_var`); inside tmux it wouldn't reach kitty. told = what was told
     // last, rewrite only when it changes
-    let tell = !env("KITTY_WINDOW_ID").is_empty() && env("TMUX").is_empty();
+    let tell = !env("KITTY_WINDOW_ID").is_empty() && aca_core::backend::get().here() == aca_core::backend::Here::Outside;
     let mut told = (String::new(), String::new());
     let res = (|| -> anyhow::Result<()> {
         loop {
@@ -695,15 +706,20 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
                 app.trace_tail();
             }
             // Diff stats at the top of the preview: for the highlighted one, also read in the background
-            while let Ok((name, g)) = glance_rx.try_recv() {
+            while let Ok((generation, name, g)) = glance_rx.try_recv() {
                 glance_busy = false;
-                app.set_glance(name, g);
+                if generation == app.glance_generation {
+                    app.set_glance(name, g);
+                }
             }
             if !glance_busy && let Some((name, w, turn)) = app.glance_request(refreshed) {
                 glance_busy = true;
                 let tx = glance_tx.clone();
+                let generation = app.glance_generation;
+                let session = app.glance_session(&name);
                 thread::spawn(move || {
-                    let _ = tx.send((name.clone(), read_glance(&name, &w, turn.as_deref())));
+                    let g = read_glance(&name, &w, turn.as_deref(), session.as_ref());
+                    let _ = tx.send((generation, name, g));
                 });
             }
             while let Ok(r) = bill_rx.try_recv() {
@@ -801,6 +817,10 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
                         Event::FocusLost => focused = false,
                         Event::FocusGained => focused = true,
                         _ => {}
+                    }
+                    // Ignore any remaining keystrokes after the last popup closes.
+                    if accounts.is_some() && app.overlays.is_empty() {
+                        return Ok(());
                     }
                 }
                 app.burst = false;
@@ -1035,12 +1055,12 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
                 {
                     app.note_filled(&key);
                 }
-                if std::env::var_os("TMUX").is_some() {
+                if aca_core::backend::get().here() != aca_core::backend::Here::Outside {
                     // Already in tmux (in tmux on desktop, a popup on a phone): switch over directly, no nesting. Switching away exits the
                     // interface; going in counts as seen. Switch first, then hand over the terminal: leave full screen only once the
                     // interface is out of sight, so the shell below isn't seen
                     app.mark_seen(&name);
-                    aca_core::tmux::bind_detach(aca_core::plugin::hotkey_binds);
+                    aca_core::backend::get().ensure_keys(&aca_core::plugin::hotkey_binds);
                     crate::data::switch_to(&target)?;
                     suspend()?;
                     return Ok(());
@@ -1085,13 +1105,13 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
         crate::exitlog::term_gone(res.as_ref().err(), restored.as_ref().err());
     }
     // Trash entries that are due: really delete (in a separate process, so exit isn't delayed; deleted even if the terminal is gone)
-    if app.trash.due(epoch()) {
+    if accounts.is_none() && app.trash.due(epoch()) {
         crate::trash::purge_detached();
     }
     if gone {
         return Ok(());
     }
-    if app.relaunch && res.is_ok() {
+    if accounts.is_none() && app.relaunch && res.is_ok() {
         // A highlight that just moved may not be saved yet (saved once you stop): save it once more before switching
         if let Some(p) = &view_file {
             let _ = app.view_state().save(p);
@@ -1101,11 +1121,14 @@ pub fn run(filter: String, restarted: Option<String>) -> anyhow::Result<()> {
     res
 }
 
-/// What `glance_request` asked for: a group's preview also lists what's in the directory; `turn` = also the last turn of the session
-/// with this aca id
-fn read_glance(name: &str, w: &Where, turn: Option<&str>) -> Glance {
+/// A group's preview also lists what's in the directory.
+fn read_glance(name: &str, w: &Where, turn: Option<&str>, session: Option<&super::reader::GlanceSession>) -> Glance {
     let mut g = if is_group_key(name) { diff::glance_dir(w) } else { diff::glance(w) };
     g.turn = turn.map(diff::last_turn);
+    if let Some(s) = session {
+        g.model = aca_core::agent::session_model(&aca_core::config::load(), &s.id, s.router, s.stopped)
+            .map(|(choice, differs)| diff::PreviewModel { choice, differs });
+    }
     g
 }
 
@@ -1135,7 +1158,7 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
     // The top of the preview is read in the background in the interface; here on the spot, before each frame
     let glance = |app: &mut App| {
         if let Some((name, w, turn)) = app.glance_request(false) {
-            let g = read_glance(&name, &w, turn.as_deref());
+            let g = read_glance(&name, &w, turn.as_deref(), app.glance_session(&name).as_ref());
             app.set_glance(name, g);
         }
     };

@@ -40,6 +40,7 @@ pub const GROUPS: &[(Tr, &[Cmd])] = &[
                 ),
                 usage: &[
                     Tr::new("ui [关键词] [-l] [-n] [--client 客户端] [--follow]", "ui [KEYWORD] [-l] [-n] [--client CLIENT] [--follow]"),
+                    Tr::same("ui --accounts"),
                     Tr::new("ui --ref [--pane 窗格] [--client 客户端]", "ui --ref [--pane PANE] [--client CLIENT]"),
                 ],
                 more: Tr::new(
@@ -50,6 +51,7 @@ pub const GROUPS: &[(Tr, &[Cmd])] = &[
   关键词             只有一个匹配时直接进入,否则打开界面并按它筛选(只在上次所在的工作区里找)
   -l                 只打印列表,不打开界面(输出不是终端时也是这样)
   -n                 只打印会进入哪个会话,不进入
+  --accounts         直接管理账号。用 --accounts=ID 定位到指定会话的账号。关闭账号页时退出
   --client 客户端    在 tmux 弹窗里使用:回车把这个客户端切换过去,打开时高亮它当前所在的会话
   --follow           弹窗只占屏幕一侧时使用(配合 --client):高亮移到哪,这个客户端就切换到哪,弹窗不关闭;
                      ⏎ 留在这里,Esc 返回打开时所在的会话,Ctrl+\\ 关闭。绑定按键的写法:aca help keys
@@ -66,6 +68,7 @@ Press ? inside for the keys; every key in detail: aca help keys
                      (searching only the workspace you were last in)
   -l                 only print the list, don't open the interface (also what happens when output isn't a terminal)
   -n                 only print which session it would enter
+  --accounts         open account management. Use --accounts=ID to select a session's account. Exit when the page closes.
   --client CLIENT    inside a tmux popup: Enter switches this client over; opens with its current session highlighted
   --follow           when the popup covers one side of the screen (with --client): the client follows the highlight
                      and the popup stays open; ⏎ stays there, Esc goes back where you started, Ctrl+\\ closes it.
@@ -142,7 +145,7 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
   --notify 哪些  在哪些事件上通知 parent(唤醒它):从 done failed exited waiting 中选(逗号分隔),all = 全部,
                  none = 都不通知。不写时按 config.toml 的 [inbox] notify,那里也没写就都不通知(aca help msg)
   --hold         只登记,不启动(之后用 aca start 启动)
-  --say 话       开场的第一句话。Claude、Codex、pi、opencode 和 Antigravity 可用启动参数接收,启动后自行发送。
+  --say 话       开场的第一句话。Claude、Codex、pi、omp、opencode 和 Antigravity 可用启动参数接收,启动后自行发送。
                  其他工具等到空闲后输入(最多等一分钟)。Antigravity 的消息有多行或以 - 开头时也这样输入。
   --task 单号    它一启动就做这张任务单(aca help task):单子的内容排在开场话最前面,--say 的话算交的时候说的;
                  没写 -g 时进任务单所在的组。只有你和 router 可以这样交
@@ -176,7 +179,7 @@ Prints the new session's id (the only line on standard output).
                   all = everything, none = nothing. Default: [inbox] notify in config.toml, and if that's unset
                   nothing (aca help msg)
   --hold          register only, don't start (aca start later)
-  --say TEXT      the opening message. Claude, Codex, pi, opencode and Antigravity can take it as a launch argument.
+  --say TEXT      the opening message. Claude, Codex, pi, omp, opencode and Antigravity can take it as a launch argument.
                   Other tools receive it once idle (waits up to a minute). Antigravity also uses this fallback for
                   multiline messages and messages starting with a dash.
   --task N        it starts on this task ticket (aca help task): the ticket leads its opening message, and what
@@ -194,10 +197,10 @@ Examples:
             },
             Cmd {
                 names: &["adopt"],
-                short: Tr::new("adopt [tmux 会话…]", "adopt [TMUX-SESSION…]"),
+                short: Tr::new("adopt [会话 | 格子…]", "adopt [SESSION | BLOCK…]"),
                 brief: Tr::new(
-                    "接管不是 aca 启动的 tmux 会话(无需停止);不带参数时列出可接管的",
-                    "adopt tmux sessions aca didn't start; bare: list candidates",
+                    "接管不是 aca 开的 tmux 会话 / Tern 格子(不用停);不带参数即列出",
+                    "adopt tmux sessions / Tern blocks aca didn't start; bare: list",
                 ),
                 usage: &[
                     Tr::same("adopt"),
@@ -212,7 +215,7 @@ Examples:
 接管会做三件事:登记一行、在那个 tmux 会话上加标记、把会话名改成标题。里面的进程照常运行,不会往里发送任何按键。
 之后它就是普通的 aca 会话:可以重命名、移动分组、停止、原地重启、分叉。不想再管了:aca release <id> 把它移出 aca,进程保留。
 
-  不带参数         列出可直接接管的会话(未登记、第一个窗格中运行着能识别的 claude / codex / pi / opencode / agy),只列出,不改动
+  不带参数         列出可直接接管的会话(未登记、第一个窗格中运行着能识别的 claude / codex / pi / omp / opencode / agy),只列出,不改动
   tmux 会话        会话名、名字中的一段(只匹配到一个时)、$会话号;agent 不在第一个窗格时用 %窗格号 指定。可以给多个
   --all            接管列出的全部会话
   -t 标题          不写时:agent-deck 启动的用它那边的标题,其他的用当前的 tmux 会话名(你自己起的名字会被锁定)
@@ -226,14 +229,20 @@ Examples:
 (配置目录里的 sessions/<pid>.json),Codex 的读它的日志库(按进程号,0.163 起);
 agent-deck 启动的,标题、分组、id 按它那边的登记(只读取它的数据库)。
 接管后、重启前它没有带上 aca 的 hook:状态只能靠读屏幕,没有「未读」。重启一次(aca restart <id>,对话继续)后就完整了。
-agent-deck 启动的例外:它自己的 hook 仍在上报,「未读」借用它的记录,不用等重启。",
+agent-deck 启动的例外:它自己的 hook 仍在上报,「未读」借用它的记录,不用等重启。
+
+Tern 后端(ACA_BACKEND=tern)下接管的是格子:在 shell 格子里手敲的 agent,或 Tern 直接开着 agent 的格子。写格子 id
+(tern inspect 里的 block id)或标签页名;没起名的标签页按第一个格子的 id 列出。Tern 不给格子打标记,接管记在 aca 自己的
+状态里(格子 + agent 的进程号)。Tern 不能在不是 aca 开的格子里重新启动程序,所以重启(R、换账号 X)会在同一个 Tern 会话里
+开一个新标签页接着原对话;原来的格子留给你:shell 照旧在,只有程序也已退出的格子才会被关掉(删除时同样)。
+在 Tern 里:命令面板「纳入 aca」,或在那个格子上按 ⌘; 后按 A。",
                     "\
 Adopting = one registry row + a mark on that tmux session + renaming the session to the title. The processes inside
 keep running untouched; not a single key is sent in.
 From then on it's an ordinary aca session: rename, move, stop, restart in place, fork. Don't want it any more:
 aca release <id> lets go, and the processes keep running.
 
-  (no arguments)       list what can be adopted as is (unregistered, a recognizable claude / codex / pi / opencode / agy in the first pane);
+  (no arguments)       list what can be adopted as is (unregistered, a recognizable claude / codex / pi / omp / opencode / agy in the first pane);
                        only looks
   TMUX-SESSION         session name, part of a name (when only one matches), or $session-number; when the agent isn't
                        in the first pane, %pane-number says which pane. Several are fine
@@ -254,18 +263,34 @@ config directory), Codex's from its log database (by process id, 0.163 on); for 
 and id as registered there (its database is only read).
 After adopting and before a restart it carries no aca hooks: state comes from the screen alone, and there is no
 \"finished, unread\". Restart once (aca restart <id>, the conversation continues) and it's complete.
-agent-deck's are the exception: its own hooks still report, and \"finished, unread\" comes from its records, no restart.",
+agent-deck's are the exception: its own hooks still report, and \"finished, unread\" comes from its records, no restart.
+
+Under the Tern backend (ACA_BACKEND=tern) it adopts blocks: an agent typed into a shell block, or a block Tern opened with
+the agent. Name the block id (as tern inspect gives it) or the tab's name; a tab with no name is listed by its first
+block. Tern marks nothing on blocks, so the adoption is kept in aca's own state (the block and the agent's pid). Tern
+can't start a program again in a block aca didn't open, so a restart (R, another account with X) opens a new tab in the
+same Tern session and resumes the conversation there; the old block is left to you: the shell stays, and only a block
+whose program has ended too is closed (on delete as well).
+In Tern: the palette's 纳入 aca (adopt into aca), or ⌘; over that block and then A.",
                 ),
             },
             Cmd {
                 names: &["ls"],
                 short: Tr::new("ls [-g 分组]", "ls [-g GROUP]"),
                 brief: Tr::new("列表:状态、id、标题、工具:账号、空闲时长", "the list: state, id, title, tool:account, idle time"),
-                usage: &[Tr::new("ls [-g 分组名] [--json] [--no-screen]", "ls [-g GROUP-NAME] [--json] [--no-screen]")],
+                usage: &[Tr::new("ls [-g 分组名] [--json] [--attention] [--no-screen]", "ls [-g GROUP-NAME] [--json] [--attention] [--no-screen]")],
                 more: Tr::new(
                     "  -g 分组名      只列这个分组。每个会话一行,附上未完成的单号、与项目不同的目录,以及 router 标记
   --json         输出 JSON(供脚本读取)
+  --attention    按要不要你处理排:◆ 等待回应、✕ 出错、◐ 未读、● 运行中、○ 空闲、■ 已停止,同一类里最近有动静的在前
   --no-screen    不读屏幕,只用 hook 上报的状态(几毫秒;hook 不上报的事看不出来,比如按 Esc 中断)
+
+Claude、Codex 会话带着上下文用量:「上下文 62%」(占窗口的比例);窗口不知道时是 token 数(「上下文 674k」);
+压缩后还没再跑过一轮是「上下文 刚压缩」。到了 [router] compact_at(默认 50%)后面多一个「需压缩」:交新活之前先
+aca compact 它。--json 里是 context:tokens、window、percent、compacted、over(over 就是「需压缩」)。
+--json 里还有它在哪儿跑(不论哪种后端):backend(tmux / rex)、session(tmux 会话 $3 / Rex 会话)、window(窗口号 /
+Rex 标签页)、pane;attention(上面那几类,算上列表里的已读 / 未读标记)、last(最后一条回复的最后一行)。
+Rex 下还有 key:在 Rex 里跳过去用的字母(配置了 rex-aca 的跳转模式时;没有为空)。
 
 状态:● 运行中  ◆ 等待回应  ◐ 未读  ○ 空闲  ✕ 出错  ■ 已停止  ☾ 自动停止(因空闲被停止)。等待回应的下面多一行它的提问。
 不带 -g 时,在终端里排版并着色:id 只显示前 8 位,输入加粗的那几位就够了(aca attach 3f);最后一行是总数。
@@ -273,8 +298,19 @@ agent-deck's are the exception: its own hooks still report, and \"finished, unre
                     "  -g GROUP-NAME  list this exact group. Each row includes its open ticket numbers
                  and a router mark where applicable. A directory is shown when it differs from the project's
   --json         print as JSON (for scripts)
+  --attention    sort by what needs you: ◆ needs you, ✕ error, ◐ unread, ● running, ○ idle, ■ stopped; the most
+                 recently active first within each
   --no-screen    don't read screens, only the state hooks report (milliseconds; misses what hooks don't report,
                  like an Esc interrupt)
+
+Claude and Codex sessions show how full their context is: \"context 62%\" (of the window); the tokens when the window
+isn't known (\"context 674k\"); \"context just compacted\" when it hasn't run a turn since compacting. At [router]
+compact_at (50% by default) or over, \"needs compacting\" follows: compact it before handing it new work. In --json it's
+context: tokens, window, percent, compacted, over (over is \"needs compacting\").
+--json also says where it runs, whatever the backend: backend (tmux / rex), session (the tmux session $3 / the Rex
+session), window (the window index / the Rex tab), pane; attention (the kinds above, with the list's seen / unread marks
+on) and last (the last line of its last reply). Under Rex also key: its letter for jumping there in Rex (with rex-aca's
+jump mode configured; empty for none).
 
 States: ● running  ◆ needs you  ◐ unread  ○ idle  ✕ error  ■ stopped  ☾ auto-stopped (for idling). One that needs you
 gets an extra line with what it asked.
@@ -294,10 +330,13 @@ Without -g, terminal output is laid out and colored: ids show their first 8 char
                     "  id        不写时:在某个会话的 tmux 里另开的窗口中运行,就是那个会话
   --json    输出 JSON(供脚本读取)
 
+Claude、Codex 会话还带着上下文用量,到了 [router] compact_at 时多一个「需压缩」(见 aca help ls);--json 里是 context。
 在终端里最后一条回复按 Markdown 排版、代码按语言着色(aca output 也一样);输出到管道或文件时是原文。",
                     "  id        default: typed in a window you opened inside a session's tmux, that session
   --json    print as JSON (for scripts)
 
+Claude and Codex sessions also show how full their context is, with \"needs compacting\" at [router] compact_at
+(see aca help ls); in --json it's context.
 In a terminal the last reply is rendered as Markdown with code highlighted by language (aca output too);
 piped or redirected it's the raw text.",
                 ),
@@ -309,11 +348,30 @@ piped or redirected it's the raw text.",
                     "进入会话(在 tmux 里时切换过去);Ctrl+Q 或 tmux 前缀键 + d 返回",
                     "go in (inside tmux: switch to it); Ctrl+Q or prefix + d leaves",
                 ),
-                usage: &[Tr::new("attach <id> [--client 客户端]", "attach <id> [--client CLIENT]")],
+                usage: &[
+                    Tr::new("attach <id> [--client 客户端] [--json]", "attach <id> [--client CLIENT] [--json]"),
+                    Tr::new("attach --key <字母> --json", "attach --key <LETTER> --json"),
+                ],
                 more: Tr::new(
-                    "  --client 客户端    把这个 tmux 客户端切换过去,停在 agent 那一格(供 tmux 绑定使用,由 tmux 填入 #{client_name})",
+                    "  --client 客户端    把这个 tmux 客户端切换过去,停在 agent 那一格(供 tmux 绑定使用,由 tmux 填入 #{client_name})
+  --json             只在后端里把它调到前面(tmux:选中它的窗口和格子;Rex:切到它的标签页),记为已看,
+                     打印它在哪儿(同 aca ls --json 的一行),不切换终端 / app:给自己去显示的程序用(Rex 里的 aca 动作)
+  --key 字母         Rex 里按字母跳转用(rex-aca 的跳转模式):小写字母是哪个会话的,就像 --json 那样去它那里;
+                     大写字母是哪个分组的,打印那个分组的 Rex 会话(group、session)。没人用这个字母时打印 null
+
+在 Rex 里:另一个 Rex 会话里的要 Rex.app 切过去,它只在打开 Remote Control 时接受命令行的切换;aca 在 Rex 里的动作
+(总览、下一个待处理、按字母跳转)不需要。",
                     "  --client CLIENT    switch that tmux client there, onto the agent's pane (for tmux bindings; tmux fills in
-                     #{client_name})",
+                     #{client_name})
+  --json             only bring it up in the backend (tmux: select its window and pane; Rex: its tab), count it as
+                     seen, and print where it is (a row as aca ls --json prints it); no terminal or app is switched: for
+                     programs that show it themselves (aca's actions in Rex)
+  --key LETTER       for jumping by letter in Rex (rex-aca's jump mode): a lowercase letter is a session's, gone to as
+                     with --json; a capital is a group's, and its Rex session is printed (group, session). null when
+                     no one has the letter
+
+In Rex: one in another Rex session needs Rex.app to switch there, which it takes from the command line only with Remote
+Control on; aca's actions in Rex (overview, next, jumping by letter) don't need it.",
                 ),
             },
             Cmd {
@@ -323,7 +381,10 @@ piped or redirected it's the raw text.",
                     "进入下一个待处理的会话;在会话里按 Ctrl+Alt+N 也是它",
                     "go to the next session waiting for you; Ctrl+Alt+N inside one",
                 ),
-                usage: &[Tr::new("next [--session id] [--client 客户端]", "next [--session id] [--client CLIENT]")],
+                usage: &[
+                    Tr::new("next [--session id] [--client 客户端]", "next [--session id] [--client CLIENT]"),
+                    Tr::same("next --json [--session id]"),
+                ],
                 more: Tr::new(
                     "\
 先进入等待你确认 / 选择的(!),再进入已完成但未读的(●),同一类里最近有动静的在前;你当前所在的会话不算。
@@ -334,7 +395,10 @@ piped or redirected it's the raw text.",
 按键照常发给里面的程序;往上翻看历史时也能按。默认是 Ctrl+Alt+N,记在 config.toml 的 [keys] next;修改:aca tmux key next <键>。
 
   --session id       你当前所在的会话(按键时由 tmux 填入);不写时:在 tmux 里运行就是运行命令的那个会话
-  --client 客户端    切换哪个 tmux 客户端(按键时由 tmux 填入);不写时:运行命令的这个。不在 tmux 里时:连接上去,detach 后返回",
+  --client 客户端    切换哪个 tmux 客户端(按键时由 tmux 填入);不写时:运行命令的这个。不在 tmux 里时:连接上去,detach 后返回
+  --json             挑法相同,另外出错的(✕)排在未读之前;只在后端里把它调到前面、记为已看,打印它在哪儿(同
+                     aca ls --json 的一行),一个都没有时打印 null;不切换终端 / app(给 Rex 里的 aca 动作用)。
+                     不写 --session 时,在 Rex 的终端里就是这个终端里的会话",
                     "\
 Sessions waiting for a confirmation / choice (!) come first, then finished ones you haven't looked at (●), the most
 recently active first within each; the one you're in doesn't count. The one you leave and the one you enter both
@@ -347,17 +411,28 @@ kept as [keys] next in config.toml; to change it: aca tmux key next <key>.
 
   --session id       the session you're in (tmux fills it in for the key); default: inside tmux, the one you typed it in
   --client CLIENT    which tmux client to switch (tmux fills it in for the key); default: this one. Outside tmux:
-                     attaches, and returns when you detach",
+                     attaches, and returns when you detach
+  --json             picked the same way, with failed ones (✕) before unseen ones; only brings it up in the backend,
+                     counts it as seen and prints where it is (a row as aca ls --json prints it), or null when none
+                     waits; no terminal or app is switched (for aca's actions in Rex). Without --session, in a Rex
+                     terminal, the session in that terminal",
                 ),
             },
             Cmd {
-                names: &["start", "stop"],
-                short: Tr::same("start | stop <id>"),
+                names: &["start", "stop", "restore"],
+                short: Tr::same("start | stop | restore"),
                 brief: Tr::new(
-                    "启动已停的会话 / 停止(agent 退出,窗格和登记保留)",
-                    "start a stopped session / stop: the agent exits",
+                    "启动已停的会话 / 停止(agent 退出,窗格和登记保留)/ 重启后恢复",
+                    "start / stop (the agent exits) / bring back after a restart",
                 ),
-                usage: &[Tr::same("start <id>"), Tr::same("stop <id>"), Tr::new("stop --idle <时长>", "stop --idle <DURATION>")],
+                usage: &[
+                    Tr::same("start <id>"),
+                    Tr::same("stop <id>"),
+                    Tr::new("stop --idle <时长>", "stop --idle <DURATION>"),
+                    Tr::same("restore [--all]"),
+                    Tr::same("restore <id>…"),
+                    Tr::same("restore ls [--json]"),
+                ],
                 more: Tr::new(
                     "  stop           让 agent 自行退出(3 秒后仍未退出就强制结束)。它那一格连同最后的画面保留,同一个 tmux 会话里另开的窗口不受影响。
                  列表里显示 ■
@@ -377,7 +452,21 @@ kept as [keys] next in config.toml; to change it: aca tmux key next <key>.
 自动停止:在 config.toml 里写
   [idle]
   stop_after = \"3h\"
-aca 界面打开时每 5 分钟按 stop --idle 3h 执行一次(你连接在某个会话里时也会执行)。",
+aca 界面打开时每 5 分钟按 stop --idle 3h 执行一次(你连接在某个会话里时也会执行)。
+
+重启后恢复(restore)
+aca 列会话时(aca ls、aca restore,界面打开时每 5 分钟)记下哪些在运行。发现 tmux 是新起的(电脑重启过,
+或 tmux 被关掉过),上一次记下的就是「重启前开着的」。aca restore 从里面:
+  - 立即启动要自己接着跑的:正在跑一轮、有后台任务、自己设了定时(Claude 的 CronCreate、/loop)、收件箱里有定时消息、
+    派出去的会话还开着。一个接一个启动,中间隔 2 秒,免得一起加载把机器卡住
+  - 其余的在等你,只列出来,用到时 aca restore <id>
+已经在运行的、已归档或删除的、记下之后被你停掉或因空闲停掉的,都不会再启动。能恢复的继续原对话(和 aca start 一样)。
+agy 自己设的定时、在盯远端任务这类 aca 看不出来,会列在「在等你」里:看一眼 aca output <id> 再决定。
+
+  --all          全部启动
+  restore <id>…  只启动这几个
+  ls             只列出,不启动
+  --json         和 ls 一起用:输出 JSON,给程序读",
                     "  stop           ask the agent to exit (forced after 3 seconds). Its pane stays with the last screen; other
                  windows in the same tmux session are left alone. Drawn ■ in the list
   --idle DURATION  without an id: stop the sessions idle this long (30m, 3h, 1d, 1h30m), drawn ☾ in the list,
@@ -399,17 +488,44 @@ aca 界面打开时每 5 分钟按 stop --idle 3h 执行一次(你连接在某�
 To stop them automatically, put in config.toml
   [idle]
   stop_after = \"3h\"
-and while the aca interface is open it does a stop --idle 3h every 5 minutes (also while you're inside a session).",
+and while the aca interface is open it does a stop --idle 3h every 5 minutes (also while you're inside a session).
+
+After a restart (restore)
+aca notes which sessions are running whenever it lists them (aca ls, aca restore, and the interface every 5
+minutes). When it finds tmux is a new server (the computer restarted, or tmux was killed), the last notes are what was
+running before. aca restore takes from them:
+  - at once, the ones that have to carry on by themselves: running a turn, background tasks, a schedule of their own
+    (Claude's CronCreate, /loop), a scheduled inbox message, dispatched sessions still open. One after another, 2
+    seconds apart, so they don't all load at once and stall the machine
+  - the rest were waiting for you: only listed, aca restore <id> when needed
+Ones running already, archived or removed, or stopped since the notes (by you or for idling) aren't started. They resume
+their conversation when they can (as with aca start). aca can't see agy's own timers or a session watching a remote job:
+those are listed as waiting; look at aca output <id> before deciding.
+
+  --all          start them all
+  restore <id>…  start just these
+  ls             only list, start nothing
+  --json         with ls: JSON, for programs",
                 ),
             },
             Cmd {
-                names: &["restart"],
-                short: Tr::same("restart <id>"),
+                // One row with handoff: the overview has to fit a screen
+                names: &["restart", "handoff"],
+                short: Tr::same("restart | handoff <id>"),
                 brief: Tr::new(
-                    "原地重启;--fresh 开始新对话;--as 换账号",
-                    "restart in place; --fresh anew, --as another account",
+                    "原地重启;--fresh 开始新对话;--as 换账号 / 交接给新会话",
+                    "restart in place; --fresh anew, --as other account / hand off",
                 ),
-                usage: &[Tr::new("restart <id> [--fresh] [--as 工具[:账号]]", "restart <id> [--fresh] [--as TOOL[:ACCOUNT]]")],
+                usage: &[
+                    Tr::new(
+                        "restart <id> [--fresh] [--as 工具[:账号]] [--wait 秒]",
+                        "restart <id> [--fresh] [--as TOOL[:ACCOUNT]] [--wait SECS]",
+                    ),
+                    Tr::new(
+                        "handoff <id> [--to 工具[:账号]] [--also 话] [--wait 秒] [--json]",
+                        "handoff <id> [--to TOOL[:ACCOUNT]] [--also TEXT] [--wait SECS] [--json]",
+                    ),
+                ],
                 more: Tr::new(
                     "Claude router 每次重启都以交接开始新对话。其他会话默认继续原来的对话。
 
@@ -418,7 +534,18 @@ and while the aca interface is open it does a stop --idle 3h every 5 minutes (al
                    新账号的相同位置,上下文完整带过去,列表行、tmux 会话、标题都不变;原账号的那份保留,之前几轮
                    的费用仍算在原账号上。只写一个词时:是这个工具的账号就当账号,否则当工具名(用它的默认账号)。
                    只能在同一种工具内切换(Claude 和 Codex 的对话记录不互通,换工具请用界面里的 H 交接)。
-                   Codex 各账号默认模型不同时会带上原来的 -m。新账号的缓存是空的:第一轮会重新写入整段上下文",
+                   Codex 各账号默认模型不同时会带上原来的 -m。新账号的缓存是空的:第一轮会重新写入整段上下文
+  --wait 秒        (Rex 后端)整条命令最多用这么久:等 agent 停下、等它在原标签页里重新启动都算在内,到时没好就报错
+                   (agent 还没停下时什么都不改);不写时各自最多等 20 秒和 15 秒。Rex 的命令面板用它赶在 30 秒内做完
+
+handoff:界面里 H 做的事。在原会话的目录和分组里新开一个会话(可以是别的工具),等它就绪(最多一分钟)后把交接说明
+发进去:原会话在哪、对话记录和文字版在哪,让它读完接着做。
+  --to 工具[:账号]  新会话用的工具和账号(必须写)
+  --also 话         附在交接说明最后的「另外交代」(界面里给原会话记的便签也一起带上)
+  --wait 秒         整条命令最多用这么久(含新建),不写时新建后最多等一分钟;Rex 的命令面板用它赶在 30 秒内做完
+  --json            输出 JSON(供脚本读取):id、sent、msg
+到时没发出去(比如新账号第一次进这个目录,在问要不要信任),交接说明留在新会话的便签里,界面里按 s 发出;退出码仍是 0,
+会说明没发出去",
                     "A Claude router opens a new conversation with a handoff on every restart. Other sessions resume by default.
 
   --fresh              don't resume the conversation, start a new one
@@ -429,7 +556,22 @@ and while the aca interface is open it does a stop --idle 3h every 5 minutes (al
                        account of this tool if there is one, otherwise a tool (with its default account).
                        Only within one family (Claude and Codex conversations don't mix; to change family, hand
                        off with H in the UI). Codex accounts with different default models get the old -m
-                       carried. The new account's cache is cold: the first turn writes the whole context again",
+                       carried. The new account's cache is cold: the first turn writes the whole context again
+  --wait SECS          (Rex backend) the whole command takes at most this long, waiting for the agent to stop and to
+                       start again in its tab included, and fails if not done by then (nothing changed if the agent
+                       hadn't stopped yet); without it: up to 20 and 15 seconds. Rex's palette uses it to be done
+                       within its 30 seconds
+
+handoff: what H does in the UI. Opens a new session (any tool) in the original's directory and group, waits for it
+to be ready (at most a minute) and sends it a handoff note: where the original is, where its conversation record
+and text version are, so it reads them and carries on.
+  --to TOOL[:ACCOUNT]  the new session's tool and account (required)
+  --also TEXT          added at the end of the note as \"Also\" (the UI's note for the original comes along too)
+  --wait SECS          the whole command takes at most this long, making the session included (default: up to a
+                       minute once it's made); Rex's palette uses it to be done within its 30 seconds
+  --json               print as JSON (for scripts): id, sent, msg
+Not sent in time (say the new account asks whether to trust the folder): the note is left as the new
+session's note, s in the UI sends it; the exit code is still 0 and it says it wasn't sent",
                 ),
             },
             Cmd {
@@ -693,32 +835,58 @@ To pass a message to another session (without touching its input box, kept until
                 ),
             },
             Cmd {
-                names: &["output"],
-                short: Tr::same("output [id]"),
-                brief: Tr::new("最后一条回复(由 hook 记录,最长 4000 字)", "the last reply (recorded by hooks, up to 4000 characters)"),
-                usage: &[Tr::same("output [id]"), Tr::new("output [id] [--turns 轮数]", "output [id] [--turns N]"), Tr::same("output [id] [--file]")],
+                // One row in the overview for both: the overview has to fit a screen
+                names: &["output", "screen"],
+                short: Tr::same("output [id] | screen <id>"),
+                brief: Tr::new(
+                    "最后一条回复(hook 记录,最长 4000 字)/ 窗格里现在的屏幕",
+                    "the last reply (from hooks, ≤ 4000 chars) / its screen now",
+                ),
+                usage: &[
+                    Tr::same("output [id]"),
+                    Tr::new("output [id] [--turns 轮数] [--fold-summaries]", "output [id] [--turns N] [--fold-summaries]"),
+                    Tr::new("output [id] [--summary 键]", "output [id] [--summary KEY]"),
+                    Tr::same("output [id] [--file]"),
+                    Tr::new("screen <id> [-n 行数]", "screen <id> [-n LINES]"),
+                ],
                 more: Tr::new(
                     "  id             不写时:在某个会话的 tmux 里另开的窗口中运行,就是那个会话
   --turns 轮数   最近这么多轮双方说的话,从对话记录里取(工具调用、命令输出、思考过程都省了)
+  --fold-summaries  与 --turns 搭配,把每段旧压缩摘要换成单独展开该段的命令
+  --summary 键   按折叠行里的键输出那一段摘要原文
   --file         整段对话的文字版写成文件,打印路径和行数(就是 H 交接时给新会话读的那份)
+  screen         它窗格里现在的屏幕,纯文字(不带颜色和光标控制),给脚本和插件读;id 必须写。
+                 会话未在运行时退出码为 1,说明写在 stderr
+  -n 行数        screen 只打印最后这么多行(默认 40);末尾的空行不算
 
---turns 和 --file 的第一行是它现在的状态、工具和账号、目录、分支。只认 Claude 和 Codex 的对话记录。",
+--turns 和 --file 的第一行是它现在的状态、工具和账号、目录、分支。只认 Claude、Codex 和 Antigravity 的对话记录。",
                     "  id          default: typed in a window you opened inside a session's tmux, that session
   --turns N   what both sides said in the last N turns, from the conversation record (tool calls, command
               output and thinking left out)
+  --fold-summaries  with --turns, replace each earlier compaction summary with a command to open it
+  --summary KEY  print the original body of the summary named in a folded line
   --file      the whole conversation as text, written to a file; prints its path and line count (the
               same one H hands a new session)
+  screen      what's on its pane now, as plain text (no colors or cursor control), for scripts and plugins;
+              the id is required. Exits 1, saying why on stderr, when the session isn't running
+  -n LINES    screen prints only the last this many lines (default 40); empty lines at the end don't count
 
 The first line of --turns and --file says where it is now: state, tool and account, directory, branch.
-Only Claude's and Codex's conversation records can be read.",
+Only Claude's, Codex's and Antigravity's conversation records can be read.",
                 ),
             },
             Cmd {
-                names: &["seen"],
-                short: Tr::same("seen <id>"),
-                brief: Tr::new("标为已读(◐ 未读 → ○)", "mark as seen (◐ unread → ○)"),
-                usage: &[Tr::same("seen <id>")],
-                more: Tr::same(""),
+                // One row with ref: the overview has to fit a screen
+                names: &["seen", "ref"],
+                short: Tr::same("seen | ref <id>"),
+                brief: Tr::new("标为已读(◐ 未读 → ○)/ 引用它的两行", "mark as seen (◐ unread → ○) / two lines quoting it"),
+                usage: &[Tr::same("seen <id>"), Tr::same("ref <id>")],
+                more: Tr::new(
+                    "ref:界面里 c → b 贴的那两行(是哪个会话,怎么看它、怎么给它传话),贴给别的会话就能找到它。
+不是 aca 登记的 agent 会话时报错。",
+                    "ref: the two lines c → b pastes in the UI (which session it is, how to look at it and pass it word):
+paste them to another session and it can find this one. An error for one that isn't a registered agent session.",
+                ),
             },
             Cmd {
                 names: &["archive", "unarchive"],
@@ -748,15 +916,18 @@ Only Claude's and Codex's conversation records can be read.",
             },
             Cmd {
                 names: &["rm"],
-                short: Tr::same("rm <id>"),
+                short: Tr::same("rm <id>…"),
                 brief: Tr::new(
                     "删除:关闭 tmux 会话(连同另开的窗口),删除登记和状态",
                     "delete: close its tmux session (all windows), drop its records",
                 ),
-                usage: &[Tr::same("rm <id>")],
+                usage: &[Tr::same("rm <id>…")],
                 more: Tr::new(
-                    "对话记录归 agent 自己管理,不会删除。只想删除登记、让它继续运行:aca release。",
-                    "Conversation records are the agent's own and stay. To only unregister and keep it running: aca release.",
+                    "对话记录归 agent 自己管理,不会删除。只想删除登记、让它继续运行:aca release。
+一次可以删除多个:各自的 agent 同时停下;删除不了的(没有这个会话)不影响其余的,命令最后报错并列出它们。",
+                    "Conversation records are the agent's own and stay. To only unregister and keep it running: aca release.
+Several at once: their agents are stopped side by side; one that can't be deleted (no such session) doesn't hold up the
+rest, and the command fails at the end naming it.",
                 ),
             },
         ],
@@ -900,13 +1071,18 @@ so it isn't woken for them again.",
                     "替等待确认的会话回答:选择题按选项号,权限框 yes / no",
                     "answer for one waiting: a choice's number, or yes / no",
                 ),
-                usage: &[Tr::same("answer <id>"), Tr::new("answer <id> <选项号 | yes | no>", "answer <id> <NUMBER | yes | no>")],
+                usage: &[
+                    Tr::same("answer <id>"),
+                    Tr::new("answer <id> <选项号 | yes | no | esc>", "answer <id> <NUMBER | yes | no | esc>"),
+                ],
                 more: Tr::new(
                     "\
 不带回答:只显示它在问什么、有哪些选项,或者要运行什么命令。
   选项号      选择题(一次只问一题、单选的):按下那个数字
   yes         在权限框里允许:Claude 按 1
   no          在权限框里拒绝:Claude 按 Esc。权限框的选项个数和顺序会变,所以只支持这两种
+  esc         关掉提问,什么都不选:选择题(一题或几题、单选或多选)Claude 按 Esc,之后它停下等你说话;
+              权限框里等于 no。别的工具还不支持关掉选择题
   选项号      启动时的确认框(信任这个目录、有更新、hook 待审核这类只出现在屏幕上的):屏幕上有一组带编号的选项时才有效,
               用方向键移到那一项再回车
 
@@ -918,6 +1094,9 @@ No answer: only shows what it's asking, the options, or the command it wants to 
   yes         allow in a permission prompt: Claude gets 1
   no          deny in a permission prompt: Claude gets Esc. The number and order of a permission prompt's
               options change, so only these two
+  esc         close the question without picking: a choice (one question or several, single or multiple
+              choice) gets Esc from Claude, which then stops and waits for you; in a permission prompt, as no.
+              Other tools can't have a choice closed yet
   NUMBER      a startup gate (trust this folder, an update, hooks to review: boxes seen only on screen):
               only when the screen shows numbered options; arrows walk to that one, then Enter
 
@@ -927,27 +1106,80 @@ Called from inside a session, it can only answer the ones it dispatched (its chi
                 ),
             },
             Cmd {
-                names: &["interrupt"],
-                short: Tr::same("interrupt [id]"),
+                // One row in the overview for both: the overview has to fit a screen
+                names: &["interrupt", "compact"],
+                short: Tr::same("interrupt [id] | compact <id>"),
                 brief: Tr::new(
-                    "中断它正在运行的这一轮(按 Esc):方向不对的时候用",
-                    "stop its current turn (Esc): when it went the wrong way",
+                    "中断它这一轮(按 Esc,方向不对时)/ 让它压缩上下文(/compact)",
+                    "stop its turn (Esc, when it went wrong) / compact its context",
                 ),
-                usage: &[Tr::same("interrupt [id]")],
+                usage: &[
+                    Tr::same("interrupt [id]"),
+                    Tr::new(
+                        "compact <id | desk> [话…] [--wait 秒] [--after-turn] [--start] [--done] [--json]",
+                        "compact <id | desk> [TEXT…] [--wait SECS] [--after-turn] [--start] [--done] [--json]",
+                    ),
+                ],
                 more: Tr::new(
                     "\
-id 不写时:在某个会话的 tmux 里另开的窗口中运行,就是那个会话。
+interrupt:id 不写时:在某个会话的 tmux 里另开的窗口中运行,就是那个会话。
 只在它确实在运行时才按;等待确认时不按(Esc 在确认框里表示拒绝,要拒绝请用 aca answer <id> no)。
 中断后它处于空闲:要换个说法让它继续,用 aca send <id> -m '…'(输入后立即开始一轮)。
 Codex 被中断后,它队列里的消息不会自动开始执行,也要用 aca send。
-在某个会话里调用时,只能中断它自己派出去的会话。",
+在某个会话里调用时,只能中断它自己派出去的会话。
+
+compact:在它的输入框里输入 /compact[ 话] 并回车,让它压缩上下文;只支持 Claude 和 Codex。
+  desk           总台(还没有总台时退出码 3)
+  话…            给压缩的提示:摘要里要留下什么,换行当作空格。只有 Claude 收(/compact <提示>),Codex 的不收
+  --wait 秒      它正在运行 / 等待回应时先等它空闲,最多等这么久;到时仍未空闲就不压缩(退出码 1)
+  --after-turn   它正在运行 / 等待回应时:记下来,这一轮结束后再压缩,马上返回
+  --start        它停着(没归档)时先启动它、接着原来的对话,等它起来、出现空的输入框(最多 1 分钟)、空闲下来再压缩;
+                 router 和还没说过话的会话没有可压缩的上下文,报错
+  --done         开始后等它压完再返回(最长 30 分钟)
+  --json         每一步打印一行 JSON(给程序读):{\"compact\":\"started\"}、{\"compact\":\"after_turn\"}、{\"compact\":\"done\"}
+
+你正在那一格里输入、或它的输入框里有未发送的字时,不输入,报错。输入后要等到它开始压缩(它的 PreCompact hook;
+没有 hook 的会话看屏幕),8 秒内没开始就报错(退出码 1)。
+正在运行 / 等待回应,又没写 --wait 或 --after-turn:不输入,说明写在 stderr,退出码 2。
+在会话里压缩它自己(比如 router 压缩自己):它正在运行,就当作 --after-turn。
+未运行(没写 --start)、已归档、shell 会话、不支持的工具:报错,退出码 1。不写 --start 时不替你启动:启动会把它重新开起来,
+压缩也要花一次请求,由你决定。
+压缩开始前到压完之间(含 --after-turn 等这一轮结束、--start 等它起来),发给它的话(aca msg、交单、交接)先不送,
+压完马上送达;压缩一直没报完成时,最晚在开始压缩 30 分钟后照样送达(一直没开始的,最晚 3 分钟后)。",
                     "\
-id defaults to the session whose tmux you typed this in (in a window you opened there).
+interrupt: id defaults to the session whose tmux you typed this in (in a window you opened there).
 Only pressed while it's really running; not when it waits for a confirmation (there Esc means no; to say no
 use aca answer <id> no).
 Once stopped it's idle: to have it carry on with different instructions use aca send <id> -m '…' (typed in,
 a turn starts right away). After Codex is interrupted, what's in its queue doesn't start by itself either: use aca send.
-Called from inside a session, it can only stop the ones it dispatched.",
+Called from inside a session, it can only stop the ones it dispatched.
+
+compact: types /compact[ TEXT] into its input box and presses Enter, to have it compact its context. Claude and
+Codex only.
+  desk           the desk (exit code 3 while there's none)
+  TEXT…          a hint for the compaction: what the summary should keep, line breaks taken as spaces. Only Claude
+                 takes one (/compact <instructions>); Codex's doesn't
+  --wait SECS    running / waiting for you: wait until it's idle, up to this long; still busy then: not compacted
+                 (exit code 1)
+  --after-turn   running / waiting for you: note it down and compact it once the turn ends; returns at once
+  --start        stopped (not archived): start it first, resuming its conversation, and compact it once it's up with
+                 an empty input box (a minute at most) and idle. A router, or one that never said anything, has
+                 nothing to compact: an error
+  --done         once it started, wait for it to finish before returning (30 minutes at most)
+  --json         one JSON line per step (for programs): {\"compact\":\"started\"}, {\"compact\":\"after_turn\"},
+                 {\"compact\":\"done\"}
+
+Not typed while you're typing in that pane or its input box has text not sent yet: that's an error. Once typed, it
+has to start compacting (its PreCompact hook; the screen for a session without hooks) within 8 seconds, or it's an
+error (exit code 1).
+Running / waiting for you without --wait or --after-turn: nothing typed, why on stderr, exit code 2.
+Compacting itself from inside a session (a router compacting itself) while it runs counts as --after-turn.
+Not running (without --start), archived, a shell session, a tool it can't do: an error, exit code 1. Without --start it
+isn't started for you: that brings the agent back up, and the compaction costs a request, which is yours to decide.
+From before it compacts until it's done (waiting for the turn to end with --after-turn, for it to come up with --start
+included), what's sent to it (aca msg, tickets, handoffs) waits, and is delivered as soon as it's done; when a compaction
+never reports finishing, it's delivered 30 minutes after it started at the latest (3 minutes after it was set on its
+way, for one that never started).",
                 ),
             },
         ],
@@ -1392,6 +1624,8 @@ Which events there are and their fields: https://github.com/cheny-00/aca/blob/ma
                     Tr::new("plugin check [目录 | 插件 id]", "plugin check [DIR | PLUGIN-ID]"),
                     Tr::same("plugin timer [--json]"),
                     Tr::new("plugin timer on | off | run <插件.能力>", "plugin timer on | off | run <PLUGIN.COMMAND>"),
+                    Tr::same("plugin service [ls] [--json]"),
+                    Tr::new("plugin service restart <插件.能力>", "plugin service restart <PLUGIN.COMMAND>"),
                     Tr::new(
                         "plugin emit <事件> [字段=值…] [--session id] [--plugin 插件 id]",
                         "plugin emit <EVENT> [FIELD=VALUE…] [--session id] [--plugin PLUGIN-ID]",
@@ -1459,6 +1693,9 @@ Which events there are and their fields: https://github.com/cheny-00/aca/blob/ma
   timer          定时任务(清单的 [[timers]],到点由 launchd 唤起运行):不写时列出每个是否开启、间隔多久、上次运行结果
                  (--json 每行一个)。on / off 开启或关闭(manual 的平时由插件自己开关);run 立即运行一次,和到点时一样
                  (打印输出,关闭时也会运行)
+  service        常驻服务(清单的 [[services]],插件开启时由 launchd 一直运行,退出后约 10 秒再启动,仅 macOS):
+                 ls(默认)每个一行:是否开启、是否在运行(pid)、最近一次启动的时间、上次的退出码(--json 每行一个);
+                 restart 停止它的命令并立即重新启动
   link           链接一个插件目录(读取它的 aca-plugin.toml)
   unlink         取消链接(目录不变)
   ls             插件:● 已开启 ○ 已关闭、名字和版本、来源、给哪种 agent 提供内容
@@ -1533,6 +1770,10 @@ No plugin to make: write ~/.config/aca/user/aca-plugin.toml and it's there (its 
   timer          timers ([[timers]] in manifests; launchd runs them when due): with nothing, lists each one: on or off,
                  how often, how the last run went (--json one per line). on / off switch one (manual ones are normally
                  switched by their plugin); run runs one now as if it were due (output printed, even when off)
+  service        services ([[services]] in manifests; launchd keeps them running while their plugin is on and starts
+                 one again about 10 seconds after it exits; macOS only): ls (the default) gives one line each: on or
+                 off, running or not (its pid), when it last started, its last exit code (--json one per line);
+                 restart stops its command and starts it again at once
   link           link a plugin directory (reads its aca-plugin.toml)
   unlink         unlink it (the directory is left alone)
   ls             plugins: ● on ○ off, name and version, where from, which agents it brings things to
@@ -1631,11 +1872,13 @@ const CONFIG: &str = "\
   两种都是界面里的特殊环境:^E 单独列出(n 里没有),列表里显示成 team@work、team-unis@unis
 
 工具
-  [tools.claude]                   # 内置工具(claude / codex / pi / opencode / agy / shell)的默认值
+  [tools.claude]                   # 内置工具(claude / codex / pi / omp / opencode / agy / shell)的默认值
   account = \"work\"                 # 不指定账号时用哪个
   args = [\"--dangerously-skip-permissions\"]                   # 每次启动都带的参数
   env = { ANTHROPIC_BASE_URL = \"https://…\" }
   mod = true                       # 启动 Claude 时带上 aca 的 mod:不靠状态栏获取订阅额度(不写:不带;也可在界面 ^S 里按 m 开关)
+  context_window = 1000000         # 算上下文用量时的窗口(token 数)。不写:Codex 用它自己报的;Claude 照 Claude Code 的
+                                   # 规矩,查账号目录里它缓存的模型目录(cache/model-catalog/),查不到就只显示 token 数
   program_status = false           # 启动时经不经 aca 中转,收它自己报的状态(OSC 7501);false 只靠屏幕和 hook(不写:只有 claude、codex 经中转;shell 从不)
   [tools.codex]
   cmd = [\"~/bin/codex-wrapper.sh\"] # 自己套了一层脚本时
@@ -1661,6 +1904,8 @@ Claude router 的每一班(以下为默认值)
   model = \"sonnet\"
   effort = \"high\"
   idle = \"1h\"                      # never 关闭空闲换班
+  compact_at = 50                  # 会话的上下文到了窗口的这个百分比,aca ls / show 里标「需压缩」,router 交新活前先压缩它
+                                   # (0 = 不标;写错了用 50,命令行提示一次)
 
 普通会话的空闲停止和会话清理(aca help stop;有误时只忽略这一节)
   [idle]
@@ -1736,11 +1981,14 @@ Sandboxes (a cage reached over ssh, directories of this Mac mounted at the same 
   Both are the interface's special environments: listed apart under ^E (not in n), shown as team@work, team-unis@unis
 
 Tools
-  [tools.claude]                   # defaults for the built-ins (claude / codex / pi / opencode / agy / shell)
+  [tools.claude]                   # defaults for the built-ins (claude / codex / pi / omp / opencode / agy / shell)
   account = \"work\"                 # which account when none is given
   args = [\"--dangerously-skip-permissions\"]                   # arguments for every start
   env = { ANTHROPIC_BASE_URL = \"https://…\" }
   mod = true                       # start Claude with aca's mod: quotas without the status bar (unset: none; m in ^S toggles)
+  context_window = 1000000         # the window context usage is counted against, in tokens. Unset: Codex's own; Claude's by
+                                   # Claude Code's rule, from the model catalog it caches in the account's config directory
+                                   # (cache/model-catalog/); not found there: only the tokens are shown
   program_status = false           # start it behind aca's relay to get its own state reports (OSC 7501); false: screen + hooks only (unset: claude, codex only; never shell)
   [tools.codex]
   cmd = [\"~/bin/codex-wrapper.sh\"] # wrapped in a script of your own
@@ -1767,6 +2015,9 @@ Claude router shifts (defaults shown)
   model = \"sonnet\"
   effort = \"high\"
   idle = \"1h\"                      # never disables idle shift changes
+  compact_at = 50                  # a session whose context reaches this percent of its window is marked \"needs compacting\"
+                                   # in aca ls / show, and a router compacts it before handing it new work (0 = never marked;
+                                   # written wrong: 50, and commands say so)
 
 Idle stops for ordinary sessions and session cleanup (aca help stop; a mistake drops only this)
   [idle]
@@ -1984,7 +2235,7 @@ mod tests {
         assert!(
             output.contains("最长 4000 字)")
                 && output.contains("就是那个会话\n  --turns 轮数")
-                && output.ends_with("只认 Claude 和 Codex 的对话记录。"),
+                && output.ends_with("只认 Claude、Codex 和 Antigravity 的对话记录。"),
             "{output}"
         );
         assert!(of("keys").unwrap().contains("回车") && of("config").unwrap().contains("[accounts.claude]"));
@@ -2022,7 +2273,10 @@ mod tests {
     fn a_mistyped_command_is_matched_to_the_nearest_one() {
         assert_eq!(guess("atach"), Some("attach"));
         assert_eq!(guess("renmae"), Some("rename"));
-        assert_eq!(guess("rest"), Some("restart"));
+        assert_eq!(guess("restar"), Some("restart"));
+        assert_eq!(guess("restor"), Some("restore"));
+        // As close to restart as to restore: no guess
+        assert_eq!(guess("rest"), None);
         assert_eq!(guess("adop"), Some("adopt"));
         // A start that matches several, or one too far off: no guess
         assert_eq!((guess("s"), guess("xyzzy"), guess(""), guess("qqqq")), (None, None, None, None));

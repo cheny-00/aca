@@ -1,11 +1,13 @@
-//! What went wrong in plugins: an event hook or a timer whose last run failed, or a server under the gateway that kept
-//! failing and was stopped. The tmux status bar (`aca tmux-status`), the interface's top bar, the plugins page and
-//! `aca plugin ls` all read this.
+//! What went wrong in plugins: an event hook or a timer whose last run failed, a service whose command exited by
+//! itself, or a server under the gateway that kept failing and was stopped. The tmux status bar (`aca tmux-status`), the
+//! interface's top bar, the plugins page and `aca plugin ls` all read this.
 //!
 //! - Hooks: started wrapped in an sh ([`WRAP`]) that writes the exit code to `state/plugin-health/<plugin>/hook-<index>`
 //!   when done (hooks aren't waited for, aca is long gone; the time is that file's modification time). Cleared when the
 //!   manifest changes (re-registered): the indexes no longer match
 //! - Timers: [`super::timer`] keeps the last exit code itself
+//! - Services: [`super::service`]'s wrapper records each exit; one counts while it isn't running again yet, or ran again for
+//!   less than [`SHORT_RUN`] (it keeps exiting)
 //! - Gateway: ask the running gateway (waiting a short while at most); if it isn't running there's nothing to say
 //!
 //! Only enabled plugins count, and only last runs that failed within [`RECENT`] — once the next run succeeds, the plugin
@@ -20,6 +22,8 @@ use crate::tr;
 
 /// Older than this is no longer mentioned
 pub const RECENT: u64 = 24 * 3600;
+/// A service started again after a failure, but running for less than this, is still named
+pub const SHORT_RUN: u64 = 60;
 /// How long to wait for the gateway at most (the status bar asks every few seconds and can't be held up by it)
 const GATEWAY_WAIT: Duration = Duration::from_millis(300);
 
@@ -74,6 +78,11 @@ pub fn problems() -> Vec<Problem> {
     let now = paths::now();
     let recent = |at: u64| now.saturating_sub(at) <= RECENT;
     let timers = super::timer::all();
+    let services = super::service::all();
+    // A service's last exit that failed, while it isn't back for good
+    let failed = |s: &super::service::State| {
+        s.failed().filter(|at| recent(*at) && (s.started <= s.exited || now.saturating_sub(s.started) < SHORT_RUN))
+    };
     let mut out = vec![];
     for e in registry().into_iter().filter(|e| e.enabled) {
         let gw = e.id == crate::gateway::PLUGIN;
@@ -90,7 +99,14 @@ pub fn problems() -> Vec<Problem> {
                 (code != 0 && recent(at)).then_some((i, code, at))
             })
             .collect();
-        if !gw && !failed_timer && hooks.is_empty() {
+        let failed_service = services.iter().any(|s| s.plugin == e.id && failed(s).is_some());
+        // On but launchd doesn't have it: nothing would start it again (the failures above say why when aca knows)
+        let down: Vec<&str> = services
+            .iter()
+            .filter(|s| s.plugin == e.id && failed(s).is_none() && super::service::down(s))
+            .map(|s| s.run.as_str())
+            .collect();
+        if !gw && !failed_timer && !failed_service && down.is_empty() && hooks.is_empty() {
             continue;
         }
         let Ok((m, _)) = read_manifest(Path::new(&e.path)) else { continue };
@@ -108,6 +124,22 @@ pub fn problems() -> Vec<Problem> {
                     None => st.why.clone(),
                 };
                 out.push(Problem { plugin: e.id.clone(), what: tr!("定时 {}", "timer {}", t.run), detail, at: st.last });
+            }
+        }
+        for x in &m.services {
+            let Some(st) = services.iter().find(|s| s.plugin == e.id && s.run == x.run) else { continue };
+            let what = tr!("常驻服务 {}", "service {}", x.run);
+            if let Some(at) = failed(st) {
+                let detail = st.rc.map_or_else(|| st.why.clone(), exit_text);
+                out.push(Problem { plugin: e.id.clone(), what, detail, at });
+            } else if down.contains(&x.run.as_str()) {
+                let q = st.qualified();
+                let detail = tr!(
+                    "已开启,但系统服务未安装(aca plugin service restart {q})",
+                    "is on but the system service isn't installed (aca plugin service restart {q})"
+                );
+                // Since it last stopped, as far as aca knows
+                out.push(Problem { plugin: e.id.clone(), what, detail, at: if st.exited > 0 { st.exited } else { now } });
             }
         }
         if gw {

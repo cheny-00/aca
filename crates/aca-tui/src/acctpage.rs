@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use aca_core::agent::{self, ModelChoice, ModelOption};
 use aca_core::{t, tr};
 use aca_records::agent::Agent;
 use aca_records::usage::Quota;
@@ -34,6 +35,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::accounts::{self, Account, Login};
 use crate::kit::agent_style;
+use crate::modelpick::{Action as PickAction, ModelPicker, model_text};
 use crate::overlay::{Flow, Fx, Overlay, kit};
 use crate::plugins::{DIVIDER, SPLIT_W, flat, pad, scroll};
 use crate::setup::{fold, tail};
@@ -209,6 +211,7 @@ pub struct Env {
     /// Each account's subscription quota (Claude's as recorded by the status bar / mod, Codex's read from its latest transcript);
     /// fetched in the background, like logins
     pub quotas: fn() -> Vec<Quota>,
+    models: fn(&aca_core::config::Config, &str) -> Vec<ModelOption>,
 }
 
 /// A registered session: which tool, the account it uses, its title
@@ -232,6 +235,7 @@ struct Row {
     bar: Option<(&'static str, bool)>,
     /// The account's own launch args (`[accounts.<tool>] <name> = { args = […] }`)
     args: Vec<String>,
+    own_model: Option<ModelChoice>,
 }
 
 /// A tool listed with a section header
@@ -241,6 +245,7 @@ struct Fam {
     first: String,
     /// Launch args every account of this tool gets (`[tools.<tool>] args`); at launch they go before the account's own
     args: Vec<String>,
+    model: Option<ModelChoice>,
 }
 
 /// Something in the left column that can be highlighted: a tool's section header, or an account (index into `rows`)
@@ -390,7 +395,7 @@ const FORM_ROWS: usize = 7;
 const ARGS_MAX: usize = 2000;
 
 /// Labels of the fields in the right column
-fn labels() -> [&'static str; 7] {
+fn labels() -> [&'static str; 8] {
     [
         t!("目录", "directory"),
         t!("登录", "login"),
@@ -399,6 +404,7 @@ fn labels() -> [&'static str; 7] {
         t!("启动参数", "launch args"),
         t!("会话", "sessions"),
         t!("n 菜单", "n menu"),
+        t!("模型", "model"),
     ]
 }
 
@@ -504,6 +510,8 @@ pub struct Page {
     editing: Option<String>,
     /// Why the args weren't saved
     args_err: String,
+    picker: Option<(ModelPicker, usize)>,
+    model_err: String,
 }
 
 impl Page {
@@ -517,6 +525,7 @@ impl Page {
             remote: aca_core::agent::remote(&aca_core::config::load()),
             installed: accounts::on_path,
             quotas: || [Agent::Claude, Agent::Codex, Agent::Agy].into_iter().flat_map(crate::rehome::quotas).collect(),
+            models: agent::model_options,
         };
         let mut p = Page::load(env, crate::setup::session_accounts(), o == Opening::Adding);
         if let Opening::At(a, name) = &o {
@@ -543,6 +552,8 @@ impl Page {
             mods: false,
             editing: None,
             args_err: String::new(),
+            picker: None,
+            model_err: String::new(),
         };
         p.read();
         // On open, highlight the first account (with no accounts, the first section header)
@@ -586,6 +597,18 @@ impl Page {
         self.fams.iter().find(|f| f.agent == a).map_or(&[], |f| &f.args)
     }
 
+    fn group_model(&self, a: Agent) -> Option<&ModelChoice> {
+        self.fams.iter().find(|f| f.agent == a)?.model.as_ref()
+    }
+
+    fn model_agent(&self) -> Option<Agent> {
+        match self.settings_item()? {
+            Item::Head(Agent::Agy) => None,
+            Item::Head(a) => Some(a),
+            Item::Acct(i) => Some(self.rows[i].a.agent),
+        }
+    }
+
     /// Relist from what config.toml says now; the highlight stays on the same item
     fn read(&mut self) {
         let keep = self.item().map(|i| match i {
@@ -607,6 +630,14 @@ impl Page {
                 let there = abs.is_empty() || Path::new(&abs).is_dir();
                 let foreign = if abs.is_empty() { None } else { accounts::foreign(a.agent, &abs, home) };
                 let wired = a.agent == Agent::Claude && !abs.is_empty() && there && foreign.is_none();
+                let args = cfg.account(fam, &a.name).map(|x| x.args.clone()).unwrap_or_default();
+                let own_model = if agent::supports_models(fam) {
+                    let flags: Vec<_> = agent::tool(&cfg, fam).into_iter().flat_map(|t| t.args).chain(args.iter().cloned()).collect();
+                    let dir = if abs.is_empty() { agent::home(&cfg, fam, &a.name).ok().flatten() } else { Some(PathBuf::from(&abs)) };
+                    dir.and_then(|d| agent::account_default_model(fam, &d, &flags))
+                } else {
+                    None
+                };
                 Row {
                     used: uses
                         .iter()
@@ -616,7 +647,8 @@ impl Page {
                     default_of: accounts::default_of(&cfg, a.agent, &a.name),
                     in_menu: menu.iter().any(|t| t.tool == fam && t.account == a.name),
                     bar: wired.then(|| crate::setup::bar_of(Path::new(&abs))),
-                    args: cfg.account(fam, &a.name).map(|x| x.args.clone()).unwrap_or_default(),
+                    args,
+                    own_model,
                     there,
                     foreign,
                     a,
@@ -628,11 +660,13 @@ impl Page {
         self.fams = [Agent::Claude, Agent::Codex, Agent::Agy]
             .into_iter()
             .filter_map(|a| {
-                let args = aca_core::agent::tool(&cfg, accounts::fam(a)?).map(|t| t.args).unwrap_or_default();
+                let fam = accounts::fam(a)?;
+                let args = agent::tool(&cfg, fam).map(|t| t.args).unwrap_or_default();
                 let shown =
                     rows.iter().any(|r| r.a.agent == a) || own.iter().any(|o| o.agent == a) || (a != Agent::Agy && !args.is_empty());
                 let first = rows.iter().find(|r| r.a.agent == a).map_or_else(|| own_spec(a), |r| r.name().to_string());
-                shown.then_some(Fam { agent: a, first, args })
+                let (model, args) = agent::split_model_args(fam, &args);
+                shown.then_some(Fam { agent: a, first, args, model })
             })
             .collect();
         self.fams.sort_by_key(|f| lay.menu.iter().position(|n| n == &f.first).unwrap_or(usize::MAX));
@@ -759,7 +793,16 @@ impl Page {
                     if on {
                         at = Some(out.len());
                     }
-                    out.push(kit::picked(Line::from(who_span(a)), w, on && self.form.is_none()));
+                    let who = who_span(a);
+                    let mut spans = vec![who];
+                    if a != Agent::Agy {
+                        let x = (name_w + 4 + crate::rehome::login_w()).max(accounts::who(a).width() + 2);
+                        if w > x + 3 {
+                            spans.push(Span::raw(" ".repeat(x - accounts::who(a).width())));
+                            spans.push(Span::styled(kit::clip(&model_text(self.group_model(a)), w - x), kit::dim()));
+                        }
+                    }
+                    out.push(kit::picked(Line::from(spans), w, on && self.form.is_none()));
                     if a != Agent::Agy && !matches!(items.get(n + 1), Some(Item::Acct(_))) {
                         out.push(Line::styled(t!("  暂无账号", "  no accounts yet"), kit::dim()));
                     }
@@ -798,6 +841,22 @@ impl Page {
 
     /// Right column: the form while adding an account, what's being removed after d, the tool's page when a section header is
     /// highlighted, otherwise the highlighted account's whole page
+    fn right_in(&self, w: usize, h: usize) -> Vec<Line<'static>> {
+        if let Some((picker, _)) = &self.picker
+            && let Some(a) = self.model_agent()
+        {
+            let who = accounts::who(a);
+            let title = tr!("{who} · 默认模型", "{who} · Default model");
+            let mut out = vec![kit::modal_title(&title, theme::accent(), vec![], w), Line::raw("")];
+            if !self.model_err.is_empty() {
+                out.push(Line::styled(kit::clip(&self.model_err, w), theme::warn()));
+            }
+            out.extend(picker.lines(w, h.saturating_sub(out.len())));
+            return out;
+        }
+        self.right(w)
+    }
+
     fn right(&self, w: usize) -> Vec<Line<'static>> {
         if let Some(f) = &self.form {
             return f.lines(w, t!("添加", "add"));
@@ -862,6 +921,10 @@ impl Page {
                 let go = tr!("登录:aca run {} -- {how}", "to log in: aca run {} -- {how}", own_spec(a));
                 field(&mut out, w, lw, "", None, &go, kit::dim());
             }
+        }
+        if a != Agent::Agy {
+            let model = self.group_model(a);
+            field(&mut out, w, lw, labels[7], None, &model_text(model), if model.is_some() { Style::new() } else { kit::dim() });
         }
         if a == Agent::Agy && self.common(a).is_empty() && self.editing.is_none() {
             field(&mut out, w, lw, labels[4], None, t!("无", "none"), kit::dim());
@@ -964,7 +1027,28 @@ impl Page {
             put(&mut out, labels[3], None, &said, plain);
         }
         // Launch args: the account's own, and those every account of this tool gets (they go first; edited on the section header)
-        let own = join(&r.args);
+        let kind = accounts::fam(r.a.agent).unwrap_or_default();
+        let (custom, other) = agent::split_model_args(kind, &r.args);
+        if agent::supports_models(kind) {
+            let group = self.group_model(r.a.agent);
+            let model = agent::effective_model(kind, r.own_model.as_ref(), group, custom.as_ref());
+            let mut value = model_text(model.as_ref());
+            if custom.is_some() {
+                let tag = t!("  单独指定", "  custom");
+                let room = w.saturating_sub(lw + tag.width());
+                out.push(Line::from(vec![
+                    Span::styled(kit::clip(labels[7], lw), kit::dim()),
+                    Span::raw(kit::clip(&value, room).trim_end().to_string()),
+                    Span::styled(tag, theme::warn()),
+                ]));
+            } else {
+                if group.is_some() {
+                    value.push_str(t!("  共用", "  shared"));
+                }
+                put(&mut out, labels[7], None, &value, if group.is_some() || model.is_none() { kit::dim() } else { plain });
+            }
+        }
+        let own = join(&other);
         self.args_field(&mut out, w, &own);
         let common = self.common(r.a.agent);
         if !common.is_empty() {
@@ -1095,7 +1179,16 @@ impl Page {
             }
         };
         let saved = match item {
-            Item::Head(a) => accounts::set_common_args_in(&self.env.config, a, &args),
+            Item::Head(a) => {
+                let kind = accounts::fam(a).unwrap_or_default();
+                let (typed, other) = agent::split_model_args(kind, &args);
+                if typed.is_none() && other == self.common(a) {
+                    Ok(false)
+                } else {
+                    let choice = agent::merge_models(self.group_model(a), typed.as_ref());
+                    accounts::set_common_args_in(&self.env.config, a, &agent::with_model_args(kind, &other, choice.as_ref()))
+                }
+            }
             Item::Acct(i) => accounts::set_args_in(&self.env.config, self.rows[i].a.agent, &self.rows[i].a.name, &args),
         };
         match saved {
@@ -1106,10 +1199,48 @@ impl Page {
                     // The highlight stays on the same item
                     self.read();
                     // Open sessions are left alone; only new or restarted ones use this
-                    fx.say(t!("已保存,新会话生效", "saved; new sessions use it"));
+                    fx.say(t!("已保存，下次启动生效", "saved; takes effect on next start"));
                 }
             }
             Err(e) => self.args_err = e,
+        }
+    }
+
+    fn open_model_picker(&mut self) {
+        let Some(a) = self.model_agent() else { return };
+        let Some(head) = self.items().iter().position(|item| *item == Item::Head(a)) else { return };
+        let kind = accounts::fam(a).unwrap_or_default();
+        let cfg = aca_core::config::parse(&std::fs::read_to_string(&self.env.config).unwrap_or_default());
+        let picker = ModelPicker::new((self.env.models)(&cfg, kind), self.group_model(a).cloned(), None, true);
+        self.picker = Some((picker, self.sel));
+        self.sel = head;
+    }
+
+    fn on_model_key(&mut self, k: KeyCode, fx: &mut Fx) {
+        let Some(a) = self.model_agent() else { return };
+        let Some((picker, back)) = &mut self.picker else { return };
+        let back = *back;
+        let changed = match picker.key(k) {
+            PickAction::Stay => return,
+            PickAction::Cancel => false,
+            PickAction::Pick(choice) if picker.unchanged(choice.as_ref()) => false,
+            PickAction::Pick(choice) => {
+                let args = agent::with_model_args(accounts::fam(a).unwrap_or_default(), self.common(a), choice.as_ref());
+                match accounts::set_common_args_in(&self.env.config, a, &args) {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        self.model_err = e;
+                        return;
+                    }
+                }
+            }
+        };
+        self.picker = None;
+        self.model_err.clear();
+        self.sel = back;
+        if changed {
+            self.read();
+            fx.say(t!("已保存，下次启动生效", "saved; takes effect on next start"));
         }
     }
 
@@ -1173,6 +1304,10 @@ impl Page {
             Some(Item::Head(_)) => all.into_iter().filter(|k| on_head(&k.key)).collect(),
             Some(Item::Acct(_)) => all.to_vec(),
         };
+        if self.model_agent().is_some() {
+            let before_args = keys.iter().position(|k| k.key == "p").unwrap_or(keys.len());
+            keys.insert(before_args, key("m", t!("默认模型", "default model")));
+        }
         keys.extend([more("↑↓", t!("选择", "select")), more("Esc", t!("关闭", "close"))]);
         keys
     }
@@ -1206,19 +1341,30 @@ impl Overlay for Page {
 
     /// Title, two columns (stacked on narrow screens), rule, keys; exactly h lines
     fn lines_in(&self, w: usize, h: usize) -> Vec<Line<'static>> {
-        let busy = self.form.is_some() || self.asking.is_some() || self.editing.is_some();
+        let busy = self.form.is_some() || self.asking.is_some() || self.editing.is_some() || self.picker.is_some();
         let esc = kit::esc_hint(if busy { t!("返回", "back") } else { t!("关闭", "close") });
         let mut out = vec![kit::modal_title(t!("账号", "Accounts"), theme::accent(), esc, w), Line::raw("")];
         // While filling the form or asking whether to remove, the keys go in the right column
-        let keys = if busy { vec![] } else { self.keys() };
-        let keys_line =
-            if busy { kit::keys_line(&[], vec![], w) } else { crate::kit::keys_line_help(&crate::sheet::foot(&keys), vec![], w) };
+        let mut keys = if busy { vec![] } else { self.keys() };
+        if w < SPLIT_W
+            && let Some(i) = keys.iter().position(|k| k.key == "m")
+        {
+            let model = keys.remove(i);
+            keys.insert(0, model);
+        }
+        let keys_line = if let Some((picker, _)) = &self.picker {
+            picker.footer(w, t!("保存", "save"))
+        } else if busy {
+            kit::keys_line(&[], vec![], w)
+        } else {
+            crate::kit::keys_line_help(&crate::sheet::foot(&keys), vec![], w)
+        };
         let foot = [Line::styled("─".repeat(w), theme::faint()), keys_line];
         let bh = h.saturating_sub(out.len() + foot.len());
         if w >= SPLIT_W {
             let (lw, rw) = self.split(w);
             let (left, at) = self.list(lw);
-            let right = self.right(rw);
+            let right = self.right_in(rw, bh);
             let lo = scroll(at, left.len(), bh);
             for i in 0..bh {
                 let mut spans = pad(left.get(lo + i).cloned().unwrap_or_default(), lw);
@@ -1234,7 +1380,7 @@ impl Overlay for Page {
             let mut body: Vec<Line<'static>> = left.into_iter().skip(lo).take(lh).collect();
             body.push(Line::styled("┄".repeat(w), theme::faint()));
             let room = bh.saturating_sub(body.len());
-            body.extend(self.right(w).into_iter().take(room));
+            body.extend(self.right_in(w, room).into_iter().take(room));
             body.resize(bh, Line::raw(""));
             out.extend(body);
         }
@@ -1245,11 +1391,15 @@ impl Overlay for Page {
 
     /// Filling the form, editing launch args, asking y / n: ? is a character or "any other key" there
     fn sheet(&self) -> Option<Vec<crate::sheet::Key>> {
-        let busy = self.form.is_some() || self.asking.is_some() || self.editing.is_some();
+        let busy = self.form.is_some() || self.asking.is_some() || self.editing.is_some() || self.picker.is_some();
         (!busy).then(|| self.keys())
     }
 
     fn on_key(&mut self, k: KeyEvent, fx: &mut Fx) -> Flow {
+        if self.picker.is_some() {
+            self.on_model_key(k.code, fx);
+            return Flow::Stay;
+        }
         if let Some(f) = self.form.as_mut() {
             let rows = &self.rows;
             match f.key(k, |a, name| rows.iter().any(|r| r.a.agent == a && r.a.name == name)) {
@@ -1296,6 +1446,7 @@ impl Overlay for Page {
             KeyCode::Up | KeyCode::Char('k') if n > 0 => self.sel = (self.sel + n - 1) % n,
             KeyCode::Char('i') => self.login(fx),
             KeyCode::Char('+') => self.form = Some(Form::new()),
+            KeyCode::Char('m') => self.open_model_picker(),
             KeyCode::Char('d') | KeyCode::Delete if matches!(self.settings_item(), Some(Item::Acct(_))) => {
                 self.asking = Some(Asking::Remove)
             }
@@ -1431,6 +1582,7 @@ hide = ["official", "toys"]  # hidden tools
             // Only Claude is installed in this home
             installed: |prog| prog == "claude",
             quotas: Vec::new,
+            models: |_, _| agent::claude_models(),
         };
         std::fs::write(&env.config, config).unwrap();
         (root, env)
@@ -1607,10 +1759,12 @@ hide = ["official", "toys"]  # hidden tools
         type_in(&mut p, "--model 'big one'");
         shows(&shown(&p, 110), &["启动参数  --model 'big one'▏", "⏎ 保存 • ^U 清空"]);
         let fx = press(&mut p, &[KeyCode::Enter]);
-        assert_eq!((fx.flash.as_deref(), p.editing.is_none()), (Some("已保存,新会话生效"), true));
+        assert_eq!((fx.flash.as_deref(), p.editing.is_none()), (Some("已保存，下次启动生效"), true));
         let saved = std::fs::read_to_string(&p.env.config).unwrap();
         assert!(saved.contains("sub = { home = \"~/.claude-sub\", args = [\"--model\", \"big one\"] }\n"), "{saved}");
-        shows(&shown(&p, 110), &["启动参数  --model 'big one'", "          所有 Claude Code 账号都附带:--x"]);
+        let text = shown(&p, 110);
+        shows(&text, &["模型      big one  单独指定", "启动参数  所有 Claude Code 账号都附带:--x"]);
+        assert!(!text.iter().any(|l| l.contains("--model")));
         // Unmatched quote: say why, keep editing; Esc leaves it unchanged
         press(&mut p, &[KeyCode::Char('p')]);
         type_in(&mut p, " \"oops");
@@ -1661,7 +1815,7 @@ hide = ["official", "toys"]  # hidden tools
         shows(&text, &["启动参数  --x"]);
         // A section header has no keys that act on one account
         let last = text.last().unwrap();
-        assert!(last.starts_with("+ 添加账号 • p 启动参数 • s 状态栏 • ^R 刷新  ") && last.ends_with("? 快捷键"), "{last}");
+        assert!(last.starts_with("+ 添加账号 • m 默认模型 • p 启动参数 • s 状态栏 • ^R 刷新  ") && last.ends_with("? 快捷键"), "{last}");
         assert!(press(&mut p, &[KeyCode::Enter]).term.is_none() && p.asking.is_none());
         press(&mut p, &[KeyCode::Char('d')]);
         assert!(p.asking.is_none());
@@ -1671,7 +1825,7 @@ hide = ["official", "toys"]  # hidden tools
         type_in(&mut p, " --effort high");
         shows(&shown(&p, 110), &["启动参数  --x --effort high▏", "⏎ 保存 • ^U 清空"]);
         let fx = press(&mut p, &[KeyCode::Enter]);
-        assert_eq!((fx.flash.as_deref(), p.editing.is_none(), on(&p)), (Some("已保存,新会话生效"), true, "Claude Code"));
+        assert_eq!((fx.flash.as_deref(), p.editing.is_none(), on(&p)), (Some("已保存，下次启动生效"), true, "Claude Code"));
         let saved = std::fs::read_to_string(&p.env.config).unwrap();
         assert_eq!(saved, config.replace("args = [\"--x\"]", "args = [\"--x\", \"--effort\", \"high\"]"));
         // The account page shows those every account gets
@@ -1679,7 +1833,9 @@ hide = ["official", "toys"]  # hidden tools
         assert_eq!(on(&p), "cx");
         press(&mut p, &[KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Down]);
         assert_eq!(on(&p), "sub");
-        shows(&shown(&p, 110), &["启动参数  所有 Claude Code 账号都附带:--x --effort high"]);
+        let text = shown(&p, 110);
+        shows(&text, &["模型      不指定 · high  共用", "启动参数  所有 Claude Code 账号都附带:--x"]);
+        assert!(!text.iter().any(|l| l.contains("--effort")));
         // The Codex section: there wasn't one, so it's appended at the end
         press(&mut p, &[KeyCode::Down]);
         assert_eq!(on(&p), "Codex");
@@ -1719,6 +1875,81 @@ hide = ["official", "toys"]  # hidden tools
             join(&v(&["--dangerously-skip-permissions", "--append-system-prompt", "be brief"])),
             "--dangerously-skip-permissions --append-system-prompt 'be brief'"
         );
+    }
+
+    #[test]
+    fn model_picker_saves_to_the_group_and_restores_the_accounts_highlight() {
+        let config = CONFIG
+            .replace("account = \"sub\"\n", "account = \"sub\"\nargs = [\"--strict\", \"--model\", \"opus\", \"--effort\", \"xhigh\"]\n");
+        let (root, mut p) = page_with("models", &config);
+        p.at(Agent::Claude, "sub");
+        shows(&shown(&p, 110), &["opus · xhigh", "opus · xhigh  共用", "启动参数  所有 Claude Code 账号都附带:--strict", "m 默认模型"]);
+        shows(&shown(&p, 42), &["m 默认模型"]);
+        let before = std::fs::metadata(&p.env.config).unwrap().modified().unwrap();
+        press(&mut p, &[KeyCode::Char('m')]);
+        assert_eq!(p.item(), Some(Item::Head(Agent::Claude)));
+        shows(&shown(&p, 110), &["Claude Code · 默认模型", "Esc 返回", "⏎ 保存 • ←→ 推理强度"]);
+        let phone = p.lines_in(42, 18).iter().map(Line::to_string).collect::<Vec<_>>();
+        shows(&phone, &["Claude Code · 默认模型", "⏎ 保存"]);
+        assert!(phone.iter().any(|l| l.starts_with("┄")));
+        let fx = press(&mut p, &[KeyCode::Enter]);
+        assert_eq!(on(&p), "sub");
+        assert_eq!(fx.flash, None);
+        assert_eq!(std::fs::metadata(&p.env.config).unwrap().modified().unwrap(), before);
+        press(&mut p, &[KeyCode::Char('m'), KeyCode::Down, KeyCode::Esc]);
+        assert_eq!((on(&p), std::fs::read_to_string(&p.env.config).unwrap()), ("sub", config.clone()));
+        let fx = press(&mut p, &[KeyCode::Char('m'), KeyCode::Down, KeyCode::Enter]);
+        assert_eq!((on(&p), fx.flash.as_deref()), ("sub", Some("已保存，下次启动生效")));
+        shows(&shown(&p, 110), &["sonnet · xhigh  共用"]);
+
+        press(&mut p, &[KeyCode::Char('p')]);
+        type_in(&mut p, "--effort medium");
+        press(&mut p, &[KeyCode::Enter]);
+        let lines = p.lines_in(110, 24);
+        assert!(lines.iter().flat_map(|l| &l.spans).any(|s| s.content.contains("单独指定") && s.style.fg == theme::warn().fg));
+        shows(&shown(&p, 110), &["sonnet · medium  单独指定"]);
+        assert!(!shown(&p, 110).join("\n").contains("--effort"));
+
+        p.sel = p.items().iter().position(|i| *i == Item::Head(Agent::Claude)).unwrap();
+        press(&mut p, &[KeyCode::Char('p')]);
+        assert_eq!(p.editing.as_deref(), Some("--strict"));
+        type_in(&mut p, " --verbose --model=opus");
+        press(&mut p, &[KeyCode::Enter]);
+        assert_eq!(p.common(Agent::Claude), ["--strict", "--verbose"]);
+        assert_eq!(p.group_model(Agent::Claude).unwrap().model, "opus");
+        assert_eq!(p.group_model(Agent::Claude).unwrap().effort.as_deref(), Some("xhigh"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unset_group_uses_account_settings_and_antigravity_has_no_model_picker() {
+        let cfg = format!("{CONFIG}\n[tools.agy]\nargs = [\"--example\"]\n");
+        let (root, mut p) = page_with("own-model", &cfg);
+        p.env.installed = |prog| matches!(prog, "claude" | "agy");
+        std::fs::write(root.join(".claude-sub/settings.json"), r#"{"model":"fable","effortLevel":"max"}"#).unwrap();
+        p.read();
+        p.at(Agent::Claude, "sub");
+        shows(&shown(&p, 110), &["fable · max", "不指定"]);
+        let line = p.detail(p.cur().unwrap(), 55).into_iter().find(|l| l.to_string().contains("fable · max")).unwrap();
+        assert_eq!(line.spans.last().unwrap().style, Style::new());
+        p.sel = p.items().iter().position(|i| *i == Item::Head(Agent::Agy)).unwrap();
+        assert!(p.keys().iter().all(|k| k.key != "m"));
+        press(&mut p, &[KeyCode::Char('m')]);
+        assert!(p.picker.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unset_account_model_uses_the_same_dim_style_as_the_heading() {
+        let (root, mut p) = page("unset-model");
+        p.at(Agent::Claude, "sub");
+        let detail = p.detail(p.cur().unwrap(), 55);
+        let heading = p.head(Agent::Claude, 55);
+        for lines in [detail, heading] {
+            let value = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == t!("不指定", "unset")).unwrap();
+            assert_eq!(value.style, kit::dim());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1765,7 +1996,7 @@ hide = ["official", "toys"]  # hidden tools
         press(&mut p, &[KeyCode::Up, KeyCode::Up]);
         let text = shown(&p, 110);
         shows(&text, &["登录      未登录 · i 登录", "n 菜单    不显示"]);
-        assert!(!text.iter().any(|l| l.contains(" 会话    ") || l.contains("默认")), "{text:#?}");
+        assert!(!text.iter().any(|l| l.contains(" 会话    ") || l.contains("firm  默认")), "{text:#?}");
         // Up wraps past the section header to the last one
         press(&mut p, &[KeyCode::Up, KeyCode::Up, KeyCode::Up]);
         assert_eq!(on(&p), "cx");
@@ -2026,7 +2257,8 @@ hide = ["official", "toys"]  # hidden tools
         let wide = shown(&p, 116);
         let last = &wide[wide.len() - 1];
         assert!(
-            last.starts_with("i 登录 • + 添加账号 • d 删除 • ⇧↑↓ 移动 • p 启动参数 • s 状态栏 • ^R 刷新  ") && last.ends_with("? 快捷键"),
+            last.starts_with("i 登录 • + 添加账号 • d 删除 • ⇧↑↓ 移动 • m 默认模型 • p 启动参数 • s 状态栏 • ^R 刷新  ")
+                && last.ends_with("? 快捷键"),
             "{last}"
         );
         assert!(wide[wide.len() - 2].starts_with("────"), "{wide:#?}");
@@ -2052,7 +2284,7 @@ hide = ["official", "toys"]  # hidden tools
         shows(&text, &["          登录:aca run claude -- auth login"]);
         assert!(!text.iter().any(|l| l.contains("Codex") || l.contains("aca run codex")), "{text:#?}");
         let last = text.last().unwrap();
-        assert!(last.starts_with("+ 添加账号 • p 启动参数 • ^R 刷新  ") && last.ends_with("? 快捷键"), "{last}");
+        assert!(last.starts_with("+ 添加账号 • m 默认模型 • p 启动参数 • ^R 刷新  ") && last.ends_with("? 快捷键"), "{last}");
         // No tool installed: only adding is possible
         let (root3, mut env) = home("bare", "");
         env.installed = |_| false;

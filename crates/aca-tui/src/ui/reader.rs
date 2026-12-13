@@ -69,6 +69,22 @@ pub(super) struct DiffView {
     seen: Option<(u64, Instant)>,
 }
 
+pub(super) struct GlanceSession {
+    pub id: String,
+    pub router: bool,
+    pub stopped: bool,
+}
+
+impl GlanceSession {
+    fn of(s: &Session) -> Option<Self> {
+        (s.sub.is_none() && s.subagent.is_none() && !s.deck_id.is_empty()).then(|| Self {
+            id: s.deck_id.clone(),
+            router: s.router,
+            stopped: starts(s) || s.state == State::Exited,
+        })
+    }
+}
+
 impl App {
     /// Full-screen reader on the highlighted session: show the screen content we already have, the run loop fetches history next
     pub(super) fn open_reader(&mut self) {
@@ -151,8 +167,7 @@ impl App {
     /// activity (running: the pane has output; idle: a hook reported something, see `Session::active_at`), or GLANCE_EVERY passed.
     /// Counting on every refresh would mean five git processes every two seconds while sitting on a big repository.
     /// Not read while the preview is off or a full-screen view is open.
-    /// The third value: the aca id to read its last turn from too, for a stopped registered session with nothing on screen (see
-    /// `shows_turn`)
+    /// The third value is the id whose last turn to show if nothing else is on screen (see `shows_turn`).
     pub fn glance_request(&mut self, refreshed: bool) -> Option<(String, Where, Option<String>)> {
         if self.reader.is_some() || self.trace.is_some() || self.mode() == Preview::Off {
             return None;
@@ -188,8 +203,22 @@ impl App {
         Some((key, w, turn))
     }
 
+    pub(super) fn glance_session(&self, key: &str) -> Option<GlanceSession> {
+        if is_group_key(key) {
+            self.row_router().and_then(GlanceSession::of)
+        } else {
+            self.current().filter(|s| s.name == key).and_then(GlanceSession::of)
+        }
+    }
+
     pub fn set_glance(&mut self, name: String, g: Glance) {
         self.glances.insert(name, g);
+    }
+
+    pub(super) fn clear_glances(&mut self) {
+        self.glances.clear();
+        self.glance_for = None;
+        self.glance_generation += 1;
     }
 
     /// Back from lazygit / the editor: the diff may have changed (committed, files changed), reread; say so if it didn't start
@@ -518,6 +547,21 @@ pub(super) fn draw_reader(f: &mut Frame, app: &mut App) {
 mod tests {
     use super::*;
     use crate::ui::tests::{at, caps, ctrl, fixture, keys, press, reader_rows, select, shows};
+
+    #[test]
+    fn copying_a_recorded_session_offers_the_folded_read_in_both_handoff_paths() {
+        let mut app = fixture();
+        let row = app.all.iter_mut().find(|s| s.title == "跑").unwrap();
+        row.info.push_str("\nSession: recorded");
+        select(&mut app, "跑");
+        keys(&mut app, "cb");
+        let Some(Clip::Ref { text, .. }) = app.clip.take() else { panic!("expected a session reference") };
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("aca output 'id-跑' --turns 5 --fold-summaries"), "{text}");
+        app.insert_to = Some("%7".into());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.put.take().unwrap().0, text);
+    }
 
     #[test]
     fn question_mark_lists_the_lists_keys_by_section_and_a_key_pressed_there_does_it() {

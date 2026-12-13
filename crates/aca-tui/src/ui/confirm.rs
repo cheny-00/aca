@@ -1141,6 +1141,7 @@ impl App {
                             None => self.add_group(&name),
                         }
                         d.start_group(name, &(self.new_group_dir)());
+                        d.load_model(&aca_core::config::load());
                         self.new_draft = Some(d);
                         self.pick = true; // Esc out of it lands in the input box with the default directory filled
                     }
@@ -2267,6 +2268,7 @@ mod tests {
             sid: "$外".into(),
             tmux: "agentdeck_x".into(),
             pane: "%9".into(),
+            pid: 1,
             transcript: String::new(),
             auto_title: "修登录".into(),
             deck: Some(("default".into(), "ad-1".into())),

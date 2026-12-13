@@ -19,7 +19,8 @@ use aca_core::runtime::{self, Token};
 use aca_core::session::{self, New};
 use aca_core::status::{self, Row};
 use aca_core::store::{Store, Task, TaskState};
-use aca_core::{adopt, agent, answer, config, gateway, hook, import, inbox, t, task, tmux, tr};
+use aca_core::backend::{self, Going, Here, Target, Viewer};
+use aca_core::{adopt, agent, answer, config, gateway, hook, import, inbox, t, task, tr};
 use aca_tui::print;
 
 use crate::help;
@@ -34,6 +35,8 @@ const SUB: Tr = Tr::new("子命令", "a subcommand");
 const GROUP_PATH: Tr = Tr::new("分组路径", "a group path");
 const PLUGIN_ID: Tr = Tr::new("插件 id", "a plugin id");
 const POS: Tr = Tr::new("位置", "a position");
+/// How many of the screen's last lines `aca screen` prints when `-n` isn't given
+const SCREEN_LINES: usize = 40;
 
 struct Args(Vec<String>);
 
@@ -108,10 +111,11 @@ impl Args {
 /// parent sessions and message senders go by);
 /// not filled in when an agent calls it itself (so that leaving out the id doesn't make it send to, or interrupt, itself)
 fn here() -> Option<String> {
-    if std::env::var("ACA_SESSION_ID").is_ok_and(|s| !s.is_empty()) || std::env::var_os("TMUX").is_none() {
+    let b = backend::get();
+    if std::env::var("ACA_SESSION_ID").is_ok_and(|s| !s.is_empty()) || b.here() == Here::Outside {
         return None;
     }
-    tmux::session_of(&std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())?)
+    b.pane(&b.self_pane()?).ok().map(|p| p.id).filter(|s| !s.is_empty())
 }
 
 /// How the list looks when not printed to a terminal (read by scripts and agents): not a character may change, nor follow the
@@ -130,7 +134,8 @@ fn print_rows_zh(rows: &[Row]) {
         }
         let who = if r.account.is_empty() { r.tool.clone() } else { format!("{}:{}", r.tool, agent::account_label(&r.account)) };
         let tokens: String = r.tokens.iter().map(|(k, v)| format!(" {}", runtime::mark(k, v))).collect();
-        println!("  {} {}  {}  {}  {}{}", r.glyph(), r.id, r.title, who, print::age(now.saturating_sub(r.active)), tokens);
+        let context = r.context.map(|c| format!("  {}", c.said())).unwrap_or_default();
+        println!("  {} {}  {}  {}  {}{context}{}", r.glyph(), r.id, r.title, who, print::age(now.saturating_sub(r.active)), tokens);
         if !r.ask.is_empty() {
             println!("      └ {}", r.ask);
         }
@@ -142,7 +147,7 @@ fn context(store: &Store, key: Option<String>, source: &str) -> Res<Context> {
     let key = key.or_else(|| std::env::var("ACA_SESSION_ID").ok().filter(|s| !s.is_empty())).or_else(here);
     let Some(key) = key else { return Ok(Context { source: source.into(), ..Default::default() }) };
     let s = store.get(&key)?;
-    let (tmux, pane) = tmux::find(&s.id).map(|p| (p.sid, p.pane)).unwrap_or_default();
+    let (tmux, pane) = backend::find(&s.id).map(|p| (p.sid, p.pane)).unwrap_or_default();
     Ok(Context { session: s.id, dir: s.dir, tmux, pane, parent: s.parent, source: source.into() })
 }
 
@@ -371,6 +376,29 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                 Some(other) => {
                     SHORT.store(true, Ordering::Relaxed);
                     return Err(tr!("aca plugin timer 没有子命令 {other}", "aca plugin timer has no {other}"));
+                }
+            }
+        }
+        "service" | "services" => {
+            let what = Tr::new("插件.能力", "PLUGIN.COMMAND");
+            match a.maybe().as_deref() {
+                None | Some("ls") => {
+                    let rows = plugin::service::list();
+                    if json_out {
+                        rows.iter().for_each(|r| println!("{}", serde_json::to_string(r).unwrap_or_default()));
+                        return Ok(0);
+                    }
+                    if rows.is_empty() {
+                        println!("{}", t!("没有插件设置常驻服务([[services]])", "no plugin has services ([[services]])"));
+                    }
+                    let now = paths::now();
+                    rows.iter().for_each(|r| println!("{}", r.text(now)));
+                    rows.iter().filter_map(plugin::service::Row::mismatch).for_each(|m| println!("⚠ {m}"));
+                }
+                Some("restart") => println!("{}", plugin::service::restart(&a.next(what)?)?),
+                Some(other) => {
+                    SHORT.store(true, Ordering::Relaxed);
+                    return Err(tr!("aca plugin service 没有子命令 {other}", "aca plugin service has no {other}"));
                 }
             }
         }
@@ -837,6 +865,19 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
             let path = a.next(GROUP_PATH)?;
             store.group_order(&path, a.next(POS)?.parse().map_err(|_| tr!("位置应为数字", "the position must be a number"))?)?;
         }
+        // Internal, for Rex's 「新建分组」 (new group) action: the group's Rex session, made with a shell tab in DIR (else the
+        // group's default directory) when Rex doesn't have one. Prints its id
+        "rex" => {
+            let path = a.next(GROUP_PATH)?;
+            let mut dir = a.maybe().filter(|d| !d.is_empty()).map(|d| paths::expand(&d)).unwrap_or_default();
+            if dir.is_empty() {
+                dir = store.groups()?.into_iter().find(|g| g.path == path.trim_matches('/')).map(|g| g.default_path).unwrap_or_default();
+            }
+            if dir.is_empty() {
+                dir = paths::home().display().to_string();
+            }
+            println!("{}", session::hold_group(store, &path, &dir)?);
+        }
         other => {
             SHORT.store(true, Ordering::Relaxed);
             return Err(tr!("aca group 没有子命令 {other}", "aca group has no {other}"));
@@ -1134,7 +1175,9 @@ fn adopt_line(store: &Store, p: &adopt::Plan) -> String {
         g => tr!("  分组 {g}", "  group {g}"),
     };
     let args = if p.s.args.is_empty() { String::new() } else { tr!("  参数 {}", "  with {}", p.s.args.join(" ")) };
-    tr!("{}  →  「{}」 {}{group}  {}{args}", "{}  →  “{}” {}{group}  {}{args}", p.tmux, p.title(), p.who(), short_conv(&p.s.conv))
+    // A Tern tab nobody named goes by its block
+    let was = if p.tmux.is_empty() { &p.pane } else { &p.tmux };
+    tr!("{}  →  「{}」 {}{group}  {}{args}", "{}  →  “{}” {}{group}  {}{args}", was, p.title(), p.who(), short_conv(&p.s.conv))
 }
 
 fn adopt_json(p: &adopt::Plan, tmux: &str) -> serde_json::Value {
@@ -1159,6 +1202,7 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
         SHORT.store(true, Ordering::Relaxed);
         return Err(tr!("aca adopt 无法识别 {odd}", "aca adopt doesn't take {odd}"));
     }
+    let (what, part) = adopt::host();
     let one_only = !opts.title.is_empty() || !opts.conv.is_empty() || !opts.spec.is_empty() || opts.args.is_some();
     if one_only && (all || targets.len() != 1) {
         return Err(tr!(
@@ -1183,16 +1227,16 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
                 println!(
                     "{}",
                     tr!(
-                        "没有可直接接管的 tmux 会话(需未登记过,且第一个窗格中运行着可识别的 claude / codex / pi / opencode / agy)",
-                        "no tmux session to adopt as is (it must be unregistered, a recognizable claude / codex / pi / opencode / agy in the first pane)"
+                        "没有可直接接管的 {what}(需未登记过,且第一个{part}中运行着可识别的 claude / codex / pi / omp / opencode / agy)",
+                        "no {what} to adopt as is (it must be unregistered, a recognizable claude / codex / pi / omp / opencode / agy in the first {part})"
                     )
                 );
             } else {
                 println!(
                     "{}",
                     tr!(
-                        "可接管的会话(接管一个:aca adopt <tmux 会话名或其中一段>;全部接管:aca adopt --all):",
-                        "can be adopted (one: aca adopt <tmux session name or part of it>; all: aca adopt --all):"
+                        "可接管的(接管一个:aca adopt <{what}名或其中一段 | {part}>;全部接管:aca adopt --all):",
+                        "can be adopted (one: aca adopt <{what} name or part of it | {part}>; all: aca adopt --all):"
                     )
                 );
                 plans.iter().for_each(|p| println!("  {}", adopt_line(store, p)));
@@ -1202,15 +1246,15 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
                 println!(
                     "{}",
                     tr!(
-                        "另有 {n} 个 tmux 会话未识别到 agent,或 agent 不在第一个窗格:{list}",
-                        "{n} more tmux session(s) with no recognized agent, or the agent not in the first pane: {list}"
+                        "另有 {n} 个 {what}未识别到 agent,或 agent 不在第一个{part}:{list}",
+                        "{n} more {what}(s) with no recognized agent, or the agent not in the first {part}: {list}"
                     )
                 );
                 println!(
                     "{}",
                     tr!(
-                        "  需指定后接管:aca adopt <会话 | %窗格> [--as 工具[:账号]]",
-                        "  name it to adopt it: aca adopt <SESSION | %PANE> [--as TOOL[:ACCOUNT]]"
+                        "  需指定后接管:aca adopt <{what} | {part}> [--as 工具[:账号]]",
+                        "  name it to adopt it: aca adopt <{what} | {part}> [--as TOOL[:ACCOUNT]]"
                     )
                 );
             }
@@ -1233,7 +1277,7 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
         }
         println!("{}", tr!("已接管「{}」 {}  {}", "adopted “{}” {}  {}", p.title(), s.id, p.who()));
         if name != p.tmux {
-            println!("{}", tr!("  tmux 会话名:{} → {name}", "  tmux session name: {} → {name}", p.tmux));
+            println!("{}", tr!("  {what}名:{} → {name}", "  {what} name: {} → {name}", p.tmux));
         }
         let group = if s.group.is_empty() { tr!("未分组", "no group") } else { tr!("分组 {}", "group {}", s.group) };
         let args =
@@ -1245,7 +1289,7 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
         println!("{}", serde_json::Value::Array(out));
     }
     if all && plans.is_empty() {
-        println!("{}", tr!("没有可直接接管的 tmux 会话", "no tmux session to adopt as is"));
+        println!("{}", tr!("没有可直接接管的 {what}", "no {what} to adopt as is"));
     }
     Ok(0)
 }
@@ -1284,6 +1328,161 @@ fn desk(store: &Store) -> Option<String> {
 
 /// What `aca msg desk` exits with when there is no desk yet
 const NO_DESK: i32 = 3;
+
+/// What `aca compact` exits with when it's running a turn or waiting for an answer, and nothing said to wait
+const BUSY: i32 = 2;
+
+/// `aca compact <id | desk> [TEXT…] [--wait SECS] [--after-turn] [--start] [--done] [--json]` (see help.rs)
+/// `aca restore`: bring back what was running before the last restart (see `aca_core::boot`). Bare: start the ones that
+/// have to carry on unattended and list the rest; `--all` starts every one, ids start just those; `ls` only lists
+fn restore(store: &Store, cfg: &config::Config, mut a: Args, json: bool) -> Res<()> {
+    use aca_core::boot;
+    let list = a.0.first().is_some_and(|w| w == "ls");
+    if list {
+        a.0.remove(0);
+    }
+    let all = a.flag("--all");
+    let ids = std::mem::take(&mut a.0);
+    if list && (all || !ids.is_empty()) || all && !ids.is_empty() {
+        SHORT.store(true, Ordering::Relaxed);
+        return Err(t!("restore ls、--all、<id> 只能用其中一个", "use one of restore ls, --all and <id>").into());
+    }
+    if json && !list {
+        SHORT.store(true, Ordering::Relaxed);
+        return Err(t!("--json 只用于 restore ls", "--json is for restore ls only").into());
+    }
+    let line = |e: &boot::Entry| {
+        if e.busy.is_empty() { format!("{}  {}", e.id, e.title) } else { format!("{}  {}  ({})", e.id, e.title, e.busy) }
+    };
+    let go = |entries: &[boot::Entry]| {
+        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        boot::start(store, cfg, &ids, &mut |id, r| {
+            let what = entries.iter().find(|e| e.id == id).map_or_else(|| id.to_string(), line);
+            match r {
+                Ok(said) => println!("  ▶ {what}  {said}"),
+                Err(e) => println!("  ✕ {what}  {e}"),
+            }
+        });
+    };
+    if !ids.is_empty() {
+        let entries: Vec<boot::Entry> = ids.into_iter().map(|id| boot::Entry { id, ..Default::default() }).collect();
+        go(&entries);
+        return Ok(());
+    }
+    let p = boot::plan(&status::collect(store, cfg, false)?);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    if p.start.is_empty() && p.later.is_empty() {
+        println!(
+            "{}",
+            t!(
+                "没有要恢复的:重启前开着的会话都已在运行或被停掉了(只记得 aca 界面或 aca ls 看到过的)",
+                "nothing to bring back: what was running before the restart is running again or was stopped (aca only knows what its interface or aca ls saw)"
+            )
+        );
+        return Ok(());
+    }
+    let ago = print::age(paths::now().saturating_sub(p.at));
+    println!(
+        "{}",
+        tr!(
+            "重启前开着、现在没在运行的 {} 个会话({ago}前记下的):",
+            "{} sessions were running before the restart and aren't now (noted {ago} ago):",
+            p.start.len() + p.later.len()
+        )
+    );
+    let (now, wait): (Vec<boot::Entry>, Vec<boot::Entry>) =
+        if all { (p.start.into_iter().chain(p.later).collect(), vec![]) } else { (p.start, p.later) };
+    if !now.is_empty() {
+        if list {
+            println!(
+                "{}",
+                tr!(
+                    "aca restore 会启动这 {} 个,它们要自己接着跑:",
+                    "aca restore starts these {}, they have to carry on by themselves:",
+                    now.len()
+                )
+            );
+            now.iter().for_each(|e| println!("  {}", line(e)));
+        } else if all {
+            println!("{}", tr!("全部启动:", "starting them all:"));
+            go(&now);
+        } else {
+            println!("{}", tr!("启动这 {} 个,它们要自己接着跑:", "starting these {}, they have to carry on by themselves:", now.len()));
+            go(&now);
+        }
+    }
+    if !wait.is_empty() {
+        println!(
+            "{}",
+            tr!(
+                "这 {} 个在等你,用到时 aca restore <id>…,或 aca restore --all 全部启动:",
+                "these {} were waiting for you: aca restore <id>… when needed, or aca restore --all for all of them:",
+                wait.len()
+            )
+        );
+        wait.iter().for_each(|e| println!("  {}", line(e)));
+    }
+    Ok(())
+}
+
+fn compact_cmd(store: &Store, cfg: &config::Config, mut a: Args, json_out: bool) -> Res<i32> {
+    use std::io::Write;
+    let wait = a
+        .opt("--wait")?
+        .map(|w| w.parse::<u64>().map(Duration::from_secs).map_err(|_| tr!("--wait 应为秒数", "--wait takes seconds")))
+        .transpose()?;
+    let after_turn = a.flag("--after-turn");
+    let start = a.flag("--start");
+    let done = a.flag("--done");
+    if wait.is_some() && after_turn {
+        return Err(t!("--wait 和 --after-turn 只能选一个", "choose one of --wait and --after-turn").into());
+    }
+    let key = match a.id()?.as_str() {
+        "desk" => match desk(store) {
+            Some(id) => id,
+            None => {
+                eprintln!("{}", t!("还没有总台", "there is no desk yet"));
+                return Ok(NO_DESK);
+            }
+        },
+        key => key.to_string(),
+    };
+    let mut hint = std::mem::take(&mut a.0).join(" ");
+    // A router writes the hint whichever tool the session is (its rules ask for one): to one whose command takes none
+    // (Codex's /compact) the command goes bare instead of being refused
+    if router_tool()
+        && let Some(how) = store.get(&key).ok().and_then(|s| agent::of(cfg, &s).ok()).and_then(|(a, _)| a.compact())
+        && !how.hint
+    {
+        hint.clear();
+    }
+    let say = |step: &str, words: &str| {
+        match json_out {
+            true => println!("{}", json!({ "compact": step })),
+            false => println!("{words}"),
+        }
+        // Whoever reads it (Discord's bot) sees the start before the wait for the finish
+        let _ = std::io::stdout().flush();
+    };
+    match session::compact(store, cfg, &key, &hint, wait, after_turn, start)? {
+        session::Compaction::Busy(why) => {
+            eprintln!("{why}");
+            return Ok(BUSY);
+        }
+        session::Compaction::AfterTurn => say("after_turn", t!("这一轮结束后压缩", "compacting once this turn ends")),
+        session::Compaction::Started(started) => {
+            say("started", t!("已开始压缩", "started compacting"));
+            if done {
+                session::compact_done(store, cfg, &key, started)?;
+                say("done", t!("已压缩", "compacted"));
+            }
+        }
+    }
+    Ok(0)
+}
 
 /// How long until a scheduled message is delivered (`aca msg --in`): `90s`, `10m`, `1h30m`, 7 days at most
 fn in_secs(v: &str) -> Res<u64> {
@@ -1428,6 +1627,23 @@ fn run(mut a: Args) -> Res<i32> {
             let argv = if a.0.first().is_some_and(|w| w == "--") { &a.0[1..] } else { &a.0[..] };
             return Ok(aca_core::relay::run(argv));
         }
+        // What runs in a session's Rex tab (see aca_core::rex_run): the agent behind the relay, passing its state on to Rex, and
+        // brought back by Rex after a restart
+        "rex-run" => return Ok(aca_core::rex_run::run(&a.next(ID)?)),
+        // The program of a session's Tern tab (see aca_core::tern_run): the same, in Tern
+        "tern-run" => {
+            let id = a.next(ID)?;
+            return Ok(aca_core::tern_run::run(&id, &a.0));
+        }
+        // What aca's Tern plugin asks for (see aca_tui::ternui): the jump page, going there, the new-session menu, pins.
+        // It means the Tern backend: typed in a shell, where nothing says which backend, that is the one it gets
+        "tern" => {
+            if std::env::var_os("ACA_BACKEND").is_none_or(|v| v.is_empty()) {
+                // SAFETY: the main thread, before it starts any other; nothing reads the environment meanwhile
+                unsafe { std::env::set_var("ACA_BACKEND", "tern") };
+            }
+            return Ok(aca_tui::ternui::run(&a.0));
+        }
         // Resolve a default directory or tool for plugins/router/router.sh.
         "router-default" => {
             let store = Store::open()?;
@@ -1498,6 +1714,11 @@ fn run(mut a: Args) -> Res<i32> {
                 _ => plugin::tools::serve(),
             };
         }
+        // A service's wrapper, run by launchd and kept running (see aca_core::plugin::service): the registry isn't opened
+        "plugin" if a.0.first().is_some_and(|s| s == "service") && a.0.get(1).is_some_and(|s| s == "run") => {
+            let q = a.0.get(2).cloned().ok_or_else(|| tr!("缺少{}", "missing {}", Tr::new("插件.能力", "PLUGIN.COMMAND")))?;
+            return Ok(plugin::service::run(&q));
+        }
         "plugin" if a.0.first().is_some_and(|s| s == "gateway") && matches!(a.0.get(1).map(String::as_str), Some("serve" | "connect")) => {
             return match a.0[1].as_str() {
                 "serve" => gateway::serve(),
@@ -1566,6 +1787,9 @@ fn run(mut a: Args) -> Res<i32> {
             "{}",
             tr!("config.toml 的 [idle] 格式有误,不会自动停止:{e}", "config.toml's [idle] has a problem; nothing is auto-stopped: {e}")
         );
+    }
+    if let Some(e) = config::context_problem() {
+        eprintln!("{}", tr!("config.toml 有误:{e}", "config.toml has a problem: {e}"));
     }
     let cfg = config::load();
     // No session is created; run the tool's own command as is, with the account: exec it, so the terminal is directly its own
@@ -1647,10 +1871,20 @@ fn run(mut a: Args) -> Res<i32> {
             }
         }
         "ls" => {
-            let mut rows = status::collect(&store, &cfg, !a.flag("--no-screen"))?;
-            if let Some(group) = a.opt("-g")? {
+            let (mut rows, panes) = status::collect_placed(&store, &cfg, !a.flag("--no-screen"))?;
+            let reads = aca_tui::jump::reads();
+            if a.flag("--attention") {
+                aca_tui::jump::by_attention(&mut rows, &reads);
+            }
+            // Every session is in hand here: note which are running, for `aca restore` after a restart
+            aca_core::boot::note(&rows);
+            let group = a.opt("-g")?;
+            if let Some(group) = &group {
+                rows.retain(|r| r.group == *group);
+            }
+            status::with_context(&cfg, &mut rows);
+            if let Some(group) = group {
                 let g = store.groups()?.into_iter().find(|g| g.path == group).ok_or_else(|| tr!("没有分组 {group}", "no group {group}"))?;
-                rows.retain(|r| r.group == group);
                 if !json_out {
                     let (dir, _) = aca_core::router::defaults(&g, &rows, &aca_tui::new_group_dir());
                     let tasks = store.tasks()?;
@@ -1663,7 +1897,9 @@ fn run(mut a: Args) -> Res<i32> {
                 }
             }
             if json_out {
-                println!("{}", serde_json::to_string(&rows).unwrap());
+                let mut listed = aca_tui::jump::list(&rows, &panes, &reads);
+                aca_tui::jump::with_keys(&mut listed, &panes);
+                println!("{}", serde_json::to_string(&listed).unwrap());
             } else if !print::rows(&cfg, &store, &rows) {
                 print_rows(&rows);
             }
@@ -1672,9 +1908,11 @@ fn run(mut a: Args) -> Res<i32> {
             // Internal output for plugins/router/router.sh.
             let summary = a.flag("--summary");
             let s = store.get(&a.id()?)?;
-            let (row, r) = (status::one(&cfg, &s, true), runtime::load(&s.id));
+            let (mut row, r) = (status::one(&cfg, &s, true), runtime::load(&s.id));
+            status::with_context(&cfg, std::slice::from_mut(&mut row));
             if summary {
-                println!("{} {}  {}  {}", row.glyph(), status::state_name(row.state), row.title, row.ask);
+                let context = row.context.map(|c| format!("  {}", c.said())).unwrap_or_default();
+                println!("{} {}  {}{context}  {}", row.glyph(), status::state_name(row.state), row.title, row.ask);
                 return Ok(0);
             }
             if json_out {
@@ -1699,24 +1937,52 @@ fn run(mut a: Args) -> Res<i32> {
         }
         "attach" => {
             let client = a.opt("--client")?;
+            // By its letter for jumping in Rex (rex-aca's jump mode): for a program, which shows the place itself
+            if let Some(key) = a.opt("--key")? {
+                if !json_out {
+                    return Err(t!("--key 只能和 --json 一起用", "--key goes with --json").into());
+                }
+                println!("{}", aca_tui::jump::key_json(&store, &cfg, &key));
+                return Ok(0);
+            }
             let s = store.get(&a.next(ID)?)?;
-            let p = tmux::find(&s.id).ok_or_else(|| tr!("会话未运行(aca start)", "the session isn't running (aca start)"))?;
+            let p = backend::find(&s.id).ok_or_else(|| tr!("会话未运行(aca start)", "the session isn't running (aca start)"))?;
             runtime::update(&s.id, |r| r.seen = paths::now());
-            tmux::bind_detach(plugin::hotkey_binds);
+            if json_out {
+                // For a program that shows the place itself (Rex's actions switch the app that pressed the key)
+                println!("{}", aca_tui::jump::attach_json(&store, &cfg, &s, &p));
+                return Ok(0);
+            }
+            backend::get().ensure_keys(&plugin::hotkey_binds);
             // Run from a tmux binding (a clicked notification, a pressed key): there's no terminal, so switch that client, landing on
             // the agent's pane (same as aca next)
             if let Some(c) = client {
-                tmux::run(&["switch-client", "-c", &c, "-t", &p.pane])?;
+                let to = Target { session: &p.sid, pane: Some(&p.pane) };
+                backend::get().go(&to, &Viewer { client: Some(&c), ..Viewer::default() })?;
                 return Ok(0);
             }
-            let verb = if std::env::var_os("TMUX").is_some() { "switch-client" } else { "attach-session" };
-            return Err(tr!(
-                "无法启动 tmux:{}",
-                "couldn't run tmux: {}",
-                tmux::cmd().args([verb, "-t", &p.sid]).stdin(std::process::Stdio::inherit()).exec()
-            ));
+            let to = Target { session: &p.sid, pane: None };
+            return match backend::get().go(&to, &Viewer { exec: true, ..Viewer::default() })? {
+                Going::Foreground(v) => Err(tr!("无法启动 tmux:{}", "couldn't run tmux: {}", v.exec())),
+                Going::Shown => Ok(0),
+            };
         }
+        // Brought to the backend in use from the one it runs under (let go of there only when nothing is lost by it), or
+        // started when it runs nowhere: what `aca tern hop` runs under tmux to send a session there from Tern
+        "start" if a.flag("--take") => println!("{}", session::take(&store, &cfg, &a.next(ID)?)?),
         "start" => println!("{}", session::start(&store, &cfg, &a.next(ID)?)?),
+        "restore" => restore(&store, &cfg, a, json_out)?,
+        // What `aca take` runs under the backend a session is in: stopped only if nothing is lost by it, its pane gone too
+        "stop" if a.flag("--hand-over") => {
+            let id = store.get(&a.next(ID)?)?.id;
+            session::hand_over(&store, &cfg, &id)?;
+            // The restart table: it isn't this backend's to bring back, and isn't running here any more. Forgotten first: the
+            // last one to leave a tmux server ends that server, which would otherwise read as a restart with it running
+            aca_core::boot::forget(&id);
+            if let Ok(rows) = status::collect(&store, &cfg, false) {
+                aca_core::boot::note(&rows);
+            }
+        }
         "stop" => match a.opt("--idle")? {
             Some(span) => {
                 let after = config::span(&span).filter(|n| *n > 0).ok_or_else(|| {
@@ -1735,6 +2001,11 @@ fn run(mut a: Args) -> Res<i32> {
         "restart" => {
             let fresh = a.flag("--fresh");
             let to = a.opt("--as")?;
+            // A limit for the whole command: waiting for the agent to stop and for it to start again end there
+            if let Some(w) = a.opt("--wait")? {
+                let w = w.parse::<u64>().map_err(|_| tr!("--wait 应为秒数", "--wait takes seconds"))?;
+                backend::done_by(std::time::Instant::now() + Duration::from_secs(w));
+            }
             let key = a.next(ID)?;
             match to {
                 Some(_) if fresh => {
@@ -1808,22 +2079,39 @@ fn run(mut a: Args) -> Res<i32> {
                         tr!("已将「{title}」移出 aca:已删除登记(会话未运行)", "let go of “{title}”: unregistered (it wasn't running)")
                     )
                 }
-                false => println!(
-                    "{}",
-                    tr!(
-                        "已将「{title}」移出 aca:已删除登记,tmux 会话 {name} 及其中的进程保留",
-                        "let go of “{title}”: unregistered; tmux session {name} and its processes keep running"
+                false => {
+                    let what = adopt::host().0;
+                    println!(
+                        "{}",
+                        tr!(
+                            "已将「{title}」移出 aca:已删除登记,{what} {name} 及其中的进程保留",
+                            "let go of “{title}”: unregistered; {what} {name} and its processes keep running"
+                        )
                     )
-                ),
+                }
             }
         }
         "archive" => session::archive(&store, &a.next(ID)?, true)?,
         "unarchive" => session::archive(&store, &a.next(ID)?, false)?,
         "rm" => {
-            let (title, worktree) = session::remove(&store, &a.next(ID)?)?;
-            println!("{}", tr!("已删除「{title}」", "deleted “{title}”"));
-            if let Some(w) = worktree {
-                println!("{w}");
+            // Several at once: their agents are stopped side by side (see session::remove_all); one that can't be deleted
+            // doesn't hold up the rest, and the command fails naming it
+            let keys: Vec<String> = std::iter::once(a.next(ID)?).chain(std::iter::from_fn(|| a.maybe())).collect();
+            let mut failed = vec![];
+            for (key, r) in keys.iter().zip(session::remove_all(&store, &keys)) {
+                match r {
+                    Ok((title, worktree)) => {
+                        println!("{}", tr!("已删除「{title}」", "deleted “{title}”"));
+                        if let Some(w) = worktree {
+                            println!("{w}");
+                        }
+                    }
+                    Err(e) if keys.len() == 1 => return Err(e),
+                    Err(e) => failed.push(tr!("{key}:{e}", "{key}: {e}")),
+                }
+            }
+            if !failed.is_empty() {
+                return Err(failed.join("\n"));
             }
         }
         "send" => {
@@ -1901,7 +2189,7 @@ fn run(mut a: Args) -> Res<i32> {
                     let s = store.get(&key)?;
                     match status::one(&cfg, &s, true).state {
                         status::State::Ask => {
-                            let screen = aca_core::tmux::find(&s.id).map(|p| aca_core::tmux::capture(&p.pane)).unwrap_or_default();
+                            let screen = backend::find(&s.id).map(|p| backend::capture(&p.pane)).unwrap_or_default();
                             println!("{}", answer::show(&s, &runtime::load(&s.id), &screen))
                         }
                         _ => println!("{}", tr!("{} 当前未在等待确认", "{} isn't waiting for a confirmation", s.id)),
@@ -1910,14 +2198,25 @@ fn run(mut a: Args) -> Res<i32> {
             }
         }
         "interrupt" => println!("{}", answer::interrupt(&store, &cfg, &a.id()?)?),
+        "compact" => return compact_cmd(&store, &cfg, a, json_out),
         "output" => {
             // Flags first: with no id left, id() falls back to the session this window is in
             let turns = a.opt("--turns")?;
+            let fold = a.flag("--fold-summaries");
+            let summary = a.opt("--summary")?;
             // Internal output for plugins/router/router.sh.
             let tail = a.opt("--tail")?.map(|n| n.parse::<usize>().map_err(|e| e.to_string())).transpose()?;
             let file = a.flag("--file");
+            if summary.is_some() && (turns.is_some() || file || fold || tail.is_some()) {
+                return Err(t!("--summary 应单独使用", "use --summary on its own").into());
+            }
+            if fold && (turns.is_none() || file || tail.is_some()) {
+                return Err(t!("--fold-summaries 需配合 --turns 使用", "use --fold-summaries with --turns").into());
+            }
             let s = store.get(&a.id()?)?;
-            if file {
+            if let Some(key) = summary {
+                println!("{}", aca_records::dialog::summary(&cfg, &s, &key)?);
+            } else if file {
                 println!("{}", aca_records::dialog::text_file(&cfg, &s)?);
             } else if let Some(n) = turns {
                 let n = n
@@ -1925,7 +2224,7 @@ fn run(mut a: Args) -> Res<i32> {
                     .ok()
                     .filter(|n| *n > 0)
                     .ok_or_else(|| tr!("--turns 要一个正整数", "--turns needs a positive whole number"))?;
-                print!("{}", aca_records::dialog::turns(&cfg, &s, n)?);
+                print!("{}", aca_records::dialog::turns_view(&cfg, &s, n, fold)?);
             } else {
                 let last = runtime::load(&s.id).last;
                 if let Some(n) = tail {
@@ -1935,7 +2234,52 @@ fn run(mut a: Args) -> Res<i32> {
                 }
             }
         }
+        "screen" => {
+            let n = match a.opt("-n")? {
+                Some(v) => {
+                    v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| tr!("-n 要一个正整数", "-n needs a positive whole number"))?
+                }
+                None => SCREEN_LINES,
+            };
+            let s = store.get(&a.next(ID)?)?;
+            // Stopped or exited, the pane is kept (dead) with tmux's own note on it: that's not the session's screen
+            let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else {
+                eprintln!("{}", tr!("{} 未在运行:没有可显示的屏幕", "{} isn't running: there's no screen to show", s.id));
+                return Ok(1);
+            };
+            let lines = backend::capture(&p.pane);
+            lines[lines.len().saturating_sub(n)..].iter().for_each(|l| println!("{l}"));
+        }
         "seen" => session::seen(&store, &a.next(ID)?)?,
+        // The two lines the interface's `c` → `b` pastes for this session (Rex's 「引用会话」 (quote a session) pastes them)
+        "ref" => {
+            let s = store.get(&a.next(ID)?)?;
+            match aca_tui::reference_of(&s.id) {
+                Some(text) => println!("{text}"),
+                None => {
+                    return Err(tr!("{} 不是登记的 agent 会话,没有引用", "{} isn't a registered agent session: no reference", s.id));
+                }
+            }
+        }
+        // What `H` does in the interface: a new session carries on from this one
+        "handoff" => {
+            let to = a.opt("--to")?;
+            let also = a.opt("--also")?.unwrap_or_default();
+            let within = a
+                .opt("--wait")?
+                .map(|w| w.parse::<u64>().map(Duration::from_secs).map_err(|_| tr!("--wait 应为秒数", "--wait takes seconds")))
+                .transpose()?;
+            let key = a.next(ID)?;
+            let Some(to) = to.filter(|t| !t.trim().is_empty()) else {
+                SHORT.store(true, Ordering::Relaxed);
+                return Err(t!("需要 --to 工具[:账号]", "needs --to TOOL[:ACCOUNT]").into());
+            };
+            let h = aca_tui::handoff(&store.get(&key)?.id, &to, &also, within)?;
+            match json_out {
+                true => println!("{}", json!({ "id": h.id, "sent": h.sent, "msg": h.msg })),
+                false => println!("{}  {}", h.id, h.msg),
+            }
+        }
         "group" => return group_cmd(&store, a, json_out),
         "note" => return note_cmd(&store, a, json_out),
         "task" => return task_cmd(&store, &cfg, a, json_out, passed.filter(|_| router_tool())),
@@ -1945,6 +2289,8 @@ fn run(mut a: Args) -> Res<i32> {
             "agent-deck" => import::agent_deck(&store, &cfg, a.flag("--apply"), a.flag("--all"))?,
             other => return Err(tr!("不支持从 {other} 导入", "can't import from {other}")),
         },
+        // For a program: the `n` menu's rows, in its order, saying what each says (Rex's new-agent list)
+        "names" if json_out => println!("{}", aca_tui::names_json()),
         "names" => {
             let names = agent::names(&cfg);
             if !print::names(&cfg, &names) {

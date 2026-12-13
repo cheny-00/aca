@@ -6,7 +6,7 @@
 //! interface's `H` hands a new session. Both start with one line on where the session is now (state, agent, directory,
 //! branch), so the reference `B` copies carries nothing that goes stale.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -32,8 +32,11 @@ enum Who {
     Summary,
     /// A report handed back by a subagent; the field is the description written when sending it out
     Sub(String),
-    /// A message another Claude session sent it natively (`SendMessage`); the field is the sender's name
+    /// A message another Claude session sent it natively (`SendMessage`); the field is the sender's name. Antigravity: a
+    /// message from another of its conversations (the one that started it as a subagent, say), named by that id's first 8
     Peer(String),
+    /// A reminder it set itself coming due (Antigravity's `schedule`): what it wrote then for itself to do
+    Timer,
 }
 
 /// One passage: who said it, when (seconds, 0 = unknown), what was said
@@ -73,9 +76,10 @@ impl Dialog {
         }
     }
 
-    /// Keep only the last change of each file
+    /// Keep only the last change of each file (a subagent's record is read after its parent's, so an older change can come
+    /// later)
     fn touch(&mut self, path: &str, at: i64, gone: bool) {
-        if path.is_empty() {
+        if path.is_empty() || self.files.iter().any(|f| f.path == path && f.at > at) {
             return;
         }
         self.files.retain(|f| f.path != path);
@@ -88,6 +92,8 @@ pub fn dialog(log: &Path, agent: Agent) -> Result<Dialog, String> {
     let mut d = Dialog::default();
     if agent == Agent::Codex {
         each_line(log, |v| codex_line(v, &mut d))?;
+    } else if agent == Agent::Agy {
+        agy_dialog(log, &mut d)?;
     } else {
         let mut agents = HashMap::new();
         each_line(log, |v| claude_line(v, &mut d, &mut agents))?;
@@ -121,8 +127,9 @@ fn each_line(p: &Path, mut f: impl FnMut(&Value)) -> Result<(), String> {
     Ok(())
 }
 
+/// Claude's and Codex's `timestamp`, Antigravity's `created_at`
 fn at(v: &Value) -> i64 {
-    crate::usage::parse_ts(v["timestamp"].as_str().unwrap_or(""))
+    crate::usage::parse_ts(v["timestamp"].as_str().or(v["created_at"].as_str()).unwrap_or(""))
 }
 
 fn said(who: Who, v: &Value, text: &str) -> Option<Said> {
@@ -296,27 +303,144 @@ fn codex_changes(c: &Value, at: i64, d: &mut Dialog) {
     }
 }
 
+/// Reading Antigravity's record (`brain/<conversation id>/.system_generated/logs/transcript_full.jsonl`, one step a line)
+#[derive(Default)]
+struct AgyRead {
+    /// This conversation's id: the directory its record is under
+    own: String,
+    /// The tool calls of the last response still waiting for their results: each gets one `GENERIC` step, in order
+    pending: VecDeque<AgyCall>,
+    /// A subagent's conversation id → the role it was given
+    subs: HashMap<String, String>,
+    /// Tasks `schedule` set: when one comes due its prompt arrives as a message from `<own id>/<task>`
+    timers: HashSet<String>,
+}
+
+/// A tool call whose result matters: edit_file / write_file (the path), invoke_subagent (the role), schedule
+enum AgyCall {
+    Edit(String),
+    Spawn(String),
+    Timer,
+    Other,
+}
+
+/// Antigravity, as seen on 1.5.16: the record, then which files its subagents changed (their records sit beside it under
+/// brain/, named by the conversation ids their creation returned)
+fn agy_dialog(log: &Path, d: &mut Dialog) -> Result<(), String> {
+    let conv_dir = |p: &Path| p.ancestors().nth(3).map(Path::to_path_buf);
+    let own = conv_dir(log).and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    let mut st = AgyRead { own, ..Default::default() };
+    each_line(log, |v| agy_line(v, d, &mut st))?;
+    let brain = conv_dir(log).and_then(|c| c.parent().map(Path::to_path_buf));
+    for (sub, path) in
+        brain.iter().flat_map(|b| st.subs.keys().map(move |id| (id, b.join(id).join(".system_generated/logs/transcript_full.jsonl"))))
+    {
+        let (mut theirs, mut sst) = (Dialog::default(), AgyRead { own: sub.clone(), ..Default::default() });
+        let _ = each_line(&path, |v| agy_line(v, &mut theirs, &mut sst));
+        for f in theirs.files {
+            d.touch(&f.path, f.at, f.gone);
+        }
+    }
+    Ok(())
+}
+
+/// Antigravity: the text of `<USER_REQUEST>` in `USER_INPUT` (what's around it is injected: local time, setting changes),
+/// `PLANNER_RESPONSE` text, `CHECKPOINT` (the summary it carries on from after compacting) and the messages in
+/// `SYSTEM_MESSAGE` (see [`agy_message`]). Tool results (`GENERIC`) are left out; the successful edit_file / write_file
+/// calls give the changed files
+fn agy_line(v: &Value, d: &mut Dialog, st: &mut AgyRead) {
+    let content = v["content"].as_str().unwrap_or("");
+    let kind = v["type"].as_str().unwrap_or("");
+    if kind != "GENERIC" {
+        st.pending.clear();
+    }
+    match kind {
+        "PLANNER_RESPONSE" => {
+            for c in v["tool_calls"].as_array().into_iter().flatten() {
+                let arg = |k: &str| c["args"][k].as_str().unwrap_or("").to_string();
+                st.pending.push_back(match c["name"].as_str() {
+                    Some("edit_file" | "write_file") => AgyCall::Edit(arg("Path")),
+                    Some("invoke_subagent") => AgyCall::Spawn(arg("Role")),
+                    Some("schedule") => AgyCall::Timer,
+                    _ => AgyCall::Other,
+                });
+            }
+            d.say(said(Who::Agent, v, content));
+        }
+        "GENERIC" => {
+            let Some(call) = st.pending.pop_front() else { return };
+            if v["status"] == "ERROR" {
+                return;
+            }
+            match call {
+                AgyCall::Edit(path) => d.touch(&path, at(v), false),
+                // "Created the following subagent:\n{ "conversationId": "…", … }"
+                AgyCall::Spawn(role) => {
+                    if let Some(id) = content.split_once("\"conversationId\"").and_then(|(_, r)| r.split('"').nth(1)) {
+                        st.subs.insert(id.to_string(), role);
+                    }
+                }
+                // "Task logs are available at: file:///…/.system_generated/tasks/task-33.log"
+                AgyCall::Timer => {
+                    if let Some(task) = content.rsplit_once("/tasks/").and_then(|(_, r)| r.split_once(".log")) {
+                        st.timers.insert(task.0.to_string());
+                    }
+                }
+                AgyCall::Other => {}
+            }
+        }
+        "USER_INPUT" => d.say(said(Who::User, v, tag(content, "USER_REQUEST").unwrap_or(content))),
+        "CHECKPOINT" => d.say(said(Who::Summary, v, content)),
+        "SYSTEM_MESSAGE" => {
+            if let Some((who, body)) = agy_message(content, st) {
+                d.say(said(who, v, body));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A `SYSTEM_MESSAGE` is "The following is a <SYSTEM_MESSAGE> not actually sent by the user…\n\n<SYSTEM_MESSAGE>\n…\n
+/// </SYSTEM_MESSAGE>". Kept: a "[Message] timestamp=… sender=S priority=… content=BODY" from another conversation (a
+/// subagent's report, its parent's orders) or from one of its own reminders coming due. Dropped: its own reminders to work
+/// efficiently, notices from `sender=system`, and what its background commands return (tool output, like the rest)
+fn agy_message<'a>(content: &'a str, st: &AgyRead) -> Option<(Who, &'a str)> {
+    let inner = content.split_once("<SYSTEM_MESSAGE>\n")?.1.trim_end();
+    let inner = inner.strip_suffix("</SYSTEM_MESSAGE>").unwrap_or(inner);
+    let (head, body) = inner.strip_prefix("[Message] ")?.split_once(" content=")?;
+    let sender = head.split(' ').find_map(|f| f.strip_prefix("sender="))?;
+    let (conv, task) = sender.split_once('/').map_or((sender, None), |(c, t)| (c, Some(t)));
+    let who = match task {
+        Some(t) if conv == st.own => st.timers.contains(t).then_some(Who::Timer)?,
+        _ if conv == "system" => return None,
+        _ => match st.subs.get(conv) {
+            Some(role) => Who::Sub(role.clone()),
+            None => Who::Peer(conv.chars().take(8).collect()),
+        },
+    };
+    Some((who, body))
+}
+
 /// The text version: first where the raw record is and what was left out, then passage by passage
 /// "=== who · MM-DD HH:MM ===", finally the changed files
 pub fn render(title: &str, log: &Path, agent: Agent, d: &Dialog, now: i64, off: i64) -> String {
-    let codex = agent == Agent::Codex;
     let mut o = tr!("# 「{}」的对话(文字版)\n\n", "# Conversation of “{}” (text version)\n\n", title);
     let _ = writeln!(o, "{}", tr!("- 原始记录:{}", "- Raw record: {}", log.display()));
     let _ = writeln!(o, "{}", tr!("- 抽出时间:{}", "- Extracted: {}", stamp(now, off)));
     o.push_str(t!("- 只留了双方说的话和子代理交回来的报告:工具调用、命令输出、思考过程都省了,要细节按时间去原始记录里找\n", "- Only what both sides said and the reports subagents handed back: tool calls, command output and thinking are left out; for details, look in the raw record by time\n"));
     o.push_str(t!("- 最后一节是它改过的文件\n", "- The last section lists the files it changed\n"));
     for s in &d.said {
-        passage(&mut o, s, codex, off);
+        passage(&mut o, s, agent, off, &s.text);
     }
     o.push_str(t!("\n=== 它改过的文件 ===\n\n", "\n=== Files it changed ===\n\n"));
     o.push_str(t!(
         "按最后一次改的时间排,最近的在最后。只有记录里写明了的:",
         "Ordered by the time of the last change, newest last. Only what the record states: "
     ));
-    o.push_str(if codex {
-        t!("apply_patch 改的都在,用命令行改的(重定向、sed -i 之类)不在这里。\n\n", "everything changed by apply_patch is here; changes made on the command line (redirects, sed -i and the like) aren't.\n\n")
-    } else {
-        t!("编辑工具改的都在(子代理改的也算),用命令行改的(重定向、sed -i 之类)只有新版 Claude Code 才记。\n\n", "everything changed by the edit tools is here (subagents' too); changes made on the command line (redirects, sed -i and the like) are only recorded by newer Claude Code.\n\n")
+    o.push_str(match agent {
+        Agent::Codex => t!("apply_patch 改的都在,用命令行改的(重定向、sed -i 之类)不在这里。\n\n", "everything changed by apply_patch is here; changes made on the command line (redirects, sed -i and the like) aren't.\n\n"),
+        Agent::Agy => t!("edit_file、write_file 改的都在(子代理改的也算),用命令行改的(重定向、sed -i 之类)不在这里。\n\n", "everything changed by edit_file and write_file is here (subagents' too); changes made on the command line (redirects, sed -i and the like) aren't.\n\n"),
+        _ => t!("编辑工具改的都在(子代理改的也算),用命令行改的(重定向、sed -i 之类)只有新版 Claude Code 才记。\n\n", "everything changed by the edit tools is here (subagents' too); changes made on the command line (redirects, sed -i and the like) are only recorded by newer Claude Code.\n\n"),
     });
     if d.files.is_empty() {
         o.push_str(t!("- 没有\n", "- none\n"));
@@ -328,24 +452,26 @@ pub fn render(title: &str, log: &Path, agent: Agent, d: &Dialog, now: i64, off: 
 }
 
 /// One passage of the text version: "=== who · MM-DD HH:MM ===", a blank line, what was said
-fn passage(o: &mut String, s: &Said, codex: bool, off: i64) {
+fn passage(o: &mut String, s: &Said, agent: Agent, off: i64, body: &str) {
     let who = match &s.who {
         Who::User => t!("用户", "User").to_string(),
-        Who::Agent => (if codex { "Codex" } else { "Claude" }).to_string(),
+        Who::Agent => crate::words::agent_label(agent, ""),
         Who::Summary => t!("压缩摘要", "Compaction summary").to_string(),
         Who::Sub(desc) if desc.is_empty() => t!("子代理报告", "Subagent report").to_string(),
         Who::Sub(desc) => tr!("子代理报告 · {desc}", "Subagent report · {desc}"),
         Who::Peer(name) if name.is_empty() => t!("别的会话发来", "From another session").to_string(),
         Who::Peer(name) => tr!("别的会话发来 · {name}", "From another session · {name}"),
+        Who::Timer => t!("定时任务", "Scheduled task").to_string(),
     };
-    let _ = write!(o, "\n=== {who} · {} ===\n\n{}\n", stamp(s.at, off), s.text);
+    let _ = write!(o, "\n=== {who} · {} ===\n\n{body}\n", stamp(s.at, off));
 }
 
 /// Where the last n turns start in `said`, and how many turns there are. A turn starts with something said to it (by the
-/// user or by another session); a compaction summary or a subagent report belongs to the turn it falls in; anything before
-/// the first turn goes with it
+/// user, by another session or by a reminder it set itself); a compaction summary or a subagent report belongs to the turn
+/// it falls in; anything before the first turn goes with it
 fn last_turns(d: &Dialog, n: usize) -> (usize, usize) {
-    let starts: Vec<usize> = d.said.iter().enumerate().filter(|(_, s)| matches!(s.who, Who::User | Who::Peer(_))).map(|(i, _)| i).collect();
+    let starts: Vec<usize> =
+        d.said.iter().enumerate().filter(|(_, s)| matches!(s.who, Who::User | Who::Peer(_) | Who::Timer)).map(|(i, _)| i).collect();
     let total = starts.len();
     (if n >= total { 0 } else { starts[total - n] }, total)
 }
@@ -356,10 +482,10 @@ pub fn unix_now() -> i64 {
 
 /// A registered session's current conversation record and which vendor wrote it: what the hook last reported
 /// (`run.transcript`, follows /clear and account switches), else looked up from the conversation id the way `H` does.
-/// Only Claude's and Codex's records can be read
+/// Only Claude's, Codex's and Antigravity's records can be read
 fn record(cfg: &Config, s: &store::Session) -> Result<(Agent, PathBuf, String), String> {
     let agent = crate::agent::agent_of_tool(cfg, &s.tool);
-    if !matches!(agent, Agent::Claude | Agent::Codex) {
+    if !matches!(agent, Agent::Claude | Agent::Codex | Agent::Agy) {
         return Err(tr!(
             "{} 的对话记录读不了,只能看最后一条回复:aca output {}",
             "{}'s conversation record can't be read; only its last reply: aca output {}",
@@ -371,13 +497,15 @@ fn record(cfg: &Config, s: &store::Session) -> Result<(Agent, PathBuf, String), 
     let conv = if r.conv.is_empty() { s.conv.clone() } else { r.conv };
     let log = if !r.transcript.is_empty() && Path::new(&r.transcript).is_file() {
         PathBuf::from(r.transcript)
+    } else if agent == Agent::Agy {
+        aca_core::agent::agy_transcript(&conv).filter(|p| p.is_file()).ok_or(t!("找不到对话记录", "can't find its conversation record"))?
     } else {
         let conf = aca_core::agent::home(cfg, &s.tool, &s.account).ok().flatten().map(|p| p.display().to_string()).unwrap_or_default();
         let w = Where { dir: s.dir.clone(), pid: 0, agent, id: conv.clone() };
         crate::workdir::log_of(&w, &conf).ok_or(t!("找不到对话记录", "can't find its conversation record"))?
     };
     // The text version is named by conversation id, as `H` names it: Claude's record is named by it; Codex's is
-    // rollout-<time>-<id>
+    // rollout-<time>-<id>, Antigravity's sits in a directory named by it
     let sid = match agent {
         Agent::Claude => log.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
         _ => conv,
@@ -408,7 +536,12 @@ fn where_now(cfg: &Config, s: &store::Session, row: &aca_core::status::Row, agen
 /// `aca output <id> --turns N`: where it is now, then its last N turns from the text version (compaction summaries and
 /// subagent reports inside them included)
 pub fn turns(cfg: &Config, s: &store::Session, n: usize) -> Result<String, String> {
-    let (agent, log, _) = record(cfg, s)?;
+    turns_view(cfg, s, n, false)
+}
+
+/// Read a turn window, optionally replacing each compaction body with its own expansion command.
+pub fn turns_view(cfg: &Config, s: &store::Session, n: usize, fold_summaries: bool) -> Result<String, String> {
+    let (agent, log, conv) = record(cfg, s)?;
     let d = dialog(&log, agent)?;
     let (from, total) = last_turns(&d, n);
     // The title as the list shows it (the agent's own once it has one), not the one it was registered with
@@ -422,10 +555,41 @@ pub fn turns(cfg: &Config, s: &store::Session, n: usize) -> Result<String, Strin
     };
     o.push('\n');
     let off = crate::usage::local_offset();
-    for p in &d.said[from..] {
-        passage(&mut o, p, agent == Agent::Codex, off);
+    for (i, p) in d.said.iter().enumerate().skip(from) {
+        let marker = (fold_summaries && p.who == Who::Summary).then(|| {
+            let key = summary_key(&s.id, &log, &conv, i, p);
+            let id = aca_core::agent::sh_quote(&s.id);
+            tr!("展开旧摘要: aca output {id} --summary {key}", "Expand earlier summary: aca output {id} --summary {key}")
+        });
+        passage(&mut o, p, agent, off, marker.as_deref().unwrap_or(&p.text));
     }
     Ok(o)
+}
+
+/// Keep a reference valid across appends and window sizes; reject a different source or a rewritten passage.
+fn summary_key(id: &str, log: &Path, conv: &str, i: usize, p: &Said) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for field in [id.as_bytes(), log.as_os_str().as_encoded_bytes(), conv.as_bytes(), &p.at.to_le_bytes(), p.text.as_bytes()] {
+        for byte in field.iter().copied().chain([0]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{}-{hash:016x}", i + 1)
+}
+
+/// Open only the referenced compaction body, even if it has left the recent turn window.
+pub fn summary(cfg: &Config, s: &store::Session, key: &str) -> Result<String, String> {
+    let (agent, log, conv) = record(cfg, s)?;
+    let d = dialog(&log, agent)?;
+    if let Some((number, _)) = key.split_once('-')
+        && let Some(i) = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+        && let Some(p) = d.said.into_iter().nth(i)
+        && p.who == Who::Summary
+        && summary_key(&s.id, &log, &conv, i, &p) == key
+    {
+        return Ok(p.text);
+    }
+    Err(t!("这份对话记录里没有匹配的摘要,请重新读取折叠视图", "no matching summary in this record; read the folded view again").into())
 }
 
 /// `aca output <id> --file`: the whole text version written to a file (the one `H` hands a new session); where it is now,
@@ -699,6 +863,91 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         prune(&root, Duration::ZERO);
         assert!(!root.join("a.md").exists() && root.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Shapes as seen in Antigravity 1.5.16's transcript_full.jsonl
+    #[test]
+    fn agy_keeps_what_was_said_reports_reminders_and_changed_files() {
+        let root = scratch("agy");
+        let record = |id: &str, lines: &[&str]| {
+            let dir = root.join("brain").join(id).join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("transcript_full.jsonl"), lines.join("\n")).unwrap();
+            dir.join("transcript_full.jsonl")
+        };
+        let wrap = |inner: &str| {
+            serde_json::to_string(&format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n{inner}\n</SYSTEM_MESSAGE>")).unwrap()
+        };
+        let sys = |inner: &str| {
+            format!(
+                r#"{{"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-25T03:28:00Z","content":{}}}"#,
+                wrap(inner)
+            )
+        };
+        let msg = |sender: &str, body: &str| {
+            sys(&format!("[Message] timestamp=2026-11-25T03:28:00Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}"))
+        };
+        let (reminder, sub_said, command_done, timer, notice, parent) = (
+            sys("Reminder: work efficiently. In this turn, issue in parallel every independent search."),
+            msg("s-1", "cookie 过期了"),
+            msg("c-1/task-9", "Task id \"c-1/task-9\" finished with result:\nCommand output"),
+            msg("c-1/task-7", "看看子代理回了没"),
+            msg("system", "[Notice] All your subagents and background tasks have been stopped due to server restart."),
+            msg("p-1234567890", "接着做"),
+        );
+        let log = record(
+            "c-1",
+            &[
+                r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-25T03:25:59Z","content":"<USER_REQUEST>\n看看登录\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-25T11:25:59+08:00.\n</ADDITIONAL_METADATA>"}"#,
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T03:26:00Z","content":"先看看","thinking":"想","tool_calls":[{"name":"edit_file","args":{"Path":"/r/a.rs","Target":"x","Replacement":"y"}},{"name":"edit_file","args":{"Path":"/r/bad.rs"}},{"name":"invoke_subagent","args":{"Role":"查登录","TypeName":"research","Prompt":"…"}},{"name":"schedule","args":{"DurationSeconds":60,"Prompt":"看看子代理回了没"}}]}"#,
+                r#"{"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T03:26:01Z","content":"Made 1 replacement in /r/a.rs"}"#,
+                r#"{"source":"MODEL","type":"GENERIC","status":"ERROR","created_at":"2026-11-25T03:26:01Z","content":"- edit 1: target content not found in the file"}"#,
+                r#"{"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T03:26:02Z","content":"Created the following subagent:\n{\n  \"conversationId\": \"s-1\",\n  \"workspaceUris\": []\n}\nThe subagent will send you a message when it has completed its task."}"#,
+                r#"{"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T03:26:02Z","content":"Scheduled.\nTask logs are available at: file:///h/brain/c-1/.system_generated/tasks/task-7.log"}"#,
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T03:26:59Z","tool_calls":[{"name":"edit_file","args":{"Path":"/r/a.rs"}}]}"#,
+                r#"{"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T03:27:00Z","content":"Made 1 replacement in /r/a.rs"}"#,
+                &reminder,
+                &sub_said,
+                &command_done,
+                &timer,
+                &notice,
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T03:29:00Z","content":"修好了"}"#,
+                r##"{"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-25T03:30:00Z","content":"# Resuming from a compaction\n之前:修了登录"}"##,
+                &parent,
+                r#"{"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"API error","created_at":"2026-11-25T03:31:00Z"}"#,
+            ],
+        );
+        // The subagent's own record: only the files it changed count; its older change to a.rs doesn't override the newer one
+        record(
+            "s-1",
+            &[
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T03:26:09Z","tool_calls":[{"name":"edit_file","args":{"Path":"/r/a.rs"}},{"name":"write_file","args":{"Path":"/r/sub.rs","Content":"x"}}]}"#,
+                r#"{"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T03:26:10Z","content":"Made 1 replacement in /r/a.rs"}"#,
+                r#"{"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T03:26:31Z","content":"Created file."}"#,
+                r#"{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T03:26:40Z","content":"子代理自己说的"}"#,
+            ],
+        );
+        let d = dialog(&log, Agent::Agy).unwrap();
+        assert_eq!(
+            said_of(&d),
+            vec![
+                (Who::User, "看看登录".into()),
+                (Who::Agent, "先看看".into()),
+                (Who::Sub("查登录".into()), "cookie 过期了".into()),
+                (Who::Timer, "看看子代理回了没".into()),
+                (Who::Agent, "修好了".into()),
+                (Who::Summary, "# Resuming from a compaction\n之前:修了登录".into()),
+                (Who::Peer("p-123456".into()), "接着做".into()),
+            ]
+        );
+        assert_eq!(d.said[0].at, crate::usage::parse_ts("2026-11-25T03:25:59Z"));
+        assert_eq!(files_of(&d), vec![("/r/sub.rs", false), ("/r/a.rs", false)]);
+        // A reminder coming due starts a turn, like something said to it
+        assert_eq!(last_turns(&d, 2), (3, 3));
+        let t = render("修登录", &log, Agent::Agy, &d, 0, 8 * 3600);
+        assert!(t.contains("\n=== Antigravity · 11-25 11:26 ===\n\n先看看\n") && t.contains("\n=== 定时任务 · 11-25 11:28 ===\n"), "{t}");
+        assert!(t.contains("edit_file、write_file 改的都在(子代理改的也算)"), "{t}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

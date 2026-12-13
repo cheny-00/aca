@@ -35,6 +35,9 @@ remove_after = "30d"                      # delete sessions stopped this long (i
 model = "sonnet"
 effort = "high"                           # low, medium, high, xhigh or max
 idle = "1h"                               # "never" turns off idle shift changes
+compact_at = 50                           # a session whose context is this full (percent of its window) is marked
+                                          # "needs compacting" in aca ls / show; routers compact it before handing
+                                          # it new work. 0 = never marked
 
 [keys]
 next = "M-n"                              # Alt+N instead of Ctrl+Alt+N for "next session waiting for you"
@@ -53,6 +56,8 @@ busy = ['Working\.\.\.']
 
 Set `idle = "never"` under `[router]` to keep an idle Claude router running. Starting it manually after a stop still opens a new conversation. A router waiting for an answer or with someone attached stays up. An invalid router setting falls back to its default and is flagged on the settings page.
 
+`aca ls` and `aca show` say how full each Claude and Codex session's context is ("context 62%"). Codex reports its window itself. For Claude, aca follows Claude Code's own rule: the window listed for the model in the catalog Claude Code keeps in the account's config directory. Where that isn't found, only the tokens are shown ("context 674k") and no session is marked; set `context_window = <tokens>` under that tool's `[tools.<name>]` to count against a window of your own. A `compact_at` or `context_window` written wrong is said on the command line, and the default is used.
+
 Every section, and where to read more:
 
 | Section | What it is for | More |
@@ -61,7 +66,7 @@ Every section, and where to read more:
 | `[tools.<name>]` | Defaults for the built-in Claude, Codex and shell (account, arguments, environment, a wrapper command); variants you name yourself; other agents declared without writing code | `aca help config` |
 | `[trust]` | Answer "do you trust this folder?" for you | [Getting started](onboarding.md#two-questions-you-will-be-asked-the-first-time) |
 | `[idle]` | Stop sessions that have been idle for a while | `aca help stop` |
-| `[router]` | Model and effort at the start of each Claude router shift. The interface and incoming messages check its own idle limit | [Router shifts](many-sessions.md#let-one-session-dispatch-for-you) |
+| `[router]` | Model and effort at the start of each Claude router shift. The interface and incoming messages check its own idle limit. How full a session's context has to be before routers compact it ahead of new work | [Router shifts](many-sessions.md#let-one-session-dispatch-for-you) |
 | `[inbox]` | What a session that was handed work tells the session that handed it over: done, failed, and so on | `aca help msg` |
 | `[keys]` | The key aca binds in tmux to go to the next session waiting for you | [Keys](keys.md) |
 | `[login]` | Which browsers a login link can open in; logging in on another device when you are on SSH | `aca help config` |

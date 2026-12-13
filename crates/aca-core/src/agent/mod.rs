@@ -28,12 +28,17 @@
 
 pub(crate) mod agy;
 pub use agy::Limits as AgyLimits;
+pub use agy::transcript_of as agy_transcript;
 mod claude;
 pub(crate) use claude::{BELL_SUMMARY, configure_router, paste_text};
 pub mod claude_mod;
 mod codex;
+pub mod context;
 pub mod declared;
 pub mod lifecycle;
+mod model;
+pub use model::*;
+mod omp;
 mod opencode;
 mod pi;
 mod shell;
@@ -43,6 +48,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::config::{self, Account, Config, Tool};
+use crate::key::Key;
 use crate::paths::{self, Res};
 use crate::runtime::Run;
 use crate::screen::Seen;
@@ -117,6 +123,12 @@ pub trait Agent: Sync {
         (args.to_vec(), String::new())
     }
 
+    /// When resuming under another account, whether it carries on in a copy of the conversation with a new id
+    /// ([`How::Fork`]) rather than in the conversation itself. By default it resumes the conversation itself
+    fn rehome_in_copy(&self) -> bool {
+        false
+    }
+
     /// Program name (used when the tool doesn't set its own `cmd`)
     fn program(&self) -> String {
         self.name().to_string()
@@ -137,6 +149,11 @@ pub trait Agent: Sync {
 
     fn can_fork(&self) -> bool {
         false
+    }
+
+    /// The model recorded by the latest conversation turn.
+    fn last_model(&self, _r: &Run) -> Option<ModelChoice> {
+        None
     }
 
     /// The command to run: the first item is the program name (not yet resolved to a full path). `aca` is the program the hooks
@@ -209,8 +226,27 @@ pub trait Agent: Sync {
     }
 
     /// Keys to press when answering a permission prompt for it: (approve, deny). None = untested, don't press for it
-    fn permission_keys(&self) -> Option<(&'static str, &'static str)> {
+    fn permission_keys(&self) -> Option<(Key, Key)> {
         None
+    }
+
+    /// The key that closes a question it asks you (its choice dialog) without picking anything, after which it stops and
+    /// waits for you to say something (`aca answer <id> esc`). None = not known to do that, don't press for it
+    fn dismiss_key(&self) -> Option<Key> {
+        None
+    }
+
+    /// Compacting its context from outside (`aca compact`): the command typed into its input box, and whether a hint (what
+    /// the summary should keep) may follow it. None = it has no such command, or typing it in is untested
+    fn compact(&self) -> Option<Compact> {
+        None
+    }
+
+    /// Whether the screen (plain text, no colors) shows it compacting its context right now: how `aca compact` tells it
+    /// started when no PreCompact hook comes (adopted and not restarted yet, started in a sandbox). False by default: only
+    /// the hook counts
+    fn compacting(&self, _lines: &[String]) -> bool {
+        false
     }
 
     /// Whether the opening message (`aca new --say`) can be passed as a startup argument: if so, the arguments to put before
@@ -225,19 +261,27 @@ pub trait Agent: Sync {
     /// Whether the screen shows the "do you trust this folder" prompt it asks the first time it enters a directory: if so, the
     /// keys to press to choose "trust". Pressed for you after starting a session when `[trust] folder = true` (see
     /// [`crate::trust`]). None = not that prompt / this tool can't tell
-    fn trust_keys(&self, _lines: &[String]) -> Option<Vec<&'static str>> {
+    fn trust_keys(&self, _lines: &[String]) -> Option<Vec<Key>> {
         None
     }
 
     /// Keys to press to interrupt the running turn (`aca interrupt`), pressed one at a time with a pause in between (opencode
     /// needs Esc twice, and two sent in one go count as one). None = untested, don't press for it
-    fn interrupt_keys(&self) -> Option<&'static [&'static str]> {
+    fn interrupt_keys(&self) -> Option<&'static [Key]> {
         None
     }
 
     /// Whether it reports a hook itself when interrupted (Codex reports `Interrupt`); for those that don't, aca marks it
     /// stopped itself after pressing and emits `turn.interrupted`
     fn reports_interrupt(&self) -> bool {
+        false
+    }
+
+    /// Whether its dialogs (asking for approval, asking you a question) are known only from its own status report (OSC 7501
+    /// through aca's relay, see [`crate::relay`]): a `blocked` report then stands for the hook's notification, and `working`
+    /// after it for going on (see [`crate::hook::record`]). The rest of the turn still comes from its hooks. False: its hooks
+    /// report its dialogs
+    fn asks_in_status(&self) -> bool {
         false
     }
 
@@ -274,6 +318,21 @@ pub trait Agent: Sync {
     fn turn_record(&self, _r: &Run, _since: u64) -> Turn {
         Turn::default()
     }
+}
+
+/// How an agent's context is compacted from outside ([`Agent::compact`])
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Compact {
+    /// Typed into the input box as it is (`/compact`)
+    pub command: &'static str,
+    /// A hint may follow the command after a space (Claude's `/compact <instructions>`)
+    pub hint: bool,
+}
+
+/// Whether one of the last few non-empty lines of the screen has this text: where a spinner line sits, above the input box
+/// and its status bar
+pub(crate) fn near_bottom(lines: &[String], text: &str) -> bool {
+    lines.iter().rev().filter(|l| !l.trim().is_empty()).take(8).any(|l| l.contains(text))
 }
 
 /// What the conversation record says about the turn that just ended ([`Agent::turn_record`])
@@ -407,7 +466,7 @@ pub(crate) fn optional(rest: &[String], names: &[&str]) -> usize {
 }
 
 /// The built-in tools. **Adding one = adding a file to this directory and a line here**
-static BUILTIN: &[&dyn Agent] = &[&claude::Claude, &codex::Codex, &pi::Pi, &opencode::Opencode, &agy::Agy, &shell::Shell];
+static BUILTIN: &[&dyn Agent] = &[&claude::Claude, &codex::Codex, &pi::Pi, &omp::Omp, &opencode::Opencode, &agy::Agy, &shell::Shell];
 
 pub fn builtin(kind: &str) -> Option<&'static dyn Agent> {
     BUILTIN.iter().copied().find(|a| a.name() == kind)
@@ -443,6 +502,12 @@ pub fn names(cfg: &Config) -> Vec<String> {
 /// The built-in tool whose process name matches (`claude` / `codex`); desktop apps and other programs = None
 pub fn by_comm(comm: &str) -> Option<&'static str> {
     BUILTIN.iter().copied().find(|a| a.runs_as(comm)).map(|a| a.name())
+}
+
+/// A process name that is only a version number (`2.1.284`): tools installed as one file per version are named so on macOS
+/// (see [`crate::proc::agent_of`])
+pub(crate) fn versioned(comm: &str) -> bool {
+    comm.split('.').count() == 3 && comm.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The agent for a tool: for built-in ones that tool, for declared ones one made from the config
@@ -541,6 +606,27 @@ pub fn self_exe() -> String {
 /// upgrade it must point at the newly installed one
 pub fn self_path() -> Option<PathBuf> {
     std::env::current_exe().ok().map(|p| stable_exe(&p))
+}
+
+/// When this process started, as [`note_start`] noted it
+static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+
+/// First thing in `main`: notes when this process started, for [`replaced`]
+pub fn note_start() {
+    let _ = STARTED.set(std::time::SystemTime::now());
+}
+
+/// The program file at [`self_path`] changed after this process started: an aca installed since then sits there, and what's
+/// built into this process (first-party plugins, say) is older than what's installed. Goes by the later of the file's
+/// modification and status-change times: an installer that keeps the file's own mtime (tar, `cp -p`) still changes the
+/// latter, which nothing can set back. Not noted (not started through `main`, as in unit tests) or unreadable: false
+pub fn replaced() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(started), Some(meta)) = (STARTED.get(), self_path().and_then(|p| std::fs::metadata(p).ok())) else { return false };
+    let changed = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(meta.ctime().max(0) as u64)
+        + std::time::Duration::from_nanos(meta.ctime_nsec().max(0) as u64);
+    meta.modified().map_or(changed, |m| m.max(changed)) > *started
 }
 
 /// - Linux reads /proc/self/exe: once the program file is replaced (upgraded), " (deleted)" is appended. Strip it, and it's
@@ -758,6 +844,10 @@ pub fn home(cfg: &Config, tool: &str, account: &str) -> Res<Option<PathBuf>> {
 /// This many bytes from the end of the file, starting at the next whole line (for reading the last few entries of a
 /// conversation record)
 pub(crate) fn tail(path: &str, n: u64) -> Option<String> {
+    tail_path(Path::new(path), n)
+}
+
+fn tail_path(path: &Path, n: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let start = f.metadata().ok()?.len().saturating_sub(n);

@@ -10,6 +10,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::key::Key;
+
 /// The character that spins at the start of the pane title while an agent works (Claude and Codex both do this)
 const SPINNER: &str = "⠁⠂⠄⡀⢀⠠⠐⠈⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
@@ -74,10 +76,10 @@ pub fn gate(lines: &[String]) -> Option<Gate> {
 }
 
 /// Move to the nth (from 1), then press Enter
-pub(crate) fn gate_keys(g: &Gate, n: usize) -> Vec<&'static str> {
+pub(crate) fn gate_keys(g: &Gate, n: usize) -> Vec<Key> {
     let to = n - 1;
-    let mut keys = if to > g.at { vec!["Down"; to - g.at] } else { vec!["Up"; g.at - to] };
-    keys.push("Enter");
+    let mut keys = if to > g.at { vec![Key::Down; to - g.at] } else { vec![Key::Up; g.at - to] };
+    keys.push(Key::Enter);
     keys
 }
 

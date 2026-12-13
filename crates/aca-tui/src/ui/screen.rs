@@ -233,6 +233,47 @@ fn pane_rule(w: usize) -> Line<'static> {
     Line::styled("─".repeat(w), theme::rule())
 }
 
+fn preview_label(s: &Session, model: Option<&diff::PreviewModel>, w: usize, overhead: usize) -> Vec<Span<'static>> {
+    let who = s.agent_label();
+    let style = agent_style(s.agent);
+    let span = |text: String| Span::styled(text, style);
+    let fallback = || {
+        let label = clip(&who, (w / 3).max(12)).trim_end().to_string();
+        (!label.is_empty()).then(|| span(label)).into_iter().collect()
+    };
+    let Some(model) = model else { return fallback() };
+    let short = &model.choice.model;
+    let full = model.choice.effort.as_ref().map_or_else(|| short.clone(), |effort| format!("{short} {effort}"));
+    let differs = model.differs && !starts(s) && s.state != State::Exited;
+    let budget = w.saturating_sub(overhead + 16);
+    let fits = |text: &str| who.width() + 3 + text.width() <= budget;
+    let (who, text) = if fits(&full) {
+        (who, full)
+    } else if fits(short) {
+        (who, short.clone())
+    } else if differs {
+        let account = who.split_once('·').map_or(who.as_str(), |(_, account)| account);
+        let room = w.saturating_sub(overhead + 6);
+        let account_w = room.saturating_sub(3 + short.width()).min(account.width());
+        let account = clip(account, account_w).trim_end().to_string();
+        let sep = if account_w > 0 { 3 } else { 0 };
+        let model_w = room.saturating_sub(account_w + sep);
+        if model_w == 0 {
+            return fallback();
+        }
+        (if account_w > 0 { account } else { String::new() }, clip(short, model_w).trim_end().to_string())
+    } else {
+        return fallback();
+    };
+    let mut out = vec![];
+    if !who.is_empty() {
+        out.extend([span(who), Span::styled(" · ", theme::faint())]);
+    }
+    let model_style = if differs { theme::warn().add_modifier(Modifier::BOLD) } else { dim() };
+    out.push(Span::styled(text, model_style));
+    out
+}
+
 /// The first line of the column beside the list: the mark and the title in bold, what `label` says at the right end
 fn pane_title(ic: (&'static str, Style), title: &str, label: Vec<Span<'static>>, w: usize) -> Line<'static> {
     let label_w: usize = label.iter().map(|s| s.content.width()).sum();
@@ -598,23 +639,24 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     // notes page with no note on it yet
     let no_note = (note_side && writing.is_none() && app.note_cur().is_none()) || (task_side && app.task_cur().is_none());
     if let Some(pa) = prev_area.filter(|_| !no_note && (note_side || !app.on_rail() || beside)) {
+        let at = Span::styled(format!("{}/{}", app.list.selected().map_or(0, |p| p + 1), app.view.len()), dim());
+        let (label_width, overhead) = match side {
+            Some(Side::Right) => (usize::from(pa.width.saturating_sub(4)), 4),
+            Some(Side::Focus) => (usize::from(pa.width), 13 + at.content.width()),
+            _ => (usize::from(pa.width), 11),
+        };
+        let label_for = |s: &Session, g: Option<&Glance>| preview_label(s, g.and_then(|g| g.model.as_ref()), label_width, overhead);
         let (ic, title, label) = match shown.map(|i| &app.all[i]) {
             _ if note_side => note_head(app, writing.as_ref()),
             _ if task_side => task_head(app),
-            Some(s) => {
-                // Clip the account name when too long; the title comes first
-                let label = clip(&s.agent_label(), (pa.width as usize / 3).max(12)).trim_end().to_string();
-                let label = if label.is_empty() { vec![] } else { vec![Span::styled(label, agent_style(s.agent))] };
-                match &s.subagent {
-                    Some(a) => (agent_icon(a.phase), s.title.clone(), vec![Span::styled(t!("子代理", "subagent"), dim())]),
-                    None => (session_icon(s), s.title.clone(), label),
-                }
-            }
+            Some(s) => match &s.subagent {
+                Some(a) => (agent_icon(a.phase), s.title.clone(), vec![Span::styled(t!("子代理", "subagent"), dim())]),
+                None => (session_icon(s), s.title.clone(), label_for(s, app.glances.get(&s.name))),
+            },
             None => match router_at.map(|i| &app.all[i]) {
                 // Its router stands for the group: the head is the router's, as a session's is
                 Some(r) => {
-                    let label = clip(&r.agent_label(), (pa.width as usize / 3).max(12)).trim_end().to_string();
-                    let label = if label.is_empty() { vec![] } else { vec![Span::styled(label, agent_style(r.agent))] };
+                    let label = label_for(r, spot.as_ref().and_then(|s| app.glances.get(&group_key(&s.group))));
                     (session_icon(r), r.title.clone(), label)
                 }
                 None => {
@@ -626,7 +668,6 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
             },
         };
         // When little of the list shows (mostly preview / list only), the line says which number the highlighted one is
-        let at = Span::styled(format!("{}/{}", app.list.selected().map_or(0, |p| p + 1), app.view.len()), dim());
         let label = if side == Some(Side::Focus) { [label, vec![Span::raw("  "), at.clone()]].concat() } else { label };
         // Beside the list: the rule under the column's head is still to draw, under the first line of what the column shows
         let mut rule_due = false;
@@ -905,7 +946,11 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     if let Some((tools, selected)) = &app.router_picker {
         super::draft::draw_router_choices(f, tools, *selected);
     } else if let Some(d) = &app.new_draft {
-        draw_draft(f, d);
+        if let Some(picker) = &app.draft_model_picker {
+            super::draft::draw_model_picker(f, d, picker);
+        } else {
+            draw_draft(f, d);
+        }
     } else if let Some(p) = app.prompt.as_ref().filter(|_| !note_in_preview) {
         draw_prompt(f, p);
     } else if let Some((menu, sel)) = &app.tool_menu {
@@ -1519,4 +1564,30 @@ fn modal_fill(f: &mut Frame, w: u16, rows: Option<u16>, border: Color, lines: im
     let mut body = lines(inner.width as usize, inner.height as usize);
     body.truncate(inner.height as usize);
     f.render_widget(Paragraph::new(body), inner);
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+    use aca_core::agent::ModelChoice;
+
+    #[test]
+    fn preview_model_style_and_width_follow_the_model_difference() {
+        let mut s = crate::ui::tests::sessions().remove(0);
+        (s.agent, s.who, s.state) = (Agent::Codex, "account".into(), State::Idle);
+        let mut model =
+            diff::PreviewModel { choice: ModelChoice { model: "gpt-6.2-sol".into(), effort: Some("xhigh".into()) }, differs: false };
+        let label = |s: &Session, m: &diff::PreviewModel, w| Line::from(preview_label(s, Some(m), w, 4));
+        assert_eq!(label(&s, &model, 60).to_string(), "Codex·account · gpt-6.2-sol xhigh");
+        assert_eq!(label(&s, &model, 60).spans.last().unwrap().style, dim());
+        assert_eq!(label(&s, &model, 48).to_string(), "Codex·account · gpt-6.2-sol");
+        assert_eq!(label(&s, &model, 43).to_string(), "Codex·account");
+        model.differs = true;
+        let narrow = label(&s, &model, 43);
+        assert_eq!(narrow.to_string(), "account · gpt-6.2-sol");
+        assert_eq!(narrow.spans.last().unwrap().style, theme::warn().add_modifier(Modifier::BOLD));
+        s.state = State::Dead;
+        assert_eq!(label(&s, &model, 60).spans.last().unwrap().style, dim());
+        assert_eq!(label(&s, &model, 43).to_string(), "Codex·account");
+    }
 }

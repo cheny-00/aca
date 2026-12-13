@@ -3,7 +3,7 @@
 use aca_core::config::Config;
 use aca_core::proc::{self, Kids};
 use aca_core::store;
-use aca_core::tmux::Pane;
+use aca_core::backend::Pane;
 
 /// Which vendor's agent runs in the session. The account name in the list is colored by it
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -14,6 +14,7 @@ pub enum Agent {
     Claude,
     Codex,
     Pi,
+    Omp,
     Opencode,
     Agy,
     /// A declared tool (a `[tools.<name>]` in config.toml without a kind)
@@ -26,6 +27,7 @@ pub fn kind_of(name: &str) -> Agent {
         "claude" => Agent::Claude,
         "codex" => Agent::Codex,
         "pi" => Agent::Pi,
+        "omp" => Agent::Omp,
         "opencode" => Agent::Opencode,
         "agy" => Agent::Agy,
         _ => Agent::Other,
@@ -47,6 +49,7 @@ pub fn builtin(agent: Agent) -> Option<&'static dyn aca_core::agent::Agent> {
         Agent::Claude => "claude",
         Agent::Codex => "codex",
         Agent::Pi => "pi",
+        Agent::Omp => "omp",
         Agent::Opencode => "opencode",
         Agent::Agy => "agy",
         Agent::None | Agent::Other => return None,
@@ -59,7 +62,7 @@ pub fn home_var(agent: Agent) -> Option<&'static str> {
     builtin(agent)?.home_var()
 }
 
-/// Config dir the agent process uses (CLAUDE_CONFIG_DIR / CODEX_HOME / PI_CODING_AGENT_DIR in its environment);
+/// Config dir the agent process uses (CLAUDE_CONFIG_DIR / CODEX_HOME / PI_CODING_AGENT_DIR (pi and omp) in its environment);
 /// unset or no such thing = None (use the default)
 pub fn config_home(pid: u32, agent: Agent) -> Option<String> {
     let d = aca_core::proc::env_var(pid, home_var(agent)?)?;
@@ -87,7 +90,7 @@ pub fn agent_in(kids: &Kids, p: &Pane) -> Option<(&'static str, u32)> {
     if p.pid == 0 {
         return None;
     }
-    proc::agent_under(kids, p.pid).or_else(|| aca_core::agent::by_comm(&p.cmd).map(|a| (a, p.pid)))
+    proc::agent_under(kids, p.pid).or_else(|| proc::agent_of(&p.cmd, p.pid).map(|a| (a, p.pid)))
 }
 
 /// Accounts with a config dir of their own: (vendor, name, dir). A registered `home`, or for one bound to a sandbox the dir it

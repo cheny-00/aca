@@ -52,6 +52,13 @@ pub struct Glance {
     pub files: Option<Files>,
     /// Its last turn: read only for a session with nothing on screen (see `last_turn`)
     pub turn: Option<Turn>,
+    pub model: Option<PreviewModel>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewModel {
+    pub choice: aca_core::agent::ModelChoice,
+    pub differs: bool,
 }
 
 /// A session's last turn (see `last_turn`)

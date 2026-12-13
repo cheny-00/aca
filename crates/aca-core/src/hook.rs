@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use crate::agent::{self, Agent, Delivery, Events};
 use crate::runtime::{CodexTurn, Program, Run};
 use crate::store::{Session, Store};
-use crate::{config, event, inbox, paths, proc, runtime, tmux};
+use crate::backend;
+use crate::{config, event, inbox, paths, proc, runtime};
 
 /// The turn is over (finished / interrupted): the title should be there by now, and check whether anyone is attached
 fn turn_ended(v: &Value) -> bool {
@@ -46,7 +47,7 @@ pub(crate) fn retitle(id: &str, pick: impl FnOnce(&Run) -> Option<String>) -> (R
     });
     let events = match title {
         Some(t) => {
-            let name = tmux::sync_name(id, &t).unwrap_or_default();
+            let name = backend::get().rename(id, &t).unwrap_or_default();
             vec![("session.titled", json!({ "title": t, "tmux": name }))]
         }
         None => vec![],
@@ -127,16 +128,10 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
     let now = paths::now();
     let may_end = turn_ended(&v) || snapshot.as_ref().is_some_and(|s| s.agent_state == "idle");
     // One tmux query gets the current relay PID, attachment and title.
-    let pane = std::env::var("TMUX_PANE").unwrap_or_default();
+    let pane = backend::get().self_pane().unwrap_or_default();
     let (pid, attached, pane_title) = match !pane.is_empty() && (may_end || agent.title_in_pane()) {
-        true => tmux::run(&["display-message", "-p", "-t", &pane, "#{pane_pid}\t#{session_attached}\t#{pane_title}"])
-            .ok()
-            .and_then(|o| {
-                let mut fields = o.trim_end_matches('\n').splitn(3, '\t');
-                Some((fields.next()?.parse().ok()?, fields.next()? != "0", fields.next()?.to_string()))
-            })
-            .unwrap_or_default(),
-        false if agent.name() == "codex" => tmux::find(&id).map(|p| (p.pid, p.attached > 0, p.title)).unwrap_or_default(),
+        true => backend::get().pane(&pane).map(|p| (p.pid, p.seen.attached != 0, p.title)).unwrap_or_default(),
+        false if agent.name() == "codex" => backend::find(&id).map(|p| (p.pid, p.seen.attached > 0, p.title)).unwrap_or_default(),
         false => Default::default(),
     };
     let mut batch = vec![];
@@ -271,7 +266,7 @@ pub fn agy_question_later(id: &str, pane: &str, token: u64) -> i32 {
         if !pending_agy_question(&r, token) {
             break;
         }
-        if let Some(cmd) = drawn_agy_command(agent::agy::Agy.screen(&tmux::capture(pane)), r.agy_previous_command, &mut cleared) {
+        if let Some(cmd) = drawn_agy_command(agent::agy::Agy.screen(&backend::capture(pane)), r.agy_previous_command, &mut cleared) {
             finish_agy_question(id, token, Some(&cmd));
             break;
         }
@@ -334,6 +329,10 @@ fn settle(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value, events: 
         // Delegated: tell the session that delegated it
         inbox::notify(id, name, cfg);
     }
+    // A compaction asked for while the turn ran
+    if matches!(ev, "Stop" | "StopFailure" | "Interrupt") {
+        crate::session::compact_after_turn(id);
+    }
 }
 
 /// An event aca fills in for the agent (one it doesn't report itself, e.g. a Codex turn that errored; see
@@ -371,9 +370,9 @@ pub(crate) fn record(id: &str, mut ps: Program) {
     let mut turn = None;
     let (before, after) = runtime::update(id, |r| {
         if let Some(a) = local {
-            let Some(pane) = tmux::find(id).filter(|p| !p.dead && p.pid == ps.pid) else { return };
+            let Some(pane) = backend::find(id).filter(|p| !p.dead && p.pid == ps.pid) else { return };
             turn = codex::report(a, r, &mut ps);
-            if pane.attached > 0 && turn.as_ref().is_some_and(|(v, _)| turn_ended(v)) {
+            if pane.seen.attached > 0 && turn.as_ref().is_some_and(|(v, _)| turn_ended(v)) {
                 r.seen = ps.at;
             }
         }
@@ -382,12 +381,39 @@ pub(crate) fn record(id: &str, mut ps: Program) {
     if before.ps == after.ps {
         return;
     }
+    // Done opening its conversation (no turn, so no hook): what was held while it looked busy goes now
+    if let (Some(b), Some(a)) = (&before.ps, &after.ps)
+        && b.pid == a.pid
+        && b.codex_turn == Some(CodexTurn::Opening)
+        && a.codex_turn == Some(CodexTurn::Ready)
+    {
+        inbox::deliver_soon(id);
+    }
     let Some(ps) = after.ps else { return };
     event::emit("agent.status", id, json!({ "state": ps.state, "kind": ps.kind, "msg": ps.msg }));
     if let (Some(a), Some((v, events))) = (local, turn) {
         settle(&cfg, id, a, &v, events);
-    } else if caged && let (Some(s), Some(a)) = (s, agent) {
-        sandbox_report(&cfg, &s, &*a, &ps.state, &ps.kind, &ps.msg);
+    } else if caged && let (Some(s), Some(a)) = (&s, &agent) {
+        sandbox_report(&cfg, s, &**a, &ps.state, &ps.kind, &ps.msg);
+    } else if let Some(a) = agent.as_deref().filter(|a| !caged && a.asks_in_status()) {
+        dialog_report(&cfg, id, a, &ps.state, &ps.kind, &ps.msg);
+    }
+}
+
+/// An agent whose dialogs only its status report shows ([`Agent::asks_in_status`]): `blocked` is it asking (permission or a
+/// question), `working` right after is it going on. Its turns start and end through its hooks, so nothing else is filled in
+fn dialog_report(cfg: &config::Config, id: &str, agent: &dyn Agent, state: &str, kind: &str, msg: &str) {
+    if matches!(state, "blocked" | "working") {
+        feed_if(cfg, id, agent, |r| dialog_event(r, state, kind, msg));
+    }
+}
+
+/// The hook event a report stands for in [`dialog_report`]: asking, or going on after asking; nothing else
+fn dialog_event(r: &Run, state: &str, kind: &str, msg: &str) -> Option<Value> {
+    match state {
+        "blocked" => stands_for(r, state, kind, msg),
+        "working" if r.status == "waiting" => stands_for(r, state, kind, msg),
+        _ => None,
     }
 }
 
@@ -443,7 +469,7 @@ fn stands_for(r: &Run, state: &str, kind: &str, msg: &str) -> Option<Value> {
 /// `aca retitle <session> <tool> <secs>`: the follow-up a hook leaves. Waits a few seconds, then looks at the title again
 pub fn retitle_later(id: &str, tool: &str, secs: u64) -> i32 {
     std::thread::sleep(std::time::Duration::from_secs(secs));
-    let (Ok((agent, _)), Some(p)) = (agent::resolve(&config::load(), tool), tmux::find(id)) else { return 0 };
+    let (Ok((agent, _)), Some(p)) = (agent::resolve(&config::load(), tool), backend::find(id)) else { return 0 };
     // Ask with the state exactly as it was after that event: Claude's title checks whether the last event was "finished"
     let (_, events) = retitle(id, |r| agent.title(r, &p.title));
     for (name, data) in events {
@@ -585,6 +611,18 @@ mod tests {
         assert_eq!(ev("waiting", "blocked"), None);
         // The prompt it was given stays the prompt
         assert_eq!(stands_for(&at("idle"), "working", "", "").unwrap()["prompt"], "修登录");
+    }
+
+    #[test]
+    fn an_agent_asking_only_in_its_reports_gets_just_the_asking_from_them() {
+        let at = |status: &str| Run { status: status.into(), ..Default::default() };
+        let ev = |status: &str, state: &str| dialog_event(&at(status), state, "permission", "Allow tool: bash").map(|v| v["hook_event_name"].clone());
+        // Asking, and going on once answered
+        assert_eq!(ev("running", "blocked").unwrap(), "Notification");
+        assert_eq!(ev("waiting", "working").unwrap(), "PostToolUse");
+        // Turns start and end through its hooks: these reports add nothing
+        assert_eq!((ev("idle", "working"), ev("running", "done"), ev("running", "idle"), ev("running", "error")), (None, None, None, None));
+        assert_eq!(ev("waiting", "blocked"), None);
     }
 
     #[test]

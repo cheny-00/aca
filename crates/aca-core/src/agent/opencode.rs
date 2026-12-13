@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use super::{Agent, How, Live};
 use crate::config::Tool;
+use crate::key::Key;
 use crate::paths::Res;
 use crate::runtime::Run;
 use crate::screen::Seen;
@@ -138,12 +139,12 @@ impl Agent for Opencode {
     }
 
     /// "Allow once   Allow always   Reject": the cursor starts on Allow once, Enter approves; Esc denies
-    fn permission_keys(&self) -> Option<(&'static str, &'static str)> {
-        Some(("Enter", "Escape"))
+    fn permission_keys(&self) -> Option<(Key, Key)> {
+        Some((Key::Enter, Key::Escape))
     }
 
-    fn interrupt_keys(&self) -> Option<&'static [&'static str]> {
-        Some(&["Escape", "Escape"])
+    fn interrupt_keys(&self) -> Option<&'static [Key]> {
+        Some(&[Key::Escape, Key::Escape])
     }
 
     fn reports_interrupt(&self) -> bool {

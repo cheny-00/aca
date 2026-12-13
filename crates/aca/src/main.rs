@@ -5,6 +5,9 @@ mod complete;
 mod help;
 
 fn main() {
+    aca_core::agent::note_start();
+    // The groups' letters for jumping in Rex are the interface's: aca-core asks for them through this
+    aca_core::backend::rex::keys::on_groups(aca_tui::rexkeys::held);
     quiet_broken_pipe();
     // An argument that isn't UTF-8 (usually the shell swallowed half a CJK character into a variable name: `$pid,`): say which
     // one it is instead of panicking

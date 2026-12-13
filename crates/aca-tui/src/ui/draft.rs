@@ -1,6 +1,7 @@
 //! Starting a new session (`N`, or after picking a tool in `n`): the path being typed, its candidates and the directory picker.
 
 use super::*;
+use crate::modelpick::{Action, ModelPicker, model_text};
 
 impl App {
     /// The path defaults to the selected session's directory — the list itself is the directory picker; mostly just Enter, no typing
@@ -66,7 +67,8 @@ impl App {
 
     pub(super) fn ask_new(&mut self) {
         match self.draft() {
-            Ok(d) => {
+            Ok(mut d) => {
+                d.load_model(&aca_core::config::load());
                 self.new_draft = Some(d);
                 self.pick = self.pick_first();
             }
@@ -114,6 +116,17 @@ impl App {
 
     pub(super) fn on_draft_key(&mut self, k: KeyEvent) {
         let Some(d) = self.new_draft.as_mut() else { return };
+        if let Some(picker) = &mut self.draft_model_picker {
+            match picker.key(k.code) {
+                Action::Stay => {}
+                Action::Cancel => self.draft_model_picker = None,
+                Action::Pick(choice) => {
+                    d.model_override = if picker.unchanged(choice.as_ref()) { None } else { choice };
+                    self.draft_model_picker = None;
+                }
+            }
+            return;
+        }
         if let Some((tools, i)) = &mut self.router_picker {
             match k.code {
                 KeyCode::Up | KeyCode::Char('k') => *i = (*i + tools.len() - 1) % tools.len(),
@@ -154,6 +167,12 @@ impl App {
                 }
                 Err(e) => d.hint = e,
             },
+            KeyCode::Up => {
+                if let Some(agent) = d.model_agent() {
+                    let options = aca_core::agent::model_options(&aca_core::config::load(), agent);
+                    self.draft_model_picker = Some(ModelPicker::new(options, d.default_model.clone(), d.model_override.as_ref(), false));
+                }
+            }
             KeyCode::Down => self.pick = true,
             KeyCode::Char('f') if ctrl => self.pick = true,
             KeyCode::Backspace => d.backspace(),
@@ -215,6 +234,23 @@ pub(super) fn draw_router_choices(f: &mut Frame, tools: &[Tool], selected: usize
 /// Max rows of candidates listed for new
 const DRAFT_ROWS: usize = 8;
 
+pub(super) fn draw_model_picker(f: &mut Frame, d: &Draft, picker: &ModelPicker) {
+    let room = usize::from(f.area().height.saturating_sub(10));
+    modal(f, 78, theme::pal().accent, |w| {
+        let title = if d.label.is_empty() {
+            t!("新建会话 · 会话模型", "New session · Model").to_string()
+        } else {
+            let who = &d.label;
+            tr!("新建会话 · 会话模型 ({who})", "New session · Model ({who})")
+        };
+        let mut out = vec![modal_title(&title, theme::accent(), esc_hint(t!("返回", "back")), w), Line::raw("")];
+        out.extend(picker.lines(w, picker.height().min(room)));
+        out.push(Line::raw(""));
+        out.push(picker.footer(w, t!("选定", "select")));
+        out
+    });
+}
+
 /// `N`'s new popup: which tool, which group it lands in (follows the path), the directory input box, below it Tab-completion candidates
 pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
     modal(f, 78, theme::pal().accent, |w| {
@@ -234,6 +270,7 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
             Some("Claude") => agent_style(Agent::Claude),
             Some("Codex") => agent_style(Agent::Codex),
             Some("Pi") => agent_style(Agent::Pi),
+            Some("omp") => agent_style(Agent::Omp),
             Some("OpenCode") => agent_style(Agent::Opencode),
             Some("Antigravity") => agent_style(Agent::Agy),
             _ => Style::new(),
@@ -283,9 +320,32 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
                 vec![Span::styled(swap.to_string(), dim())],
                 w,
             ),
-            Line::from(group_line),
-            Line::raw(""),
         ];
+        let can_model = d.model_agent().is_some();
+        if can_model {
+            let custom = d.model_override.is_some();
+            let value = match d.model_override.as_ref().or(d.default_model.as_ref()) {
+                Some(model) => model_text(Some(model)),
+                None => t!("工具默认", "tool default").into(),
+            };
+            let hint = t!("↑ 改模型", "↑ model");
+            let tag = if custom { t!("  单独指定", "  custom") } else { "" };
+            let room = w.saturating_sub(7 + tag.width() + 2 + hint.width());
+            let style = if custom { theme::warn() } else { Style::new() };
+            out.push(spread(
+                vec![
+                    lab(t!("模型", "model")),
+                    Span::styled(
+                        clip(&value, room).trim_end().to_string(),
+                        if custom { style.add_modifier(Modifier::BOLD) } else { style },
+                    ),
+                    Span::styled(tag, style),
+                ],
+                vec![Span::styled(hint, dim())],
+                w,
+            ));
+        }
+        out.extend([Line::from(group_line), Line::raw("")]);
         let field = w.saturating_sub(7);
         let mut input = input_row(&d.text, mark, field);
         input.spans.insert(0, lab(t!("目录", "dir")));
@@ -311,11 +371,12 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
             out.push(Line::styled(format!("{}{}", " ".repeat(7), clip(&d.hint, field).trim_end()), theme::warn()));
         }
         out.push(Line::raw(""));
-        out.push(keys_line(
-            &[("Tab", t!("补全", "complete")), ("↓", "fzf")],
-            vec![button(t!("⏎ 新建", "⏎ create"), theme::pal().accent)],
-            w,
-        ));
+        let mut keys = vec![("Tab", t!("补全", "complete"))];
+        if can_model {
+            keys.push(("↑", t!("改模型", "model")));
+        }
+        keys.push(("↓", "fzf"));
+        out.push(keys_line(&keys, vec![button(t!("⏎ 新建", "⏎ create"), theme::pal().accent)], w));
         out
     });
 }
@@ -395,6 +456,40 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let r = app.create.take().unwrap();
         assert_eq!((r.tool.as_str(), r.account.as_str()), ("claude", ""));
+    }
+
+    #[test]
+    fn draft_uses_the_picker_from_both_n_and_shift_n_and_can_return_to_default() {
+        let cfg = aca_core::config::parse("[tools.claude]\nargs=['--model','opus','--effort','high']");
+        for start in ['N', 'n'] {
+            let mut app = fixture().with_tools(|| Ok(vec![tool("Claude", "claude", "", Agent::Claude)]));
+            pin(&mut app, "跑");
+            press(&mut app, KeyCode::Char(start));
+            if start == 'n' {
+                press(&mut app, KeyCode::Char('1'));
+            }
+            app.new_draft.as_mut().unwrap().load_model(&cfg);
+            shows(&reader_rows(&mut app, 100, 30), &["opus · high", "↑ 改模型"]);
+            press(&mut app, KeyCode::Up);
+            shows(&reader_rows(&mut app, 100, 30), &["会话模型", "opus", "默认", "⏎ 选定"]);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            shows(&reader_rows(&mut app, 100, 30), &["sonnet · high  单独指定"]);
+            let d = app.new_draft.as_ref().unwrap();
+            assert_eq!(d.finish().unwrap().args, ["--model", "sonnet", "--effort", "high"]);
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Up);
+            assert!(app.draft_model_picker.is_none());
+            assert!(app.new_draft.as_ref().unwrap().finish().unwrap().args.is_empty());
+            ctrl(&mut app, 't');
+            assert!(app.new_draft.as_ref().unwrap().model_override.is_some());
+            press(&mut app, KeyCode::Up);
+            press(&mut app, KeyCode::Up);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.new_draft.as_ref().unwrap().model_override.is_none());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.create.take().unwrap().args.is_empty());
+        }
     }
 
     #[test]

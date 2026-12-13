@@ -80,7 +80,10 @@ impl App {
     /// Where the accounts page opens when asked for over the list (^S then a): on the highlighted session's account (a group, a
     /// rail row, or a session that isn't Claude / Codex: on the first one)
     pub(super) fn accounts_opening(&self) -> crate::acctpage::Opening {
-        let s = self.current().filter(|_| !self.on_group_row() && !self.on_rail());
+        Self::account_for(self.current().filter(|_| !self.on_group_row() && !self.on_rail()))
+    }
+
+    pub(super) fn account_for(s: Option<&Session>) -> crate::acctpage::Opening {
         if s.is_some_and(|s| s.agent == Agent::Agy && s.account.is_empty()) {
             return crate::acctpage::Opening::At(Agent::Agy, String::new());
         }
@@ -298,6 +301,7 @@ impl App {
             Ok(mut d) => {
                 (d.tool, d.account) = (t.tool.clone(), t.account.clone());
                 d.label = t.name.clone();
+                d.load_model(&aca_core::config::load());
                 self.new_draft = Some(d);
                 self.pick = self.pick_first();
             }
@@ -330,7 +334,7 @@ pub(super) fn draw_tools(
 ) {
     let (at, off) = (epoch() as i64, aca_records::usage::local_offset());
     // The account rows are one table: each quota window in its own column (scrolling doesn't move them)
-    let account = |t: &Tool| t.note.is_empty() && (matches!(t.agent, Agent::Claude | Agent::Codex) || t.google_login());
+    let account = |t: &Tool| t.is_account();
     let accts = || menu.iter().filter(|t| t.problem.is_none() && account(t));
     let tool_w = accts().map(|t| aca_records::words::agent_label(t.agent, "").width()).max().unwrap_or(0).max(6) + 2;
     let quota = |t: &Tool| crate::rehome::quota_of(quotas, t.agent, if t.account.is_empty() { &t.name } else { &t.account });
@@ -416,7 +420,7 @@ pub(super) fn draw_tools(
                         line.extend(tail);
                     }
                 }
-                None if matches!(t.agent, Agent::Pi | Agent::Opencode | Agent::Agy) && t.note.is_empty() => {
+                None if matches!(t.agent, Agent::Pi | Agent::Omp | Agent::Opencode | Agent::Agy) && t.note.is_empty() => {
                     line[1] = Span::styled(name, agent_style(t.agent).add_modifier(Modifier::BOLD));
                     line.push(Span::styled(aca_records::words::agent_label(t.agent, ""), dim()));
                 }

@@ -1,12 +1,12 @@
 #!/bin/sh
-# With token and channel set the bot posts (discord.py, which keeps the thread records pull.sh reads); otherwise the webhook.
+# With token and channel set the bot posts (aca_discord.py, which keeps the thread records pull.sh reads); otherwise the webhook.
 if [ -n "$ACA_SETTING_TOKEN" ] && [ -n "$ACA_SETTING_CHANNEL" ]; then
   command -v python3 >/dev/null 2>&1 || { echo "aca.discord: needs python3"; exit 0; }
-  exec python3 "$(dirname "$0")/discord.py" post "$@"
+  exec python3 "$(dirname "$0")/aca_discord.py" post "$@"
 fi
 # Webhook: Discord-originated turns return their full reply through the configured webhook. Other events use the ordinary
-# preview; the session lifetime events (for the bot's threads) are nothing to it.
-case "$ACA_PLUGIN_EVENT" in session.*) exit 0 ;; esac
+# preview; the session lifetime events (for the bot's threads) and answers (for its buttons) are nothing to it.
+case "$ACA_PLUGIN_EVENT" in session.* | ask.answered) exit 0 ;; esac
 url="$ACA_SETTING_URL"
 [ -n "$url" ] || { echo "aca.discord: no url set (aca plugin setting aca.discord url <webhook>)"; exit 0; }
 for c in curl jq; do

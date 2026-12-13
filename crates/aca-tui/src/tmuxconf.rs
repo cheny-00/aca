@@ -145,7 +145,7 @@ fn content(aca: &str) -> String {
 /// its own status-right, so every install appended one more): keep only the first. Returns how many there were; no
 /// duplicate = None
 fn dedupe(aca: &str) -> Option<usize> {
-    use aca_core::tmux::run;
+    use aca_core::backend::tmux::run;
     let right = run(&["show-options", "-gv", "status-right"]).unwrap_or_default();
     let (right, seg) = (right.trim_end_matches('\n'), segment(aca));
     let n = right.matches(&seg).count();
@@ -235,7 +235,7 @@ type Res<T> = Result<T, String>;
 
 /// Whether the tmux server is running (if not, there's no running config to care about)
 fn live() -> bool {
-    aca_core::tmux::run(&["list-sessions"]).is_ok()
+    aca_core::backend::tmux::run(&["list-sessions"]).is_ok()
 }
 
 fn install() -> Res<String> {
@@ -256,7 +256,7 @@ fn install() -> Res<String> {
         None => say.push(tr!("{} 中已有 source 它的行", "{} already sources it", shown(&conf))),
     }
     if live() {
-        match aca_core::tmux::run(&["source-file", &file.display().to_string()]) {
+        match aca_core::backend::tmux::run(&["source-file", &file.display().to_string()]) {
             Ok(_) => say.push(t!("运行中的 tmux 已生效", "the running tmux uses it now").into()),
             Err(e) => say.push(tr!("运行中的 tmux 未能更新:{e}", "the running tmux didn't take it: {e}")),
         }
@@ -289,7 +289,7 @@ pub fn refresh() {
     let Ok(old) = std::fs::read_to_string(&file) else { return };
     let new = content(&aca);
     if old != new && stale(&old, &aca) && paths::write_atomic(&file, &new).is_ok() && live() {
-        let _ = aca_core::tmux::run(&["source-file", &file.display().to_string()]);
+        let _ = aca_core::backend::tmux::run(&["source-file", &file.display().to_string()]);
     }
 }
 
@@ -329,7 +329,7 @@ fn uninstall() -> Res<String> {
 /// In the running tmux, remove the keys aca's file bound (only those with OURS_TAG; ones you bound yourself stay) and the
 /// segment appended to the status bar. Removed anything = true
 fn unapply(aca: &str) -> bool {
-    use aca_core::tmux::run;
+    use aca_core::backend::tmux::run;
     let mut any = false;
     for (table, key) in [("prefix", "a"), ("root", "C-\\")] {
         let keys = run(&["list-keys", "-T", table]).unwrap_or_default();
@@ -394,7 +394,7 @@ fn key(args: &[String]) -> Res<String> {
             if !rest.is_empty() {
                 let k = if rest == ["--none"] { String::new() } else { rest.join(" ") };
                 if !k.is_empty() {
-                    aca_core::tmux::hotkey_ok(&k)?;
+                    aca_core::backend::tmux::hotkey_ok(&k)?;
                 }
                 crate::config::set("keys", which, toml::Value::String(k))?;
             }
@@ -444,7 +444,7 @@ fn own_keys() -> Vec<String> {
 /// Write a tmux key name the way it looks on the keyboard: `C-M-n` → `Ctrl+Alt+N(C-M-n)`, `prefix b` → `前缀键 + b`
 /// (prefix + b); unrecognized ones as they are
 fn human(k: &str) -> String {
-    if let Some(after) = k.strip_prefix(aca_core::tmux::PREFIX_KEY) {
+    if let Some(after) = k.strip_prefix(aca_core::backend::tmux::PREFIX_KEY) {
         return tr!("前缀键 + {}", "prefix + {}", human(after.trim()));
     }
     let (mods, last) = match k {

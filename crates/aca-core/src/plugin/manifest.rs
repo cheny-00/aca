@@ -18,8 +18,10 @@
 //! - **Keys** `[[keys]]`: a key in the interface's `:` menu that runs a command / pane / view directly
 //! - **Timers** `[[timers]]`: run one of this plugin's commands every so often; `manual` ones are normally off and the
 //!   plugin switches them itself (see [`super::timer`])
+//! - **Services** `[[services]]`: one of this plugin's commands kept running while the plugin is on, started again when it
+//!   exits (see [`super::service`])
 //! - **Hotkeys** `[[hotkeys]]`: keys pressed inside a session (not in the interface), with no prefix, that open one of
-//!   this plugin's panes. aca binds them in tmux, the same way as Ctrl+Q (see [`crate::tmux::bind_hotkeys`]): caught only
+//!   this plugin's panes. aca binds them in tmux, the same way as Ctrl+Q (see [`crate::plugin::bind_hotkeys`]): caught only
 //!   in aca's sessions; in other sessions the key still goes to the program inside
 //! - **Dependencies** `requires`: first-party plugins only (like `aca.core`), installed along with it
 //! - **Programs it needs** `needs`: outside commands (`jq`, `tailscale`; `a|b` = either one). aca doesn't install them
@@ -40,7 +42,6 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::paths::Res;
-use crate::tmux::hotkey_ok;
 use crate::{t, tr};
 
 pub const MANIFEST: &str = "aca-plugin.toml";
@@ -61,7 +62,7 @@ pub const MENU_KEYS_TAKEN: &[&str] = &["/"];
 /// The agents `[agent] for` accepts
 pub const AGENTS: &[&str] = &["claude", "codex"];
 /// The agents that can take plugin MCP servers at launch (only the [`AGENTS`] ones accept plugin directories)
-pub const MCP_AGENTS: &[&str] = &["claude", "codex", "pi", "opencode"];
+pub const MCP_AGENTS: &[&str] = &["claude", "codex", "pi", "omp", "opencode"];
 /// What `contexts` accepts: on a session, on a group, anywhere
 pub const CONTEXTS: &[&str] = &["session", "group", "global"];
 
@@ -211,6 +212,14 @@ impl Timer {
     }
 }
 
+/// A service: one of this plugin's commands (`run`) kept running while the plugin is on
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Service {
+    /// The command id: no required arguments, there's no session while it runs
+    pub run: String,
+}
+
 /// A key in the `:` menu
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -280,6 +289,8 @@ pub struct AgentPart {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Manifest {
+    /// Which sessions get its agent directories, MCP servers and tools: empty = ordinary sessions, `router` = group
+    /// routers and the desk, `desk` = the desk only
     pub role: String,
     pub channel: Option<Channel>,
     pub id: String,
@@ -297,6 +308,7 @@ pub struct Manifest {
     pub views: Vec<View>,
     pub keys: Vec<Key>,
     pub timers: Vec<Timer>,
+    pub services: Vec<Service>,
     pub hotkeys: Vec<Hotkey>,
     /// First-party plugins it needs first
     pub requires: Vec<String>,
@@ -411,6 +423,10 @@ impl Manifest {
                 .collect();
             out.push(tr!("定时:{}", "timers: {}", each.join(" · ")));
         }
+        if !self.services.is_empty() {
+            let runs: Vec<&str> = self.services.iter().map(|x| x.run.as_str()).collect();
+            out.push(tr!("常驻服务:{}(插件开启时一直运行)", "services: {} (kept running while it's on)", runs.join(" · ")));
+        }
         if !self.hotkeys.is_empty() {
             let keys: Vec<String> = self
                 .hotkeys
@@ -475,7 +491,7 @@ pub fn parse(text: &str) -> Res<(Manifest, Vec<String>)> {
         t.insert("channel".into(), channel);
     }
     let mut m: Manifest = toml::Value::Table(t).try_into().map_err(unreadable)?;
-    if !matches!(m.role.as_str(), "" | "router") {
+    if !matches!(m.role.as_str(), "" | "router" | "desk") {
         return Err(tr!("无法识别的插件角色 {}", "unknown plugin role {}", m.role));
     }
     if !id_ok(&m.id, true) {
@@ -746,9 +762,32 @@ pub fn parse(text: &str) -> Res<(Manifest, Vec<String>)> {
             return Err(tr!("定时任务 {} 重复", "timer {} is defined twice", t.run));
         }
     }
+    let mut services = std::collections::HashSet::new();
+    for x in &m.services {
+        let Some(a) = m.actions.iter().find(|a| a.id == x.run) else {
+            return Err(tr!("常驻服务要运行的 {} 不是此插件的能力", "a service runs {}, which isn't a command of this plugin", x.run));
+        };
+        if let Some(k) = a.args.keys().find(|k| a.arg(k).is_some_and(|(_, opt)| !opt)) {
+            return Err(tr!(
+                "常驻服务运行 {} 时无法提供参数,但它的参数 {k} 是必填的",
+                "a service runs {} with no arguments, but its argument {k} is required",
+                x.run
+            ));
+        }
+        if !a.input.is_empty() || (!a.contexts.is_empty() && !a.contexts.iter().any(|c| c == "global")) {
+            return Err(tr!(
+                "常驻服务运行 {} 时没有会话:它不能写 input,contexts 中需包含 global(或省略 contexts)",
+                "a service runs {} with no session: it can't have input, and its contexts need global (or none)",
+                x.run
+            ));
+        }
+        if !services.insert(&x.run) {
+            return Err(tr!("常驻服务 {} 重复", "service {} is defined twice", x.run));
+        }
+    }
     let mut hot = std::collections::HashSet::new();
     for k in &m.hotkeys {
-        hotkey_ok(&k.key)?;
+        crate::backend::get().hotkey_ok(&k.key)?;
         if !hot.insert(&k.key) {
             return Err(tr!("热键 {} 重复", "hotkey {} is bound twice", k.key));
         }
@@ -852,6 +891,7 @@ const TOP_KEYS: &[&str] = &[
     "views",
     "keys",
     "timers",
+    "services",
     "hotkeys",
     "requires",
     "needs",
@@ -867,6 +907,7 @@ const VIEW_KEYS: &[&str] = &["id", "title", "contexts", "command", "rows", "keys
 const ROW_KEY_KEYS: &[&str] = &["key", "title", "run", "args", "copy", "confirm", "row"];
 const KEY_KEYS: &[&str] = &["key", "run"];
 const TIMER_KEYS: &[&str] = &["run", "every", "manual"];
+const SERVICE_KEYS: &[&str] = &["run"];
 const SETTING_KEYS: &[&str] = &["default", "label", "desc", "secret"];
 const AGENT_KEYS: &[&str] = &["for", "dir", "auto", "mcp"];
 const MCP_KEYS: &[&str] = &["command", "via", "scope"];
@@ -904,6 +945,7 @@ fn unknown_keys(t: &toml::Table) -> Vec<String> {
         ("panes", PANE_KEYS),
         ("keys", KEY_KEYS),
         ("timers", TIMER_KEYS),
+        ("services", SERVICE_KEYS),
         ("hotkeys", KEY_KEYS),
     ] {
         for (i, x) in list(t, name) {
@@ -1292,6 +1334,31 @@ scope = "session"
             assert!(parse(&nothing).unwrap_err().contains("不是此插件的能力"));
             // A misspelled field is still named
             assert!(parse(&with("", "every = \"5m\"\nevry = 1\n")).unwrap().1.iter().any(|w| w.contains("timers[1].evry")));
+        });
+    }
+
+    /// A service keeps one of this plugin's commands running: like a timer there's no session and nobody to give
+    /// arguments, and each command is kept up once
+    #[test]
+    fn a_service_runs_a_command_that_needs_no_session_or_arguments() {
+        let with = |cmd: &str, svc: &str| {
+            format!("{BASE}[[commands]]\nid = \"bot\"\n{cmd}command = [\"true\"]\n[[services]]\nrun = \"bot\"\n{svc}")
+        };
+        let (m, warn) = parse(&with("", "")).unwrap();
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!(m.services, [Service { run: "bot".into() }]);
+        crate::i18n::with(crate::i18n::Lang::Zh, || {
+            assert!(m.brings().iter().any(|l| l == "常驻服务:bot(插件开启时一直运行)"), "{:?}", m.brings());
+            let err = |cmd: &str, svc: &str| parse(&with(cmd, svc)).unwrap_err();
+            assert!(err("args = { n = \"int\" }\n", "").contains("参数 n 是必填的"));
+            assert!(parse(&with("args = { n = \"int?\" }\n", "")).is_ok());
+            assert!(err("contexts = [\"session\"]\n", "").contains("没有会话"));
+            assert!(parse(&with("contexts = [\"global\"]\n", "")).is_ok());
+            assert!(err("input = \"screen\"\n", "").contains("没有会话"));
+            assert!(err("", "[[services]]\nrun = \"bot\"\n").contains("重复"));
+            let nothing = format!("{BASE}[[services]]\nrun = \"gone\"\n");
+            assert!(parse(&nothing).unwrap_err().contains("不是此插件的能力"));
+            assert!(parse(&with("", "every = \"5m\"\n")).unwrap().1.iter().any(|w| w.contains("services[1].every")));
         });
     }
 

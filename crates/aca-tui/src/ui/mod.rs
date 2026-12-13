@@ -485,6 +485,7 @@ pub struct App {
     glances: HashMap<String, Glance>,
     /// Which session the stats were last read for, its last activity time then, and when they were read (see `glance_request`)
     glance_for: Option<(String, u64, Instant)>,
+    glance_generation: u64,
     /// Paths of the group the highlight is on (see `spot`)
     spot: Option<Spot>,
     pub clip: Option<Clip>,
@@ -577,6 +578,7 @@ pub struct App {
     /// The tool menu opened by `n` (or `^E`), and which entry is highlighted
     tool_menu: Option<(Vec<Tool>, usize)>,
     router_picker: Option<(Vec<Tool>, usize)>,
+    draft_model_picker: Option<crate::modelpick::ModelPicker>,
     /// The special environments' rows while `n`'s are shown, for `^E` to switch to; empty = none
     tool_more: Vec<Tool>,
     /// Showing the special environments' rows (`^E`)
@@ -746,6 +748,7 @@ impl App {
             term_req: None,
             glances: HashMap::new(),
             glance_for: None,
+            glance_generation: 0,
             spot: None,
             clip: None,
             insert_to: None,
@@ -801,6 +804,7 @@ impl App {
             accounts_page: None,
             tool_menu: None,
             router_picker: None,
+            draft_model_picker: None,
             tool_more: vec![],
             tool_special: false,
             tool_logins: Arc::default(),
@@ -1228,7 +1232,7 @@ impl App {
             return key.to_string();
         }
         let listed = self.all.iter().find(|s| s.sub.is_none() && s.name == key).map(|s| s.tmux.clone()).filter(|t| !t.is_empty());
-        listed.or_else(|| aca_core::tmux::find(key).map(|p| p.sid)).unwrap_or_default()
+        listed.or_else(|| aca_core::backend::find(key).map(|p| p.sid)).unwrap_or_default()
     }
 
     /// Went into / just back from this session: counts as seen
@@ -3296,9 +3300,10 @@ mod tests {
         let heads = ["图例", "导航", "打开", "列出哪些", "会话", "页面", "tmux 中", "新建时"];
         assert!(heads.iter().all(|h| big.iter().any(|r| r.contains(&format!("  {h} ")))), "{big:#?}");
         assert!(!big.iter().any(|r| r.contains("还有") || r.contains(" / 7")) && reach(&big) > 130, "{big:#?}");
-        // 120×36: two columns that still don't hold it: it says how many are left
+        // 120×36: two columns that still don't hold it: it says how many are left. Alone the legend's row is just its heading, so
+        // reaching past the middle is the second column's first line
         let mid = reader_rows(&mut app, 120, 36);
-        assert!(mid.iter().any(|r| r.contains("↓ 还有")) && (70..120).contains(&reach(&mid)), "{mid:#?}");
+        assert!(mid.iter().any(|r| r.contains("↓ 还有")) && (60..120).contains(&reach(&mid)), "{mid:#?}");
         // A phone: one column, as before
         let phone = reader_rows(&mut app, 46, 30);
         assert!(phone.iter().any(|r| r.contains("↓ 还有")) && reach(&phone) < 46, "{phone:#?}");
@@ -3741,6 +3746,8 @@ mod tests {
         let mut got: Vec<String> = app.stale(after, now, archived()).into_iter().map(|t| t.title).collect();
         got.sort();
         assert_eq!(got, ["归档旧", "旧停", "旧关", "旧退"]);
+        // The clock jumped 73 years ahead (2026-11-24): everything looks that idle, so nothing is swept this round
+        assert!(app.stale(after, now + 2_303_683_200, archived()).is_empty());
         // Multi-selecting, a job in hand: this round does nothing
         keys(&mut app, "v");
         app.sweep(after, now, archived());

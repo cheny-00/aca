@@ -97,6 +97,15 @@ every = "30m"                    # written like 30s / 10m / 2h / 1d; at least 1m
 # manual = true                  # normally off; the plugin switches it itself with aca plugin timer on / off (on only while there's work).
                                  # Without it: on whenever the plugin is
 
+[[commands]]
+id = "watch"                     # what the service below keeps running
+title = "Watch the remote"
+expose = ["cli"]
+command = ["sh", "watch.sh"]
+
+[[services]]                     # a service: one of the plugin's commands kept running while the plugin is on (see "Services" below)
+run = "watch"                    # a command id: no required arguments, and not session-only (there's no session while it runs)
+
 [[panes]]                        # a pane: a terminal program
 id = "diff"
 title = "Changes"
@@ -151,8 +160,8 @@ scope = "shared"                 # in the gateway: shared, one copy for everyone
 ```
 
 A top-level `role = "router"` offers the plugin's agent directories, MCP servers and tools only to sessions registered as a
-group router or the desk. Those sessions get only role-matched plugins, including through the gateway. Omit `role`
-for plugins meant for ordinary sessions.
+group router or the desk; `role = "desk"` offers them to the desk alone. Those sessions get only role-matched plugins,
+including through the gateway. Omit `role` for plugins meant for ordinary sessions.
 
 Plugins that bring outside messages into aca can declare a `[channel]` table. Set `name` to the name the script passes to
 `aca msg --via` (1–16 characters, no whitespace, `claude` is reserved). The optional `settings` list names required
@@ -382,8 +391,9 @@ are the row's own; other names are looked up in the row's `fields`, then in the 
 | `ACA_ARG_<NAME>` | each given argument again, one variable each (the name upper-cased, `-` and `:` changed to `_`; optional arguments that weren't given are unset), so shell plugins don't have to parse JSON. Strings as they are; integers and booleans as `3`, `true` |
 | `ACA_PLUGIN_EVENT` / `ACA_PLUGIN_EVENT_JSON` | event hooks: the event name, the whole event line |
 | `ACA_PLUGIN_TIMER` | commands run by a timer: which timer (`plugin.command`); empty otherwise |
+| `ACA_PLUGIN_SERVICE` | a service's command: which service (`plugin.command`); unset otherwise |
 | `ACA_INPUT_FILE` | panes with `input`: the session's content is in this file (commands and views with `input` read it from stdin). `reply` is the last reply the hook recorded; when none was recorded (a session adopted and not restarted yet) or it was cut for length, aca reads the full one from the transcript |
-| `ACA_INVOKED_BY` | who called it: `menu` / `cli` / `agent` / `event` / `timer` |
+| `ACA_INVOKED_BY` | who called it: `menu` / `cli` / `agent` / `event` / `timer` / `service` |
 | `ACA_LANG` | the interface language: `zh` / `en`. A plugin should talk in it |
 
 aca only creates the two directories; the files in them, their format and cleaning them up belong to the plugin (to
@@ -467,11 +477,49 @@ aca plugin timer run <plugin.command>        # run it once now, as if it were du
 "scheduled" (installed in launchd), "last" (when the last run started, 0 = never), "secs", "rc" (exit code; null when
 it was stopped for running too long or couldn't start), "why"}`.
 
+## Services
+
+`[[services]]` keeps one of the plugin's commands running for as long as the plugin is on: a bot that stays connected,
+a watcher that has to answer within seconds. Like timers it relies on macOS's launchd: each service is a LaunchAgent
+(`~/Library/LaunchAgents/com.aca.service.<plugin>.<command>.plist`, with `RunAtLoad`, `KeepAlive` and
+`ThrottleInterval` 10) that runs aca's own wrapper, `aca plugin service run <plugin.command>`, and the wrapper runs the
+command.
+
+- **On and off**: on whenever its plugin is. aca checks against the manifest at the same moments as for timers (a plugin
+  linked, installed, updated, enabled, disabled or removed): switched off, removed, or dropped from the manifest, the
+  service is stopped and its LaunchAgent removed. Registered again (linked again, updated, rewritten by an aca upgrade),
+  a running one is started again, so it runs the new code.
+- **Kept running**: when the command exits (it crashed, someone killed it, it simply ended), the wrapper starts it again
+  about 10 seconds later. If the wrapper itself dies, launchd starts it again (at most once every 10 seconds).
+- **When it runs**: the same environment as running that command from the command line, plus `ACA_INVOKED_BY=service`
+  and `ACA_PLUGIN_SERVICE=<plugin.command>`; there's no session, stdin is empty, and it gets its own process group.
+  Both stdout and stderr go to the plugin's log (`aca plugin log`), after a `--- <time> service <command>` line for each
+  start and exit; past 1 MB the log is moved to `<id>.log.1` (one older copy is kept) and starts afresh. PATH and the
+  locale come from the shell that first set it up, as for timers.
+- **Stopping it**: TERM to its process group, then KILL 3 seconds later if it's still there. The wrapper also does this
+  when it notices its plugin or its service is gone or off, and then removes its own LaunchAgent.
+- Tests and benchmarks (with `ACA_HOME` or `ACA_TMUX_SOCKET` set) don't touch launchd: the plist is written to
+  `services/` in aca's state directory and treated as installed; the test starts the wrapper itself, and the wrapper
+  exits by itself once its plist is gone.
+- Other systems (Linux): there's no launchd, so services don't run. `aca plugin service ls` says so, and linking or
+  installing a plugin with services notes it; nothing fails because of it.
+
+```sh
+aca plugin service                     # each service: ● running ○ not, on or off, its pid, when it last started, its last exit code;
+                                       # --json for one per line
+aca plugin service restart <plugin.command>   # stop its command and start it again at once
+```
+
+`--json` prints one per line: `{"id", "enabled" (the plugin is on), "supported" (this system can run services),
+"loaded" (installed in launchd), "running", "pid" (0 when not running), "started" (when it last started, 0 = never),
+"exited" (when it last exited, 0 = never), "rc" (exit code; null when it was killed by a signal or couldn't start),
+"why", "stopped" (that exit was aca stopping it)}`.
+
 ## When something fails
 
-Hooks and timers run in the background with nobody watching. When the last run failed (a non-zero exit code, it
-couldn't start, it ran too long), or a server under the gateway failed 5 times in a row and was stopped, aca names the
-plugin:
+Hooks, timers and services run in the background with nobody watching. When the last run failed (a non-zero exit
+code, it couldn't start, it ran too long; for a service: it exited by itself and isn't back, or keeps exiting within a
+minute), or a server under the gateway failed 5 times in a row and was stopped, aca names the plugin:
 
 - the tmux status bar segment (`aca tmux-status`) gets `⚠ bark` added (first-party plugins without the `aca.`; at most
   two names, then +N);
@@ -515,6 +563,7 @@ load, and linking says to upgrade aca first). Within one version aca only adds t
 | Manifest fields | "The manifest" |
 | Environment variables passed to programs | "The environment a program gets" |
 | Timers, `aca plugin timer --json` | "Timers" |
+| Services, `aca plugin service ls --json` | "Services" |
 | Events and their fields | "Events" |
 | The list view's JSON | "Output of a list view" |
 | Agent tools: names, arguments, results | "Commands as agent tools" and below |
@@ -543,11 +592,21 @@ load, and linking says to upgrade aca first). Within one version aca only adds t
   from; a fork has no `parent`) `tmux` (the tmux session name) `pane` (the agent's pane) `attached` (how many terminals
   are attached) `conv` (the conversation id) `ask` (the question while it waits for you) `ran` (seconds this turn has
   run) `active` (the last time something happened) `bg` (background tasks) `locked` `created` `order` `tokens` (text set
-  with `meta set`) `idle_stopped` (when aca stopped it for idling, drawn ☾ in the list; 0 otherwise). `aca show --json`
+  with `meta set`) `idle_stopped` (when aca stopped it for idling, drawn ☾ in the list; 0 otherwise) `context` (how full
+  its context is, Claude and Codex only, null otherwise: `tokens` its last request sent, `window` (null when not known),
+  `percent` of the window, `compacted` (compacted since, no request after: no number yet), `over` (at or over `[router]
+  compact_at`: compact it before handing it new work)). `aca show --json`
   also has `work`: the directory it's really working in (where the agent cd'd to, or the repository of the file it last
   changed; `dir` when neither is known), `transcript` (its current conversation record, as the hook last reported it),
   `home` (its config directory) and `peer` (Claude, while it's running: the socket other Claude sessions deliver messages
   to; empty otherwise).
+- `aca ls --json` also says where each session runs, whatever the backend: `backend` (`tmux` / `rex`), `session` (what
+  holds its tab: the tmux session `$3`, the Rex session `session:…`), `window` (its tab: the window index in that tmux
+  session, the Rex window `window:…`), next to `pane`; all three empty when it isn't running. And `attention` (`ask`
+  `error` `unread` `running` `idle` `stopped`: `state` with the list's seen / unread marks on, exited counting as stopped)
+  and `last` (the last line of its last reply, cut to 100 characters). `--attention` sorts by `attention` in that order,
+  the most recently active first within each. `aca attach <id> --json` and `aca next --json` print the session they went
+  to the same way (`next`: `null` when none waits).
 - `run` in `aca show --json` is aca's own bookkeeping, **not part of the interface**; its fields can change at any time.
 - `aca plugin actions --json`: one command per line, `{"id", "title", "contexts", "args", "expose"}`.
 - Times: an event's `ts` is in milliseconds, everything else in seconds. JSON is printed compactly on one line; read it
@@ -575,7 +634,7 @@ these "built-in", `aca plugin ls` "ships with aca").
 | Plugin | What it gives |
 |---|---|
 | `aca.delegate` | `/aca:delegate` (a slash command in Claude — typing `/dele` completes to it; a skill in Codex): the lead plans, dispatches workers through aca, checks their work and reports; a worker's transient failures are continued automatically. It also brings `/aca:spec`: one change from proposal to archive (`openspec/changes/<slug>/`), each task done through `/aca:delegate`, done only once verified live. Settings: `worker` (who to dispatch to, default `codex`), `language` (which language to answer you in; empty = yours), `say` (what to say for a worker), `max_continue`, `delay` |
-| `aca.router` | Twelve dispatch tools for a project router, plus `groups` for the desk. Also supplies the Claude role files. Disabling the plugin prevents router startup until you run `aca plugin enable aca.router`. |
+| `aca.router` | Twelve dispatch tools for a project router, plus `groups` for the desk. Its `compact` starts a stopped session first, resuming its conversation; messages sent to a session compacting, or about to, wait until it's done. Also supplies the Claude role files. Disabling the plugin prevents router startup until you run `aca plugin enable aca.router`. |
 | `aca.core` | aca's core abilities as agent tools (for both agents): `sessions` to look at sessions, `dispatch` to dispatch a worker (under the caller, optionally on a worktree branch), `message` to pass a message, `wait` to wait (up to 240 seconds per call), `answer` to answer for it, `interrupt` to stop it, `wakeup` to wake itself later (a scheduled message to itself, `aca msg --in`). Only workers the caller dispatched itself can be answered for or stopped. Codex also gets a `wakeup` skill: end the turn instead of waiting minutes inside it, and have aca wake it to check back |
 | `aca.gateway` | the MCP gateway, see the next section |
 | `aca.remote` | remote tasks, entirely in the plugin's script (sh + jq + curl + ssh): runs a long task on another machine in the background; when it ends, the result arrives as a message in the inbox of the session that sent it. In the list's `?`: `r` sends one, `t` lists them (⏎ copies the command to read its log, `x` cancels, `r` collects now), and an entry to test the server; agents get two tools, `run` and `list`. Callbacks first land on a server that's always on ([jobhook](https://github.com/cheny-00/jobhook)); settings: `url`, `token`. A timer that collects every 5 minutes is on only while something is waiting |
@@ -587,11 +646,32 @@ these "built-in", `aca plugin ls` "ships with aca").
 
 ## Discord setup
 
-Set `token` and `channel` to send as the bot. Bot mode uses curl and Python 3.8 or later (`python3`). Invite the bot to the server and grant it **View Channel**, **Send Messages**, **Read Message History**, **Create Public Threads**, **Send Messages in Threads** and **Manage Threads** in that channel. Public threads inherit the parent channel’s visibility, including in a restricted channel.
+Set `token` and `channel` to send as the bot. Bot mode uses curl and Python 3.8 or later (`python3`). Invite the bot to the server and grant it **View Channel**, **Send Messages**, **Read Message History**, **Create Public Threads**, **Send Messages in Threads** and **Manage Threads** in that channel, and **Manage Channels** for project channels (below). Public threads inherit the parent channel’s visibility, including in a restricted channel.
 
-- **Where replies go.** Write in the main channel to reach the desk. Write in a session’s thread to reach that session. Discord turns return the full event text (up to 4000 characters), split into messages of up to 2000 characters, even while someone is attached. Other notifications skip attached sessions and skip dispatched workers unless `workers` is enabled. Thread messages start with ✓ for completion, ? for a question or ✕ for an error. Set `mention` to ping one user on the first part of a question.
-- **Thread lifetime.** The first notification creates a public thread named after the session. Discord’s thread starter is its directory entry. The name follows session title changes. Archiving or removing the session archives the thread. Idle threads auto-archive after 24 hours and reopen on a new message. If a thread was deleted, the next notification creates a replacement.
-- **Taking messages in.** Enable Message Content Intent and set `user` to your Discord user ID (defaults to `mention`). Every minute the bot forwards only that person’s text, oldest first, with `aca msg … --via Discord`. A mention of the bot at the start (the bot itself or the role Discord manages for it) is removed first, and a message that was only that mention isn’t forwarded. Each channel or thread starts from the present and keeps its own read position. The bot checks the active-thread list once and reads only known threads with newer messages. Without a desk, main-channel messages count as seen. If a thread’s session is gone, the bot says so once and forgets the thread. Run `aca plugin run aca.discord.check` to check channel access, message content and active threads.
+- **Project channels.** Each group with a router, other than the desk’s own group, gets a text channel of its own: in the desk channel’s category, with its permission overwrites (so private if it is), named after the group (`fun/manga` becomes `fun-manga`). It’s made the first time something goes there, and each minute while the bot runs; renaming the group renames it, and one deleted in Discord is made again when next needed. A group that’s removed keeps its channel in Discord, forgotten by aca. This takes **Manage Channels**; without it nothing is made (the plugin log says so once an hour, `check` says so, it’s tried again in 10 minutes) and those sessions’ threads stay under the desk channel. Turn `projects` off to keep everything in the desk channel.
+- **Where replies go.** Write in the main channel to reach the desk, in a project’s channel to reach its router (with no router there now, the bot says so and forwards nothing), and in a session’s thread to reach that session. The desk and project routers post every turn in their own channel; a session’s thread is made under its group’s project channel, or the desk channel when there is none. A thread made under the desk channel for a session whose group has a project channel now moves the next time something goes there (or on `/aca chat`): a new thread under the project channel, a small “Moved to <#new thread>” line in the old one, which is then archived (Discord can't move a thread). With `projects` off, the desk posts only Discord turns in the main channel and its other turns in its own thread. Discord turns return the full event text (up to 4000 characters), split into messages of up to 2000 characters, even while someone is attached. Other notifications skip attached sessions and skip dispatched workers unless `workers` is enabled. Thread messages start with ✓ for completion, ? for a question or ✕ for an error. Set `mention` to ping one user on the first part of a question.
+- **How replies read.** A reply, question or error is turned into markdown Discord shows before it's sent: a table becomes a list (an item per row, its first cell in bold; with three columns or more each other cell after its column's name), headings of level 4 and deeper become bold lines, thematic breaks go, `- [ ]` / `- [x]` become `- ☐` / `- ☑`, `<br>` becomes a line break; nothing inside a code block is changed. When the text starts with a heading, a list, a quote or a code block, the ✓, ? or ✕ (and the @) go on a line of their own. Longer than 2000 characters, it's cut at a blank line, else at a line break, else inside a line; a code block that has to be cut is closed at the end of one message and opened again (with its language) at the start of the next. A question's buttons are on its last message. `/aca show` and cards quote the last reply the same way.
+- **Thread lifetime.** The first notification creates a public thread named after the session. Discord’s thread starter is its directory entry. The name follows session title changes. Stopping, archiving or removing the session archives the thread (when it's stopped with `/aca stop` or a card's Stop, the line saying so goes in first); every 10 minutes the bot also archives, as `/aca tidy` does, the threads still open that are: a stopped session's (its program exited too), an archived or removed one's; an idle or unread session's when both its last activity and the thread's last message are over 2 hours old (not one running a turn, waiting for you or failed); the desk's and project routers' own threads from before they posted in their channels; and the bot's threads under the desk channel or a project channel that no session has any more (nobody else's). Only threads are archived: none is deleted, and no session is stopped, archived or removed; a stopped session's thread stays its own. An archived thread reopens on a new message, such as the session's next reply once it's started again or `/aca chat`. If a thread was deleted, the next notification creates a replacement. The desk has a tool of its own, `tidy`, that does the same at once, or only for the sessions it names; it uses it when you ask it to tidy the threads.
+- **Taking messages in.** Enable Message Content Intent and set `user` to your Discord user ID (defaults to `mention`). Every minute the bot forwards only that person’s text, oldest first, with `aca msg … --via Discord`. A mention of the bot at the start (the bot itself or the role Discord manages for it) is removed first, and a message that was only that mention isn’t forwarded. Each channel or thread starts from the present and keeps its own read position. The bot checks the active-thread list once and reads only known threads with newer messages. Without a desk, main-channel messages count as seen. If a thread’s session is gone, the bot says so once and forgets the thread. In the main channel, a number in what you write with no ASCII letter or digit right next to it (6 in “6现在什么情况了”, with or without a space, but not 2 in “v2”) and not joined to more digits by `.`, `:`, `/` or `-` (10:30, 1.5, 2026-11-28) gets a line after your words for the desk, which can't see your list, when your last `ls` of the past hour has that line: `(if you mean /aca ls numbers: #6 = “title”, session 3ce27bbd, group kf-lm)`. It's worded as an if, since the number may mean something else (“3点开会”, meeting at 3). A project’s channel gets the same line for its router. In a thread, nothing is added. Run `aca plugin run aca.discord.check` to check channel access, message content and active threads.
+- **The bot.** While the plugin is on, the bot runs as its service (`aca plugin service`, see [Services](#services)) and keeps a connection to Discord open. `aca plugin run aca.discord.bot` runs it in the foreground instead (stop the service first, or there are two). It uses the Python library discord.py, pinned to one version and installed into a venv in the plugin's state directory (`~/.local/state/aca/plugins/aca.discord/venv`); nothing is installed anywhere else. The venv is made with the Python the `python` setting names. When that's empty, `python3` from PATH is tried first, taking prebuilt packages only (no compiling, which a new Python may need); if that fails, the venv is removed and made again with `/usr/bin/python3` (the one macOS ships). Each failure goes to the plugin log, the same error at most once an hour, and once every Python has failed the install isn't tried again for 10 minutes. While the bot is connected, your messages are taken in as they arrive, from the same read positions as the minute timer, so nothing is forwarded twice; the timer does nothing while the bot's heartbeat is less than 90 seconds old. Each time it connects or reconnects, the bot catches up on the main channel and the known threads. While a session with a thread runs a turn, the thread shows the bot typing. Discord waits 3 seconds for the answer to a command or button: each interaction gets a thread of its own, never queued behind messages being taken in, typing or the clocks; nothing else is asked of Discord, and no lock another process may hold is waited for, before it's answered; what takes longer is deferred (“thinking…”) and edited in after. An interaction that couldn't be answered gets a line in the plugin log: which subcommand or button, how many seconds after it was made, and what Discord said (the same line at most once a minute). `check` also says whether discord.py is installed, which Python the venv was made with (and its version), and whether the bot is online.
+- **`/aca`.** The bot registers one slash command, `/aca`, in the channel's server (invite the bot with the `bot` and `applications.commands` scopes). It's visible to administrators by default; server settings (Integrations) can show it to others. Its descriptions are in English, simplified Chinese and traditional Chinese, following your Discord language. Only `user` can use it, and only in the configured channel, the project channels and their threads; anyone else is told they can't use it and nothing happens. The bot answers from `aca` itself: no session is asked and no agent turn starts. Only what you write in the channel or a thread goes to the desk or a session. Lookups are answered so that only you see them; actions also leave one line in the session's thread. In a session's thread, `session` defaults to that session; in a project's channel, to its router; in the main channel it's required. In a project's channel, `ls` lists that group unless `group` says otherwise, and `new` starts there, in the folder and with the tool its router would start one with. It takes a number from your last `ls` (`/aca show 2`, `/aca stop 2`), a short id from it, a title or an id. A number past your list, or before your first `ls`, is refused rather than tried as the start of an id, unless it has at least two digits and starts exactly one listed id. Completing it offers your last `ls` in its order, numbered (before your first: the active sessions, then the rest of the last 24 hours); typing narrows by number, title, id or group.
+
+  | Subcommand | What it does |
+  |---|---|
+  | `ls [show] [group]` | One numbered line per session: state, title, short id (the first characters that tell it apart, as `aca ls` in a terminal shows them), group, idle time and a link to the thread if there is one. `show` picks which: `active` (the default: running, needs you, unread, error), `idle`, `stopped` (including those aca stopped for sitting idle), `recent` (anything that did something in the last 24 hours, latest first) or `all`. The last line counts the other kinds. The numbers stay yours, per Discord user, until your next `ls`. Below the list, a button for each of the first 20 numbers and a menu of the first 25 (each says its number and group): either shows that session's card (see below) |
+  | `chat session` | Opens the session's thread: creates it, or reopens an archived one. From then on its completions, questions and errors go there, even for a worker with `workers` off |
+  | `new prompt [tool] [group]` | Starts a session with these words and opens its thread with them as the first message. `tool` defaults to the `new_tool` setting, else the desk's tool and account; `group` to the scratch group |
+  | `show [session]` | State, folder, account, last reply |
+  | `screen [session] [lines]` | The last lines of its screen (default 40), without spaces at the ends of lines, runs of more than 20 `─` `━` `═` cut to 20, and no blank lines twice in a row |
+  | `answer answer [session]` | Answers what it asks; `answer` completes to its current options |
+  | `interrupt`, `stop`, `start`, `restart [fresh]`, `rename title`, `archive` | The `aca` command of the same name |
+  | `projects` | The desk first (its state and channel), then a line for each group with a router: the router's state, the project channel, and how many of the group's other sessions are running, need you, are idle (unread and failed included) or stopped (none at 0); the groups without a router in small text last. A button per router (the desk first) shows its card. Lists everything wherever it's used |
+  | `threads` | The known threads and what their sessions are doing now, with an “Archive idle and ended” button (as `tidy`) |
+  | `tidy` | Archives the threads due now, by the rules under thread lifetime above (threads only: none deleted, no session touched) |
+  | `help` | This list |
+- **Session cards.** A number under `ls`, or a pick in its menu, answers with the session's card, which only you see: its state, title, short id and group; its state, account and idle time; the start of its last reply. While it waits for you, its question comes last with the buttons that answer it. One row of buttons fits its state: Open thread (as `chat`), Screen (not for a stopped one), Interrupt while it runs a turn, Stop while it's up or Start once it's stopped; each does what its subcommand does, a line in the session's thread included. The buttons name the session by id, so they still work after another `ls`; if the session is gone by then, you're told so. Answering on a card keeps the card's own row.
+- **Buttons on questions.** A permission prompt's message has Allow, Deny and Screen buttons. A single-choice question has a button per option, or a menu when there are more than five. Posting them doesn't need the bot online; pressing does. A press turns the message into “… Answering: 1 xxx” at once, without its buttons, then answers only while the session still asks that question: answered, it says “✓ Answered”; changed, it says so; when `aca answer` fails, the buttons come back and only you are told why. On a card it's the same, and the card's own row stays. Once the question is answered (there, in the aca interface or with `aca answer`), the message loses its buttons and says who answered what. They also go when the turn ends or another question comes.
+- **Answering by typing.** While a session waits for your answer, typing where it posts answers it: its thread, the main channel for the desk, a project's channel for its router. A single-choice question (one at a time): an option's number at the start of what you write (`1`, `1可以`, `2, then…`, `3. ok`; not `12点开会` with four options, not `v2` or `1.5`) picks it, and when more follows, your whole message then goes to the session as usual, after the answer. Several questions at once, multiple choice, or words that don't start with an option's number: the question is closed first (Claude gets Esc, then stops and waits for you), then your message goes in. A permission prompt: the whole message (without punctuation) being `yes`, `y`, `ok`, `允许`, `可以`, `同意` or `好` allows, `no`, `n`, `拒绝`, `不行` or `不要` denies, and nothing more is sent; anything else denies, then goes in as what to do instead. The question's message then loses its buttons and says what you answered there. When it can't be answered (the question just changed, the session isn't running, another tool can't have a question closed yet), your message goes in anyway and a line there says why. While the desk asks you something, a number at the start of what you write in the main channel counts as the option's number, and no `/aca ls` line is added for it; otherwise the line is added as before.
 - **Webhook only.** Set `url` alone to keep the original webhook notifications and previews (requires jq). `username` sets the webhook sender name. With both `token` and `channel` configured, the bot sends under its own Discord name. `aca plugin run aca.discord.test` posts a test message.
 
 ## MCP gateway
@@ -736,7 +816,7 @@ go in `doc/spec/<slug>/`. The repo's own checks, deploy route and live checks ar
 | a server that stays running, a socket API, `events.subscribe` | no process that stays running: events are an append-only file, read with `aca events -f` |
 | `pane.report_metadata` tokens | `aca meta set` |
 | pane placement: overlay / popup / split / tab / zoomed | popup / split / window (all tmux's own) |
-| `[[startup]]` | none: there's no server to wait for. For something that runs every so often, write `[[timers]]` (aca sets up launchd for it) |
+| `[[startup]]` | none: there's no server to wait for. For something that runs every so often, write `[[timers]]`; for something that stays running, `[[services]]` (aca sets up launchd for both) |
 | `[[keybindings]]` | `[[keys]]`: bound in the list's `?` (`?` then that key), so they don't fight aca's own keys; they're only defaults, which you change in plugins.toml |
 | | `[[views]]`: a program's output in aca's full-screen reader, so a plugin doesn't need an interface of its own |
 | `plugin install <GitHub>` | `aca plugin install owner/repo` (any git URL; `--ref` pins a version), `update`, `remove` |

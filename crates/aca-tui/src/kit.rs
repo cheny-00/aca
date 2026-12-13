@@ -97,6 +97,7 @@ pub fn agent_style(a: Agent) -> Style {
         Agent::Claude => Style::new().fg(theme::pal().claude),
         Agent::Codex => Style::new().fg(theme::pal().codex),
         Agent::Pi => Style::new().fg(theme::pal().pi),
+        Agent::Omp => Style::new().fg(theme::pal().omp),
         Agent::Opencode => Style::new().fg(theme::pal().opencode),
         Agent::Agy => Style::new().fg(theme::pal().agy),
         Agent::Other => dim(),
@@ -108,7 +109,7 @@ pub fn agent_style(a: Agent) -> Style {
 /// account name itself can stay gray
 pub fn swatch(a: Agent) -> (&'static str, Style) {
     match a {
-        Agent::Claude | Agent::Codex | Agent::Pi | Agent::Opencode | Agent::Agy => ("▪", agent_style(a)),
+        Agent::Claude | Agent::Codex | Agent::Pi | Agent::Omp | Agent::Opencode | Agent::Agy => ("▪", agent_style(a)),
         _ => ("▪", dim()),
     }
 }
@@ -149,6 +150,8 @@ pub fn clip_left(s: &str, w: usize) -> String {
 
 pub(crate) fn group_label(group: &str) -> &str {
     match group {
+        // What a backend has besides aca's sessions: in Tern its own tabs (shells, agents aca didn't start), not tmux's
+        "-" if aca_core::backend::get().kind() == aca_core::backend::tern::KIND => t!("其他标签页", "Other tabs"),
         "-" => t!("其他 tmux 会话", "Other tmux sessions"),
         crate::data::UNGROUPED => t!("未分组", "No group"),
         _ => group,

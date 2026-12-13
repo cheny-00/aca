@@ -154,6 +154,18 @@ pub(crate) fn apply_state(r: &mut Run, v: &Value, now: u64) -> Events {
     if matches!(ev, "PostCompact" | "SessionStart" | "Stop" | "StopFailure" | "SessionEnd") {
         r.compacting = 0;
     }
+    if ev == "PostCompact" {
+        r.compacted = now;
+    }
+    // The compaction set on its way has started (or it's over, or it exited). Not on SessionStart: a stopped session started
+    // to be compacted reports one before it's typed
+    if matches!(ev, "PreCompact" | "PostCompact" | "SessionEnd") {
+        r.compact_pending = 0;
+    }
+    // A compaction asked for after this turn isn't for a conversation started afresh, or for after it exited
+    if ev == "SessionEnd" || (ev == "SessionStart" && s("source") != "compact") {
+        r.compact_after = None;
+    }
     match ev {
         // The SessionStart that carries on after compaction isn't "now idle"
         "SessionStart" if s("source") != "compact" => {
@@ -389,6 +401,44 @@ mod tests {
         assert!(ev(&mut r, r#"{"hook_event_name":"SessionEnd","reason":"clear","session_id":"c2"}"#, 4).is_empty());
         assert_eq!(ev(&mut r, r#"{"hook_event_name":"SessionEnd","reason":"prompt_input_exit","session_id":"c2"}"#, 4), ["agent.exited"]);
         assert_eq!(r.status, "ended");
+    }
+
+    /// A compaction set on its way waits for its PreCompact; it's over with that, with PostCompact, or with exiting. Not with
+    /// a SessionStart: a stopped session started to be compacted reports one first
+    #[test]
+    fn a_compaction_on_its_way_ends_once_it_starts_finishes_or_the_agent_exits() {
+        for (event, kept) in [
+            (r#"{"hook_event_name":"SessionStart","source":"resume","session_id":"c1"}"#, true),
+            (r#"{"hook_event_name":"UserPromptSubmit","session_id":"c1","prompt":"/compact"}"#, true),
+            (r#"{"hook_event_name":"PreCompact","trigger":"manual","session_id":"c1"}"#, false),
+            (r#"{"hook_event_name":"PostCompact","trigger":"manual","session_id":"c1"}"#, false),
+            (r#"{"hook_event_name":"SessionEnd","reason":"prompt_input_exit","session_id":"c1"}"#, false),
+        ] {
+            let mut r = Run { status: "done".into(), compact_pending: 5, ..Default::default() };
+            ev(&mut r, event, 6);
+            assert_eq!(r.compact_pending != 0, kept, "{event}");
+        }
+    }
+
+    #[test]
+    fn a_finished_compaction_is_noted_and_one_left_for_after_the_turn_goes_with_the_conversation() {
+        let mut r = Run { status: "done".into(), compact_after: Some("留下登录".into()), ..Default::default() };
+        // Claude 2.1.300's order for a manual /compact; carrying on after it isn't a new conversation
+        ev(&mut r, r#"{"hook_event_name":"PreCompact","trigger":"manual","session_id":"c1"}"#, 5);
+        assert_eq!((r.compacting, r.compacted), (5, 0));
+        assert!(ev(&mut r, r#"{"hook_event_name":"SessionStart","source":"compact","session_id":"c1"}"#, 6).is_empty());
+        ev(&mut r, r#"{"hook_event_name":"PostCompact","trigger":"manual","session_id":"c1"}"#, 7);
+        assert_eq!((r.status.as_str(), r.compacting, r.compacted, r.compact_after.as_deref()), ("done", 0, 7, Some("留下登录")));
+        // A turn doesn't take it (the hook's caller does), nor touches when the last one finished
+        ev(&mut r, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c1","prompt":"go"}"#, 8);
+        ev(&mut r, r#"{"hook_event_name":"Stop","session_id":"c1","last_assistant_message":"ok"}"#, 9);
+        assert_eq!((r.compacted, r.compact_after.as_deref()), (7, Some("留下登录")));
+        // A new conversation, or exiting: dropped
+        ev(&mut r, r#"{"hook_event_name":"SessionStart","source":"clear","session_id":"c2"}"#, 10);
+        assert_eq!(r.compact_after, None);
+        r.compact_after = Some(String::new());
+        ev(&mut r, r#"{"hook_event_name":"SessionEnd","reason":"prompt_input_exit","session_id":"c2"}"#, 11);
+        assert_eq!(r.compact_after, None);
     }
 
     #[test]

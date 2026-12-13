@@ -140,7 +140,9 @@ Creating, taking over
             same rules as aca new -g ., see aca help group; the popup says which); tool and
             account follow the selected session; ^T switches to a shell (open a shell, cd and start claude / codex
             yourself), press again to switch back
-  n         new: choose a tool and account (digits pick directly), then fill the path. The menu
+            ↑ picks a model for this Claude / Codex session and keeps it across restarts.
+  n         new: choose a tool and account (digits pick directly), then fill the path.
+            ↑ picks a model for this Claude / Codex session and keeps it across restarts. The menu
             lists accounts registered in config.toml (named by account, Claude first then Codex; a harness with no
             account registered is listed by itself), one row each: name, tool, logged in or not, quota (the same row
             wherever accounts are listed), then tools you
@@ -423,9 +425,10 @@ Panels and settings
               device code) ·
               + adds an account · d (or Delete) unregisters (says what
               goes and who uses it first, y to confirm; the directory stays) · ⇧↑ ⇧↓ reorder (the n menu's order,
-              kept under [ui] menu) · p edits launch arguments: on an account, its own; on a heading (Claude Code,
+              kept under [ui] menu) · m sets the shared default model for Claude Code or Codex ·
+              p edits launch arguments: on an account, its own; on a heading (Claude Code,
               Codex), what every account of that tool gets ([tools.<tool>] args, placed before the account's own);
-              written as in a shell (quote what has spaces), ⏎ saves, new sessions use them. A tool that's installed
+              written as in a shell (quote what has spaces), ⏎ saves for the next start. A tool that's installed
               with no accounts gets a heading too, saying whether the directory used without an account is logged in ·
               s each account's status bar · ^R asks about logins and quotas again ·
             n edit the tool menu in an editor (config.toml at [ui], where its order and hiding go) ·

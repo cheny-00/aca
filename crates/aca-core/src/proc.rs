@@ -125,13 +125,25 @@ pub fn agent_under(kids: &Kids, pid: u32) -> Option<(&'static str, u32)> {
             continue;
         }
         for (c, name) in kids.get(&p).into_iter().flatten() {
-            if let Some(a) = agent::by_comm(name) {
+            if let Some(a) = agent_of(name, *c) {
                 return Some((a, *c));
             }
             todo.push(*c);
         }
     }
     None
+}
+
+/// The built-in tool a process is, by its name ([`agent::by_comm`]). A version-number name is Claude's and omp's alike
+/// (`2.1.284`, `19.5.0`), so there the program it was started as decides (`…/bin/omp`); unreadable = by the name alone
+pub fn agent_of(comm: &str, pid: u32) -> Option<&'static str> {
+    if agent::versioned(comm)
+        && let Some(im) = image(pid)
+        && let Some(a) = im.argv.first().and_then(|p| agent::by_comm(p.rsplit('/').next().unwrap_or(p)))
+    {
+        return Some(a);
+    }
+    agent::by_comm(comm)
 }
 
 /// This process's own name (it must be in the foreground); not in the table = None
@@ -145,7 +157,7 @@ pub fn agent_at(kids: &Kids, pid: u32) -> Option<(&'static str, u32)> {
     if pid == 0 {
         return None;
     }
-    name_of(kids, pid).and_then(agent::by_comm).map(|a| (a, pid)).or_else(|| agent_under(kids, pid))
+    name_of(kids, pid).and_then(|n| agent_of(n, pid)).map(|a| (a, pid)).or_else(|| agent_under(kids, pid))
 }
 
 /// Whether it's still there (being able to signal it counts)

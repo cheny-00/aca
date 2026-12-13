@@ -226,8 +226,7 @@ impl App {
     /// read in the background or computed on opening
     pub fn lang_changed(&mut self) {
         // Diff stats at the top of the preview (the branch's "detached", why a directory can't be read)
-        self.glances.clear();
-        self.glance_for = None;
+        self.clear_glances();
         // Billing: quota descriptions are written by a subprocess in the language of the time; reread at once if open, next open if closed
         self.bill_data = None;
         self.bill_got = None;

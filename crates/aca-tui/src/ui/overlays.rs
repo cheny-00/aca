@@ -182,6 +182,7 @@ impl App {
         let mut fx = Fx::default();
         if top.on_key(k, &mut fx) == Flow::Close {
             self.overlays.pop();
+            self.clear_glances();
         }
         self.apply(fx);
         if self.overlays.is_empty() && self.external.is_none() {
@@ -207,6 +208,7 @@ impl App {
             // The terminal takes the lower half of the screen: all popups are put
             // away, and closing the terminal doesn't return to the settings page
             self.overlays.clear();
+            self.clear_glances();
             self.settings_back = None;
             self.term_req = Some(t);
         }
@@ -226,6 +228,7 @@ impl App {
 
     /// Background work finished, back from the editor: open popups reread
     pub(super) fn reload_overlays(&mut self) {
+        self.clear_glances();
         for o in &mut self.overlays {
             o.reload();
         }

@@ -18,8 +18,21 @@ pub(super) fn hook(agent: &dyn Agent, r: &mut Run, v: &Value, pid: u32, now: u64
         if !id.is_empty() && r.ps.as_ref().is_some_and(|p| id == p.previous_turn_id) {
             return vec![];
         }
+        let opening = matches!(turn, CodexTurn::Starting | CodexTurn::Opening);
         match ev {
-            "SessionStart" if turn == CodexTurn::Working || v["source"] == "compact" => return lifecycle::metadata(r, v),
+            "SessionStart" if turn == CodexTurn::Working || opening || v["source"] == "compact" => return lifecycle::metadata(r, v),
+            // Still opening its conversation and straight on with a prompt: the work the relay saw begin is this turn
+            "UserPromptSubmit" if turn == CodexTurn::Opening => {
+                if let Some(ps) = &mut r.ps {
+                    ps.previous_turn_id.clone_from(&r.prompt_id);
+                    ps.codex_turn = Some(CodexTurn::Working);
+                }
+                let events = agent.on_hook(r, v, now);
+                r.prompt_id = id.into();
+                r.last.clear();
+                r.bg = 0;
+                return events;
+            }
             "UserPromptSubmit" if turn == CodexTurn::Working || (!id.is_empty() && id == r.prompt_id) => {
                 r.prompt = runtime::clip(v["prompt"].as_str().unwrap_or(""), 400);
                 r.prompt_id = id.into();
@@ -64,11 +77,12 @@ pub(super) fn hook(agent: &dyn Agent, r: &mut Run, v: &Value, pid: u32, now: u64
     events
 }
 
-/// Only working opens a terminal turn. In particular, a permission gate at startup can also say blocked.
+/// Only working opens a terminal turn. In particular, a permission gate at startup can also say blocked. A new process's first
+/// working is it opening its conversation ([`CodexTurn::Opening`]), unless a hook already started a turn for it
 pub(super) fn report(agent: &dyn Agent, r: &mut Run, ps: &mut Program) -> Option<(Value, Events)> {
-    use CodexTurn::{Done, Ready, Working};
+    use CodexTurn::{Done, Opening, Ready, Starting, Working};
     let previous = r.codex_turn(ps.pid);
-    let turn = previous.unwrap_or(Ready);
+    let turn = previous.unwrap_or(if r.codex_submit_pid == Some(ps.pid) { Ready } else { Starting });
     if previous.is_none() && ps.state.is_empty() {
         return None;
     }
@@ -78,6 +92,7 @@ pub(super) fn report(agent: &dyn Agent, r: &mut Run, ps: &mut Program) -> Option
     }
     if let Some(old) = r.ps.as_ref().filter(|p| p.pid == ps.pid) {
         ps.previous_turn_id.clone_from(&old.previous_turn_id);
+        ps.opened = old.opened;
     }
     if r.ps.as_ref().is_some_and(|p| p.pid != ps.pid) {
         r.status = "idle".into();
@@ -85,7 +100,31 @@ pub(super) fn report(agent: &dyn Agent, r: &mut Run, ps: &mut Program) -> Option
         r.clear_error();
     }
     ps.codex_turn = Some(turn);
+    let mut opened: Events = vec![];
     let v = match ps.state.as_str() {
+        // Opening its conversation is no turn: nothing starts, and going idle after it interrupts nothing
+        "working" if matches!(turn, Starting | Opening) => {
+            if turn == Starting {
+                ps.opened = ps.at;
+            }
+            ps.codex_turn = Some(Opening);
+            return None;
+        }
+        "idle" if turn == Opening => {
+            ps.codex_turn = Some(Ready);
+            return None;
+        }
+        // Done with no hook saying a prompt went in (with one it would be Working): a prompt passed at startup ran straight on
+        // from the opening, hooks off. That was a turn, begun when the opening did
+        "done" if turn == Opening => {
+            ps.previous_turn_id.clone_from(&r.prompt_id);
+            r.last.clear();
+            r.bg = 0;
+            opened = lifecycle::apply_state(r, &json!({ "hook_event_name": "UserPromptSubmit" }), ps.opened);
+            let stop = stands_for(r, "done", "", "")?;
+            ps.codex_turn = Some(Done);
+            stop
+        }
         "working" if turn == Working && r.status == "waiting" => json!({ "hook_event_name": "PostToolUse" }),
         "working" if turn != Working => {
             ps.codex_turn = Some(Working);
@@ -132,7 +171,8 @@ pub(super) fn report(agent: &dyn Agent, r: &mut Run, ps: &mut Program) -> Option
         .flatten()
         .filter(|end| end["turn_id"] == r.prompt_id && end["hook_event_name"] == v["hook_event_name"]);
     let events = if let Some(end) = record { agent.on_hook(r, &end, ps.at) } else { lifecycle::apply_state(r, &v, ps.at) };
-    Some((v, events))
+    opened.extend(events);
+    Some((v, opened))
 }
 
 #[cfg(test)]
@@ -150,7 +190,7 @@ mod tests {
     #[test]
     fn only_the_current_panes_working_turn_can_finish() {
         let mut r = Run::default();
-        for state in ["blocked", "done", "idle"] {
+        for state in ["blocked", "done", "idle", "working", "idle"] {
             assert!(terminal(&mut r, 1, state, 10).is_empty());
         }
         assert_eq!(terminal(&mut r, 1, "working", 11), ["turn.started"]);
@@ -162,6 +202,8 @@ mod tests {
         assert_eq!(terminal(&mut r, 1, "working", 16), ["turn.started"]);
         assert!(terminal(&mut r, 2, "done", 17).is_empty());
         assert_eq!(r.done, 0);
+        assert!(terminal(&mut r, 2, "working", 17).is_empty());
+        assert!(terminal(&mut r, 2, "idle", 17).is_empty());
         assert_eq!(terminal(&mut r, 2, "working", 18), ["turn.started"]);
         assert_eq!(terminal(&mut r, 2, "error", 19), ["turn.failed"]);
         assert!(terminal(&mut r, 2, "done", 20).is_empty());
@@ -193,6 +235,55 @@ mod tests {
         assert!(hook(a, &mut r, &stop("second"), 9, 21).is_empty());
         assert_eq!((r.turn, r.done, r.prompt.as_str(), r.last.as_str()), (16, 20, "second", "second"));
         assert_eq!((r.conv.as_str(), r.transcript.as_str()), ("thread", "/rollout"));
+    }
+
+    #[test]
+    fn opening_the_conversation_at_startup_or_resume_is_not_a_turn() {
+        // Started afresh: idle, then working while it opens the thread (MCP servers…), then idle. Nothing started, nothing
+        // interrupted (an "Interrupt" would hold messages for it until a turn ends)
+        let mut r = Run::default();
+        for state in ["idle", "working", "idle"] {
+            assert!(terminal(&mut r, 1, state, 10).is_empty(), "{state}");
+        }
+        assert_eq!((r.status.as_str(), r.event.as_str(), r.turn), ("", "", 0));
+        assert_eq!(r.codex_turn(1), Some(CodexTurn::Ready));
+        // Its turns after that are turns, an Esc is an interrupt
+        assert_eq!(terminal(&mut r, 1, "working", 11), ["turn.started"]);
+        assert_eq!(terminal(&mut r, 1, "idle", 12), ["turn.interrupted"]);
+        // Resumed, its first report already working (after the update prompt), then idle
+        let mut r = Run { status: "done".into(), event: "Stop".into(), ..Default::default() };
+        assert!(terminal(&mut r, 2, "working", 20).is_empty());
+        assert!(terminal(&mut r, 2, "idle", 21).is_empty());
+        assert_eq!((r.status.as_str(), r.event.as_str()), ("done", "Stop"));
+    }
+
+    #[test]
+    fn a_prompt_passed_at_startup_turns_the_opening_into_its_turn() {
+        let mut r = Run::default();
+        let a = agent::builtin("codex").unwrap();
+        terminal(&mut r, 5, "idle", 10);
+        assert!(terminal(&mut r, 5, "working", 11).is_empty());
+        let started = json!({ "hook_event_name": "SessionStart", "session_id": "th", "source": "startup" });
+        assert!(hook(a, &mut r, &started, 5, 12).is_empty());
+        assert_eq!(r.codex_turn(5), Some(CodexTurn::Opening));
+        let submit = json!({ "hook_event_name": "UserPromptSubmit", "turn_id": "t1", "prompt": "看 README" });
+        assert_eq!(hook(a, &mut r, &submit, 5, 13)[0].0, "turn.started");
+        assert_eq!((r.status.as_str(), r.prompt_id.as_str(), r.codex_turn(5)), ("running", "t1", Some(CodexTurn::Working)));
+        let stop = json!({ "hook_event_name": "Stop", "turn_id": "t1", "last_assistant_message": "看完了" });
+        assert!(hook(a, &mut r, &stop, 5, 14).is_empty());
+        assert_eq!(terminal(&mut r, 5, "done", 15), ["turn.done"]);
+        assert_eq!((r.turn, r.done, r.last.as_str()), (13, 15, "看完了"));
+        // The next one is an ordinary turn
+        assert_eq!(terminal(&mut r, 5, "working", 16), ["turn.started"]);
+
+        // Hooks off: the opening runs on into the prompt's turn, asks along the way, and ends done. A turn begun with the opening
+        let mut r = Run::default();
+        terminal(&mut r, 6, "idle", 20);
+        for (state, at) in [("working", 21), ("blocked", 25), ("working", 26)] {
+            assert!(terminal(&mut r, 6, state, at).is_empty(), "{state}");
+        }
+        assert_eq!(terminal(&mut r, 6, "done", 30), ["turn.started", "turn.done"]);
+        assert_eq!((r.turn, r.done, r.status.as_str(), r.codex_turn(6)), (21, 30, "done", Some(CodexTurn::Done)));
     }
 
     #[test]

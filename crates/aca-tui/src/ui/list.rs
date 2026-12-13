@@ -1596,6 +1596,25 @@ mod tests {
     }
 
     #[test]
+    fn each_sections_router_leads_it_subgroups_too_and_its_worker_is_drawn_under_it() {
+        let mut v = sessions();
+        v.push(mk("甲", "work/a", State::Idle, 10));
+        let mut r = mk("乙", "work/a", State::Idle, 10);
+        (r.router, r.slot.1) = (true, 9);
+        v.push(r);
+        // The worker the work router sent out, and the router itself last in work
+        v.push(Session { up: Up::Under("错".into(), "错".into()), ..mk("派", "work", State::Idle, 10) });
+        v.iter_mut().find(|s| s.title == "错").unwrap().router = true;
+        let mut app = App::new(String::new(), regrouped(v, &["fun", "work", "work/a"]));
+        to_scope(&mut app, Scope::Week);
+        let got = layout(&app);
+        assert_eq!(got, ["[fun]", "问", "未读", "[work]", "错", "派", "跑", "闲", "[work/a]", "乙", "甲"], "{got:#?}");
+        let view = app.visible().0;
+        let marks: Vec<String> = tree_marks(&view, app.sectioned()).into_iter().map(|m| m.0).collect();
+        assert_eq!(marks, ["", "", "", "└ ", "", "", "", ""]);
+    }
+
+    #[test]
     fn a_failed_group_write_puts_the_groups_back() {
         let mut app = fixture();
         to_scope(&mut app, Scope::Week);
@@ -2246,5 +2265,18 @@ mod tests {
         let line = menu_bar_in(&[vec![("d", "删除", 0)], vec![("Esc", "清空选择", 0)]], 60, Some(pal.pick));
         let bg = |k: &str| line.spans.iter().find(|s| s.content.trim() == k).and_then(|s| s.style.bg);
         assert_eq!((bg("d"), bg("Esc")), (Some(pal.pick), Some(Color::Reset)));
+    }
+
+    /// Rex's jump mode gives sessions single letters only, in the order the hints here give them out (JUMP_CHARS), then the
+    /// rest of a–z: the a this list keeps for going back is free there (Esc leaves Rex's mode)
+    #[test]
+    fn rexs_session_letters_go_out_in_the_order_of_the_jump_hints() {
+        let lower = aca_core::backend::rex::keys::LOWER;
+        assert!(lower.starts_with(JUMP_CHARS), "{lower}");
+        let mut rest: Vec<char> = lower[JUMP_CHARS.len()..].chars().collect();
+        assert!(rest.windows(2).all(|w| w[0] < w[1]) && rest.iter().all(|c| !JUMP_CHARS.contains(*c)));
+        rest.extend(JUMP_CHARS.chars());
+        rest.sort();
+        assert_eq!(rest.into_iter().collect::<String>(), "abcdefghijklmnopqrstuvwxyz");
     }
 }

@@ -155,7 +155,8 @@ create table if not exists groups(
   path text primary key,
   sort_order integer not null default 0,
   default_path text not null default '',
-  router text not null default ''
+  router text not null default '',
+  rex_session text not null default ''
 );
 ";
 
@@ -986,6 +987,77 @@ fn note_row(r: &rusqlite::Row) -> rusqlite::Result<Note> {
     })
 }
 
+/// The column of `groups` that says which Rex session holds a group's tabs (the Rex backend, see `backend::rex::group`). Not a
+/// registry version of its own: a database made before it gets it the first time the Rex backend asks ([`Store::rex_column`]),
+/// so the tmux backend never touches it, and older aca's read a database that has it as before
+const REX_COLUMN: &str = "alter table groups add column rex_session text not null default ''";
+
+/// A group ↔ the Rex session holding its tabs: `groups.rex_session`, empty = none yet (made when first needed). It's in the
+/// group's row, so renaming a group takes it along and removing one takes it away
+impl Store {
+    /// Adds `rex_session` to a database made before it; nothing when it's there. Two processes adding it at once: the later
+    /// finds it there
+    fn rex_column(&self) -> Res<()> {
+        let has = |conn: &Connection| -> rusqlite::Result<bool> {
+            let mut st = conn.prepare_cached("select 1 from pragma_table_info('groups') where name = 'rex_session'")?;
+            st.exists([])
+        };
+        if has(&self.conn).map_err(e)? {
+            return Ok(());
+        }
+        match self.conn.execute_batch(REX_COLUMN) {
+            Ok(()) => Ok(()),
+            Err(_) if has(&self.conn).map_err(e)? => Ok(()),
+            Err(err) => Err(e(err)),
+        }
+    }
+
+    /// The Rex session holding this group's tabs; empty = none recorded (or no such group)
+    pub fn group_rex(&self, path: &str) -> Res<String> {
+        self.rex_column()?;
+        let got: Option<String> =
+            self.conn.query_row("select rex_session from groups where path = ?1", [path], |r| r.get(0)).optional().map_err(e)?;
+        Ok(got.unwrap_or_default())
+    }
+
+    /// Records the Rex session holding this group's tabs (a group not registered yet gets registered); empty = forget it. A
+    /// Rex session holds one group: any other group recorded with it lets it go
+    pub fn group_set_rex(&self, path: &str, session: &str) -> Res<()> {
+        let path = path.trim_matches('/');
+        if path.is_empty() {
+            return Err(t!("需要一个分组", "needs a group").into());
+        }
+        self.rex_column()?;
+        self.group_create(path, "")?;
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        if !session.is_empty() {
+            tx.execute("update groups set rex_session = '' where rex_session = ?1 and path != ?2", [session, path]).map_err(e)?;
+        }
+        tx.execute("update groups set rex_session = ?2 where path = ?1", [path, session]).map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    /// The group whose tabs this Rex session holds
+    pub fn group_of_rex(&self, session: &str) -> Res<Option<String>> {
+        if session.is_empty() {
+            return Ok(None);
+        }
+        self.rex_column()?;
+        self.conn.query_row("select path from groups where rex_session = ?1", [session], |r| r.get(0)).optional().map_err(e)
+    }
+
+    /// Every group with a Rex session recorded: (group, Rex session)
+    pub fn groups_rex(&self) -> Res<Vec<(String, String)>> {
+        self.rex_column()?;
+        let mut st = self
+            .conn
+            .prepare_cached("select path, rex_session from groups where rex_session != '' order by sort_order, path")
+            .map_err(e)?;
+        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        Ok(v)
+    }
+}
+
 /// Upgrade a version 1 database to version 2: add `fork_of`, and move `parent` there for the sessions `is_fork` recognizes (nobody
 /// delegated them). Returns the ones moved: (session, forked from). When two processes upgrade at once, the later waits for the
 /// first to finish writing, sees it's already upgraded and does nothing
@@ -1634,5 +1706,79 @@ mod tests {
         st.group_set_dir("b", "/w/x").unwrap();
         assert_eq!((default_dir(&st, "a"), default_dir(&st, "b")), (String::new(), "/w/x".into()));
         assert!(st.group_set_dir("nope", "/w").is_err());
+    }
+
+    /// A registry made before `rex_session` (version 6 with the old groups table): it opens as it is, what it held stays, and the
+    /// column comes the first time a Rex session is asked about; the version doesn't change
+    #[test]
+    fn an_older_registry_gets_rex_session_on_first_use_and_keeps_what_it_held() {
+        let old = SCHEMA.replace(",\n  rex_session text not null default ''", "");
+        assert!(!old.contains("rex_session"));
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "{old} {NOTES} {TASKS} {ADD_WATCH}; pragma user_version = 6;
+            insert into groups(path, sort_order, default_path, router) values('work', 3, '/w', 'a1');
+            insert into sessions(id, title, group_path, tool, dir, created_at) values('a1', 'keep me', 'work', 'claude', '/w', 1)"
+        ))
+        .unwrap();
+        let st = Store::at(conn).unwrap();
+        let version = |st: &Store| st.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(version(&st), 6);
+        let was = st.groups().unwrap();
+        assert_eq!(was, [Group { path: "work".into(), order: 3, default_path: "/w".into(), router: "a1".into() }]);
+        // Not there until asked for: opening adds nothing
+        let cols = |st: &Store| st.conn.prepare("select name from pragma_table_info('groups')").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().count();
+        assert_eq!(cols(&st), 4);
+        assert_eq!(st.group_rex("work").unwrap(), "");
+        assert_eq!(cols(&st), 5);
+        st.group_set_rex("work", "session:s1").unwrap();
+        assert_eq!(st.group_rex("work").unwrap(), "session:s1");
+        // Everything else as it was, the version too
+        assert_eq!(st.groups().unwrap(), was);
+        assert_eq!(st.get("a1").unwrap().title, "keep me");
+        assert_eq!(version(&st), 6);
+        // Opened again (and by a second process): nothing added twice
+        let again = Store::at(st.conn).unwrap();
+        again.rex_column().unwrap();
+        assert_eq!(again.group_of_rex("session:s1").unwrap(), Some("work".into()));
+        // A new registry has the column from the start
+        let fresh = Store::memory();
+        assert_eq!(cols(&fresh), 5);
+        assert_eq!(version(&fresh), VERSION);
+    }
+
+    #[test]
+    fn a_groups_rex_session_goes_with_a_rename_and_away_with_the_group() {
+        let st = Store::memory();
+        st.group_create("fun", "/f").unwrap();
+        st.group_set_rex("fun", "session:s1").unwrap();
+        st.group_set_rex("fun/aca", "session:s2").unwrap();
+        // A group not registered yet gets registered; the reverse lookup finds each
+        assert!(st.groups().unwrap().iter().any(|g| g.path == "fun/aca"));
+        assert_eq!(st.group_of_rex("session:s2").unwrap(), Some("fun/aca".into()));
+        assert_eq!(st.group_of_rex("session:nope").unwrap(), None);
+        assert_eq!(st.group_of_rex("").unwrap(), None);
+        // Renamed, subgroups too: the mapping follows the row
+        st.group_rename("fun", "play").unwrap();
+        assert_eq!(st.groups_rex().unwrap(), [("play".to_string(), "session:s1".to_string()), ("play/aca".into(), "session:s2".into())]);
+        assert_eq!(st.group_of_rex("session:s1").unwrap(), Some("play".into()));
+        // One Rex session holds one group: recording it for another takes it from the first
+        st.group_set_rex("other", "session:s1").unwrap();
+        assert_eq!(st.group_of_rex("session:s1").unwrap(), Some("other".into()));
+        assert_eq!(st.group_rex("play").unwrap(), "");
+        // Forgetting it
+        st.group_set_rex("other", "").unwrap();
+        assert_eq!(st.group_of_rex("session:s1").unwrap(), None);
+        // Removed (subgroups with it): the mapping goes; a group made again with the same name starts without one
+        st.group_remove("play").unwrap();
+        assert_eq!(st.group_of_rex("session:s2").unwrap(), None);
+        assert!(st.groups_rex().unwrap().is_empty());
+        st.group_create("play/aca", "").unwrap();
+        assert_eq!(st.group_rex("play/aca").unwrap(), "");
+        // Dropped (the interface's delete) too
+        st.group_set_rex("x", "session:s3").unwrap();
+        st.group_drop("x").unwrap();
+        assert_eq!(st.group_of_rex("session:s3").unwrap(), None);
+        assert!(st.group_set_rex("", "session:s4").is_err());
     }
 }

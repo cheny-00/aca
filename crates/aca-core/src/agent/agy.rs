@@ -1,7 +1,8 @@
 //! Antigravity CLI 1.5.16 (macOS). A command in the per-launch settings receives JSON on
 //! stdin whenever any title field changes. Its stdout becomes the pane title. A new conversation
-//! gets its ID after startup; a resumed one does not emit SessionStart. Both denial and Esc
-//! return to idle without a Stop hook. Only the transcript in antigravity-cli/brain has the reply.
+//! gets its ID after startup; a resumed one does not emit SessionStart. Denial, Esc and a finished
+//! `/compact` all return to idle without a Stop hook. Only the transcript in antigravity-cli/brain
+//! has the reply, and the checkpoint that tells a compaction from an interrupt.
 //! Hooks and MCP load from an added workspace, but agy sorts workspace paths and runs commands
 //! in the first one. Adding aca's private directory can change the project commands run in.
 
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{Agent, Events, How, Live, lifecycle};
 use crate::config::Tool;
+use crate::key::Key;
 use crate::paths::{self, Res};
 use crate::runtime::{AgyTitle, Run};
 use crate::screen::Seen;
@@ -58,6 +60,11 @@ fn transcript(home: &Path, id: &str) -> Option<PathBuf> {
         .then(|| home.join(".gemini/antigravity-cli/brain").join(id).join(".system_generated/logs/transcript_full.jsonl"))
 }
 
+/// Where conversation `id`'s full record is (it needn't exist yet); None for an id that isn't a plain name
+pub fn transcript_of(id: &str) -> Option<PathBuf> {
+    transcript(&paths::home(), id)
+}
+
 fn title_in(home: &Path, r: &Run) -> Option<String> {
     if let Some(title) = Agy.live_title(r, "") {
         return Some(title);
@@ -69,22 +76,35 @@ fn title_in(home: &Path, r: &Run) -> Option<String> {
     readonly::title(&home.join(".gemini/antigravity-cli/conversation_summaries.db"), id)
 }
 
+/// The newest user input and what came after it.
+#[derive(Debug, PartialEq)]
+struct Turn {
+    prompt: String,
+    reply: Option<String>,
+    /// A `/compact` whose checkpoint was written: it finished compacting, and has no reply.
+    compacted: bool,
+}
+
 /// Stop at the newest user input even if this turn has no assistant text yet.
-fn last_turn(path: &Path) -> Option<(String, Option<String>)> {
+fn last_turn(path: &Path) -> Option<Turn> {
     let len = path.metadata().ok()?.len();
     let mut bytes = 64 * 1024;
     loop {
         let tail = super::tail(path.to_str()?, bytes)?;
-        let mut reply = None;
+        let (mut reply, mut checkpoint) = (None, false);
         for line in tail.lines().rev() {
             let Ok(step) = serde_json::from_str::<Value>(line) else { continue };
             let content = step["content"].as_str().unwrap_or("");
             match step["type"].as_str() {
                 Some("USER_INPUT") => {
                     let prompt = content.split_once("<USER_REQUEST>").and_then(|(_, t)| t.split_once("</USER_REQUEST>"));
-                    return Some((prompt.map_or("", |(p, _)| p.trim()).into(), reply));
+                    let prompt = prompt.map_or("", |(p, _)| p.trim());
+                    // Compacting on its own mid-turn writes a checkpoint too, then carries on with a reply.
+                    let compact = prompt.strip_prefix("/compact").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                    return Some(Turn { prompt: prompt.into(), compacted: compact && checkpoint && reply.is_none(), reply });
                 }
                 Some("PLANNER_RESPONSE") if reply.is_none() && !content.trim().is_empty() => reply = Some(content.to_string()),
+                Some("CHECKPOINT") => checkpoint = true,
                 _ => {}
             }
         }
@@ -135,9 +155,9 @@ impl AgyTitle {
         // The first working redraw can precede both the ID and the USER_INPUT write.
         if same_turn
             && r.prompt.is_empty()
-            && let Some((prompt, _)) = turn.as_ref()
+            && let Some(t) = turn.as_ref()
         {
-            r.prompt = crate::runtime::clip(prompt, 400);
+            r.prompt = crate::runtime::clip(&t.prompt, 400);
         }
         if changed {
             let mut start = json!({"hook_event_name":"SessionStart", "session_id":id, "transcript_path":path});
@@ -150,7 +170,7 @@ impl AgyTitle {
         let state = self.agent_state.as_str();
         if matches!(state, "working" | "tool_use") && !same_turn {
             r.agy_previous_command = 0;
-            hooks.push(json!({"hook_event_name":"UserPromptSubmit", "prompt":turn.as_ref().map(|t| t.0.as_str()).unwrap_or_default()}));
+            hooks.push(json!({"hook_event_name":"UserPromptSubmit", "prompt":turn.as_ref().map(|t| t.prompt.as_str()).unwrap_or_default()}));
         }
         if self.tool_confirmation_pending == Some(true) && (prev.tool_confirmation_pending != Some(true) || !same_turn) {
             r.agy_confirmation += 1;
@@ -164,9 +184,11 @@ impl AgyTitle {
                 "reviewing" => hooks.push(json!({"hook_event_name":"Notification", "notification_type":"elicitation_dialog"})),
                 "error" => hooks.push(json!({"hook_event_name":"StopFailure"})),
                 "idle" if same_turn && r.status != "idle" => {
-                    hooks.push(match turn.as_ref().and_then(|t| t.1.as_ref()) {
-                        Some(reply) => json!({"hook_event_name":"Stop", "last_assistant_message":reply}),
-                        None => json!({"hook_event_name":"Interrupt"}),
+                    hooks.push(match turn.as_ref() {
+                        Some(Turn { reply: Some(reply), .. }) => json!({"hook_event_name":"Stop", "last_assistant_message":reply}),
+                        // Its end lets through the messages held while it compacted, as Claude's does.
+                        Some(Turn { compacted: true, .. }) => json!({"hook_event_name":"PostCompact", "trigger":"manual"}),
+                        _ => json!({"hook_event_name":"Interrupt"}),
                     });
                 }
                 _ => {}
@@ -250,18 +272,18 @@ impl Agent for Agy {
         (!text.starts_with('-') && !text.contains(['\n', '\r'])).then(|| vec!["-i".into()])
     }
 
-    fn trust_keys(&self, lines: &[String]) -> Option<Vec<&'static str>> {
+    fn trust_keys(&self, lines: &[String]) -> Option<Vec<Key>> {
         let tail: Vec<_> = lines.iter().rev().map(|l| l.trim()).filter(|l| !l.is_empty()).take(14).collect();
         let selected = tail.iter().position(|l| *l == "> Yes, I trust this folder")?;
-        tail[selected + 1..].contains(&"Do you trust the contents of this project?").then(|| vec!["Enter"])
+        tail[selected + 1..].contains(&"Do you trust the contents of this project?").then(|| vec![Key::Enter])
     }
 
-    fn permission_keys(&self) -> Option<(&'static str, &'static str)> {
-        Some(("1", "4"))
+    fn permission_keys(&self) -> Option<(Key, Key)> {
+        Some((Key::Char('1'), Key::Char('4')))
     }
 
-    fn interrupt_keys(&self) -> Option<&'static [&'static str]> {
-        Some(&["Escape"])
+    fn interrupt_keys(&self) -> Option<&'static [Key]> {
+        Some(&[Key::Escape])
     }
 
     fn screen(&self, lines: &[String]) -> Seen {
@@ -304,7 +326,7 @@ impl Agent for Agy {
     }
 
     fn last_reply(&self, r: &Run) -> Option<String> {
-        last_turn(&transcript(&paths::home(), &r.conv)?)?.1
+        last_turn(&transcript(&paths::home(), &r.conv)?)?.reply
     }
 }
 
@@ -491,11 +513,12 @@ mod tests {
     fn only_planner_text_after_the_latest_user_input_is_a_reply() {
         let f = std::env::temp_dir().join(paths::short_id());
         fs::write(&f, format!("{TURN}\n{}\n{NO_REPLY}", json!({"type":"GENERIC","content":"x".repeat(70000)}))).unwrap();
-        let (prompt, reply) = last_turn(&f).unwrap();
-        assert!(prompt.starts_with("First run `pwd`"));
-        assert_eq!(reply, None);
+        let turn = last_turn(&f).unwrap();
+        assert!(turn.prompt.starts_with("First run `pwd`"));
+        assert_eq!((turn.reply, turn.compacted), (None, false));
         fs::write(&f, format!("{TURN}\n{}", json!({"type":"GENERIC","content":"x".repeat(70000)}))).unwrap();
-        assert_eq!(last_turn(&f), Some(("Reply with the single word: ok".into(), Some("ok".into()))));
+        let ok = Turn { prompt: "Reply with the single word: ok".into(), reply: Some("ok".into()), compacted: false };
+        assert_eq!(last_turn(&f), Some(ok));
         fs::remove_file(f).unwrap();
         assert!(transcript(Path::new("/test"), "../elsewhere").is_none());
     }
@@ -536,6 +559,46 @@ mod tests {
             }
             fs::remove_dir_all(home).unwrap();
         }
+    }
+
+    // Trimmed 1.5.20 steps of a manual compaction: the checkpoint follows the command, and nothing replies.
+    const COMPACT: &str = r#"{"step_index":994,"type":"USER_INPUT","content":"<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>…</ADDITIONAL_METADATA>"}"#;
+    const CHECKPOINT: &str = r##"{"step_index":995,"type":"CHECKPOINT","source":"SYSTEM","content":"# Resuming from a compaction\n\nYou are continuing work on the task described above"}"##;
+
+    #[test]
+    fn a_finished_compact_lets_held_messages_through_and_is_not_an_interrupt() {
+        let home = std::env::temp_dir().join(paths::short_id());
+        let file = transcript(&home, "c1").unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let working = r#"{"agent_state":"working","conversation_id":"c1"}"#;
+        let idle = working.replace("working", "idle");
+        let ends = |r: &mut Run, steps: String| {
+            fs::write(&file, steps).unwrap();
+            redraw(r, &home, working);
+            let title: AgyTitle = serde_json::from_str(&idle).unwrap();
+            let out = title.apply(r, &home, 456);
+            (out[0].0["hook_event_name"].as_str().unwrap().to_string(), out[0].1.iter().map(|e| e.0).collect::<Vec<_>>())
+        };
+        let mut r = Run { agy: Some(serde_json::from_str(&idle).unwrap()), status: "done".into(), ..Default::default() };
+        let mut steps = format!("{TURN}\n{COMPACT}\n{CHECKPOINT}");
+        assert_eq!(ends(&mut r, steps.clone()), ("PostCompact".into(), vec![]));
+        assert_eq!((r.status.as_str(), r.compacted, r.compacting), ("done", 456, 0));
+        assert_eq!(last_turn(&file).unwrap().reply, None);
+        // A conversation that compacts on its own mid-turn goes on to reply
+        steps.push_str("\n{\"type\":\"PLANNER_RESPONSE\",\"content\":\"carried on\"}");
+        assert_eq!(ends(&mut r, steps).0, "Stop");
+        for (steps, ended) in [
+            // Esc before the checkpoint was written
+            (format!("{TURN}\n{COMPACT}"), "Interrupt"),
+            // Esc after compacting on its own, before any reply
+            (format!("{TURN}\n{}\n{CHECKPOINT}", TURN.lines().next().unwrap()), "Interrupt"),
+            (format!("{TURN}\n{}\n{CHECKPOINT}", COMPACT.replace("/compact", "/compact keep the plan")), "PostCompact"),
+            (format!("{TURN}\n{}\n{CHECKPOINT}", COMPACT.replace("/compact", "/compactify")), "Interrupt"),
+        ] {
+            r.status = "done".into();
+            assert_eq!(ends(&mut r, steps).0, ended);
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -602,8 +665,8 @@ mod tests {
             ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel";
         let screen = lines(ask);
         assert_eq!(Agy.screen(&screen), Seen::Ask("pwd".into()));
-        assert_eq!(Agy.permission_keys(), Some(("1", "4")));
-        assert_eq!(Agy.interrupt_keys(), Some(["Escape"].as_slice()));
+        assert_eq!(Agy.permission_keys(), Some((Key::Char('1'), Key::Char('4'))));
+        assert_eq!(Agy.interrupt_keys(), Some([Key::Escape].as_slice()));
         assert!(!Agy.reports_interrupt());
         let waiting = Run { agy: Some(AgyTitle::default()), status: "waiting".into(), ask_kind: "permission".into(), ..Default::default() };
         assert_eq!(crate::answer::asking(&waiting, &screen).ask, "pwd");
@@ -614,7 +677,7 @@ mod tests {
         assert_eq!(Agy.screen(&lines("○ Running (sleep 30)\nesc to cancel")), Seen::Unsure);
         assert_eq!(Agy.screen(&lines("? for shortcuts")), Seen::Unsure);
         let trust = "Do you trust the contents of this project?\n> Yes, I trust this folder";
-        assert_eq!(Agy.trust_keys(&lines(trust)), Some(vec!["Enter"]));
+        assert_eq!(Agy.trust_keys(&lines(trust)), Some(vec![Key::Enter]));
         assert_eq!(Agy.trust_keys(&lines(&trust.replace("> Yes", "Yes"))), None);
         assert_eq!(Agy.trust_keys(&screen), None);
     }

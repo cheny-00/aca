@@ -69,6 +69,7 @@ pub struct Pal {
     pub claude: Color,
     pub codex: Color,
     pub pi: Color,
+    pub omp: Color,
     pub opencode: Color,
     pub agy: Color,
     pub total: Color,
@@ -105,7 +106,7 @@ pub struct Pal {
 }
 
 /// (category, name, where it's used, the field). `aca theme` lists them in this order; changing a color looks it up by name
-fn tokens(p: &mut Pal) -> [(&'static str, &'static str, &'static str, &mut Color); 35] {
+fn tokens(p: &mut Pal) -> [(&'static str, &'static str, &'static str, &mut Color); 36] {
     [
         (
             t!("界面", "Interface"),
@@ -188,6 +189,7 @@ fn tokens(p: &mut Pal) -> [(&'static str, &'static str, &'static str, &mut Color
         (t!("账号", "Accounts"), "claude", t!("列表中 Claude 的账号名", "Claude account names in the list"), &mut p.claude),
         (t!("账号", "Accounts"), "codex", t!("列表中 Codex 的账号名", "Codex account names in the list"), &mut p.codex),
         (t!("账号", "Accounts"), "pi", t!("列表中 Pi 的账号名", "Pi account names in the list"), &mut p.pi),
+        (t!("账号", "Accounts"), "omp", t!("列表中 omp 的账号名", "omp account names in the list"), &mut p.omp),
         (t!("账号", "Accounts"), "opencode", t!("列表中 OpenCode 的账号名", "OpenCode account names in the list"), &mut p.opencode),
         (t!("账号", "Accounts"), "agy", t!("列表中 Antigravity 的账号名", "Antigravity account names in the list"), &mut p.agy),
         (
@@ -256,6 +258,7 @@ const LIGHT: Pal = Pal {
     claude: Color::Rgb(0xC2, 0x41, 0x0C),
     codex: Color::Rgb(0x25, 0x63, 0xEB),
     pi: Color::Rgb(0x0F, 0x76, 0x6E),
+    omp: Color::Rgb(0x7C, 0x3A, 0xED),
     opencode: Color::Rgb(0xBE, 0x18, 0x5D),
     agy: Color::Rgb(0x0E, 0x74, 0x90),
     series: &[
@@ -309,6 +312,7 @@ const DARK: Pal = Pal {
     claude: Color::Rgb(0xFA, 0xB3, 0x87),
     codex: Color::Rgb(0x89, 0xB4, 0xFA),
     pi: Color::Rgb(0x94, 0xE2, 0xD5),
+    omp: Color::Rgb(0xCB, 0xA6, 0xF7),
     opencode: Color::Rgb(0xF4, 0x72, 0xB6),
     agy: Color::Rgb(0x67, 0xE8, 0xF9),
     series: &[

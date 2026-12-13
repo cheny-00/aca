@@ -1,3 +1,5 @@
+mod bot;
+
 use super::{Sandbox, add_config, session_events, write};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
@@ -107,10 +109,16 @@ fn bot_posts_to_the_desk_or_its_sessions_thread_and_follows_its_lifetime() {
     discord.setting("workers", "false");
     discord.emit("agent.waiting", &worker, &["via=Discord", "ask=Which?"]);
     assert_eq!(discord.calls(), [json!(["POST",path,{"content":"? <@42> Which?","allowed_mentions":{"parse":[],"users":["42"]}}])]);
+    // The desk posts every turn in the main channel, marked when Discord didn't start it
+    discord.emit("turn.done", &desk, &["last=local turn"]);
+    assert_eq!(discord.calls(), [json!(["POST","channels/111/messages",{"content":"✓ local turn","allowed_mentions":{"parse":[]}}])]);
+    // Project channels off: as before, its own thread
+    discord.setting("projects", "false");
     discord.emit("turn.done", &desk, &["last=local turn"]);
     let other = discord.thread(&desk);
     assert_ne!(other, thread);
     assert_eq!(discord.calls()[1][1], format!("channels/{other}/messages"));
+    discord.setting("projects", "true");
 
     // A missing channel is recoverable from either the HTTP status or the Discord error code.
     let mut current = thread;
@@ -164,13 +172,14 @@ fn bot_reads_new_messages_only_in_changed_known_threads_and_reports_a_missing_se
     let Some(sb) = Sandbox::new("discord-threads-pull") else { return };
     let desk = desk(&sb);
     let worker = sb.aca(&["new", "fake", &sb.proj(), "-t", "working"]);
+    let resting = sb.aca(&["new", "fake", &sb.proj(), "-t", "resting"]);
     let discord = Discord::install(&sb);
     discord.setting("user", "42");
-    for id in [&worker, &desk] {
+    for id in [&worker, &resting] {
         discord.emit("turn.done", id, &["last=finished"]);
     }
     let thread = discord.thread(&worker);
-    let idle = discord.thread(&desk);
+    let idle = discord.thread(&resting);
     let created: u64 = thread.parse().unwrap();
     let msg = |id: u64, user: &str, bot: bool, content: &str| json!({"id":id.to_string(),"author":{"id":user,"bot":bot},"content":content});
     let active = |last: u64| {
@@ -291,4 +300,53 @@ fn bot_takes_its_own_mention_off_the_front_of_what_you_say() {
     pull();
     assert_eq!(urls(), ["channels/111/messages?after=109&limit=100", "users/@me", "guilds/222/roles"]);
     assert_eq!(sent()[6..], ["<@&555> 角色", "本人", "又一次"]);
+}
+
+/// The bot's service is on, yet neither running nor loaded in launchd (a reload that failed, say), so nothing would start it
+/// again: it's named as a problem, and once the heartbeat is stale the minute timer installs it again, with a line in the
+/// plugin log, at most once in 10 minutes
+#[test]
+fn the_minute_timer_installs_the_bots_service_again_when_its_on_but_launchd_lost_it() {
+    let Some(sb) = Sandbox::new("discord-revive") else { return };
+    let discord = Discord::install(&sb);
+    discord.setting("user", "42");
+    discord.answer("GET", "channels/111", json!({"guild_id":"222"}));
+    discord.answer("GET", "guilds/222/threads/active", json!({"threads":[]}));
+    let plist = sb.home.join("state/services/com.aca.service.aca-discord.bot.plist");
+    let log = || fs::read_to_string(sb.home.join("state/plugin-logs/aca.discord.log")).unwrap_or_default();
+    let said = || log().matches("aca.discord: the bot's service was on but neither running nor loaded: ").count();
+    // The way launchd runs it: the output goes to the plugin's log
+    let tick = || discord.run(&["plugin", "timer", "tick", "aca.discord.pull"]);
+    // Loaded, its wrapper not started yet (launchd would start it at once): left alone, no heartbeat or not
+    assert!(plist.exists());
+    tick();
+    assert_eq!(said(), 0, "{}", log());
+    assert!(!discord.run(&["plugin", "ls"]).contains("常驻服务 bot"));
+
+    fs::remove_file(&plist).unwrap();
+    let ls = discord.run(&["plugin", "ls"]);
+    assert!(ls.contains("aca.discord:常驻服务 bot 已开启,但系统服务未安装(aca plugin service restart aca.discord.bot)"), "{ls}");
+    // A fresh heartbeat: the bot is online after all, the timer has nothing to do
+    let beat = sb.home.join("state/plugins/aca.discord/heartbeat-111");
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    write(&beat, &now().to_string());
+    tick();
+    assert!(!plist.exists() && said() == 0, "{}", log());
+    // Stale: installed again, said once
+    write(&beat, &(now() - 100).to_string());
+    tick();
+    assert!(plist.exists(), "{}", log());
+    assert_eq!(said(), 1, "{}", log());
+    assert!(log().contains("neither running nor loaded: 已重新安装 aca.discord.bot\n"), "{}", log());
+    assert!(!discord.run(&["plugin", "ls"]).contains("常驻服务 bot"));
+    // Lost again within 10 minutes: left alone
+    fs::remove_file(&plist).unwrap();
+    tick();
+    assert!(!plist.exists());
+    assert_eq!(said(), 1, "{}", log());
+    // 10 minutes later: again
+    write(&sb.home.join("state/plugins/aca.discord/bot-revived"), &(now() - 601).to_string());
+    tick();
+    assert!(plist.exists());
+    assert_eq!(said(), 2, "{}", log());
 }

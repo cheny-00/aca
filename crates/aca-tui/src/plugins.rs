@@ -78,6 +78,8 @@ pub struct Row {
     pub alerts: Vec<String>,
     /// The gateway plugin: whether it's running now, how many connections, how many servers under it
     pub live: Option<String>,
+    /// Its services (`[[services]]`), one line each: the command id, running or not (with its pid)
+    pub services: Vec<String>,
     /// Bundled with aca, not installed yet: listed under "Available", ⏎ installs
     pub available: bool,
     /// Not installed yet: what installing it brings (as the manifest says, see `Manifest::brings`)
@@ -141,6 +143,10 @@ pub fn load() -> Vec<Row> {
                         r.live = gateway_live(e.enabled);
                     }
                     r.lacks = m.missing();
+                    r.services = plugin::service::rows(&e, &m)
+                        .iter()
+                        .map(|s| format!("{} {}", s.id.rsplit_once('.').map_or(s.id.as_str(), |(_, run)| run), s.state()))
+                        .collect();
                     r.alerts = problems.iter().filter(|p| p.plugin == e.id).map(|p| p.text(now)).collect();
                     (r.name, r.version, r.description) = (m.name, m.version, m.description);
                     if from == Origin::Mine && r.description.is_empty() {
@@ -658,6 +664,19 @@ impl Page {
             ]));
             out.push(Line::raw(""));
         }
+        // Services: whether each is running, written like the gateway's state (failures are listed above, like a timer's)
+        if !r.services.is_empty() {
+            let label = t!("常驻服务", "services");
+            let pad = " ".repeat(label.width() + 2);
+            for (i, l) in r.services.iter().enumerate() {
+                let head = if i == 0 { format!("{label}  ") } else { pad.clone() };
+                out.push(Line::from(vec![
+                    Span::styled(head, kit::dim()),
+                    Span::raw(kit::clip(l, w.saturating_sub(label.width() + 2)).trim_end().to_string()),
+                ]));
+            }
+            out.push(Line::raw(""));
+        }
         let mut hl = None;
         if let Some(d) = detail {
             let (body, at) = d.body(w, self.focus == Focus::Detail);
@@ -1126,6 +1145,19 @@ mod tests {
             assert!(t.contains("出错") && t.contains("钩子 turn.done 退出码 3 · 5m 前") && t.contains("z 日志"), "{t}");
             // The off one (my.local) is still marked 「关着」 ("off") as before
             assert!(t.lines().any(|l| l.contains(" [ ] Local") && !l.contains("已关闭")), "{t}");
+        });
+    }
+
+    /// A plugin with services: the right side says for each whether it's running, with its pid
+    #[test]
+    fn a_plugins_services_say_whether_theyre_running() {
+        i18n::with(Lang::Zh, || {
+            let mut rows = two();
+            rows[0].services = vec!["bot 运行中 · pid 4242".into(), "relay 未运行".into()];
+            set(rows);
+            let t = text_in(&page(), 110, 30).join("\n");
+            assert!(t.lines().any(|l| l.contains("常驻服务  bot 运行中 · pid 4242")), "{t}");
+            assert!(t.lines().any(|l| l.contains("          relay 未运行")), "{t}");
         });
     }
 

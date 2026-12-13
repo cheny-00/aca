@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::{Agent, How, Live};
 use crate::config::Tool;
+use crate::key::Key;
 use crate::paths::{self, Res};
 use crate::runtime::Run;
 use crate::screen::{self, Seen};
@@ -115,7 +116,7 @@ pub(crate) fn configure_router(
 }
 
 fn extra(tool: &Tool, s: &Session) -> Vec<String> {
-    if tool.router_dirs.is_some() { tool.args.clone() } else { super::extra(tool, s) }
+    if tool.router_dirs.is_some() { tool.args.clone() } else { super::model::launch_args("claude", &tool.args, &s.args) }
 }
 
 fn router_settings(all: &str, project: &Path, cwd: &Path, account: &Path) -> Res<String> {
@@ -538,6 +539,25 @@ impl Agent for Claude {
         true
     }
 
+    /// Since 2.1.339 a conversation record notes the sign-in it began on (`session-owner` lines). Resumed under a sign-in from
+    /// another organization, it stops at a dialog before it starts, and continuing there makes a copy named after its first
+    /// prompt plus " (Branch)", which then replaced the session's title (seen 2026-12-08 and 12-10). Claude's own hint is to
+    /// add --fork-session; tested on 2.1.345, that way it starts straight at the input box and the copy keeps the
+    /// conversation's name
+    fn rehome_in_copy(&self) -> bool {
+        true
+    }
+
+    fn last_model(&self, r: &Run) -> Option<super::ModelChoice> {
+        super::model::transcript_model(Path::new(&r.transcript), "assistant", |v| {
+            if v["isSidechain"] == true {
+                return None;
+            }
+            let model = v["message"]["model"].as_str().filter(|m| !m.is_empty() && *m != "<synthetic>")?.into();
+            Some(super::ModelChoice { model, effort: None })
+        })
+    }
+
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>> {
         // Inside a sandbox: none of the files below exist there (see crate::sandbox)
         if tool.bare {
@@ -616,8 +636,7 @@ impl Agent for Claude {
 
     /// The process name is claude, or just a version number (`2.1.284`: it installs files named by version)
     fn runs_as(&self, comm: &str) -> bool {
-        let version = comm.split('.').count() == 3 && comm.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-        comm == "claude" || version
+        comm == "claude" || super::versioned(comm)
     }
 
     fn last_reply(&self, r: &Run) -> Option<String> {
@@ -645,15 +664,32 @@ impl Agent for Claude {
         Some('❯')
     }
 
+    /// `/compact [instructions]`; PreCompact reports it (trigger manual), tested on 2.1.300
+    fn compact(&self) -> Option<super::Compact> {
+        Some(super::Compact { command: "/compact", hint: true })
+    }
+
+    /// The spinner line above the input box while it compacts: "✻ Compacting conversation… (1m 5s · esc to interrupt)"
+    fn compacting(&self, lines: &[String]) -> bool {
+        super::near_bottom(lines, "Compacting conversation")
+    }
+
     /// The permission prompt's number and order of options vary (4 seen on 2.1.294, with "No" 4th), so do only two things:
     /// approve with 1, deny with Esc
-    fn permission_keys(&self) -> Option<(&'static str, &'static str)> {
-        Some(("1", "Escape"))
+    fn permission_keys(&self) -> Option<(Key, Key)> {
+        Some((Key::Char('1'), Key::Escape))
+    }
+
+    /// AskUserQuestion's dialog says "Esc to cancel". Cancelled, the tool use is rejected ("The user doesn't want to proceed
+    /// with this tool use … STOP what you are doing and wait for the user to tell you how to proceed"), the turn ends
+    /// ("[Request interrupted by user for tool use]") and no hook follows, not even Stop: as seen in a 2.1.314 transcript
+    fn dismiss_key(&self) -> Option<Key> {
+        Some(Key::Escape)
     }
 
     /// One Esc stops it while running (no hook at all, not even Stop)
-    fn interrupt_keys(&self) -> Option<&'static [&'static str]> {
-        Some(&["Escape"])
+    fn interrupt_keys(&self) -> Option<&'static [Key]> {
+        Some(&[Key::Escape])
     }
 
     fn opening(&self, text: &str) -> Option<Vec<String>> {
@@ -662,12 +698,13 @@ impl Agent for Claude {
 
     /// "Accessing workspace: … ❯ No, exit / Yes, I trust this folder … Enter to confirm · Esc to cancel".
     /// On 2.1.29x the cursor starts on No (Enter right away exits); earlier it was "1. Yes, I trust this folder / 2. No, exit".
+    /// The last line is "enter to confirm · esc to cancel" on 2.1.34x: read in either case.
     /// Only recognized when the two options are next to each other with the cursor on one of them; move the cursor to Yes and
     /// press Enter
-    fn trust_keys(&self, lines: &[String]) -> Option<Vec<&'static str>> {
+    fn trust_keys(&self, lines: &[String]) -> Option<Vec<Key>> {
         let rows: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
         let tail = &rows[rows.len().saturating_sub(12)..];
-        if !tail.iter().any(|l| l.contains("Enter to confirm")) {
+        if !tail.iter().any(|l| l.to_ascii_lowercase().contains("enter to confirm")) {
             return None;
         }
         // An option line without the leading cursor and number
@@ -680,8 +717,8 @@ impl Agent for Claude {
             return None;
         }
         let at = [yes, no].into_iter().find(|&i| tail[i].starts_with('❯'))?;
-        let mut keys = vec![if yes > at { "Down" } else { "Up" }; yes.abs_diff(at)];
-        keys.push("Enter");
+        let mut keys = vec![if yes > at { Key::Down } else { Key::Up }; yes.abs_diff(at)];
+        keys.push(Key::Enter);
         Some(keys)
     }
 
@@ -871,14 +908,17 @@ mod tests {
     fn the_folder_trust_question_is_answered_by_walking_to_yes() {
         // Copied from 2.1.29x: the cursor starts on No
         let ask = "────────────────\n Accessing workspace:\n\n /p/api\n\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team). If not,\n take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n";
-        assert_eq!(Claude.trust_keys(&lines(ask)), Some(vec!["Down", "Enter"]));
+        assert_eq!(Claude.trust_keys(&lines(ask)), Some(vec![Key::Down, Key::Enter]));
+        // 2.1.34x writes the keys in lower case
+        let lower = ask.replace("Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel");
+        assert_eq!(Claude.trust_keys(&lines(&lower)), Some(vec![Key::Down, Key::Enter]));
         // An earlier version: numbered, with Yes on top and the cursor on it
         let old = " Do you trust the files in this folder?\n\n /p/api\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n Enter to confirm · Esc to cancel\n";
-        assert_eq!(Claude.trust_keys(&lines(old)), Some(vec!["Enter"]));
+        assert_eq!(Claude.trust_keys(&lines(old)), Some(vec![Key::Enter]));
         // Cursor on No below: move up
         let below = " ❯ 2. No, exit\n".to_string();
         let up = old.replace(" ❯ 1. Yes", "   1. Yes").replace("   2. No, exit\n", &below);
-        assert_eq!(Claude.trust_keys(&lines(&up)), Some(vec!["Up", "Enter"]));
+        assert_eq!(Claude.trust_keys(&lines(&up)), Some(vec![Key::Up, Key::Enter]));
         // Other prompts, text that mentions these words, half-drawn ones (cursor not shown yet): don't press
         let perm = "● 要改 3 个文件\n\n Do you want to make this edit to main.rs?\n ❯ 1. Yes\n   2. Yes, allow all edits during this session\n   3. No\n\n Esc to cancel\n";
         assert_eq!(Claude.trust_keys(&lines(perm)), None);
@@ -915,7 +955,7 @@ mod tests {
             Tool { bare: true, plugin_dirs: vec!["/st/p".into()], args: vec!["--model".into(), "opus".into()], ..Default::default() };
         assert_eq!(
             Claude.argv(&bare, &s("c-1"), &How::Resume("c-9".into()), "/aca").unwrap().join(" "),
-            "claude --resume c-9 --model opus --model haiku"
+            "claude --resume c-9 --model haiku"
         );
         // aca's mod is passed at startup like the hooks: right after --settings, with your own arguments still last
         assert_eq!(
@@ -1218,6 +1258,18 @@ mod tests {
         lines(&format!(
             "{above}\n{bar}{title}\n❯ \n{bar}\n  ━━╌╌ 20% │ Opus 5.5 │ aca\n  $56.854 6446m53s\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"
         ))
+    }
+
+    #[test]
+    fn its_compaction_spinner_is_told_apart_from_the_command_and_from_a_finished_one() {
+        assert_eq!(Claude.compact(), Some(super::super::Compact { command: "/compact", hint: true }));
+        assert!(Claude.compacting(&with_input("❯ /compact 留下登录\n✻ Compacting conversation… (1m 5s · esc to interrupt)", "")));
+        // Just typed, or done: "Compacted" is no spinner
+        assert!(!Claude.compacting(&with_input("❯ /compact", "")));
+        assert!(!Claude.compacting(&with_input("❯ /compact\n  ⎿  Compacted (ctrl+o to see full summary)", "")));
+        // Far above the input box, in what it wrote: not its spinner
+        let far = format!("✻ Compacting conversation… (3s · esc to interrupt)\n{}", "  正文\n".repeat(10));
+        assert!(!Claude.compacting(&with_input(&far, "")));
     }
 
     #[test]

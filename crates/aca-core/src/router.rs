@@ -40,6 +40,7 @@ pub fn title(group: &str) -> String {
 /// A new router's opening message. `scratch`: the group sessions that belong to no project start in (empty = there's none),
 /// named as the usual place it pulls sessions over from
 pub fn brief(group: &str, scratch: &str) -> String {
+    let compact = compact_first();
     let from = match scratch {
         "" => String::new(),
         s if s == group => String::new(),
@@ -53,6 +54,7 @@ pub fn brief(group: &str, scratch: &str) -> String {
 - 有合适的会话就把单交给它:aca task give <单号> <id> \"…\"(它会收到这张单和你说的话);没有就新建一个来做:aca new <工具> <目录> --parent - -g {group} -t <标题> --task <单号> --say \"…\"。--parent - 和 -g 都要写:新会话的结果直接回到用户那里,不经过你
 - 一张单要等另一张:先不交,写清它在等什么,aca task set <单号> --note \"等 #9:原因\"。收到「#9 完成」时,看哪些还没交的单可以交出去了。单做完由做它的会话自己标,你不标
 - 不值得开单的小事(问一句、补一句):aca msg <id> \"…\"
+- {compact}
 - 用户提到别的分组里和这个项目有关的会话{from}:用 aca move --tree <id>… {group} 拉过来,不用先问
 - 要长期记住的事写进项目的笔记:aca note add \"…\";已有的:aca note ls
 - 每次只回用户一两句:开了哪张单、交给了谁、拉了哪些。定不了的,用选择题问用户",
@@ -63,6 +65,7 @@ pub fn brief(group: &str, scratch: &str) -> String {
 - Hand the ticket to a session that fits: aca task give <N> <id> \"…\" (it's sent the ticket and what you said); when none does, start one on it: aca new <TOOL> <DIR> --parent - -g {group} -t <TITLE> --task <N> --say \"…\". Always write both --parent - and -g: what the new session does goes straight back to the user, not through you
 - A ticket that has to wait for another: don't hand it over yet, and write what it waits for, aca task set <N> --note \"waits for #9: why\". When you're told “#9 done”, see which tickets not handed over can go out now. The session doing a ticket marks it done itself; you don't
 - Small things not worth a ticket (a question, a word more): aca msg <id> \"…\"
+- {compact}
 - Sessions in other groups that the user says belong to this project{from}: pull them over with aca move --tree <id>… {group}, without asking first
 - What should be remembered goes into the project's notes: aca note add \"…\"; what's there: aca note ls
 - Answer the user in a sentence or two: which ticket you made, who got it, which sessions you pulled over. What you can't decide, ask the user as a multiple-choice question"
@@ -93,6 +96,8 @@ pub fn session_line(row: &crate::status::Row, project_dir: &str, tasks: &[crate:
         if row.account.is_empty() { row.tool.clone() } else { format!("{}:{}", row.tool, row.account) },
         row.title.clone(),
     ];
+    // How full its context is, with the mark when it should be compacted before new work (filled in by status::with_context)
+    parts.extend(row.context.map(|c| c.said()));
     if crate::paths::real(&row.dir) != crate::paths::real(project_dir) {
         parts.push(row.dir.clone());
     }
@@ -122,6 +127,51 @@ fn section(out: &mut Vec<String>, name: &str, lines: Vec<String>) {
     out.extend(lines);
 }
 
+/// The desk's handoff lists the sessions of each project active within this long, so it can hand work to them directly
+const DESK_RECENT: u64 = 86400;
+/// At most this many of them per project, and this many in all
+const DESK_PER_PROJECT: usize = 5;
+const DESK_SESSIONS: usize = 25;
+
+/// The desk handoff's list of projects: name, directory, router; under each, the sessions the desk can hand work to
+/// directly, router or not: up and active in the last day, the latest first, a few per project and a few in all
+fn desk_projects<'a>(
+    groups: impl Iterator<Item = &'a crate::store::Group>,
+    rows: &[crate::status::Row],
+    routers: &[(String, String)],
+    tasks: &[Task],
+    now: u64,
+) -> Vec<String> {
+    let fallback = crate::config::new_group_dir();
+    let mut out = vec![];
+    let mut shown = 0;
+    for g in groups {
+        let (path, _) = defaults(g, rows, &fallback);
+        let router = routers.iter().find(|(name, _)| *name == g.path).map(|(_, id)| id.as_str());
+        out.push(format!("{}  {path}  {}", g.path, router.map_or(t!("无 router", "no router").into(), |id| format!("@{id}"))));
+        let mut recent: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                r.group == g.path
+                    && Some(r.id.as_str()) != router
+                    && !matches!(r.state, crate::status::State::Exited | crate::status::State::Stopped)
+                    && r.active >= now.saturating_sub(DESK_RECENT)
+            })
+            .collect();
+        recent.sort_by_key(|r| (std::cmp::Reverse(r.active), r.order));
+        let room = DESK_SESSIONS - shown;
+        let more = recent.len().saturating_sub(DESK_PER_PROJECT.min(room));
+        for row in recent.into_iter().take(DESK_PER_PROJECT.min(room)) {
+            shown += 1;
+            out.push(format!("  {}", session_line(row, &path, tasks, now)));
+        }
+        if more > 0 {
+            out.push(format!("  {}", tr!("另有 {more} 个", "{more} more")));
+        }
+    }
+    out
+}
+
 /// Registry snapshot at the beginning of a Claude router conversation, and the directory the snapshot describes.
 pub(crate) fn handoff(
     store: &Store,
@@ -131,7 +181,8 @@ pub(crate) fn handoff(
     say: Option<&str>,
     mail: &[crate::inbox::Msg],
 ) -> Res<(String, String)> {
-    let rows = crate::status::peek(store)?;
+    let mut rows = crate::status::peek(store)?;
+    crate::status::with_context(&crate::config::load(), &mut rows);
     let groups = store.groups()?;
     let group =
         groups.iter().find(|g| g.path == session.group).ok_or_else(|| tr!("找不到项目 {}", "Project not found: {}", session.group))?;
@@ -140,13 +191,8 @@ pub(crate) fn handoff(
     if role == RouterRole::Desk {
         out.push(t!("总台交接 · 项目", "Desk handoff · Projects").into());
         let routers = store.routers()?;
-        let fallback = crate::config::new_group_dir();
-        for g in groups.iter().filter(|g| g.path != group.path) {
-            let (path, _) = defaults(g, &rows, &fallback);
-            let router =
-                routers.iter().find(|(name, _)| *name == g.path).map_or(t!("无 router", "no router").into(), |(_, id)| format!("@{id}"));
-            out.push(format!("{}  {path}  {router}", g.path));
-        }
+        let tasks = store.tasks()?;
+        out.extend(desk_projects(groups.iter().filter(|g| g.path != group.path), &rows, &routers, &tasks, now));
     }
     out.push(tr!("项目交接 · {}", "Project handoff · {}", group.path));
     out.push(tr!("项目目录  {dir}", "Project directory  {dir}"));
@@ -243,6 +289,15 @@ pub fn age(sec: u64) -> String {
     }
 }
 
+/// The line of a Codex router's or the desk's opening on compacting a session before handing it new work (a Claude one has it
+/// in its rules, `plugins/router/agent/agents/`): it goes by the mark aca puts on the session (`context.over`), not by numbers
+fn compact_first() -> String {
+    tr!(
+        "把活交给已有的会话之前(aca msg、aca task give,或开单时 --to 写它):先看 aca ls --json 里它的 context。over 为 true、而且是新的一段活(不是接着它正在做的事补一句细节):先 aca compact <id> \"<新活要用到的东西>\" --after-turn --start,再马上交,不用等,aca 会等它压完再送过去。用户说别压、它正在运行、或者这件活就是接着它上一句做的:不压。回用户时提一句压了哪个会话",
+        "Before handing work to an existing session (aca msg, aca task give, or a ticket with --to set to it), look at its context in aca ls --json. When over is true and the work starts something new (not a detail on what it is doing now): first aca compact <id> \"<what the new work needs>\" --after-turn --start, then hand the work over at once without waiting: aca delivers it once the compaction is done. Don't compact when the user says not to, when it is running, or when the work directly continues its last exchange. Mention which session you compacted when you answer the user"
+    )
+}
+
 /// What the desk is called. The desk is the router of the group sessions that belong to no project start in: it takes
 /// what the user doesn't know whom to hand to, whichever group that turns out to be for
 pub fn desk_title() -> String {
@@ -252,12 +307,14 @@ pub fn desk_title() -> String {
 /// The desk's opening message. `scratch`: its own group, where what belongs to no project is started; `dir`: the
 /// directory that group works in
 pub fn desk_brief(scratch: &str, dir: &str) -> String {
+    let compact = compact_first();
     tr!(
         "你是 aca 的总台:用户把不知道该交给谁的事交给你(在界面里说的,或者从别的渠道发来的),你把它交给合适的会话。你只分发,不自己动手做,不验收,也不建项目。
 
 - 有哪些项目:aca group ls --json(path 是项目名,default_path 是它的目录,router 是它的 router 的 id,空的就是没有);某个项目的会话:aca ls --json 里 group 是它的;某一个在做什么:aca show <id>、aca output <id>
-- 已经有会话在做这件事:交给它,aca msg <id> \"…\"
-- 属于某个项目:在那个项目里开一张任务单,aca task add -g <项目> -t <名字> --criteria \"做到什么算完成\",它打印单号(#9)。项目有 router 时,router 会收到这张单、由它交出去,你不用再发
+- 用户点名了会话,或者已经有会话在做这件事:直接交给它,aca msg <id> \"…\",不管它在哪个项目、项目有没有 router
+- {compact}
+- 属于某个项目:在那个项目里开一张任务单,aca task add -g <项目> -t <名字> --criteria \"做到什么算完成\",它打印单号(#9)。项目有 router 时,router 会收到这张单、由它交出去,你不用再发;用户要你直接派、或者事情小而清楚时,你也可以照下一条自己交
 - 那个项目没有 router:单由你交。有合适的会话:aca task give <单号> <id> \"…\";没有就新建一个来做:aca new <工具> <项目的目录> --parent - -g <项目> -t <标题> --task <单号> --say \"…\"。--parent - 和 -g 都要写:新会话的结果直接回到用户那里,不经过你;<工具> 照那个项目里别的会话的 tool 和 account 写成 工具:账号
 - 不属于哪个项目:aca new <工具> {dir} --parent - -g {scratch} -t <标题> --say \"…\"
 - 看不出属于哪:用选择题问用户,列出最可能的两三个项目和「{scratch}」
@@ -266,8 +323,9 @@ pub fn desk_brief(scratch: &str, dir: &str) -> String {
         "You are aca's desk: the user hands you what they don't know whom to give to (said in the interface, or sent in from another channel) and you pass it to the right session. You only dispatch: you don't do the work yourself, you don't check it, and you don't create projects.
 
 - The projects: aca group ls --json (path is a project's name, default_path its directory, router the id of its router, empty when it has none); a project's sessions: the ones whose group is it in aca ls --json; what one of them is doing: aca show <id>, aca output <id>
-- A session is already on it: hand it over, aca msg <id> \"…\"
-- It belongs to a project: make a task ticket there, aca task add -g <PROJECT> -t <TITLE> --criteria \"what counts as done\", which prints its number (#9). A project with a router: the router is told of the ticket and hands it out, you send nothing more
+- The user names a session, or one is already on it: hand it over directly, aca msg <id> \"…\", whatever project it's in and whether that has a router
+- {compact}
+- It belongs to a project: make a task ticket there, aca task add -g <PROJECT> -t <TITLE> --criteria \"what counts as done\", which prints its number (#9). A project with a router: the router is told of the ticket and hands it out, you send nothing more; when the user asks you to dispatch it yourself, or it's small and clear, you may hand it over as below
 - That project has no router: the ticket is yours to hand over. To a session that fits: aca task give <N> <id> \"…\"; when none does, start one on it: aca new <TOOL> <PROJECT-DIR> --parent - -g <PROJECT> -t <TITLE> --task <N> --say \"…\". Always write both --parent - and -g: what the new session does goes straight back to the user, not through you; for <TOOL> write TOOL:ACCOUNT from the tool and account of that project's other sessions
 - It belongs to no project: aca new <TOOL> {dir} --parent - -g {scratch} -t <TITLE> --say \"…\"
 - You can't tell where it belongs: ask the user as a multiple-choice question, listing the two or three likeliest projects and “{scratch}”
@@ -345,6 +403,166 @@ mod tests {
             assert_eq!(got.split("Project notes\n").nth(1).unwrap().split("\nSessions").next().unwrap().lines().count(), 10);
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The desk reaches a project's sessions directly, router or not: under each project the ones up and active in the last
+    /// day, latest first, without the router, at most five each (then how many more) and 25 in all
+    #[test]
+    fn the_desk_handoff_names_each_projects_recent_sessions_so_it_can_hand_them_work() {
+        use crate::status::{Row, State};
+        let row = |id: &str, group: &str, state: State, active: u64| Row {
+            id: id.into(),
+            title: format!("{id} title"),
+            state,
+            tool: "claude".into(),
+            account: "team".into(),
+            group: group.into(),
+            dir: "/p".into(),
+            parent: String::new(),
+            fork_of: String::new(),
+            tmux: String::new(),
+            pane: String::new(),
+            attached: 0,
+            conv: String::new(),
+            ask: String::new(),
+            ran: 0,
+            active,
+            bg: 0,
+            locked: false,
+            created: 0,
+            order: 0,
+            tokens: Default::default(),
+            idle_stopped: 0,
+            context: None,
+        };
+        let group = |path: &str| crate::store::Group { path: path.into(), default_path: "/p".into(), ..Default::default() };
+        let groups = [group("app"), group("lib"), group("big")];
+        let mut rows = vec![
+            row("w-run", "app", State::Running, 99_990),
+            row("w-idle", "app", State::Idle, 90_000),
+            row("w-old", "app", State::Idle, 100_000 - 86_401),
+            row("w-stop", "app", State::Stopped, 99_999),
+            row("w-exit", "app", State::Exited, 99_999),
+            row("r-app", "app", State::Idle, 99_999),
+            row("l-ask", "lib", State::Ask, 99_000),
+        ];
+        for i in 0..30 {
+            rows.push(row(&format!("b{i:02}"), "big", State::Idle, 99_000 - i));
+        }
+        let routers = [("app".to_string(), "r-app".to_string())];
+        let tasks = [Task { n: 3, group: "app".into(), session: "w-run".into(), ..Default::default() }];
+        i18n::with(Lang::En, || {
+            let got = desk_projects(groups[..2].iter(), &rows, &routers, &tasks, 100_000);
+            assert_eq!(
+                got,
+                [
+                    "app  /p  @r-app",
+                    "  w-run  ● running 10s  claude:team  w-run title  #3",
+                    "  w-idle  ○ idle 2h  claude:team  w-idle title",
+                    "lib  /p  no router",
+                    "  l-ask  ◆ needs you 16m  claude:team  l-ask title",
+                ]
+            );
+            let got = desk_projects(groups.iter(), &rows, &routers, &tasks, 100_000);
+            assert_eq!(got.iter().filter(|l| l.starts_with("  b")).count(), 5);
+            assert!(got.contains(&"  25 more".to_string()), "{got:?}");
+            let wide: Vec<_> = (0..6).map(|i| group(&format!("g{i}"))).collect();
+            let many: Vec<_> = (0..6)
+                .flat_map(|g| (0..5).map(move |i| (g, i)))
+                .map(|(g, i)| row(&format!("s{g}{i}"), &format!("g{g}"), State::Idle, 99_000))
+                .collect();
+            let got = desk_projects(wide.iter(), &many, &[], &[], 100_000);
+            assert_eq!(got.iter().filter(|l| l.starts_with("  s")).count(), 25);
+            assert_eq!(got.last().unwrap(), "  5 more");
+        });
+    }
+
+    /// A session's line says how full its context is, with the mark a router goes by; without one the line is as before
+    #[test]
+    fn a_session_line_carries_how_full_its_context_is_and_the_mark() {
+        use crate::agent::context::Usage;
+        use crate::status::{Row, State};
+        let mut row = Row {
+            id: "w1".into(),
+            title: "修登录".into(),
+            state: State::Idle,
+            tool: "claude".into(),
+            account: "team".into(),
+            group: "app".into(),
+            dir: "/p".into(),
+            parent: String::new(),
+            fork_of: String::new(),
+            tmux: String::new(),
+            pane: String::new(),
+            attached: 0,
+            conv: String::new(),
+            ask: String::new(),
+            ran: 0,
+            active: 92_800,
+            bg: 0,
+            locked: false,
+            created: 0,
+            order: 0,
+            tokens: Default::default(),
+            idle_stopped: 0,
+            context: None,
+        };
+        let tasks = [Task { n: 3, group: "app".into(), session: "w1".into(), ..Default::default() }];
+        i18n::with(Lang::En, || {
+            assert_eq!(session_line(&row, "/p", &tasks, 100_000), "w1  ○ idle 2h  claude:team  修登录  #3");
+            row.context = Some(Usage { tokens: 620_000, window: Some(1_000_000), percent: Some(62), compacted: false, over: true });
+            assert_eq!(
+                session_line(&row, "/q", &tasks, 100_000),
+                "w1  ○ idle 2h  claude:team  修登录  context 62% needs compacting  /p  #3"
+            );
+        });
+        i18n::with(Lang::Zh, || {
+            row.context = Some(Usage { tokens: 674_000, window: None, percent: None, compacted: false, over: false });
+            assert_eq!(session_line(&row, "/p", &[], 100_000), "w1  ○ 空闲 2时  claude:team  修登录  上下文 674k");
+        });
+    }
+
+    /// Before handing work to a session already there: look at its context, compact it first when it's marked and the work
+    /// is new, then hand it over without waiting. In the Claude rules (plugins/router/agent/agents/) and Codex's openings
+    #[test]
+    fn routers_and_the_desk_are_told_to_compact_a_marked_session_before_handing_it_new_work() {
+        let rules =
+            [include_str!("../../../plugins/router/agent/agents/router.md"), include_str!("../../../plugins/router/agent/agents/desk.md")];
+        for r in rules {
+            assert!(
+                r.contains(
+                    "带着「需压缩」、而且这件活是新的一段(不是接着它正在做的事补一句细节):先用 compact 压缩它,hint 写这件活要用到的东西"
+                ),
+                "{r}"
+            );
+            assert!(r.contains("然后马上交,不用等,aca 会等它压完再送过去。用户说别压、它正在跑一轮、或者这件活就是接着它上一句做的:不压。回用户时提一句压了哪个会话。"), "{r}");
+        }
+        let rules_en = [
+            include_str!("../../../plugins/router/agent/agents/router-en.md"),
+            include_str!("../../../plugins/router/agent/agents/desk-en.md"),
+        ];
+        for r in rules_en {
+            assert!(r.contains("If it shows “needs compacting” and the work starts something new (not a detail on what it is doing now), compact it first, with a hint naming what the new work needs."), "{r}");
+            assert!(r.contains("Then hand the work over at once without waiting: aca delivers it once the compaction is done."), "{r}");
+        }
+        // The mark the rules name is the one aca prints
+        i18n::with(Lang::Zh, || assert!(rules[0].contains(&format!("「{}」", crate::agent::context::Usage::mark()))));
+        i18n::with(Lang::En, || assert!(rules_en[0].contains(&format!("“{}”", crate::agent::context::Usage::mark()))));
+        for (lang, says) in [
+            (
+                Lang::Zh,
+                "over 为 true、而且是新的一段活(不是接着它正在做的事补一句细节):先 aca compact <id> \"<新活要用到的东西>\" --after-turn --start,再马上交,不用等,aca 会等它压完再送过去",
+            ),
+            (
+                Lang::En,
+                "When over is true and the work starts something new (not a detail on what it is doing now): first aca compact <id> \"<what the new work needs>\" --after-turn --start, then hand the work over at once without waiting: aca delivers it once the compaction is done",
+            ),
+        ] {
+            i18n::with(lang, || {
+                assert!(desk_brief("随手问", "/h/asks").contains(says), "{}", desk_brief("随手问", "/h/asks"));
+                assert!(brief("fun/probe", "随手问").contains(says), "{}", brief("fun/probe", "随手问"));
+            });
+        }
     }
 
     #[test]

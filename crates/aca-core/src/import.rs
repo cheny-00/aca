@@ -170,8 +170,8 @@ pub fn agent_deck(store: &Store, cfg: &Config, apply: bool, all: bool) -> Res<()
     let root = root();
     let dbs = dbs(&root).map_err(|e| format!("{}:{e}", root.display()))?;
     // agent-deck's sessions are on the real tmux server; ACA_TMUX_SOCKET isn't consulted
-    let live: Vec<String> = std::process::Command::new("tmux")
-        .args(["-u", "list-sessions", "-F", "#{session_name}"])
+    let live: Vec<String> = crate::backend::tmux::default_server()
+        .args(["list-sessions", "-F", "#{session_name}"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect())
         .unwrap_or_default();

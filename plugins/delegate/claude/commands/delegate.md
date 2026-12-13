@@ -138,7 +138,9 @@ aca ls                   # everything at a glance
    - **偏离了计划哪里** — anything you did differently from this brief, and why. Dropping or
      simplifying part of the approach because it turned out harder than expected **counts**, and
      is the most important thing on this list.
-   - **还剩什么** — unfinished, broken, or knowingly out of scope.
+   - **还剩什么** — unfinished, broken, or knowingly out of scope. Problems with the task or its environment
+     belong here too (a missing file, a credential that doesn't work, a tool that fails without an error):
+     what you hit, and what you did about it.
    ```
    The third heading is the point: under pressure a model narrows the method it was handed and
    reports success against the narrowed version. Asking for the deviations in the same breath as
@@ -189,7 +191,9 @@ wait fires; never touch a tree while its worker is running.
    Re-run the commands 怎么验的 claims and compare with the pasted output. A green suite that never
    reaches the changed code is not evidence; a test that asserts whatever the code does is worse
    than none.
-5. **On failure**: `aca send <id> -m '<command, expected, actual>'`, re-arm the wait, repeat.
+5. **On failure**: `aca send <id> -m '<command, expected, actual>'`, re-arm the wait, repeat, up to three
+   rounds. Still failing after the third: stop sending and report to the user with the last failure and
+   what the worker tried. By then the brief or the split is the likelier problem, and that's the user's call.
 
 Pass bar: you saw the evidence yourself — test output, diff, run result.
 

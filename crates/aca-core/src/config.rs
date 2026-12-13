@@ -23,7 +23,7 @@
 //!                              # (off when unset; the API is early, see agent/claude_mod.rs)
 //!
 //! [tools.ccx]                  # a tool you name yourself: `aca new ccx`
-//! kind = "claude"              # which built-in tool it starts as and takes hooks from (claude / codex / pi / opencode / agy / shell)
+//! kind = "claude"              # which built-in tool it starts as and takes hooks from (claude / codex / pi / omp / opencode / agy / shell)
 //! cmd = ["claude"]             # unset = that tool's command
 //! args = ["--model", "opus"]
 //! account = "personal"
@@ -113,6 +113,10 @@ pub struct Tool {
     pub busy: Vec<String>,
     pub ask: Vec<String>,
     pub title: String,
+    /// Claude: the context window to count its usage against, in tokens, ahead of what aca works out (see
+    /// [`crate::agent::context`]). Kept as written and read by [`Tool::context_window`]: a value of the wrong type mustn't
+    /// make the whole file count as broken
+    pub context_window: Option<toml::Value>,
     /// The plugin directories for this tool from the enabled aca plugins, passed at this start (see [`crate::plugin::agent_dirs`]). Filled
     /// at start, not written in the config file
     #[serde(skip)]
@@ -130,6 +134,13 @@ pub struct Tool {
     /// Only for a Claude router launch: project and account directories used by its settings.
     #[serde(skip)]
     pub router_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl Tool {
+    /// `context_window` as a whole number of tokens above zero; unset or written wrong = None (see [`context_problem_in`])
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_window.as_ref()?.as_integer().filter(|n| *n > 0).map(|n| n as u64)
+    }
 }
 
 /// Account: one more layer on top of the tool when starting an agent. Authentication is the harness's own business (its config
@@ -241,7 +252,11 @@ pub struct Router {
     model: Option<toml::Value>,
     effort: Option<toml::Value>,
     idle: Option<toml::Value>,
+    compact_at: Option<toml::Value>,
 }
+
+/// `[router] compact_at` when unset or written wrong: a session whose context is half full gets the mark
+const COMPACT_AT: u64 = 50;
 
 impl Router {
     fn valid_model(&self) -> Option<&str> {
@@ -270,6 +285,23 @@ impl Router {
     pub fn idle(&self) -> Option<u64> {
         self.idle_limit().unwrap_or(Some(3600))
     }
+
+    /// A whole percentage from 0 to 100 ("50%" written as a string reads too); unset = the default
+    fn compact_limit(&self) -> Result<u64, ()> {
+        let n = match &self.compact_at {
+            None => return Ok(COMPACT_AT),
+            Some(toml::Value::Integer(n)) => *n,
+            Some(toml::Value::String(s)) => s.trim().trim_end_matches('%').trim_end().parse::<i64>().map_err(drop)?,
+            Some(_) => return Err(()),
+        };
+        u64::try_from(n).ok().filter(|n| *n <= 100).ok_or(())
+    }
+
+    /// How full a session's context (percent of its window) has to be for `aca ls` / `show` to mark it for compacting before
+    /// it's handed new work; 0 = never marked. Written wrong: the default, [`COMPACT_AT`]
+    pub fn compact_at(&self) -> u64 {
+        self.compact_limit().unwrap_or(COMPACT_AT)
+    }
 }
 
 pub fn router_problem_in(text: &str) -> Option<String> {
@@ -278,9 +310,33 @@ pub fn router_problem_in(text: &str) -> Option<String> {
         Ok(r) if r.model.is_some() && r.valid_model().is_none() => ("model", "sonnet"),
         Ok(r) if r.effort.is_some() && r.valid_effort().is_none() => ("effort", "high"),
         Ok(r) if r.idle_limit().is_err() => ("idle", "1h"),
+        Ok(r) if r.compact_limit().is_err() => ("compact_at", "50"),
         _ => return None,
     };
     Some(crate::tr!("router {key} 无效,使用 {default}", "Invalid router {key}, using {default}"))
+}
+
+/// What's wrong with the settings for how full a context is: `[router] compact_at` (the default is used then) or a tool's
+/// `context_window` (unset then). For the commands people type to remind them, as `[idle]` does
+pub fn context_problem() -> Option<String> {
+    context_problem_in(&std::fs::read_to_string(paths::config_dir().join("config.toml")).ok()?)
+}
+
+pub fn context_problem_in(text: &str) -> Option<String> {
+    let t = toml::from_str::<toml::Value>(text).ok()?;
+    let router = t.get("router").cloned().and_then(|r| r.try_into::<Router>().ok()).unwrap_or_default();
+    if router.compact_limit().is_err() {
+        return Some(crate::tr!(
+            "[router] compact_at 应为 0 到 100 的整数(百分比,0 = 不提示),已使用 {COMPACT_AT}",
+            "[router] compact_at takes a whole number from 0 to 100 (a percentage, 0 = never), using {COMPACT_AT}"
+        ));
+    }
+    let tools = t.get("tools").and_then(|v| v.as_table())?;
+    let (name, _) = tools.iter().find(|(_, v)| v.get("context_window").is_some_and(|w| !w.as_integer().is_some_and(|n| n > 0)))?;
+    Some(crate::tr!(
+        "[tools.{name}] context_window 应为大于 0 的整数(token 数),已忽略",
+        "[tools.{name}] context_window takes a whole number of tokens above 0; ignored"
+    ))
 }
 
 /// `[idle]`: idle sessions (see [`crate::session::stop_idle`])
@@ -438,7 +494,7 @@ pub const NEXT_KEY: &str = "C-M-n";
 /// nothing outside tmux gets in the way
 pub const REF_KEY: &str = "prefix b";
 
-/// `[keys]`: keys aca binds in tmux itself, the same way as Ctrl+Q and plugin hotkeys (see [`crate::tmux::bind_hotkeys`])
+/// `[keys]`: keys aca binds in tmux itself, the same way as Ctrl+Q and plugin hotkeys (see [`crate::plugin::bind_hotkeys`])
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Keys {
@@ -466,7 +522,7 @@ fn own_key(set: Option<&str>, default: &str) -> Result<Option<String>, String> {
     if k.is_empty() {
         return Ok(None);
     }
-    crate::tmux::hotkey_ok(k).map(|_| Some(k.to_string()))
+    crate::backend::get().hotkey_ok(k).map(|_| Some(k.to_string()))
 }
 
 /// `[trust]`: the "do you trust …" questions agents ask when they start
@@ -587,6 +643,33 @@ mod tests {
     }
 
     #[test]
+    fn compact_at_is_a_percentage_where_0_turns_the_mark_off_and_a_mistake_uses_50() {
+        let at = |text: &str| parse(&format!("[router]\n{text}\n")).router.compact_at();
+        assert_eq!(
+            (parse("").router.compact_at(), at("compact_at = 70"), at("compact_at = 0"), at("compact_at = \" 65% \"")),
+            (50, 70, 0, 65)
+        );
+        for bad in ["compact_at = 101", "compact_at = -5", "compact_at = 0.5", "compact_at = \"half\"", "compact_at = true"] {
+            assert_eq!(at(bad), 50, "{bad}");
+            assert!(router_problem_in(&format!("[router]\n{bad}")).is_some_and(|e| e.contains("compact_at")), "{bad}");
+            assert!(context_problem_in(&format!("[router]\n{bad}")).is_some_and(|e| e.contains("compact_at")), "{bad}");
+        }
+        // The rest of [router] is used as written
+        let r = parse("[router]\nmodel = 'haiku'\ncompact_at = 'x'\n").router;
+        assert_eq!((r.model(), r.compact_at()), ("haiku", 50));
+        assert_eq!((router_problem_in("[router]\ncompact_at = 0"), context_problem_in("[router]\ncompact_at = 30")), (None, None));
+        // A tool's context_window: tokens above 0; anything else is ignored and said, the rest of the file still counts
+        let c = parse("[tools.claude]\ncontext_window = 400000\n[tools.ccx]\nkind = \"claude\"\ncontext_window = \"1m\"\n");
+        assert_eq!(
+            (c.tools["claude"].context_window(), c.tools["ccx"].context_window(), c.tools["ccx"].kind.as_str()),
+            (Some(400000), None, "claude")
+        );
+        assert!(context_problem_in("[tools.ccx]\ncontext_window = \"1m\"\n").is_some_and(|e| e.contains("[tools.ccx] context_window")));
+        assert!(context_problem_in("[tools.ccx]\ncontext_window = 0\n").is_some());
+        assert_eq!(context_problem_in("[tools.claude]\ncontext_window = 1000000\n[tools.codex]\nargs = []\n"), None);
+    }
+
+    #[test]
     fn builtin_tools_exist_without_any_config_and_custom_ones_name_their_kind() {
         let c = parse("");
         assert_eq!(tool(&c, "claude").unwrap().kind, "claude");
@@ -602,7 +685,7 @@ mod tests {
         );
         assert!(c.account("claude", "sub").unwrap().home.ends_with("/.claude-subscription"));
         assert!(c.account("claude", "nope").is_none());
-        assert_eq!(names(&c), ["claude", "codex", "pi", "opencode", "agy", "shell", "ccx", "claude:sub"]);
+        assert_eq!(names(&c), ["claude", "codex", "pi", "omp", "opencode", "agy", "shell", "ccx", "claude:sub"]);
         // A broken file doesn't blow up
         assert_eq!(parse("[accounts\nx"), Config::default());
     }
@@ -633,7 +716,7 @@ mod tests {
         assert_eq!((t.kind.as_str(), t.resume.len(), t.busy[0].as_str(), t.env["A"].as_str()), ("", 2, r"Working\.\.\.", "1"));
         // A built-in tool with other keys set still has itself as kind
         assert_eq!((tool(&c, "claude").unwrap().kind.as_str(), tool(&c, "claude").unwrap().env["B"].as_str()), ("claude", "2"));
-        assert_eq!(names(&c), ["claude", "codex", "pi", "opencode", "agy", "shell", "aider"]);
+        assert_eq!(names(&c), ["claude", "codex", "pi", "omp", "opencode", "agy", "shell", "aider"]);
     }
 
     #[test]
@@ -655,7 +738,7 @@ mod tests {
             (api.home.as_str(), api.env_file.as_str(), api.env["OPENAI_BASE_URL"].as_str()),
             ("", format!("{home}/k.env").as_str(), "https://x")
         );
-        assert_eq!(names(&c), ["claude", "codex", "pi", "opencode", "agy", "shell", "codex:api", "codex:corp", "codex:labs"]);
+        assert_eq!(names(&c), ["claude", "codex", "pi", "omp", "opencode", "agy", "shell", "codex:api", "codex:corp", "codex:labs"]);
     }
 
     #[test]

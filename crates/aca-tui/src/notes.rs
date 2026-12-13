@@ -46,7 +46,7 @@ pub fn is_group_key(k: &str) -> bool {
 
 /// The key of one note in a group's notebook, by its id
 pub fn note_key(id: &str) -> String {
-    format!("{NOTE}{id}")
+    aca_core::trash::note_key(id)
 }
 
 /// The group a [`group_key`] is of

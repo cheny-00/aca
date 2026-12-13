@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::paths::{self, Res};
 use crate::store::{Session, Store};
-use crate::{agent, runtime, tmux};
+use crate::backend;
+use crate::{agent, runtime};
 
 /// How long to watch: on a slow machine the agent takes a few seconds to draw the prompt
 const WATCH: Duration = Duration::from_secs(30);
@@ -43,8 +44,15 @@ pub fn answering(cfg: &Config, s: &Session) -> bool {
     if !cfg.trust.folder || paths::now().saturating_sub(runtime::load(&s.id).started) > WATCH.as_secs() {
         return false;
     }
-    let Some(p) = tmux::find(&s.id).filter(|p| !p.dead) else { return false };
-    agent::of(cfg, s).is_ok_and(|(agent, _)| agent.trust_keys(&tmux::capture(&p.pane)).is_some())
+    let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else { return false };
+    agent::of(cfg, s).is_ok_and(|(agent, _)| agent.trust_keys(&backend::capture(&p.pane)).is_some())
+}
+
+/// Whether the agent started at `since` (seconds) has reported a hook since, so is past its startup prompts. Its end isn't
+/// that: restarting in place (another account, `aca restart`), the agent before it says SessionEnd as it goes, often in the
+/// same second the new one starts
+fn past_gates(r: &runtime::Run, since: u64) -> bool {
+    !r.event.is_empty() && r.event != "SessionEnd" && r.ts >= since
 }
 
 /// `aca trust-watch <session>`: press the key once that prompt appears. Returns whether it pressed
@@ -55,24 +63,41 @@ pub fn watch(store: &Store, cfg: &Config, key: &str) -> Res<bool> {
     while t.elapsed() < WATCH {
         std::thread::sleep(Duration::from_millis(250));
         // Keep waiting while the pane hasn't switched to the agent yet (the placeholder moment)
-        let Some(p) = tmux::find(&s.id).filter(|p| !p.dead) else { continue };
-        let screen = tmux::capture(&p.pane);
+        let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else { continue };
+        let screen = backend::capture(&p.pane);
         if let Some(keys) = agent.trust_keys(&screen) {
             // Don't press on a half-drawn prompt: only press if it's still the same a moment later
             std::thread::sleep(Duration::from_millis(200));
-            if tmux::capture(&p.pane) != screen {
+            if backend::capture(&p.pane) != screen {
                 continue;
             }
             for k in keys {
-                tmux::run(&["send-keys", "-t", &p.pane, k])?;
+                backend::get().keys(&p.pane, &[k])?;
             }
             return Ok(true);
         }
         // It has already reported a hook: the startup gates are past, and this prompt won't show again
-        let r = runtime::load(&s.id);
-        if !r.event.is_empty() && r.ts >= since {
+        if past_gates(&runtime::load(&s.id), since) {
             break;
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_agent_before_ending_is_not_the_new_one_past_its_prompts() {
+        let at = |event: &str, ts: u64| runtime::Run { event: event.into(), ts, ..Default::default() };
+        // The new agent reported a hook since it started: past the prompts
+        assert!(past_gates(&at("SessionStart", 100), 100));
+        assert!(past_gates(&at("UserPromptSubmit", 101), 100));
+        // The one before it, ending in the same second (an account switch in place): not yet
+        assert!(!past_gates(&at("SessionEnd", 100), 100));
+        // From before it started, or nothing yet
+        assert!(!past_gates(&at("Stop", 99), 100));
+        assert!(!past_gates(&at("", 100), 100));
+    }
 }

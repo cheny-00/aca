@@ -218,7 +218,7 @@ pub fn find(w: &Where) -> Found {
 /// `work`. kitty's floating window (kfloat, cmd+enter) opened inside a session reads it: tmux only knows where the agent started.
 /// Same fields as the interface's list takes for the row
 pub fn work_dir(cfg: &Config, s: &store::Session) -> String {
-    let Some(p) = aca_core::tmux::find(&s.id).filter(|p| !p.dead) else { return s.dir.clone() };
+    let Some(p) = aca_core::backend::find(&s.id).filter(|p| !p.dead) else { return s.dir.clone() };
     let running = agent_in(&proc::fg_kids(), &p);
     let shell = crate::agent::agent_of_tool(cfg, &s.tool) == Agent::None;
     let r = status::load(&s.id);

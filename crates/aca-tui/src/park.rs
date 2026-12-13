@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use aca_core::{t, tr};
+use aca_core::t;
 
-use crate::data::tmux_cmd;
+use aca_core::backend;
 
 /// The pane to stop / start again
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -22,16 +22,6 @@ pub struct Pane {
     pub label: String,
 }
 
-/// A tmux command; on failure returns what it said
-fn run(args: &[&str]) -> Result<String, String> {
-    let o = tmux_cmd().args(args).output().map_err(|e| e.to_string())?;
-    if o.status.success() {
-        Ok(String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string())
-    } else {
-        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
-    }
-}
-
 /// A few things about a pane
 struct Info {
     pid: u32,
@@ -39,9 +29,8 @@ struct Info {
 }
 
 fn info(pane: &str) -> Result<Info, String> {
-    let out = run(&["display-message", "-p", "-t", pane, "#{pane_pid}\t#{pane_dead}"])?;
-    let (pid, dead) = out.split_once('\t').ok_or_else(|| tr!("找不到窗格 {pane}", "pane {pane} not found"))?;
-    Ok(Info { pid: pid.parse().unwrap_or(0), dead: dead == "1" })
+    let p = backend::get().pane(pane)?;
+    Ok(Info { pid: p.pid, dead: p.dead })
 }
 
 /// root and every process under it in the process table
@@ -111,7 +100,7 @@ pub fn park(p: &Pane) -> Result<(), String> {
     if i.dead {
         return Err(t!("已停止", "already stopped").into());
     }
-    run(&["set-option", "-p", "-t", &p.id, "remain-on-exit", "on"])?;
+    backend::get().keep_on_exit(&p.id)?;
     kill_tree(i.pid);
     // It usually exits within a fraction of a second: wait a little so the refresh shows ■; one not done yet is marked on the
     // next refresh
@@ -123,13 +112,13 @@ pub fn park(p: &Pane) -> Result<(), String> {
 pub fn respawn(p: &Pane) -> Result<(), String> {
     let i = info(&p.id)?;
     if !i.dead {
-        run(&["set-option", "-p", "-t", &p.id, "remain-on-exit", "on"])?;
+        backend::get().keep_on_exit(&p.id)?;
         kill_tree(i.pid);
         // Give it a moment to wrap up properly; respawn -k closes whatever hasn't exited
         wait_dead(&p.id, 1000);
     }
     // remain-on-exit is still on: if it fails to start or exits by itself it stays in place, visible, ready for ⏎ again
-    run(&["respawn-pane", "-k", "-t", &p.id]).map(drop)
+    backend::get().respawn(&p.id, None)
 }
 
 /// d closes a pane: first clean up the processes inside, then close it (a stopped pane's process is long gone, so just close)
@@ -138,21 +127,17 @@ pub fn close(pane: &str) -> Result<(), String> {
     if !i.dead {
         kill_tree(i.pid);
     }
-    match run(&["kill-pane", "-t", pane]) {
+    match backend::get().kill_pane(pane) {
         // The pane closed by itself once the process exited
         Err(_) if info(pane).is_err() => Ok(()),
         r => r.map(drop),
     }
 }
 
-/// d deleting an ordinary tmux session: first clean up the processes in every pane. target is a session target tmux
-/// understands (`=NAME` / `$3`)
-pub fn close_session(target: &str) {
-    let out = run(&["list-panes", "-s", "-t", target, "-F", "#{pane_pid}\t#{pane_dead}"]).unwrap_or_default();
-    for (pid, dead) in out.lines().filter_map(|l| l.split_once('\t')) {
-        if dead != "1" {
-            kill_tree(pid.parse().unwrap_or(0));
-        }
+/// d deleting an ordinary tmux session (known by its name): first clean up the processes in every pane
+pub fn close_session(name: &str) {
+    for p in backend::get().panes().iter().filter(|p| p.session == name && !p.dead) {
+        kill_tree(p.pid);
     }
 }
 

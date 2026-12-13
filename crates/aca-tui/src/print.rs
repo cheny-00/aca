@@ -152,16 +152,20 @@ fn list(cfg: &Config, rows: &[Row], all: &[String], w: usize, now: u64) -> Vec<S
     let ids: Vec<(String, usize)> = rows.iter().map(|r| short(&r.id, all)).collect();
     let ages: Vec<String> = rows.iter().map(|r| age(now.saturating_sub(r.active))).collect();
     let marks: Vec<String> = rows.iter().map(|r| r.tokens.iter().map(|(k, v)| format!(" {}", mark(k, v))).collect()).collect();
+    // How full the context is, after the age, in a column of its own; no column when no row has one
+    let contexts: Vec<String> = rows.iter().map(|r| r.context.map(|c| c.said()).unwrap_or_default()).collect();
     let most = |it: &mut dyn Iterator<Item = usize>| it.max().unwrap_or(0);
     let idw = most(&mut ids.iter().map(|i| i.0.width()));
     let agew = most(&mut ages.iter().map(|a| a.width()));
+    let ctxw = most(&mut contexts.iter().map(|c| c.width()));
+    let ctxw = if ctxw > 0 { ctxw + 2 } else { 0 };
     let longest = most(&mut rows.iter().map(|r| r.title.width()));
     // "  ● id  title  tool:account  age [tags]": titles as wide as the longest. If a row doesn't fit (on a phone): first drop
     // the tool name and keep only the account; if it still doesn't fit, cut titles to the terminal width
     let fit = |brief: bool| {
         let whos: Vec<Styled> = rows.iter().map(|r| who(cfg, &r.tool, &r.account, brief)).collect();
         let whow = most(&mut whos.iter().map(wide));
-        let rest = 4 + idw + 2 + 2 + whow + 2 + agew + most(&mut marks.iter().map(|m| m.width()));
+        let rest = 4 + idw + 2 + 2 + whow + 2 + agew + ctxw + most(&mut marks.iter().map(|m| m.width()));
         (whos, whow, w.saturating_sub(rest))
     };
     let (whos, whow, room) = Some(fit(false)).filter(|f| f.2 >= longest).unwrap_or_else(|| fit(true));
@@ -184,6 +188,11 @@ fn list(cfg: &Config, rows: &[Row], all: &[String], w: usize, now: u64) -> Vec<S
         line.push(spaces(2));
         line.extend(whos[i].clone());
         line.push(seg(format!("{}{}", " ".repeat(whow - wide(&whos[i]) + 2 + agew - ages[i].width()), ages[i]), theme::minor()));
+        if ctxw > 0 {
+            let over = r.context.is_some_and(|c| c.over);
+            let pad = " ".repeat(ctxw - 2 - contexts[i].width());
+            line.push(seg(format!("  {}{pad}", contexts[i]), if over { Style::new().fg(theme::pal().amber) } else { theme::minor() }));
+        }
         line.push(seg(marks[i].clone(), theme::minor()));
         out.push(line);
         if !r.ask.is_empty() {
@@ -248,7 +257,12 @@ fn card(cfg: &Config, row: &Row, run: &Run, all: &[String], w: usize, now: u64, 
         _ if row.idle_stopped > 0 => tr!(" · {}前停止", " · {} ago", age(now.saturating_sub(row.idle_stopped))),
         _ => tr!(" · {} 无活动", " · quiet for {}", age(now.saturating_sub(row.active))),
     };
-    field(t!("状态", "state"), vec![seg(word, Style::new().fg(st.fg.unwrap_or_default())), seg(since, theme::minor())]);
+    let mut status = vec![seg(word, Style::new().fg(st.fg.unwrap_or_default())), seg(since, theme::minor())];
+    // How full its context is goes on the same line: " · 上下文 62% 需压缩"
+    if let Some(c) = row.context {
+        status.push(seg(format!(" · {}", c.said()), if c.over { Style::new().fg(theme::pal().amber) } else { theme::minor() }));
+    }
+    field(t!("状态", "state"), status);
     if !row.ask.is_empty() {
         field(t!("提问", "asking"), vec![seg(trace::clean(&row.ask), Style::new().fg(theme::pal().red))]);
     }
@@ -542,6 +556,7 @@ mod tests {
             order: 0,
             tokens: Default::default(),
             idle_stopped: 0,
+            context: None,
         }
     }
 
@@ -636,6 +651,38 @@ mod tests {
         assert_eq!(plain(&out[1]), "  ○ 11111111  一个很长很长很长很…   sub    5秒");
         // Too narrow to read: still leave a few characters of title (and let the terminal wrap)
         assert_eq!(plain(&at(20)[1]), "  ○ 11111111  一个很长很…   sub    5秒");
+    }
+
+    #[test]
+    fn how_full_a_context_is_gets_a_column_after_the_age_and_goes_on_the_state_line_in_show() {
+        use aca_core::agent::context::Usage;
+        let mut rows = vec![
+            row("11111111", "满的", State::Idle, "g", "claude:sub", 5),
+            row("22222222", "轻的", State::Idle, "g", "codex", 60),
+            row("33333333", "终端", State::Idle, "g", "shell", 5),
+        ];
+        rows[0].context = Some(Usage { tokens: 620_000, window: Some(1_000_000), percent: Some(62), compacted: false, over: true });
+        rows[1].context = Some(Usage { tokens: 49_630, window: Some(258_400), percent: Some(19), compacted: false, over: false });
+        rows[1].tokens.insert("pr".into(), "#12".into());
+        let out = list(&Config::default(), &rows, &ids(&rows), 100, NOW);
+        assert_eq!(
+            page(&out),
+            "g  3\n\
+             \x20 ○ 11111111  满的  claude:sub  5秒  上下文 62% 需压缩\n\
+             \x20 ○ 22222222  轻的  codex       1分  上下文 19%        [pr #12]\n\
+             \x20 ○ 33333333  终端  shell       5秒\n\
+             \n\
+             3 个会话"
+        );
+        // The mark stands out; the rest is in the minor color like the age
+        assert_eq!(style_of(&out[1], "需压缩").fg, Some(theme::pal().amber));
+        assert_eq!(style_of(&out[2], "上下文 19%"), theme::minor());
+        // No row with one: no column, the list as before
+        let plain_rows = vec![row("11111111", "满的", State::Idle, "g", "claude:sub", 5)];
+        assert_eq!(plain(&list(&Config::default(), &plain_rows, &ids(&plain_rows), 100, NOW)[1]), "  ○ 11111111  满的  claude:sub  5秒");
+        let card = card(&Config::default(), &rows[0], &Run::default(), &ids(&rows), 60, NOW, true);
+        assert_eq!(plain(&card[1]), "  状态  空闲 · 5秒 无活动 · 上下文 62% 需压缩");
+        assert_eq!(style_of(&card[1], "需压缩").fg, Some(theme::pal().amber));
     }
 
     #[test]

@@ -31,8 +31,10 @@ mod handoff;
 mod help;
 mod hl;
 mod ime;
+pub mod jump;
 mod kit;
 mod mcp;
+mod modelpick;
 mod modrow;
 mod notes;
 mod ops;
@@ -45,6 +47,8 @@ pub mod print;
 mod reads;
 mod refer;
 mod rehome;
+pub mod rexkeys;
+pub mod ternui;
 mod setup;
 mod sheet;
 mod spaces;
@@ -90,8 +94,8 @@ pub use groups::within as group_within;
 
 /// Go into this tmux session (`tmux` is the session id): if already inside tmux, switch this client to it
 fn attach_now(tmux: &str) -> bool {
-    if std::env::var_os("TMUX").is_some() {
-        aca_core::tmux::bind_detach(aca_core::plugin::hotkey_binds);
+    if aca_core::backend::get().here() != aca_core::backend::Here::Outside {
+        aca_core::backend::get().ensure_keys(&aca_core::plugin::hotkey_binds);
         let _ = crate::data::switch_to(tmux);
         std::process::exit(0);
     }
@@ -275,6 +279,7 @@ pub fn command(name: &str, args: &[String]) -> Option<i32> {
         // tmux's status bar runs it every few seconds: read-only, which sessions need you
         "tmux-status" => bar::run(args),
         // The sessions the status bar's two numbers count: go to the next one (bound to a key, or typed yourself)
+        "next" if args.iter().any(|a| a == "--json") => jump::next_json(args),
         "next" => bar::next(args),
         // The switcher keys and the status bar segment go into aca's own tmux config; your tmux.conf only gains one source-file line
         "tmux" => tmuxconf::run(args),
@@ -325,8 +330,17 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     // $ in the interface starts this child process to do the reading (it takes a lot of memory, freed when done); the result
         // comes back as JSON
     if args.iter().any(|a| a == "--cost-json") {
-        let r = aca_records::usage::build_cached(&only, theme::pal().series.len(), modrow::mod_note);
-        let _ = serde_json::to_writer(std::io::stdout().lock(), &r);
+        // An older binary ignores the flag. Let clients distinguish that response without guessing from model names.
+        #[derive(serde::Serialize)]
+        struct Billing {
+            #[serde(flatten)]
+            report: aca_records::usage::Report,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            include_unpriced: bool,
+        }
+        let include_unpriced = args.iter().any(|a| a == "--include-unpriced");
+        let report = aca_records::usage::build_cached_with_usage(&only, theme::pal().series.len(), modrow::mod_note, include_unpriced);
+        let _ = serde_json::to_writer(std::io::stdout().lock(), &Billing { report, include_unpriced });
         return Ok(());
     }
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
@@ -340,6 +354,15 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     let kw = args.iter().filter(|a| !a.starts_with('-')).cloned().collect::<Vec<_>>().join(" ");
     let tty = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
 
+    if let Some(id) = args.iter().find_map(|a| if a == "--accounts" { Some("") } else { a.strip_prefix("--accounts=") }) {
+        if !kw.is_empty() || dry || list_only {
+            anyhow::bail!("{}", tr!("--accounts 不能和关键词、-l 或 -n 一起用", "--accounts cannot be combined with a keyword, -l or -n"));
+        }
+        if !tty {
+            anyhow::bail!("{}", tr!("账号管理需要交互式终端", "account management requires an interactive terminal"));
+        }
+        return ui::run(String::new(), None, Some(id));
+    }
     if list_only || (!tty && !dry) {
         print_list(&kw);
         return Ok(());
@@ -362,7 +385,96 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
             filter.clear(); // back from detach, show the full list
         }
     }
-    ui::run(filter, restarted)
+    ui::run(filter, restarted, None)
+}
+
+// Commands that do what the interface does, for front ends without it (Rex's actions): `aca ref`, `aca handoff`
+
+/// `aca ref <id>`: the two lines `c` → `b` pastes in the interface: who the session is, how to look at it and send it word.
+/// None = not a registered session with an agent
+pub fn reference_of(id: &str) -> Option<String> {
+    data::collect().iter().find(|s| s.deck_id == id).and_then(data::reference)
+}
+
+/// What `aca handoff` did
+#[derive(Debug, PartialEq)]
+pub struct HandedOff {
+    /// The new session
+    pub id: String,
+    /// The handoff note went in; false = it waits in the new session's note (`s` in the interface sends it)
+    pub sent: bool,
+    pub msg: String,
+}
+
+/// `aca handoff <id> --to <tool:account> [--also …]`: what `H` does in the interface. The new session opens in the original's
+/// directory and group (under Rex: in that group's Rex session), and gets the handoff note once it's ready (at most a
+/// minute); `also` goes at its end as "另外交代" (also), after the note the interface keeps for the original, which it uses
+/// up as `H` does. Not sent in time: the note is left as the new session's note, and so said
+pub fn handoff(id: &str, to: &str, also: &str, within: Option<std::time::Duration>) -> Result<HandedOff, String> {
+    use aca_records::agent::Agent;
+    let by = within.map(|w| std::time::Instant::now() + w);
+    let s = data::collect().into_iter().find(|s| s.deck_id == id).ok_or_else(|| tr!("没有会话 {id}", "no session {id}"))?;
+    if !matches!(s.agent, Agent::Claude | Agent::Codex) {
+        return Err(t!("只能交接 Claude / Codex 会话", "only Claude / Codex sessions can be handed off").into());
+    }
+    let cfg = aca_core::config::load();
+    let pick = aca_core::agent::pick(&cfg, to)?;
+    let mut from = handoff::source(&s)?;
+    let key = notes::key(&s);
+    let mut kept = notes::Notes::open(notes::Notes::default_path());
+    let had = kept.get(&key).map(str::to_string);
+    let said: Vec<&str> = [had.as_deref(), Some(also)].into_iter().flatten().map(str::trim).filter(|n| !n.is_empty()).collect();
+    from.note = (!said.is_empty()).then(|| said.join("\n\n"));
+    let mut d = create::Draft::from(Some(&s), data::group_hints);
+    let agent = tools::load().into_iter().find(|t| t.tool == pick.tool && (t.account == pick.account || t.account.is_empty())).map(|t| t.agent);
+    (d.tool, d.account) = (pick.tool.clone(), pick.account.clone());
+    let req = d.finish()?;
+    let done = |kept: &mut notes::Notes| {
+        if had.is_some() {
+            let _ = kept.set(&key, "");
+        }
+    };
+    match handoff::run_within(&from, &req, agent.unwrap_or(Agent::None), by) {
+        ops::Outcome::Made { msg, id } => {
+            done(&mut kept);
+            Ok(HandedOff { id, sent: true, msg })
+        }
+        ops::Outcome::Handed { msg, id, note } => {
+            done(&mut kept);
+            kept.set(&id, &note).map_err(|e| e.to_string())?;
+            Ok(HandedOff { id, sent: false, msg })
+        }
+        ops::Outcome::Failed(m) => Err(m),
+        _ => Err(t!("交接失败", "not handed off").into()),
+    }
+}
+
+/// `aca names --json`: the `n` menu ([`tools::load`]: this Mac's rows, then the special environments') as [`tools::rows`]
+/// writes it. Each account's login is asked side by side, as the menu does; quotas are the ones recorded here, as the menu
+/// reads them
+pub fn names_json() -> String {
+    use aca_records::agent::Agent;
+    use std::collections::HashMap;
+    let menu = tools::load();
+    let logins: HashMap<String, accounts::Login> = std::thread::scope(|sc| {
+        let asks: Vec<_> = menu
+            .iter()
+            .filter(|t| t.has_login() && t.problem.is_none())
+            .map(|t| (tools::spec(&t.tool, &t.account), sc.spawn(move || accounts::login(t.agent, &t.account))))
+            .collect();
+        asks.into_iter().filter_map(|(k, h)| Some((k, h.join().ok()?))).collect()
+    });
+    let quotas: Vec<_> = [Agent::Claude, Agent::Codex, Agent::Agy].into_iter().flat_map(rehome::quotas).collect();
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let off = aca_records::usage::local_offset();
+    let quota = |t: &tools::Tool| {
+        let q = rehome::quota_of(&quotas, t.agent, if t.account.is_empty() { &t.name } else { &t.account });
+        let text: String = q.map(|q| rehome::quota_spans(Some(&q), at, off).iter().map(|s| s.content.as_ref()).collect()).unwrap_or_default();
+        // The menu pads it into columns: one gap between parts is enough here
+        text.split("  ").map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  ")
+    };
+    let rows = tools::rows(&menu, &|t| logins.get(&tools::spec(&t.tool, &t.account)).cloned(), &quota);
+    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
 }
 
 #[cfg(test)]

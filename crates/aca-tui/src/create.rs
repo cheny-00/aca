@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
+use aca_core::agent::{self, ModelChoice};
 use aca_core::i18n::Tr;
 use aca_core::session;
 use aca_core::store::Store;
@@ -18,7 +19,7 @@ use aca_core::{t, tr};
 use aca_records::words::tilde;
 use unicode_width::UnicodeWidthStr;
 
-use crate::data::{GroupHints, Session, tmux_cmd};
+use crate::data::{GroupHints, Session};
 use crate::ops::Target;
 
 fn env(k: &str) -> Option<String> {
@@ -79,6 +80,9 @@ pub struct Draft {
     pub router: bool,
     /// That group is the scratch group, so the router is the desk: the box is called after it
     pub desk: bool,
+    pub default_model: Option<ModelChoice>,
+    pub model_override: Option<ModelChoice>,
+    model_agent: String,
 }
 
 impl Draft {
@@ -110,7 +114,9 @@ impl Draft {
             _ => "~/".into(),
         };
         let hints = hints();
-        let origin = s.filter(|s| !s.dir.is_empty() && !s.profile.is_empty() && s.group != "-").map(|s| (text.clone(), s.group.clone()));
+        // A session in no group is listed under [`crate::data::UNGROUPED`]: that's a section, not a group to put the new one in
+        let own = |s: &Session| if s.group == crate::data::UNGROUPED { String::new() } else { s.group.clone() };
+        let origin = s.filter(|s| !s.dir.is_empty() && !s.profile.is_empty() && s.group != "-").map(|s| (text.clone(), own(s)));
         let tool = s.map(|s| s.tool.clone()).unwrap_or_default();
         let account = s.map(|s| s.account.clone()).unwrap_or_default();
         let label = s.map(|s| s.agent_label()).unwrap_or_default();
@@ -130,6 +136,9 @@ impl Draft {
             shell: false,
             router: false,
             desk: false,
+            default_model: None,
+            model_override: None,
+            model_agent: String::new(),
         }
     }
 
@@ -178,6 +187,18 @@ impl Draft {
         Ok(())
     }
 
+    pub(crate) fn load_model(&mut self, cfg: &aca_core::config::Config) {
+        let tool = if self.tool.is_empty() { DEFAULT_TOOL } else { &self.tool };
+        self.model_agent = agent::tool(cfg, tool).map(|t| t.kind).filter(|k| agent::supports_models(k)).unwrap_or_default();
+        let spec = crate::tools::spec(tool, &self.account);
+        self.default_model = agent::pick(cfg, &spec).ok().and_then(|p| agent::default_model(cfg, &p.tool, &p.account));
+        self.model_override = None;
+    }
+
+    pub(crate) fn model_agent(&self) -> Option<&str> {
+        (!self.router && !self.is_shell() && !self.model_agent.is_empty()).then_some(self.model_agent.as_str())
+    }
+
     pub fn finish(&self) -> Result<NewReq, String> {
         if self.router {
             self.check_router_account(&aca_core::config::load())?;
@@ -192,6 +213,7 @@ impl Draft {
             group: self.group().0,
             tool,
             account,
+            args: self.model_agent().map_or_else(Vec::new, |a| agent::with_model_args(a, &[], self.model_override.as_ref())),
             create_dir: self.is_new_dir(),
             // A router's group is the one it was asked for on: there already, whatever directory the router works in
             bind: self.binds_dir() && !self.router,
@@ -748,10 +770,9 @@ pub fn remove(t: &Target, pane: Option<&str>) -> Result<Removed, String> {
     }
     if t.id.is_empty() {
         // A plain tmux session's key is its session name
-        let target = format!("={}", t.name);
-        crate::park::close_session(&target);
-        let o = tmux_cmd().args(["kill-session", "-t", &target]).output().map_err(|e| e.to_string())?;
-        return if o.status.success() { Ok(Removed::Gone) } else { Err(first_line(&o.stderr)) };
+        crate::park::close_session(&t.name);
+        let b = aca_core::backend::get();
+        return b.kill_session(&b.session_named(&t.name)).map(|()| Removed::Gone).map_err(|e| first_line(e.as_bytes()));
     }
     let store = Store::open()?;
     let (was, group) = store.get(&t.id).map(|s| (s.archived > 0, s.group)).unwrap_or_default();
@@ -766,6 +787,7 @@ pub struct NewReq {
     /// aca's tool name and account; empty tool = the default (claude)
     pub tool: String,
     pub account: String,
+    pub args: Vec<String>,
     /// The directory doesn't exist; create it first
     pub create_dir: bool,
     /// New group made with `^N`: after registering, record the directory as the group's default path, so `N` in this directory later goes
@@ -852,7 +874,15 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
     }
     let group = if req.by_dir { session::BY_DIR.to_string() } else { req.group.clone() };
     // Started by you, even when this interface runs in some session's pane: nobody's child, and not that session's doing
-    let n = session::New { tool: req.spec(), dir: req.dir.clone(), group, parent: "-".into(), by_you: true, ..Default::default() };
+    let n = session::New {
+        tool: req.spec(),
+        dir: req.dir.clone(),
+        group,
+        args: req.args.clone(),
+        parent: "-".into(),
+        by_you: true,
+        ..Default::default()
+    };
     let s = session::create(&store, &cfg, n)?;
     if req.bind {
         // Failing to bind (the directory is already another group's default) doesn't stop the session; N here just won't go into this group
@@ -878,6 +908,7 @@ mod tests {
             group: "g".into(),
             tool: String::new(),
             account: String::new(),
+            args: vec![],
             create_dir: false,
             bind: false,
             by_dir: false,
@@ -917,7 +948,25 @@ mod tests {
             shell: false,
             router: false,
             desk: false,
+            default_model: None,
+            model_override: None,
+            model_agent: String::new(),
         }
+    }
+
+    #[test]
+    fn one_made_from_a_session_in_no_group_is_in_no_group_either() {
+        // H, N, f on a session listed under 未分组 (no group): not a group of that name
+        let mk = |group: &str| crate::data::Session {
+            group: group.into(),
+            dir: "/tmp/proj".into(),
+            profile: crate::data::REGISTERED.into(),
+            ..crate::data::tests::mk_session()
+        };
+        let d = Draft::from(Some(&mk(crate::data::UNGROUPED)), GroupHints::default);
+        assert_eq!(d.group(), (String::new(), false));
+        let d = Draft::from(Some(&mk("ops")), GroupHints::default);
+        assert_eq!(d.group(), ("ops".to_string(), false));
     }
 
     #[test]

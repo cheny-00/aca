@@ -47,7 +47,8 @@ use crate::runtime::{self, Run, UserWords, clip};
 use crate::schedule::Due;
 use crate::status::{self, State};
 use crate::store::{Session, Store};
-use crate::{event, t, tmux, tr};
+use crate::backend;
+use crate::{event, t, tr};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
@@ -132,6 +133,8 @@ pub enum Sent {
     Bell,
     Queued,
     Typed,
+    /// Already delivered along with another sender's (see [`taken_along`])
+    Delivered,
     /// Scheduled: delivered at this moment
     Scheduled(u64),
     /// Held for now, and why
@@ -146,6 +149,7 @@ impl Sent {
             Sent::Bell => t!("已按门铃", "rang the doorbell").into(),
             Sent::Queued => t!("已排入它的队列,空闲后会自动开始一轮", "queued; it starts a turn on its own once idle").into(),
             Sent::Typed => t!("已输入并发送", "typed in and sent").into(),
+            Sent::Delivered => t!("已送达", "delivered").into(),
             Sent::Scheduled(at) => tr!("{} 送达", "delivered at {}", crate::schedule::clock(*at, paths::now())),
             Sent::Held(why) => tr!("暂存:{why}", "kept: {why}"),
         }
@@ -159,7 +163,7 @@ const BRAKE_SECS: u64 = 600;
 const TIDY_AT: usize = 500;
 const KEEP_DONE: usize = 100;
 /// If your last key press in that pane was within this many seconds, you count as typing
-const TYPING_SECS: u64 = 15;
+pub(crate) const TYPING_SECS: u64 = 15;
 /// Rang the doorbell this long ago and nobody took it: this run of Claude didn't connect the doorbell
 const BELL_CHECK_SECS: u64 = 10;
 /// When typing can't deliver (you're typing, there's a draft), look again after this long
@@ -410,11 +414,19 @@ pub fn take(id: &str) -> Vec<Msg> {
 }
 
 /// Queued in Codex's queue: doesn't count as delivered yet, only once it starts a turn for them (the original text shows up
-/// in UserPromptSubmit)
-fn mark_queued(id: &str, ids: &[String]) {
-    let _l = lock(id);
+/// in UserPromptSubmit). Call under the lock: marked before `codex queue` runs, this is how a delivery claims them, so
+/// another one running at the same moment doesn't queue them again
+fn mark_queued_locked(id: &str, ids: &[String]) {
     let mut l = ledger(id);
     l.queued.extend(ids.iter().filter(|x| !l.queued.contains(x) && !l.got.contains(x)).cloned().collect::<Vec<_>>());
+    save(id, &l);
+}
+
+/// Queueing them failed: undelivered again, for the next attempt
+fn unqueue(id: &str, ids: &[String]) {
+    let _l = lock(id);
+    let mut l = ledger(id);
+    l.queued.retain(|x| !ids.contains(x));
     save(id, &l);
 }
 
@@ -805,9 +817,60 @@ pub fn on_hook(id: &str, ev: &str, prompt: &str, bell_agent: bool) {
             }
         });
     }
-    let again = matches!(ev, "Stop" | "StopFailure") || (ev == "SessionStart" && !bell_agent);
+    // A compaction finishing lets through what waited for it (see `held_for_compaction`)
+    let again = matches!(ev, "Stop" | "StopFailure" | "PostCompact") || (ev == "SessionStart" && !bell_agent);
     if again && wants_wake(id) {
         later(id, 1, &[]);
+    }
+}
+
+/// Delivers what's waiting once in the background, right away: a compaction that held it won't come after all
+pub(crate) fn deliver_soon(id: &str) {
+    if wants_wake(id) {
+        later(id, 0, &[]);
+    }
+}
+
+/// Whether what's waiting for it is held for a compaction, and why. Every way of delivering waits (typing, the doorbell,
+/// Codex's queue): what goes in during a compaction is summarized away with the rest, or lands ahead of the `/compact` meant
+/// to come first. Held while:
+/// - it's compacting, or a compaction is on its way ([`crate::session::compaction_hold`]): its PostCompact delivers them
+///   (`on_hook`); in case none comes, a look is set for the moment the hold runs out (30 minutes after the start at the most,
+///   3 after it was set on its way)
+/// - its screen shows it compacting (a session with no hooks): looked at again every [`RETRY_SECS`] while it does
+/// - a compaction is left for after its turn ([`Run::compact_after`]) and it's still running or asking: its turn's end puts the
+///   compaction on its way. Not running any more on the screen: looked at again once after [`RETRY_SECS`], as the turn's end may
+///   be on its way; still the same then, it was interrupted (Esc reports nothing) and they go, its next turn's end compacts it
+fn held_for_compaction(cfg: &Config, s: &Session, agent: &dyn Agent, r: &Run, pane: Option<&backend::Pane>, retry: bool) -> Option<String> {
+    let now = paths::now();
+    if let Some((why, until)) = crate::session::compaction_hold(r, now) {
+        let (before, _) = runtime::update(&s.id, |x| x.compact_wake = until);
+        if before.compact_wake != until {
+            later_at(&s.id, until);
+        }
+        return Some(why.into());
+    }
+    let pane = pane?;
+    agent.compact()?;
+    if agent.compacting(&backend::capture(&pane.pane)) {
+        later(&s.id, RETRY_SECS, &["--retry"]);
+        return Some(crate::session::HELD_COMPACTING.get().into());
+    }
+    r.compact_after.as_ref()?;
+    let why = crate::session::HELD_AFTER_TURN.get();
+    match status::one(cfg, s, true).state {
+        State::Running | State::Ask => {
+            // Hooks never said a turn is running: its end won't be reported either, look again (as `wait_turn` does)
+            if !retry && !matches!(r.status.as_str(), "running" | "waiting") {
+                later(&s.id, RETRY_SECS, &["--retry"]);
+            }
+            Some(why.into())
+        }
+        _ if !retry => {
+            later(&s.id, RETRY_SECS, &["--retry"]);
+            Some(why.into())
+        }
+        _ => None,
     }
 }
 
@@ -867,7 +930,7 @@ const NOT_RUNNING: Tr = Tr::new("它未运行:启动后再送达", "it isn't run
 pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> {
     let s = store.get(id)?;
     let shift = crate::router::shift_lock(store, cfg, &s)?;
-    let slot = tmux::find(&s.id);
+    let slot = backend::find(&s.id);
     let pane = slot.as_ref().filter(|p| !p.dead);
     let mut msgs = pending(&s.id);
     if !msgs.iter().any(|m| m.wake) {
@@ -890,6 +953,11 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     }
     let r = runtime::load(&s.id);
     let held = |why: &str| Ok(Sent::Held(why.to_string()));
+    if agent.delivery() != Delivery::Keep
+        && let Some(why) = held_for_compaction(cfg, &s, &*agent, &r, pane, retry)
+    {
+        return held(&why);
+    }
     let sent = match agent.delivery() {
         Delivery::Keep => {
             held(t!("它是 shell,不会输入到其中;可在 aca inbox 中查看", "it's a shell, nothing is typed into it; see aca inbox"))
@@ -941,22 +1009,54 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
                     _ => {}
                 }
             }
-            let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
-            match enqueue(cfg, &s, &*agent, &r.conv, &render_as_input(&msgs, paths::now(), &s.parent)) {
-                Ok(()) => {
-                    mark_queued(&s.id, &ids);
-                    Ok(Sent::Queued)
+            // Another delivery may be running for it right now (a second sender, its own end of turn) and have read the same
+            // undelivered ones: claim them under the lock first. `codex queue` takes a second or more, so it runs outside the
+            // lock; what doesn't get in is released again
+            let ids: Vec<String> = {
+                let _mail = lock(&s.id);
+                msgs = pending(&s.id);
+                if !msgs.iter().any(|m| m.wake) {
+                    return Ok(Sent::Nothing);
                 }
-                Err(e) if pane.is_none() => held(&tr!(
-                    "无法排入它的队列({e}),且它未运行:启动后再送达",
-                    "can't queue it ({e}) and it isn't running: delivered when it starts"
-                )),
-                Err(_) => type_in(cfg, &s, &*agent, pane.unwrap(), &msgs, retry),
+                let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+                mark_queued_locked(&s.id, &ids);
+                ids
+            };
+            match enqueue(cfg, &s, &*agent, &r.conv, &render_as_input(&msgs, paths::now(), &s.parent)) {
+                Ok(()) => Ok(Sent::Queued),
+                Err(e) if pane.is_none() => {
+                    unqueue(&s.id, &ids);
+                    held(&tr!(
+                        "无法排入它的队列({e}),且它未运行:启动后再送达",
+                        "can't queue it ({e}) and it isn't running: delivered when it starts"
+                    ))
+                }
+                // Still claimed while typing, so nobody queues them meanwhile; typed ones are marked delivered below
+                Err(_) => {
+                    let typed = type_in(cfg, &s, &*agent, pane.unwrap(), &msgs, retry);
+                    if !matches!(typed, Ok(Sent::Typed)) {
+                        unqueue(&s.id, &ids);
+                    }
+                    typed
+                }
             }
         }
         _ => match pane {
             None => held(NOT_RUNNING.get()),
-            Some(p) => type_in(cfg, &s, &*agent, p, &msgs, retry),
+            // Another delivery may be typing the same undelivered ones right now (a second sender, its own end of turn): take a
+            // fresh batch, type it and mark it under the lock, as the doorbell does, so each goes in once
+            Some(p) => {
+                let _mail = lock(&s.id);
+                let msgs = pending(&s.id);
+                if !msgs.iter().any(|m| m.wake) {
+                    return Ok(Sent::Nothing);
+                }
+                let typed = type_in(cfg, &s, &*agent, p, &msgs, retry);
+                if matches!(typed, Ok(Sent::Typed)) {
+                    mark_locked(&s.id, &msgs.into_iter().map(|m| m.id).collect::<Vec<_>>(), "type");
+                }
+                return typed;
+            }
         },
     }?;
     if sent == Sent::Typed {
@@ -1004,7 +1104,7 @@ fn enqueue(cfg: &Config, s: &Session, agent: &dyn Agent, conv: &str, text: &str)
 
 /// Delivers by typing: only types when it's idle, you aren't typing in that pane, and the input box has no unsent text of
 /// yours; otherwise look again after a while
-fn type_in(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &tmux::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
+fn type_in(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
     let why = match status::one(cfg, s, true).state {
         State::Running => return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn")),
         State::Ask => {
@@ -1014,8 +1114,8 @@ fn type_in(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &tmux::Pane, msgs
                 t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
             );
         }
-        _ if tmux::typing(&pane.pane, TYPING_SECS) => Some(t!("你正在该窗格中输入", "you're typing in that pane")),
-        _ => match agent.prompt_mark().map(|m| draft(m, &tmux::capture_ansi(&pane.pane))) {
+        _ if backend::typing(&pane.pane, TYPING_SECS) => Some(t!("你正在该窗格中输入", "you're typing in that pane")),
+        _ => match agent.prompt_mark().map(|m| draft(m, &backend::capture_ansi(&pane.pane))) {
             Some(Some(true)) => Some(t!("输入框中有你未发送的内容", "its input box has text you haven't sent")),
             Some(None) => Some(t!("屏幕上找不到它的输入框", "can't find its input box on screen")),
             _ => None,
@@ -1029,13 +1129,13 @@ fn type_in(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &tmux::Pane, msgs
         return Ok(Sent::Held(why.into()));
     }
     let input = render_as_input(msgs, paths::now(), &s.parent);
-    tmux::paste(&pane.pane, &input)?;
+    backend::paste(&pane.pane, backend::Paste::Text(&input))?;
     let words = opening_words(msgs);
     if words.as_ref().is_some_and(|w| !w.via.is_empty()) || Store::open().is_ok_and(|st| crate::task::is_router(&st, s)) {
         runtime::update(&s.id, |r| r.router_input = Some((pasted_input_hash(r, &input), words)));
     }
     std::thread::sleep(Duration::from_millis(150));
-    tmux::keys(&pane.pane, &["Enter"])?;
+    backend::get().keys(&pane.pane, &[backend::Key::Enter])?;
     Ok(Sent::Typed)
 }
 
@@ -1122,7 +1222,19 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to:
         let e = clip(e.trim(), 300);
         Sent::Held(tr!("无法送达({e}),{RETRY_SECS} 秒后重试一次", "couldn't deliver it ({e}); trying once more in {RETRY_SECS} seconds"))
     });
+    let sent = taken_along(sent, stage(&ledger(&to.id), &m));
     Ok((m, sent))
+}
+
+/// This message wakes its receiver, so a delivery that found nothing to do means another one running at the same moment (a
+/// second sender, the receiver's own end of turn) already took it along: say where it got to rather than 「无需唤醒」(no need
+/// to wake it)
+fn taken_along(sent: Sent, st: Stage) -> Sent {
+    match (sent, st) {
+        (Sent::Nothing, Stage::Queued) => Sent::Queued,
+        (Sent::Nothing, Stage::Got) => Sent::Delivered,
+        (sent, _) => sent,
+    }
 }
 
 /// `aca inbox take`: Claude's doorbell hook (FileChanged, asyncRewake). If there's something to wake for, writes it to
@@ -1147,7 +1259,12 @@ fn take_bell(id: &str) -> Option<String> {
         (Some(st), Some(s)) => crate::router::shift_lock(st, &crate::config::load(), s).ok()?,
         _ => None,
     };
-    if !runtime::load(id).current_shift() {
+    let r = runtime::load(id);
+    if !r.current_shift() {
+        return None;
+    }
+    // Compacting, or about to: they stay for its PostCompact to deliver (see `held_for_compaction`)
+    if crate::session::compaction_hold(&r, paths::now()).is_some() {
         return None;
     }
     let got = take(id);
@@ -1209,8 +1326,10 @@ pub fn watch_cmd() -> i32 {
 /// these still weren't taken = this run of Claude didn't connect the doorbell, so use typing from now on
 pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String]) -> i32 {
     std::thread::sleep(Duration::from_secs(after));
-    // The due moment goes by the wall clock: time asleep with the lid closed counts as passed, so it's delivered on waking
-    while paths::now() < at {
+    // The due moment goes by the wall clock: time asleep with the lid closed counts as passed, so it's delivered on waking.
+    // A session deleted meanwhile has nothing left to wait for (a look set for when a compaction's hold runs out is half an
+    // hour away)
+    while paths::now() < at && paths::run_file(id).exists() {
         std::thread::sleep(Duration::from_secs(at.saturating_sub(paths::now()).min(30)));
     }
     // The session was deleted while waiting: don't open the registry (opening it would recreate the whole directory)
@@ -1219,6 +1338,10 @@ pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String])
     }
     if !check.is_empty() {
         if !pending(id).iter().any(|m| check.contains(&m.id)) {
+            return 0;
+        }
+        // Not taken because it's compacting (`take_bell` holds them for that): the doorbell works, they go after it
+        if crate::session::compaction_hold(&runtime::load(id), paths::now()).is_some() {
             return 0;
         }
         runtime::update(id, |r| r.bell = false);
@@ -1371,6 +1494,16 @@ mod tests {
         let record = serde_json::to_value(&m).unwrap();
         assert_eq!(record["quoted"], true);
         assert_eq!(serde_json::from_value::<Msg>(record).unwrap(), m);
+    }
+
+    #[test]
+    fn a_message_another_delivery_took_along_says_where_it_got_to() {
+        assert_eq!(taken_along(Sent::Nothing, Stage::Queued), Sent::Queued);
+        assert_eq!(taken_along(Sent::Nothing, Stage::Got), Sent::Delivered);
+        assert_eq!(taken_along(Sent::Nothing, Stage::Pending), Sent::Nothing);
+        // Its own delivery's result stands
+        assert_eq!(taken_along(Sent::Typed, Stage::Got), Sent::Typed);
+        assert_eq!(taken_along(Sent::Held("x".into()), Stage::Pending), Sent::Held("x".into()));
     }
 
     fn msg(id: &str, kind: &str, text: &str) -> Msg {

@@ -185,20 +185,23 @@ impl App {
             _ if self.pins.rank(&s.name).is_some() => Some(t!("置顶会话不按分组排序", "pinned ones aren't ordered by group").into()),
             // It leads its group's rows wherever the registry has it (see `apply_pins`)
             _ if s.desk => Some(t!("总台固定在最前", "the desk always comes first").into()),
+            // So does any group's router (see `sort_sessions`): moving it would change nothing on screen
+            _ if s.router => Some(t!("router 固定在最前", "the router always comes first").into()),
             _ => None,
         };
         if let Some(m) = m {
             return self.flash(&m);
         }
         // Swappable: same profile, same group, same level (top level with top
-        // level, child sessions under the same parent), not pinned itself. Not the desk: it stays first
+        // level, child sessions under the same parent), not pinned itself. Not a router (the desk is one): it stays first,
+        // nothing goes above it
         let peer = |o: &Session| {
             o.sub.is_none()
                 && !o.deck_id.is_empty()
                 && o.profile == s.profile
                 && o.group == s.group
                 && o.under() == s.under()
-                && !o.desk
+                && !o.router
                 && self.pins.rank(&o.name).is_none()
         };
         // Stop searching once out of this group (child sessions: out of the parent's family); child sessions at any level hanging
@@ -371,6 +374,65 @@ mod tests {
         app.job_done(&job, Outcome::Done(String::new()), reordered(&["跑", "错", "闲"]));
         assert_eq!(order(&app), ["问", "未读", "跑", "错", "闲"]);
         assert!(app.take_job().is_none());
+    }
+
+    /// The fixture with a router in each group, each ordered after the others there ("未读" after "问", "错" last in work),
+    /// and a worker "派" the work one sent out, ordered before everything in its group
+    fn routed() -> Vec<Session> {
+        let mut v = sessions();
+        v.iter_mut().filter(|s| s.title == "未读" || s.title == "错").for_each(|s| s.router = true);
+        let mut w = Session { up: Up::Under("错".into(), "错".into()), ..mk("派", "work", State::Idle, 10) };
+        w.slot.1 = -1;
+        v.push(w);
+        v
+    }
+
+    #[test]
+    fn a_router_leads_its_group_whatever_the_registry_orders_and_its_worker_follows_it() {
+        let mut app = App::new(String::new(), routed());
+        to_scope(&mut app, Scope::Week);
+        assert_eq!(order(&app), ["未读", "问", "错", "派", "跑", "闲"]);
+        // The 2-second refresh reads the registry's order again: it stays
+        app.set_sessions(routed());
+        assert_eq!(order(&app), ["未读", "问", "错", "派", "跑", "闲"]);
+        // Another aca wrote 「闲」 before everything in work: it goes before 「跑」, not before the router
+        let mut v = routed();
+        v.iter_mut().find(|s| s.title == "闲").unwrap().slot.1 = -10;
+        app.set_sessions(v);
+        assert_eq!(order(&app), ["未读", "问", "错", "派", "闲", "跑"]);
+    }
+
+    #[test]
+    fn the_router_doesnt_move_and_nothing_moves_above_it() {
+        let mut app = App::new(String::new(), routed());
+        to_scope(&mut app, Scope::Week);
+        // The router itself: stays, and says why
+        for d in [KeyCode::Up, KeyCode::Down] {
+            select(&mut app, "错");
+            shift(&mut app, d);
+            assert!(app.take_job().is_none() && app.reorders.is_empty());
+            assert_eq!(said(&app), "router 固定在最前");
+            app.msg = None;
+        }
+        // The first one under the router's family has nothing to swap with above
+        select(&mut app, "跑");
+        shift(&mut app, KeyCode::Up);
+        assert!(app.take_job().is_none() && app.reorders.is_empty());
+        assert!(app.msg.is_none());
+        // The others still swap among themselves, below it
+        select(&mut app, "闲");
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(order(&app), ["未读", "问", "错", "派", "闲", "跑"]);
+        assert_eq!(app.take_job(), Some(Job::Order { t: target("闲"), by: "id-跑".into(), after: false }));
+        // …and no further: neither the router nor the worker under it is one to swap with
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(app.reorders.len(), 1);
+        assert_eq!(order(&app), ["未读", "问", "错", "派", "闲", "跑"]);
+        // Same in the other group
+        select(&mut app, "问");
+        shift(&mut app, KeyCode::Up);
+        assert!(app.take_job().is_none() && app.reorders.len() == 1);
+        assert_eq!(order(&app)[..2], ["未读", "问"]);
     }
 
     #[test]

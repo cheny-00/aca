@@ -215,7 +215,7 @@ fn place() -> &'static str {
     let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
     if crate::data::in_popup() {
         "popup"
-    } else if set("TMUX") {
+    } else if aca_core::backend::get().here() != aca_core::backend::Here::Outside {
         "tmux"
     } else if set("SSH_CONNECTION") || set("SSH_TTY") {
         "ssh"

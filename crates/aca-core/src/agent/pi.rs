@@ -22,6 +22,7 @@ use regex::Regex;
 
 use super::{Agent, How, Live, tail};
 use crate::config::Tool;
+use crate::key::Key;
 use crate::paths::{self, Res};
 use crate::runtime::Run;
 use crate::screen::Seen;
@@ -71,8 +72,23 @@ fn pane_title(title: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// The text of the last reply in the conversation record: interrupted and errored ones don't count
-fn last_reply(text: &str) -> Option<String> {
+/// The conversation record `sessions/<directory>/<time>_<id>.jsonl` under `home`, relative to it (omp keeps the same layout)
+pub(super) fn record_of(home: &Path, conv: &str) -> Vec<PathBuf> {
+    if conv.is_empty() || conv.contains('/') {
+        return vec![];
+    }
+    let tail = format!("_{conv}.jsonl");
+    let Ok(dirs) = std::fs::read_dir(home.join("sessions")) else { return vec![] };
+    let found = dirs.flatten().filter(|d| d.path().is_dir()).find_map(|d| {
+        let f = std::fs::read_dir(d.path()).ok()?.flatten().find(|f| f.file_name().to_string_lossy().ends_with(&tail))?;
+        Some(Path::new("sessions").join(d.file_name()).join(f.file_name()))
+    });
+    found.into_iter().collect()
+}
+
+/// The text of the last reply in the conversation record: interrupted and errored ones don't count (omp writes the same
+/// message lines)
+pub(super) fn last_reply(text: &str) -> Option<String> {
     text.lines().rev().filter(|l| l.contains("\"assistant\"")).find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         let m = &v["message"];
@@ -100,16 +116,7 @@ impl Agent for Pi {
 
     /// The conversation record `sessions/--<directory>--/<time>_<id>.jsonl`
     fn conv_files(&self, home: &Path, conv: &str) -> Vec<PathBuf> {
-        if conv.is_empty() || conv.contains('/') {
-            return vec![];
-        }
-        let tail = format!("_{conv}.jsonl");
-        let Ok(dirs) = std::fs::read_dir(home.join("sessions")) else { return vec![] };
-        let found = dirs.flatten().filter(|d| d.path().is_dir()).find_map(|d| {
-            let f = std::fs::read_dir(d.path()).ok()?.flatten().find(|f| f.file_name().to_string_lossy().ends_with(&tail))?;
-            Some(Path::new("sessions").join(d.file_name()).join(f.file_name()))
-        });
-        found.into_iter().collect()
+        record_of(home, conv)
     }
 
     fn new_conv(&self) -> String {
@@ -165,8 +172,8 @@ impl Agent for Pi {
     }
 
     /// One Esc stops it; the extension reports `Interrupt`
-    fn interrupt_keys(&self) -> Option<&'static [&'static str]> {
-        Some(&["Escape"])
+    fn interrupt_keys(&self) -> Option<&'static [Key]> {
+        Some(&[Key::Escape])
     }
 
     fn reports_interrupt(&self) -> bool {

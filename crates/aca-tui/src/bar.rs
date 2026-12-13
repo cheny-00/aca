@@ -20,6 +20,7 @@
 //! The argument at the end is the session you're looking at, which isn't counted; with nothing needing you and every plugin
 //! fine, it prints nothing and the segment is gone.
 
+use aca_core::backend::{self, Going, Here, Target, Unvisited, Viewer};
 use aca_core::plugin::health::{self, Problem};
 use aca_core::status::{self, Row, State};
 use aca_core::{t, tr};
@@ -125,12 +126,12 @@ fn pick<'a>(rows: &'a [Row], reads: &Reads, here: &str) -> Option<&'a Row> {
 pub fn next(args: &[String]) -> i32 {
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).filter(|v| !v.is_empty()).cloned();
     let client = opt("--client");
-    let in_tmux = client.is_some() || std::env::var_os("TMUX").is_some();
-    let tmux = |args: &[&str]| aca_core::tmux::run(args);
+    let b = backend::get();
+    let in_tmux = client.is_some() || b.here() != Here::Outside;
     // The key was pressed in tmux, with no terminal to print to: messages go on the status bar
     let say = |m: &str| match (&client, in_tmux) {
-        (Some(c), _) => drop(tmux(&["display-message", "-c", c, m])),
-        (None, true) => drop(tmux(&["display-message", m])),
+        (Some(c), _) => b.notify(Some(c), m),
+        (None, true) => b.notify(None, m),
         (None, false) => println!("{m}"),
     };
     // Read screens (as the list does): with peek alone, ones the list shows as ◐ but whose hook didn't report couldn't be reached
@@ -144,7 +145,7 @@ pub fn next(args: &[String]) -> i32 {
     };
     let (rows, store) = rows;
     let here = opt("--session")
-        .or_else(|| in_tmux.then(|| tmux(&["display-message", "-p", "#{@aca_id}"]).unwrap_or_default().trim().to_string()))
+        .or_else(|| in_tmux.then(|| b.client(None).and_then(|c| b.pane(&c.pane).ok()).map(|p| p.id).unwrap_or_default()))
         .unwrap_or_default();
     let mut reads = Reads::open(Reads::default_path());
     let now = aca_core::paths::now();
@@ -156,21 +157,21 @@ pub fn next(args: &[String]) -> i32 {
         return 0;
     };
     // The Ctrl+Q and hotkey bindings are gone after a server restart: redo them before going into a session (as `aca attach` does)
-    aca_core::tmux::bind_detach(aca_core::plugin::hotkey_binds);
+    b.ensure_keys(&aca_core::plugin::hotkey_binds);
     let went = if in_tmux {
-        let mut a = vec!["switch-client"];
-        if let Some(c) = &client {
-            a.extend(["-c", c.as_str()]);
-        }
-        a.extend(["-t", r.pane.as_str()]);
-        tmux(&a).map(|_| ())
+        let to = Target { session: &r.tmux, pane: Some(&r.pane) };
+        b.go(&to, &Viewer { client: client.as_deref(), ..Viewer::default() }).map(drop)
     } else {
         // Not in tmux: attach, and come back only on detach
-        let sid = aca_core::tmux::find(&r.id).map(|p| p.sid).unwrap_or_default();
-        match aca_core::tmux::cmd().args(["attach-session", "-t", &sid]).status() {
-            Ok(st) if st.success() => Ok(()),
-            Ok(_) => Err(tr!("无法进入「{}」", "couldn't go into “{}”", r.title)),
-            Err(e) => Err(tr!("无法启动 tmux:{e}", "couldn't run tmux: {e}")),
+        let sid = backend::find(&r.id).map(|p| p.sid).unwrap_or_default();
+        match b.go(&Target { session: &sid, pane: None }, &Viewer::default()) {
+            Ok(Going::Foreground(v)) => match v.run() {
+                Ok(_) => Ok(()),
+                Err(Unvisited::Refused) => Err(tr!("无法进入「{}」", "couldn't go into “{}”", r.title)),
+                Err(Unvisited::Failed(e)) => Err(tr!("无法启动 tmux:{e}", "couldn't run tmux: {e}")),
+            },
+            Ok(Going::Shown) => Ok(()),
+            Err(e) => Err(e),
         }
     };
     match went {
@@ -231,6 +232,7 @@ mod tests {
             order: 0,
             tokens: BTreeMap::new(),
             idle_stopped: 0,
+            context: None,
         }
     }
 

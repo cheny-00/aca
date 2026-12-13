@@ -9,6 +9,8 @@
 //!   question at a time). With several questions at once or multi-select, it isn't answered for you
 //! - Permission prompts: the number and order of options vary, so only approve and deny, with the two keys each tool
 //!   defines ([`Agent::permission_keys`]). Claude sends no hook after Esc denies (not even Stop): this marks it idle itself
+//! - `esc` ([`DISMISS`]): closes a choice question (one or several) without picking, where the tool is known to stop and
+//!   wait for you after that ([`Agent::dismiss_key`], Claude's Esc); a permission prompt is denied. Marked idle as a deny is
 //! - Startup gates recognized only from the screen (trust this folder, an update is available, hooks need review): only
 //!   recognized when the screen has a run of numbered options ([`gate`]); move to the option with the arrow keys, then
 //!   press Enter (pressing a number doesn't always select in these); capture the screen once more before pressing, and
@@ -29,7 +31,8 @@ use crate::runtime::{self, Run};
 use crate::screen::{Gate, gate, gate_keys};
 use crate::status::{self, State};
 use crate::store::{Session, Store};
-use crate::{event, t, tmux, tr};
+use crate::backend::{self, Key};
+use crate::{event, t, tr};
 
 /// What it's asking, as answering reads it: the hook's report (while it still waits on it), or a startup gate read off the
 /// screen when the hook reported no kind. What an interface shows, and what [`answer_for_you`] compares with before pressing
@@ -153,8 +156,32 @@ fn may_answer(store: &Store, me: &str, target: &Session) -> bool {
     false
 }
 
+/// The answer that closes the question instead of picking an option (Esc): a choice, one question or several, where the
+/// tool is known to stop and wait for you after it ([`Agent::dismiss_key`]); a permission prompt is denied, as with `no`
+pub const DISMISS: &str = "esc";
+
 /// The keys to press and the line shown to the person
-fn keys_for(agent: &dyn Agent, r: &Run, reply: &str) -> Res<(&'static str, String)> {
+fn keys_for(agent: &dyn Agent, r: &Run, reply: &str) -> Res<(Key, String)> {
+    if reply == DISMISS {
+        return match r.ask_kind.as_str() {
+            "choice" => agent.dismiss_key().map(|k| (k, DISMISS.to_string())).ok_or_else(|| {
+                t!("尚不支持关掉该工具的提问:请在它的界面中回答", "this tool's questions can't be closed yet; answer in its own screen")
+                    .to_string()
+            }),
+            "permission" => {
+                let (_, no) = agent.permission_keys().ok_or(t!(
+                    "尚不支持该工具的确认框:请在它的界面中回答",
+                    "this tool's prompts can't be answered yet; answer in its own screen"
+                ))?;
+                Ok((no, DISMISS.to_string()))
+            }
+            _ => Err(t!(
+                "无法识别询问类型,未代为回答:请在它的界面中回答",
+                "can't tell what it's asking; nothing answered: answer in its own screen"
+            )
+            .into()),
+        };
+    }
     match r.ask_kind.as_str() {
         "choice" if r.ask_multi => Err(t!(
             "包含多个问题(或可多选),无法用一个数字回答:请在它的界面中回答",
@@ -168,9 +195,9 @@ fn keys_for(agent: &dyn Agent, r: &Run, reply: &str) -> Res<(&'static str, Strin
             if n == 0 || n > most {
                 return Err(tr!("只有 {most} 个选项", "there are only {most} options"));
             }
-            const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            const DIGITS: [char; 9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
             let label = r.ask_opts.get(n - 1).map(|o| format!("{n} {o}")).unwrap_or_else(|| n.to_string());
-            Ok((DIGITS[n - 1], label))
+            Ok((Key::Char(DIGITS[n - 1]), label))
         }
         "permission" => {
             let (yes, no) = agent.permission_keys().ok_or(t!(
@@ -221,7 +248,7 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
     let keys = agent
         .interrupt_keys()
         .ok_or(t!("尚不支持中止该工具:请在它的界面中操作", "this tool can't be interrupted yet; do it in its own screen"))?;
-    let pane = tmux::find(&s.id).filter(|p| !p.dead).ok_or(t!("会话未运行", "the session isn't running"))?;
+    let pane = backend::find(&s.id).filter(|p| !p.dead).ok_or(t!("会话未运行", "the session isn't running"))?;
     match status::one(cfg, &s, true).state {
         State::Running => {}
         State::Ask => {
@@ -237,7 +264,7 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        tmux::keys(&pane.pane, &[k])?;
+        backend::get().keys(&pane.pane, &[*k])?;
     }
     if !agent.reports_interrupt() {
         // agy's idle redraw can beat this write. Only the first one to close the turn reports it.
@@ -263,9 +290,14 @@ const CHANGED: Tr = Tr::new(
 
 /// Answers; returns the line shown to the person
 pub fn answer(store: &Store, cfg: &Config, key: &str, reply: &str) -> Res<String> {
+    answer_checked(store, cfg, key, reply, None)
+}
+
+/// Plugin requests cross a process boundary. Check both the caller and the prompt the picker displayed.
+pub fn answer_checked(store: &Store, cfg: &Config, key: &str, reply: &str, shown: Option<&Asking>) -> Res<String> {
     let s = store.get(key)?;
     let me = caller(store, &s, t!("回答", "answer for"))?;
-    match press(cfg, &s, reply, me, None) {
+    match press(cfg, &s, reply, me, shown) {
         Ok(said) => Ok(tr!("已代 {} 回答:{said}", "answered for {}: {said}", s.id)),
         Err(Unanswered::Changed) => Err(CHANGED.get().into()),
         Err(Unanswered::Failed(e)) => Err(e),
@@ -291,7 +323,7 @@ fn still(saw: &Asking, now: &Asking) -> Result<(), Unanswered> {
 fn press(cfg: &Config, s: &Session, reply: &str, me: Option<String>, saw: Option<&Asking>) -> Result<String, Unanswered> {
     let fail = |e: &str| Unanswered::Failed(e.into());
     let (agent, _) = agent::of(cfg, s).map_err(Unanswered::Failed)?;
-    let pane = tmux::find(&s.id).filter(|p| !p.dead).ok_or(fail(t!("会话未运行", "the session isn't running")))?;
+    let pane = backend::find(&s.id).filter(|p| !p.dead).ok_or(fail(t!("会话未运行", "the session isn't running")))?;
     if status::one(cfg, s, true).state != State::Ask {
         return Err(match saw {
             Some(_) => Unanswered::Changed,
@@ -299,7 +331,7 @@ fn press(cfg: &Config, s: &Session, reply: &str, me: Option<String>, saw: Option
         });
     }
     let r = runtime::load(&s.id);
-    let screen = if r.ask_kind.is_empty() || r.agy.is_some() { tmux::capture(&pane.pane) } else { vec![] };
+    let screen = if r.ask_kind.is_empty() || r.agy.is_some() { backend::capture(&pane.pane) } else { vec![] };
     let asks = asking(&r, &screen);
     if let Some(saw) = saw {
         still(saw, &asks)?;
@@ -320,18 +352,18 @@ fn press(cfg: &Config, s: &Session, reply: &str, me: Option<String>, saw: Option
         return Err(Unanswered::Changed);
     }
     if now.agy.is_some() {
-        still(&asks, &asking(&now, &tmux::capture(&pane.pane)))?;
+        still(&asks, &asking(&now, &backend::capture(&pane.pane)))?;
     }
-    tmux::keys(&pane.pane, &[key]).map_err(Unanswered::Failed)?;
+    backend::get().keys(&pane.pane, &[key]).map_err(Unanswered::Failed)?;
     box_gone(&*agent, &pane.pane);
-    let refused = r.ask_kind == "permission" && reply.starts_with('n');
+    let refused = (r.ask_kind == "permission" && reply.trim().starts_with('n')) || reply.trim() == DISMISS;
     runtime::update(&s.id, |r| {
         // agy's next title update resumes or closes the turn, possibly before its box disappears.
         if r.agy.is_some() {
             return;
         }
-        // On a deny, Claude stops and waits for you to say something else, without a hook; otherwise it carries on and its own
-        // hooks report again
+        // On a deny, or a question closed, Claude stops and waits for you to say something else, without a hook; otherwise
+        // it carries on and its own hooks report again
         r.status = if refused { "idle".into() } else { "running".into() };
         r.clear_ask();
     });
@@ -346,7 +378,7 @@ fn press(cfg: &Config, s: &Session, reply: &str, me: Option<String>, saw: Option
 /// screen don't wait
 fn box_gone(agent: &dyn Agent, pane: &str) {
     let t = std::time::Instant::now();
-    while t.elapsed() < std::time::Duration::from_millis(1500) && matches!(agent.screen(&tmux::capture(pane)), crate::screen::Seen::Ask(_))
+    while t.elapsed() < std::time::Duration::from_millis(1500) && matches!(agent.screen(&backend::capture(pane)), crate::screen::Seen::Ask(_))
     {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -362,10 +394,10 @@ fn answer_gate(s: &Session, pane: &str, g: &Gate, reply: &str, me: Option<String
         return Err(Unanswered::Failed(tr!("只有 {} 个选项", "there are only {} options", g.opts.len())));
     }
     // Capture once more before pressing: if the prompt changed (someone pressed at the same time), don't press
-    if gate(&tmux::capture(pane)).as_ref() != Some(g) {
+    if gate(&backend::capture(pane)).as_ref() != Some(g) {
         return Err(Unanswered::Changed);
     }
-    tmux::keys(pane, &gate_keys(g, n)).map_err(Unanswered::Failed)?;
+    backend::get().keys(pane, &gate_keys(g, n)).map_err(Unanswered::Failed)?;
     let said = format!("{n} {}", g.opts[n - 1]);
     let by = me.unwrap_or_else(|| "you".into());
     event::emit("ask.answered", &s.id, json!({ "by": by, "answer": said, "ask": g.title, "kind": "gate" }));
@@ -382,18 +414,37 @@ mod tests {
         let codex = agent::builtin("codex").unwrap();
         let q =
             Run { ask: "选 A 还是 B?".into(), ask_kind: "choice".into(), ask_opts: vec!["A".into(), "B".into()], ..Default::default() };
-        assert_eq!(keys_for(claude, &q, "2").unwrap(), ("2", "2 B".to_string()));
+        assert_eq!(keys_for(claude, &q, "2").unwrap(), (Key::Char('2'), "2 B".to_string()));
         assert!(keys_for(claude, &q, "3").unwrap_err().contains("只有 2 个"));
         assert!(keys_for(claude, &q, "B").is_err() && keys_for(claude, &q, "0").is_err());
         assert!(keys_for(claude, &Run { ask_multi: true, ..q.clone() }, "1").unwrap_err().contains("界面中回答"));
         // Permission prompts: Claude approves with 1 and denies with Esc; Codex approves with y and denies with Esc (tested on 0.163)
         let p = Run { ask: "Bash:touch x".into(), ask_kind: "permission".into(), ..Default::default() };
-        assert_eq!(keys_for(claude, &p, "yes").unwrap().0, "1");
-        assert_eq!(keys_for(claude, &p, "no").unwrap().0, "Escape");
+        assert_eq!(keys_for(claude, &p, "yes").unwrap().0, Key::Char('1'));
+        assert_eq!(keys_for(claude, &p, "no").unwrap().0, Key::Escape);
         assert!(keys_for(claude, &p, "2").is_err());
-        assert_eq!((keys_for(codex, &p, "yes").unwrap().0, keys_for(codex, &p, "no").unwrap().0), ("y", "Escape"));
+        assert_eq!((keys_for(codex, &p, "yes").unwrap().0, keys_for(codex, &p, "no").unwrap().0), (Key::Char('y'), Key::Escape));
         // Recognized only from the screen: not handled here (goes through gate)
         assert!(keys_for(claude, &Run { ask: "Hooks need review".into(), ..Default::default() }, "1").is_err());
+    }
+
+    #[test]
+    fn esc_closes_a_question_where_the_tool_is_known_to_wait_after_it_and_denies_a_permission_prompt() {
+        let claude = agent::builtin("claude").unwrap();
+        let codex = agent::builtin("codex").unwrap();
+        let q =
+            Run { ask: "选 A 还是 B?".into(), ask_kind: "choice".into(), ask_opts: vec!["A".into(), "B".into()], ..Default::default() };
+        // One question or several: Esc, recorded as esc
+        assert_eq!(keys_for(claude, &q, DISMISS).unwrap(), (Key::Escape, DISMISS.to_string()));
+        assert_eq!(keys_for(claude, &Run { ask_multi: true, ..q.clone() }, DISMISS).unwrap().0, Key::Escape);
+        // A tool not known to stop and wait after it: not pressed
+        assert!(keys_for(codex, &q, DISMISS).unwrap_err().contains("尚不支持关掉该工具的提问"));
+        // A permission prompt: its deny key, as no
+        let p = Run { ask: "Bash:touch x".into(), ask_kind: "permission".into(), ..Default::default() };
+        assert_eq!(keys_for(claude, &p, DISMISS).unwrap().0, Key::Escape);
+        assert_eq!(keys_for(codex, &p, DISMISS).unwrap().0, Key::Escape);
+        // A kind it can't tell: nothing
+        assert!(keys_for(claude, &Run { ask: "?".into(), ..Default::default() }, DISMISS).is_err());
     }
 
     #[test]
@@ -423,12 +474,12 @@ mod tests {
         assert_eq!(g.opts, ["Trust and continue", "Quit"]);
         assert_eq!(g.at, 0);
         assert_eq!(g.title, "Folder access · /p/api · Trust this folder? Codex can read, edit, and run files here.");
-        assert_eq!(gate_keys(&g, 1), ["Enter"]);
-        assert_eq!(gate_keys(&g, 2), ["Down", "Enter"]);
+        assert_eq!(gate_keys(&g, 1), [Key::Enter]);
+        assert_eq!(gate_keys(&g, 2), [Key::Down, Key::Enter]);
         // Highlight on the third: move up
         let review = "  Hooks need review\n  1. Review hooks\n  2. Trust all and continue\n› 3. Continue without trusting\n  enter confirm · esc skip";
         let g = gate(&lines(review)).unwrap();
-        assert_eq!((g.at, gate_keys(&g, 1)), (2, vec!["Up", "Up", "Enter"]));
+        assert_eq!((g.at, gate_keys(&g, 1)), (2, vec![Key::Up, Key::Up, Key::Enter]));
         let s = Session { id: "w1".into(), ..Default::default() };
         let said = show(&s, &Run::default(), &lines(review));
         assert!(

@@ -41,6 +41,11 @@ pub use super::manifest::Timer;
 pub const LIMIT: Duration = Duration::from_secs(600);
 /// The shortest interval
 pub const MIN_EVERY: u64 = 60;
+/// How long reloading a timer waits for the old job to leave launchd ([`reload`]). A fire (`aca plugin timer tick`) has
+/// no TERM handler and goes at once; the rest is launchd tearing the job down, well under a second in practice
+const RELOAD: Duration = Duration::from_secs(5);
+/// How often [`reload`] looks again while the old job is still leaving launchd
+const STEP: Duration = Duration::from_millis(100);
 
 /// How `every` is written: 30s / 10m / 2h / 1d; a bare number is seconds
 pub fn parse_every(s: &str) -> Option<u64> {
@@ -142,8 +147,8 @@ pub fn label(plugin: &str, run: &str) -> String {
     format!("com.aca.timer.{}.{}", super::mount::safe(plugin), super::mount::safe(run))
 }
 
-/// Tests and benchmarks don't touch launchd
-fn isolated() -> bool {
+/// Tests and benchmarks don't touch launchd (services follow the same rule)
+pub(super) fn isolated() -> bool {
     ["ACA_HOME", "ACA_TMUX_SOCKET"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
@@ -151,12 +156,12 @@ fn plist_path(label: &str) -> PathBuf {
     if isolated() { dir().join(format!("{label}.plist")) } else { paths::home().join(format!("Library/LaunchAgents/{label}.plist")) }
 }
 
-fn xml(s: &str) -> String {
+pub(super) fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// Keep the environment recorded when the timer was enabled. Add only locale keys the caller actually has.
-fn environment(old: &str, path: &str, locale: &[(&str, String)], current: bool) -> Option<String> {
+pub(super) fn environment(old: &str, path: &str, locale: &[(&str, String)], current: bool) -> Option<String> {
     let saved = old
         .split_once("<key>EnvironmentVariables</key>")
         .and_then(|(_, tail)| tail.trim_start().strip_prefix("<dict>"))
@@ -176,7 +181,7 @@ fn environment(old: &str, path: &str, locale: &[(&str, String)], current: bool) 
     (!current || added).then_some(env)
 }
 
-fn locales() -> Vec<(&'static str, String)> {
+pub(super) fn locales() -> Vec<(&'static str, String)> {
     ["LANG", "LC_ALL", "LC_CTYPE"].into_iter().filter_map(|k| Some((k, std::env::var(k).ok()?))).collect()
 }
 
@@ -218,11 +223,11 @@ fn plist_text(label: &str, exe: &str, q: &str, every: u64, env: &str, log: &str)
     )
 }
 
-fn domain() -> String {
+pub(super) fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
 
-fn ctl(args: &[&str]) -> Res<()> {
+pub(super) fn ctl(args: &[&str]) -> Res<()> {
     let o = Command::new("launchctl").args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if o.status.success() {
         Ok(())
@@ -237,13 +242,87 @@ fn loaded(label: &str) -> bool {
     if isolated() {
         return plist_path(label).exists();
     }
+    launchd_has(&format!("{}/{label}", domain()))
+}
+
+/// `launchctl print <domain>/<label>` succeeds: launchd has this job (loaded, or still on its way out)
+pub(super) fn launchd_has(service: &str) -> bool {
     Command::new("launchctl")
-        .args(["print", &format!("{}/{label}", domain())])
+        .args(["print", service])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Which step of [`reload`] failed, with launchctl's words
+#[derive(Debug, PartialEq)]
+pub(super) enum Failed {
+    /// `bootout` of the loaded job
+    Unload(String),
+    /// `bootstrap` of the new plist
+    Load(String),
+}
+
+/// Loads `plist` as `service` (`<domain>/<label>`), unloading the loaded one first when `up`. `bootout` returns as soon as
+/// it has asked: the old job may still be exiting (a service's wrapper first stops its command, which can take its GRACE),
+/// and a `bootstrap` sent meanwhile only says "5: Input/output error" and loads nothing. So it waits until `print` no
+/// longer finds the job, and if `bootstrap` still fails while the job is there, tries again a little later; at most
+/// `limit` of waiting in all, then the last error. `ctl` runs launchctl with these arguments and `pause` sleeps: tests hand
+/// in fakes, the real ones are [`relaunch`]'s
+pub(super) fn reload(
+    ctl: &mut dyn FnMut(&[&str]) -> Res<()>,
+    pause: &mut dyn FnMut(Duration),
+    service: &str,
+    plist: &str,
+    up: bool,
+    limit: Duration,
+) -> Result<(), Failed> {
+    let domain = service.rsplit_once('/').map_or(service, |(d, _)| d);
+    let mut waited = Duration::ZERO;
+    let mut wait = |waited: &mut Duration| {
+        pause(STEP);
+        *waited += STEP;
+    };
+    if up {
+        ctl(&["bootout", service]).map_err(Failed::Unload)?;
+        while waited < limit && ctl(&["print", service]).is_ok() {
+            wait(&mut waited);
+        }
+    }
+    // For a service that was once on the disabled list, bootstrap only reports "5: Input/output error"
+    let _ = ctl(&["enable", service]);
+    let mut gone_once = false;
+    loop {
+        let Err(err) = ctl(&["bootstrap", domain, plist]) else { return Ok(()) };
+        if ctl(&["print", service]).is_err() {
+            // It may have left between the two calls: once more at once, then it's a real failure
+            if gone_once {
+                return Err(Failed::Load(err));
+            }
+            gone_once = true;
+            continue;
+        }
+        if waited >= limit {
+            let secs = limit.as_secs_f32();
+            return Err(Failed::Load(tr!("{err}(原任务 {secs} 秒后仍未退出)", "{err} (the old job still hadn't exited after {secs} s)")));
+        }
+        wait(&mut waited);
+    }
+}
+
+/// [`reload`] with the real launchctl, holding `<lock>` meanwhile: two acas reloading the same job at once (both just
+/// rewrote a built-in plugin, say) would otherwise each find the other's new job in the way. `up` is read under the lock
+pub(super) fn relaunch(label: &str, plist: &Path, lock: &Path, limit: Duration) -> Result<(), Failed> {
+    let _ = std::fs::create_dir_all(lock.parent().unwrap_or(Path::new(".")));
+    let held = std::fs::OpenOptions::new().create(true).append(true).open(lock).ok();
+    if let Some(f) = &held {
+        let _ = f.lock();
+    }
+    let service = format!("{}/{label}", domain());
+    let up = launchd_has(&service);
+    reload(&mut |args| ctl(args), &mut std::thread::sleep, &service, &plist.to_string_lossy(), up, limit)
 }
 
 /// Makes launchd match the record: load it if `want` (reload if every changed), otherwise unload
@@ -270,7 +349,7 @@ fn reconcile(st: &mut State, want: bool, upgrade_locale: bool) -> Res<()> {
         return Ok(());
     }
     if let Some(env) = read_environment(&path, &locales(), current)? {
-        install(st, &label, &path, &env, up)?;
+        install(st, &label, &path, &env)?;
         st.installed = st.every;
     }
     Ok(())
@@ -286,24 +365,22 @@ fn read_environment(path: &Path, locale: &[(&str, String)], current: bool) -> Re
     Ok(environment(&old, &std::env::var("PATH").unwrap_or_default(), locale, current))
 }
 
-fn install(st: &State, label: &str, path: &Path, env: &str, up: bool) -> Res<()> {
-    let service = format!("{}/{label}", domain());
+/// Writes the plist and loads it, unloading the loaded one first (see [`reload`])
+fn install(st: &State, label: &str, path: &Path, env: &str) -> Res<()> {
     let log = dir().join("launchd.log");
     let text = plist_text(label, &crate::agent::self_exe(), &st.qualified(), st.every, env, &log.to_string_lossy());
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if up && !isolated() {
-        ctl(&["bootout", &service]).map_err(|e| tr!("无法卸载系统定时器:{e}", "the system timer didn't unload: {e}"))?;
-    }
+    // Written before the old job is unloaded: launchd goes by the label, the file is only read when loading
     paths::write_atomic(path, &text).map_err(|e| tr!("无法写入定时器的 plist:{e}", "can't write the timer's plist: {e}"))?;
-    if !isolated() {
-        // For a service that was once on the disabled list, bootstrap only reports "5: Input/output error"
-        let _ = ctl(&["enable", &service]);
-        ctl(&["bootstrap", &domain(), &path.to_string_lossy()])
-            .map_err(|e| tr!("系统定时器安装失败:{e}", "the system timer didn't install: {e}"))?;
+    if isolated() {
+        return Ok(());
     }
-    Ok(())
+    relaunch(label, path, &dir().join(format!("{label}.lock")), RELOAD).map_err(|f| match f {
+        Failed::Unload(e) => tr!("无法卸载系统定时器:{e}", "the system timer didn't unload: {e}"),
+        Failed::Load(e) => tr!("系统定时器安装失败:{e}", "the system timer didn't install: {e}"),
+    })
 }
 
 /// Opening the UI or explicitly syncing plugins also checks already-installed timers after an upgrade.
@@ -319,7 +396,7 @@ pub fn refresh_locales() -> Vec<String> {
         if let Some(env) = read_environment(&path, &locale, true)?
             && loaded(&label)
         {
-            install(st, &label, &path, &env, true)?;
+            install(st, &label, &path, &env)?;
         }
         Ok(())
     };
@@ -702,6 +779,120 @@ mod tests {
         }
         assert_eq!(environment(&new, "", &all, true), None);
         assert_eq!(environment(&new, "", &[], true), None);
+    }
+
+    /// launchd as a reload sees it: after `bootout` the old job is still there for `exiting` more `print`s, and a `bootstrap`
+    /// meanwhile says "5: Input/output error" (as the real one did); `stuck` = it never leaves
+    struct FakeLaunchd {
+        calls: Vec<String>,
+        loaded: bool,
+        exiting: usize,
+        stuck: bool,
+        /// `print` already misses it, but this many more `bootstrap`s still fail (it left between the two calls)
+        late: usize,
+        slept: Duration,
+    }
+
+    impl FakeLaunchd {
+        fn new(exiting: usize) -> FakeLaunchd {
+            FakeLaunchd { calls: vec![], loaded: true, exiting, stuck: false, late: 0, slept: Duration::ZERO }
+        }
+
+        fn there(&self) -> bool {
+            self.loaded || self.exiting > 0 || self.stuck
+        }
+
+        fn ctl(&mut self, args: &[&str]) -> Res<()> {
+            self.calls.push(args.join(" "));
+            match args[0] {
+                "bootout" => {
+                    self.loaded = false;
+                    Ok(())
+                }
+                "print" if self.there() => {
+                    self.exiting = self.exiting.saturating_sub(1);
+                    Ok(())
+                }
+                "print" => Err("Could not find service".into()),
+                "enable" => Ok(()),
+                "bootstrap" if self.there() || self.late > 0 => {
+                    self.late = self.late.saturating_sub(1);
+                    Err("Bootstrap failed: 5: Input/output error".into())
+                }
+                "bootstrap" => {
+                    self.loaded = true;
+                    Ok(())
+                }
+                other => panic!("unexpected launchctl {other}"),
+            }
+        }
+
+        fn reload(&mut self, up: bool, limit: Duration) -> Result<(), Failed> {
+            let cell = std::cell::RefCell::new(self);
+            reload(&mut |a| cell.borrow_mut().ctl(a), &mut |d| cell.borrow_mut().slept += d, S, "/p/x.plist", up, limit)
+        }
+    }
+
+    const S: &str = "gui/501/com.aca.service.x.bot";
+
+    /// bootout returns while the old job is still exiting: the reload waits until launchd no longer has it, then loads
+    #[test]
+    fn a_reload_waits_for_the_old_job_to_leave_launchd_before_loading_the_new_one() {
+        let mut d = FakeLaunchd::new(3);
+        assert_eq!(d.reload(true, Duration::from_secs(10)), Ok(()));
+        let print = format!("print {S}");
+        let want = [
+            vec![format!("bootout {S}")],
+            vec![print; 4],
+            vec![format!("enable {S}"), "bootstrap gui/501 /p/x.plist".into()],
+        ]
+        .concat();
+        assert_eq!(d.calls, want);
+        assert!(d.loaded);
+        assert_eq!(d.slept, 3 * STEP);
+        // Not loaded: nothing to unload or wait for
+        let mut d = FakeLaunchd { loaded: false, ..FakeLaunchd::new(0) };
+        assert_eq!(d.reload(false, Duration::from_secs(10)), Ok(()));
+        assert_eq!(d.calls, [format!("enable {S}"), "bootstrap gui/501 /p/x.plist".into()]);
+        // It left between a failed bootstrap and the print after it: tried once more at once
+        let mut d = FakeLaunchd { late: 1, ..FakeLaunchd::new(0) };
+        assert_eq!(d.reload(true, Duration::from_secs(10)), Ok(()));
+        assert_eq!(d.calls.iter().filter(|c| c.starts_with("bootstrap")).count(), 2, "{:?}", d.calls);
+        // A bootstrap that fails for another reason, with nothing in the way: said at once, not waited on
+        let mut d = FakeLaunchd { late: 5, ..FakeLaunchd::new(0) };
+        assert_eq!(d.reload(true, Duration::from_secs(10)), Err(Failed::Load("Bootstrap failed: 5: Input/output error".into())));
+        assert_eq!(d.slept, Duration::ZERO);
+    }
+
+    /// An old job that never leaves: it gives up after the limit with launchctl's error and why
+    #[test]
+    fn a_reload_gives_up_once_the_old_job_is_still_there_after_the_limit() {
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let mut d = FakeLaunchd { stuck: true, ..FakeLaunchd::new(0) };
+            let r = d.reload(true, Duration::from_secs(2));
+            assert_eq!(
+                r,
+                Err(Failed::Load("Bootstrap failed: 5: Input/output error (the old job still hadn't exited after 2 s)".into()))
+            );
+            assert!(d.slept >= Duration::from_secs(2) && d.slept <= Duration::from_secs(2) + STEP, "{:?}", d.slept);
+            assert!(d.calls.last().unwrap().starts_with("print"), "{:?}", d.calls);
+            assert!(!d.loaded);
+            // bootout itself failing: said as such, nothing loaded
+            let mut calls = vec![];
+            let r = reload(
+                &mut |a| {
+                    calls.push(a[0].to_string());
+                    Err("Boot-out failed: 150".into())
+                },
+                &mut |_| {},
+                S,
+                "/p",
+                true,
+                Duration::from_secs(2),
+            );
+            assert_eq!(r, Err(Failed::Unload("Boot-out failed: 150".into())));
+            assert_eq!(calls, ["bootout"]);
+        });
     }
 
     #[test]

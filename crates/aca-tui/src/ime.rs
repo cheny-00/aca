@@ -85,6 +85,25 @@ pub fn active() -> bool {
     ST.lock().is_ok_and(|st| !matches!(*st, St::Off))
 }
 
+/// Tern's window plugin owns this pipe for the lifetime of an overview. Its local
+/// keyboard isn't a tty. Closing the pane or reloading the plugin closes stdin.
+pub(crate) fn tern() -> Result<(), String> {
+    use std::io::BufRead;
+    if !enabled(true) || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return Ok(());
+    }
+    *ST.lock().unwrap_or_else(|e| e.into_inner()) = St::Out;
+    let _guard = Guard;
+    for line in std::io::stdin().lock().lines() {
+        match line.map_err(|e| e.to_string())?.as_str() {
+            "keys" => english(true),
+            "text" => english(false),
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
 /// Switch back even on a crash (a normal exit and errors propagated by `?` take the same path; calling it twice is harmless)
 pub struct Guard;
 
@@ -99,6 +118,10 @@ impl Drop for Guard {
 /// manages, `=1` always manages regardless of all this;
 /// without ACA_IME, config.toml's `[ime] auto = false` (turned off on the settings page) also means not managing
 fn local() -> bool {
+    enabled(false)
+}
+
+fn enabled(tern_window: bool) -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
@@ -110,7 +133,7 @@ fn local() -> bool {
     if std::env::var_os("ACA_TMUX_SOCKET").is_some_and(|s| !s.is_empty()) || !crate::config::ime_auto() {
         return false;
     }
-    crate::data::local_term()
+    tern_window || crate::data::local_term()
 }
 
 /// macOS's input method API (Carbon's TIS)

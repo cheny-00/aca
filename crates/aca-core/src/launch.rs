@@ -122,8 +122,9 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
         ("ACA_TOOL".to_string(), s.tool.clone()),
         ("ACA_BIN".to_string(), aca.clone()),
     ]);
-    // With another directory / another tmux server (tests), the session's hooks must write to the same place too
-    for k in ["ACA_HOME", "ACA_TMUX_SOCKET"] {
+    // With another directory / another tmux server (tests) / another backend, the session's hooks must write to the same
+    // place and ask the same backend too
+    for k in PASSED {
         if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
             env.push((k.to_string(), v));
         }
@@ -162,7 +163,7 @@ fn inside(cfg: &Config, s: &Session, how: &How, agent: &dyn Agent, mut tool: Too
     let argv = vec![aca.clone(), "exec-sandbox".into(), name.clone(), line];
     let mut here =
         vec![("ACA_SESSION_ID".to_string(), s.id.clone()), ("ACA_TOOL".to_string(), s.tool.clone()), ("ACA_BIN".to_string(), aca.clone())];
-    for k in ["ACA_HOME", "ACA_TMUX_SOCKET"] {
+    for k in PASSED {
         if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
             here.push((k.to_string(), v));
         }
@@ -171,16 +172,26 @@ fn inside(cfg: &Config, s: &Session, how: &How, agent: &dyn Agent, mut tool: Too
     Ok(Launch { argv: relayed(agent.name(), &tool, &aca, argv), env: here, ..Default::default() })
 }
 
-/// The agents known to report their own state (OSC 7501): Claude Code (2.1.322 on, after the terminal answers its query) and
-/// Codex (0.167 on, without asking). Only these get the relay by default; for the others it would be one more layer for nothing
-const REPORTING: &[&str] = &["claude", "codex"];
+/// What a session's agent (its hooks, its MCP servers) gets from the aca that starts it, when set: where aca keeps its things,
+/// which tmux server, which backend
+const PASSED: [&str; 3] = ["ACA_HOME", "ACA_TMUX_SOCKET", "ACA_BACKEND"];
+
+/// The agents known to report their own state (OSC 7501): Claude Code (2.1.322 on, after the terminal answers its query),
+/// Codex (0.167 on, without asking) and omp (19.5.0, without asking). Only these get the relay by default; for the others it
+/// would be one more layer for nothing
+const REPORTING: &[&str] = &["claude", "codex", "omp"];
 
 /// The agent behind aca's relay (`aca pty -- …`, see [`crate::relay`]), so the state it reports itself reaches aca. By default
 /// only the agents known to report ([`REPORTING`]); `program_status = true` puts any other one behind it too (one that learned
 /// it later), `false` none. Never shell: the list follows a shell's working directory through tmux, which would then only see
-/// the relay's
+/// the relay's. Never under Rex or Tern: there `aca rex-run` / `aca tern-run` runs every agent behind the relay already ([`crate::rex_run`],
+/// [`crate::tern_run`])
 fn relayed(name: &str, tool: &Tool, aca: &str, argv: Vec<String>) -> Vec<String> {
-    let on = name != "shell" && tool.program_status.unwrap_or(REPORTING.contains(&name));
+    relayed_on(crate::backend::get().kind(), name, tool, aca, argv)
+}
+
+fn relayed_on(backend: &str, name: &str, tool: &Tool, aca: &str, argv: Vec<String>) -> Vec<String> {
+    let on = backend != "rex" && backend != "tern" && name != "shell" && tool.program_status.unwrap_or(REPORTING.contains(&name));
     if !on {
         return argv;
     }
@@ -309,13 +320,22 @@ mod tests {
         let argv = || vec!["/usr/bin/env".to_string(), "/bin/x".to_string()];
         let behind =
             |name: &str, on: Option<bool>| relayed(name, &Tool { program_status: on, ..Default::default() }, "/aca", argv())[0] == "/aca";
-        assert!(behind("claude", None) && behind("codex", None));
+        assert!(behind("claude", None) && behind("codex", None) && behind("omp", None));
         assert_eq!(relayed("claude", &Tool::default(), "/aca", argv())[..3], ["/aca", "pty", "--"]);
         assert!(!behind("pi", None) && !behind("opencode", None) && !behind("aider", None));
         // Turned on for one that learned it later, off for one that does report
         assert!(behind("pi", Some(true)) && !behind("claude", Some(false)));
         // Never shell
         assert!(!behind("shell", Some(true)));
+    }
+
+    #[test]
+    fn under_rex_no_agent_gets_a_relay_of_its_own() {
+        // aca rex-run already runs it behind one, passing its reports on to Rex
+        let argv = vec!["/usr/bin/env".to_string(), "/bin/claude".to_string()];
+        assert_eq!(relayed_on("rex", "claude", &Tool { program_status: Some(true), ..Default::default() }, "/aca", argv.clone()), argv);
+        assert_eq!(relayed_on("tern", "claude", &Tool::default(), "/aca", argv.clone()), argv);
+        assert_eq!(relayed_on("tmux", "claude", &Tool::default(), "/aca", argv)[..3], ["/aca", "pty", "--"]);
     }
 
     #[test]

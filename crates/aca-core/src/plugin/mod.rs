@@ -2,9 +2,9 @@
 //!
 //! There's no SDK; a plugin can be written in any language. What a manifest can declare is in [`manifest`]: commands (one
 //! command each, bound to a key / put in the menu in the interface, called from the command line, given to agents as
-//! tools), event hooks, timers, panes, settings, and directories and MCP servers to bring to agents. When a plugin wants
-//! something done it calls back into the `aca` command line — the command line is the plugin API, and `ACA_BIN` points to
-//! the running program.
+//! tools), event hooks, timers, services, panes, settings, and directories and MCP servers to bring to agents. When a
+//! plugin wants something done it calls back into the `aca` command line — the command line is the plugin API, and
+//! `ACA_BIN` points to the running program.
 //!
 //! Commands run with the plugin directory as their working directory, not through a shell. Their environment:
 //! `ACA_BIN`, `ACA_ENV=1`, `ACA_PLUGIN_ID`, `ACA_PLUGIN_ROOT`, `ACA_PLUGIN_CONFIG_DIR`, `ACA_PLUGIN_STATE_DIR`,
@@ -13,7 +13,8 @@
 //! (empty when there's no session); commands, views and panes also get `ACA_PLUGIN_ENTRYPOINT_ID`, commands also
 //! `ACA_PLUGIN_ACTION_ID` (the old name), `ACA_PLUGIN_ARGS_JSON` and one `ACA_ARG_<name>` per argument given, panes with
 //! `input` also `ACA_INPUT_FILE`, event hooks also `ACA_PLUGIN_EVENT` / `ACA_PLUGIN_EVENT_JSON`, and commands run by a
-//! timer also `ACA_PLUGIN_TIMER`. This is part of the plugin API (docs/plugins.md, "The contract"; e2e checks each one).
+//! timer also `ACA_PLUGIN_TIMER`, a service's command also `ACA_PLUGIN_SERVICE`. This is part of the plugin API
+//! (docs/plugins.md, "The contract"; e2e checks each one).
 //!
 //! Which plugins you want is written in `plugins.toml` (see [`decl`]); what's registered in `~/.config/aca/plugins.json`
 //! is the computed version: the directory, enabled or not, which events it subscribes to (so the hook sees at a glance
@@ -33,6 +34,7 @@ pub mod first_party;
 pub mod health;
 mod manifest;
 pub mod mount;
+pub mod service;
 pub mod timer;
 pub mod tools;
 pub mod user;
@@ -51,15 +53,32 @@ pub use manifest::{
     McpSpec, PaneDef, ROW_KEYS_TAKEN, RowKey, Setting, Timer, View, cond_matches, missing_note, parse, parse_user, read_manifest,
 };
 
+use crate::backend::{Fill, Here, Hotkey, Open, Opened, Place, Program, Size, Want};
 use crate::paths::{self, Res};
 use crate::{t, tr};
 
 /// The agents that accept `[agents.<it>] plugin_dir` (the old form)
 const AGENTS_WITH_PLUGINS: &[&str] = &["claude"];
 
+/// Which fields of an entry come from the manifest, as a number: bump it whenever one is added or changes meaning (and
+/// work it out in [`derived`], take it in [`Entry::take_derived`]).
+///
+/// An aca reads the registry into its own [`Entry`] and saves it whole, so one from before a field was added drops that
+/// field: `role` (added 11-27) went missing that way, and starting a router was refused with 账号未挂载 aca.router
+/// (aca.router is unavailable for this account). Each entry records the number of
+/// the aca that worked out its fields ([`Entry::schema`], a field older ones drop too); a lower one, or none, is worked
+/// out again from the manifest on the next read ([`mend`]). Telling them apart by this field costs nothing on the
+/// registry's hot path (read every few seconds: the status line, every event dispatched), where comparing with the
+/// manifests would read them all each time.
+///
+/// 1: role, events, agents, mcp, tools, tools_ask
+pub const SCHEMA: u32 = 1;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Entry {
+    /// `role` in the manifest, who gets it: empty = sessions that are no router, `router` = routers and the desk, `desk` =
+    /// the desk alone (see [`Entry::for_role`])
     pub role: String,
     pub id: String,
     pub path: String,
@@ -80,15 +99,37 @@ pub struct Entry {
     pub source: String,
     /// Your own one: the manifest's modification time when registered (re-registered when it changes)
     pub stamp: u64,
+    /// The [`SCHEMA`] of the aca that worked out the fields that come from the manifest. 0 = none written: saved by an aca
+    /// from before this field
+    pub schema: u32,
+    /// Fields this aca doesn't know (a newer one added them): written back as they were. This aca is the older one for
+    /// whatever comes after it, and dropping them would take them away from the newer one the way `role` went missing
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// The router plugin's tools only the desk gets: it looks across every project, a project's router only at its own (listing
+/// the projects; bringing sessions back after a restart, stopping them)
+const DESK_ONLY: &[&str] = &["groups", "restore", "stop"];
+
 impl Entry {
+    /// Takes the fields that come from the manifest, and the [`SCHEMA`] they were worked out by, from `d` (made by [`derived`])
+    fn take_derived(&mut self, d: Entry) {
+        let Entry { role, events, agents, mcp, tools, tools_ask, schema, .. } = d;
+        (self.role, self.events, self.agents, self.mcp, self.tools, self.tools_ask, self.schema) =
+            (role, events, agents, mcp, tools, tools_ask, schema);
+    }
+
     pub fn for_role(&self, role: Option<crate::store::RouterRole>) -> bool {
-        (self.role == "router") == role.is_some()
+        match self.role.as_str() {
+            "router" => role.is_some(),
+            "desk" => role == Some(crate::store::RouterRole::Desk),
+            _ => role.is_none(),
+        }
     }
 
     pub fn offers_action(&self, action: &str, role: Option<crate::store::RouterRole>) -> bool {
-        self.for_role(role) && (self.id != "aca.router" || action != "groups" || role == Some(crate::store::RouterRole::Desk))
+        self.for_role(role) && (self.id != "aca.router" || !DESK_ONLY.contains(&action) || role == Some(crate::store::RouterRole::Desk))
     }
 
     /// Installed from git (not linked, not built in)
@@ -112,8 +153,53 @@ fn registry_file() -> PathBuf {
     paths::config_dir().join("plugins.json")
 }
 
-fn read_registry() -> Vec<Entry> {
+fn parse_registry() -> Vec<Entry> {
     std::fs::read_to_string(registry_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// The registry as saved. Entries an older aca saved ([`SCHEMA`]) get what comes from their manifests back first, and are
+/// saved like that; otherwise no manifest is read
+fn read_registry() -> Vec<Entry> {
+    let mut reg = parse_registry();
+    if reg.iter().all(|e| e.schema >= SCHEMA) {
+        return reg;
+    }
+    if mend(&mut reg, read_manifest) {
+        save_mended(&reg);
+    }
+    reg
+}
+
+/// Entries an older aca saved ([`SCHEMA`]): the fields that come from the manifest, worked out again from what `read`
+/// returns for their directory. One whose manifest can't be read now (directory gone, half written) stays as it is, to be
+/// tried again on the next read. Whether any changed
+fn mend(reg: &mut [Entry], read: impl Fn(&Path) -> Res<(Manifest, Vec<String>)>) -> bool {
+    let mut changed = false;
+    for e in reg.iter_mut().filter(|e| e.schema < SCHEMA) {
+        let dir = Path::new(&e.path);
+        let Ok(d) = read(dir).and_then(|(m, _)| derived(dir, &m, &mut vec![])) else { continue };
+        e.take_derived(d);
+        changed = true;
+    }
+    changed
+}
+
+/// Saves what [`mend`] worked out over the registry as it is on disk now, entry by entry: reading the manifests took a
+/// moment, and whatever another aca saved meanwhile (one more plugin, one switched off, entries already mended) stays.
+/// Not through [`save`]: hotkeys don't go by these fields, so tmux has nothing to follow. Can't be written = mended again
+/// next time
+fn save_mended(mended: &[Entry]) {
+    let mut now = parse_registry();
+    let mut changed = false;
+    for e in now.iter_mut().filter(|e| e.schema < SCHEMA) {
+        if let Some(m) = mended.iter().find(|m| m.id == e.id && m.path == e.path && m.schema >= SCHEMA) {
+            e.take_derived(m.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = paths::write_atomic(&registry_file(), &serde_json::to_string_pretty(&now).unwrap());
+    }
 }
 
 /// Registered plugins. Your own one (`~/.config/aca/user/`) follows its file: one look at the modification time,
@@ -130,7 +216,8 @@ fn register_user(dir: &Path, stamp: u64) {
         let mut reg = read_registry();
         let path = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().into_owned();
         let enabled = decl::wants().ok().and_then(|w| w.get(user::ID).map(decl::Want::on)).unwrap_or(true);
-        reg.push(Entry { id: user::ID.into(), path, enabled, source: user::SOURCE.into(), ..Default::default() });
+        // Nothing to work out from a manifest that can't be read: current as it is (not read again on every registry read)
+        reg.push(Entry { id: user::ID.into(), path, enabled, source: user::SOURCE.into(), schema: SCHEMA, ..Default::default() });
         let _ = save(&reg);
     }
     let mut reg = read_registry();
@@ -146,6 +233,7 @@ fn drop_user() {
     reg.retain(|e| e.source != user::SOURCE);
     let _ = save(&reg);
     timer::drop_plugin(user::ID);
+    service::drop_plugin(user::ID);
     health::clear(user::ID);
 }
 
@@ -188,25 +276,26 @@ fn register(dir: &Path, source: Option<String>) -> Res<(Manifest, Vec<String>)> 
     if !missing.is_empty() {
         warn.push(manifest::missing_note(&missing));
     }
-    let agents = agent_parts(dir, &m, &mut warn)?;
-    let mcp = m.agent.mcp.as_ref().map(|x| McpEntry { via: x.via.clone(), scope: x.scope.clone(), targets: m.agent.targets.clone() });
     // Enabled or not: as plugins.toml says if written there; otherwise registered ones stay as they were and new ones are on
     let wanted = decl::wants().ok().and_then(|w| w.get(&m.id).map(decl::Want::on));
     let entry = Entry {
-        role: m.role.clone(),
         id: m.id.clone(),
         path: dir.to_string_lossy().into_owned(),
         enabled: wanted.unwrap_or(true),
-        events: m.events.iter().map(|h| h.on.clone()).collect(),
-        agents,
-        mcp,
-        tools: m.actions.iter().filter(|a| a.exposed("agent")).map(|a| a.id.clone()).collect(),
-        tools_ask: m.actions.iter().filter(|a| a.agent_opt_in()).map(|a| a.id.clone()).collect(),
         source: source.clone().unwrap_or_default(),
         stamp: 0,
+        ..derived(dir, &m, &mut warn)?
     };
     match reg.iter_mut().find(|e| e.id == m.id) {
-        Some(e) => *e = Entry { enabled: wanted.unwrap_or(e.enabled), source: source.unwrap_or_else(|| e.source.clone()), ..entry },
+        // Fields a newer aca added stay; the schema is now this aca's, so that one knows to work its own out again
+        Some(e) => {
+            *e = Entry {
+                enabled: wanted.unwrap_or(e.enabled),
+                source: source.unwrap_or_else(|| e.source.clone()),
+                rest: std::mem::take(&mut e.rest),
+                ..entry
+            }
+        }
         None => reg.push(entry),
     }
     save(&reg)?;
@@ -217,7 +306,24 @@ fn register(dir: &Path, source: Option<String>) -> Res<(Manifest, Vec<String>)> 
     health::clear(&m.id);
     // Check the timers against the new manifest (ones without manual are on while the plugin is enabled)
     warn.extend(timer::sync(&m.id).into_iter().map(|p| tr!("定时任务设置失败:{p}", "timer not set up: {p}")));
+    // Services too; ones already running start again on the new code
+    warn.extend(service::sync(&m.id, true));
     Ok((m, warn))
+}
+
+/// The fields of an entry that come from the manifest (the rest left empty), marked with this aca's [`SCHEMA`]. `dir` is the
+/// plugin directory with links resolved
+fn derived(dir: &Path, m: &Manifest, warn: &mut Vec<String>) -> Res<Entry> {
+    Ok(Entry {
+        role: m.role.clone(),
+        events: m.events.iter().map(|h| h.on.clone()).collect(),
+        agents: agent_parts(dir, m, warn)?,
+        mcp: m.agent.mcp.as_ref().map(|x| McpEntry { via: x.via.clone(), scope: x.scope.clone(), targets: m.agent.targets.clone() }),
+        tools: m.actions.iter().filter(|a| a.exposed("agent")).map(|a| a.id.clone()).collect(),
+        tools_ask: m.actions.iter().filter(|a| a.agent_opt_in()).map(|a| a.id.clone()).collect(),
+        schema: SCHEMA,
+        ..Default::default()
+    })
 }
 
 /// The manifest changed (a built-in plugin was rewritten by an aca upgrade): register it again with its old source
@@ -473,6 +579,7 @@ fn drop_entry(e: &Entry) -> Res<String> {
     reg.retain(|x| x.id != e.id);
     save(&reg)?;
     timer::drop_plugin(&e.id);
+    service::drop_plugin(&e.id);
     sweep(&e.id);
     health::clear(&e.id);
     let dir = Path::new(&e.path);
@@ -526,6 +633,7 @@ pub fn unlink(id: &str) -> Res<()> {
     }
     save(&reg)?;
     timer::drop_plugin(id);
+    service::drop_plugin(id);
     sweep(id);
     health::clear(id);
     decl::forget(id)
@@ -536,6 +644,7 @@ pub fn enable(id: &str, on: bool) -> Res<()> {
     reg.iter_mut().find(|e| e.id == id).ok_or_else(|| tr!("未链接插件 {id}", "{id} isn't linked"))?.enabled = on;
     save(&reg)?;
     let _ = timer::sync(id);
+    let _ = service::sync(id, false);
     decl::set(id, "enabled", (!on).then_some(false.into()))
 }
 
@@ -663,6 +772,7 @@ fn enable_quiet(id: &str, on: bool) -> Res<()> {
     }
     save(&reg)?;
     let _ = timer::sync(id);
+    let _ = service::sync(id, false);
     Ok(())
 }
 
@@ -821,7 +931,7 @@ pub struct Context {
     pub pane: String,
     /// The session that delegated it (one created by `aca new` inside some session hangs under it); empty for ones you started
     pub parent: String,
-    /// menu / cli / event / agent / timer
+    /// menu / cli / event / agent / timer / service
     pub source: String,
 }
 
@@ -853,6 +963,8 @@ fn workdir(e: &Entry, cwd: &str, ctx: &Context) -> String {
 fn command(e: &Entry, m: &Manifest, argv: &[String], ctx: &Context, extra: &[(&str, &str)], cwd: &str) -> Command {
     let mut c = Command::new(program(e, &argv[0]));
     c.args(&argv[1..]).current_dir(workdir(e, cwd, ctx));
+    // Which service is running: only its own command gets it (through `extra`); commands it starts again don't inherit it
+    c.env_remove("ACA_PLUGIN_SERVICE");
     for (k, v) in env(e, m, ctx, extra) {
         c.env(k, v);
     }
@@ -995,11 +1107,11 @@ pub fn input_text(kind: &str, ctx: &Context) -> String {
     if kind == "reply" {
         return crate::agent::reply(&ctx.session);
     }
-    let pane = if ctx.pane.is_empty() { crate::tmux::find(&ctx.session).map(|p| p.pane).unwrap_or_default() } else { ctx.pane.clone() };
+    let pane = if ctx.pane.is_empty() { crate::backend::find(&ctx.session).map(|p| p.pane).unwrap_or_default() } else { ctx.pane.clone() };
     if pane.is_empty() {
         return String::new();
     }
-    crate::tmux::text(&pane, kind == "scrollback")
+    crate::backend::text(&pane, kind == "scrollback")
 }
 
 /// An entry in the interface's `?` on the list: a command exposed to the menu, a pane or a view
@@ -1213,17 +1325,17 @@ fn hotkeys_in(reg: Vec<Entry>) -> (Vec<HotkeyItem>, Vec<(String, String)>) {
     (items, notes)
 }
 
-/// The command a hotkey runs (given to tmux's run-shell, which replaces the `#{…}` in it with the session and terminal
-/// where the key was pressed)
-fn hotkey_command(exe: &str, h: &HotkeyItem) -> String {
-    format!(
-        "{} plugin pane {} {} {} {} --session '#{{@aca_id}}' --client '#{{client_name}}'",
+/// What a plugin's hotkey runs: the backend adds the session and terminal where the key was pressed
+fn hotkey_command(exe: &str, h: &HotkeyItem) -> Hotkey {
+    let run = format!(
+        "{} plugin pane {} {} {} {}",
         crate::agent::sh_quote(exe),
         h.plugin,
         h.pane,
-        crate::tmux::HOTKEY_MARK,
+        crate::backend::HOTKEY_MARK,
         key_word(&h.key)
-    )
+    );
+    Hotkey { key: h.key.clone(), run, fill: vec![Fill::Session, Fill::Client] }
 }
 
 /// A key as one word of the bound command: one after the prefix key (`prefix b`) has a space in it
@@ -1249,12 +1361,14 @@ fn own_keys() -> Vec<OwnKey> {
 
 /// The command one of aca's own keys runs: `next` goes to the next session that needs you (`aca next`); `ref` pops up the
 /// list and puts the picked session's reference into the pane the key was pressed in (`aca ui --ref`)
-fn own_command(exe: &str, name: &str, key: &str) -> String {
-    let (exe, mark, key) = (crate::agent::sh_quote(exe), crate::tmux::HOTKEY_MARK, key_word(key));
-    if name == "ref" {
-        return format!("{exe} ui --ref {mark} {key} --client '#{{client_name}}' --pane '#{{pane_id}}'");
-    }
-    format!("{exe} {name} {mark} {key} --session '#{{@aca_id}}' --client '#{{client_name}}'")
+fn own_command(exe: &str, name: &str, key: &str) -> Hotkey {
+    let (exe, mark, word) = (crate::agent::sh_quote(exe), crate::backend::HOTKEY_MARK, key_word(key));
+    let (run, fill) = if name == "ref" {
+        (format!("{exe} ui --ref {mark} {word}"), vec![Fill::Client, Fill::Pane])
+    } else {
+        (format!("{exe} {name} {mark} {word}"), vec![Fill::Session, Fill::Client])
+    };
+    Hotkey { key: key.to_string(), run, fill }
 }
 
 /// Makes the hotkeys bound in tmux match what's wanted now: binds the wanted ones; unbinds ones aca bound before that
@@ -1262,7 +1376,7 @@ fn own_command(exe: &str, name: &str, key: &str) -> String {
 /// hotkeys of enabled plugins; when both want the same key, aca gets it. Returns what didn't get bound: (plugin id or
 /// [`OWN_KEYS`], one sentence) — you bound that key to something else in tmux yourself, and it's left alone. Does nothing
 /// when tmux isn't running: bindings go along with Ctrl+Q and are redone after creating a session and before entering one
-/// (see [`crate::tmux::bind_detach`])
+/// (see [`crate::backend::Backend::ensure_keys`])
 pub fn bind_hotkeys() -> Vec<(String, String)> {
     // Unit tests have no tmux server of their own: don't touch the real one
     if cfg!(test) {
@@ -1287,7 +1401,7 @@ pub fn bind_hotkeys() -> Vec<(String, String)> {
             Err(e) => notes.push((OWN_KEYS.to_string(), tr!("config.toml [keys] {name}:{e}", "config.toml [keys] {name}: {e}"))),
         }
     }
-    let held = crate::tmux::bind_hotkeys(&want_keys(&items, &own));
+    let held = crate::backend::get().sync_hotkeys(&want_keys(&items, &own));
     for (name, what, k) in own.iter().filter(|(_, _, k)| held.contains(k)) {
         notes.push((
             OWN_KEYS.to_string(),
@@ -1325,10 +1439,10 @@ pub fn bind_hotkeys() -> Vec<(String, String)> {
     notes
 }
 
-/// The hotkeys that should be bound in tmux, the same list [`bind_hotkeys`] binds: (key, command it runs). Doesn't say
-/// which ones didn't get bound — re-binding before entering a session (see [`crate::tmux::bind_detach`]) only needs this
-/// list. None in unit tests: don't touch the real tmux server
-pub fn hotkey_binds() -> Option<Vec<(String, String)>> {
+/// The hotkeys that should be bound in tmux, the same list [`bind_hotkeys`] binds. Doesn't say which ones didn't get bound
+/// — re-binding before entering a session (see [`crate::backend::Backend::ensure_keys`]) only needs this list. None in unit
+/// tests: don't touch the real tmux server
+pub fn hotkey_binds() -> Option<Vec<Hotkey>> {
     if cfg!(test) {
         return None;
     }
@@ -1345,10 +1459,10 @@ pub fn hotkey_binds() -> Option<Vec<(String, String)>> {
 }
 
 /// aca's own keys, and the hotkeys of enabled plugins; when both want the same key, aca gets it
-fn want_keys(items: &[HotkeyItem], own: &[(&str, &str, String)]) -> Vec<(String, String)> {
+fn want_keys(items: &[HotkeyItem], own: &[(&str, &str, String)]) -> Vec<Hotkey> {
     let exe = crate::agent::self_exe();
-    let mut want: Vec<(String, String)> = own.iter().map(|(name, _, k)| (k.clone(), own_command(&exe, name, k))).collect();
-    want.extend(items.iter().filter(|h| !own.iter().any(|(_, _, k)| k == &h.key)).map(|h| (h.key.clone(), hotkey_command(&exe, h))));
+    let mut want: Vec<Hotkey> = own.iter().map(|(name, _, k)| own_command(&exe, name, k)).collect();
+    want.extend(items.iter().filter(|h| !own.iter().any(|(_, _, k)| k == &h.key)).map(|h| hotkey_command(&exe, h)));
     want
 }
 
@@ -1538,7 +1652,7 @@ pub fn open_pane(plugin: &str, pane: &str, placement: Option<&str>, client: Opti
     if !input_file.is_empty() {
         extra.push(("ACA_INPUT_FILE", &input_file));
     }
-    let in_tmux = std::env::var_os("TMUX").is_some() || client.is_some();
+    let in_tmux = crate::backend::get().here() != Here::Outside || client.is_some();
     if placement == "popup" && !in_tmux {
         let st = command(&e, &m, &p.command, ctx, &extra, &p.cwd)
             .status()
@@ -1546,37 +1660,26 @@ pub fn open_pane(plugin: &str, pane: &str, placement: Option<&str>, client: Opti
         return Ok(st.code().unwrap_or(1));
     }
     let title = if p.title.is_empty() { &m.name } else { &p.title };
-    let mut args: Vec<String> = match placement {
-        "popup" => {
-            let mut a = vec!["display-popup".to_string(), "-E".into(), "-T".into(), format!(" {title} ")];
-            a.extend(["-w".into(), size(&p.width, "80%"), "-h".into(), size(&p.height, "80%")]);
-            if let Some(c) = client {
-                a.extend(["-c".into(), c.into()]);
-            }
-            a
-        }
+    let (width, height) = (size(&p.width, "80%"), size(&p.height, "80%"));
+    let place = match placement {
+        "popup" => Place::Popup { client, title: Some(title), size: Size::Of(&width, &height) },
         // The manifest's width and height are for popups; a split always takes the right 40%, leaving the agent's pane the bulk
-        "split" if !ctx.pane.is_empty() => {
-            vec!["split-window".into(), "-h".into(), "-l".into(), "40%".into(), "-t".into(), ctx.pane.clone()]
-        }
-        "window" if !ctx.tmux.is_empty() => vec!["new-window".into(), "-n".into(), title.clone(), "-t".into(), format!("{}:", ctx.tmux)],
+        "split" if !ctx.pane.is_empty() => Place::Split { beside: &ctx.pane, side: true, share: Some("40%"), zoom: false },
+        "window" if !ctx.tmux.is_empty() => Place::Window { session: &ctx.tmux, name: Some(title) },
         "split" | "window" => {
             return Err(t!("此窗格需要在运行中的会话里打开(--session)", "this pane has to open in a running session (--session)").into());
         }
         other => return Err(tr!("无法识别的 placement:{other}", "unknown placement: {other}")),
     };
-    args.extend([if placement == "popup" { "-d" } else { "-c" }.to_string(), workdir(&e, &p.cwd, ctx)]);
-    for (k, v) in env(&e, &m, ctx, &extra) {
-        args.extend(["-e".into(), format!("{k}={v}")]);
+    let dir = workdir(&e, &p.cwd, ctx);
+    let env = env(&e, &m, ctx, &extra);
+    let mut argv = vec![program(&e, &p.command[0]).to_string_lossy().into_owned()];
+    argv.extend(p.command[1..].iter().cloned());
+    let o = Open { place, dir: &dir, env: &env, run: Program::Argv(&argv), want: Want::Code, own: None };
+    match crate::backend::get().open(&o)? {
+        Opened::Code(c) => Ok(c),
+        _ => Ok(1),
     }
-    args.push(crate::tmux::arg(&program(&e, &p.command[0]).to_string_lossy()));
-    args.extend(p.command[1..].iter().map(|a| crate::tmux::arg(a)));
-    let st = crate::tmux::cmd()
-        .args(&args)
-        .stdin(Stdio::inherit())
-        .status()
-        .map_err(|err| tr!("无法启动 tmux:{err}", "can't run tmux: {err}"))?;
-    Ok(st.code().unwrap_or(1))
 }
 
 /// The event's line plus a few things about the session (usable in `if`): `parent`, `tool`, `account`, `group` (a field of
@@ -1604,7 +1707,7 @@ pub fn dispatch(event: &str, session: &str, line: &str) {
     let s = crate::store::Store::open().ok().and_then(|st| st.get(session).ok());
     let (dir, parent) = s.as_ref().map(|s| (s.dir.clone(), s.parent.clone())).unwrap_or_default();
     let in_hook = std::env::var("ACA_SESSION_ID").is_ok_and(|id| id == session);
-    let pane = std::env::var("TMUX_PANE").ok().filter(|_| in_hook).unwrap_or_default();
+    let pane = crate::backend::get().self_pane().filter(|_| in_hook).unwrap_or_default();
     let ctx = Context { session: session.into(), dir, pane, parent, source: "event".into(), ..Default::default() };
     let facts = facts(line, s.as_ref());
     for e in subs {
@@ -1649,6 +1752,66 @@ pub fn dispatch(event: &str, session: &str, line: &str) {
 mod tests {
     use super::manifest::newer;
     use super::*;
+
+    #[test]
+    fn a_plugins_role_picks_which_sessions_get_it() {
+        use crate::store::RouterRole::{Desk, Project};
+        let of = |role: &str| Entry { role: role.into(), ..Default::default() };
+        let reach = |e: &Entry| [None, Some(Project), Some(Desk)].map(|r| e.for_role(r));
+        assert_eq!(reach(&of("")), [true, false, false]);
+        assert_eq!(reach(&of("router")), [false, true, true]);
+        assert_eq!(reach(&of("desk")), [false, false, true]);
+    }
+
+    /// A field this aca doesn't know (a newer one wrote it) goes back out as it came in; no schema (an older aca saved it)
+    /// reads as 0
+    #[test]
+    fn an_entry_writes_back_the_fields_it_doesnt_know() {
+        let e: Entry = serde_json::from_str(r#"{"role":"desk","id":"x","schema":7,"later":{"kept":[1,"x"]},"after":true}"#).unwrap();
+        assert_eq!((e.role.as_str(), e.id.as_str(), e.schema), ("desk", "x", 7));
+        assert_eq!(e.rest.keys().collect::<Vec<_>>(), ["later", "after"]);
+        let back = serde_json::to_value(&e).unwrap();
+        assert_eq!((&back["later"], &back["after"]), (&json!({"kept":[1,"x"]}), &json!(true)));
+        assert_eq!(serde_json::from_value::<Entry>(back).unwrap(), e);
+        let old: Entry = serde_json::from_str(r#"{"id":"x","enabled":true}"#).unwrap();
+        assert_eq!((old.schema, old.rest.len(), old.enabled), (0, 0, true));
+    }
+
+    /// Mending reads the manifests of the entries an older aca saved and no others — none at all when every entry is this
+    /// aca's, even one that no longer matches its manifest. One whose manifest can't be read stays as it was
+    #[test]
+    fn mending_reads_only_the_manifests_of_entries_an_older_aca_saved() {
+        let tmp = std::env::temp_dir().join(format!("aca-mend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir = tmp.canonicalize().unwrap();
+        let action = "[[commands]]\nid = \"on\"\ntitle = \"on\"\nexpose = [\"agent\"]\ncommand = [\"true\"]\n";
+        std::fs::write(dir.join(MANIFEST), format!("id = \"t.m\"\nrole = \"desk\"\nname = \"M\"\nversion = \"0.1.0\"\n{action}")).unwrap();
+        let asked = std::cell::RefCell::new(vec![]);
+        let read = |d: &Path| {
+            asked.borrow_mut().push(d.to_path_buf());
+            read_manifest(d)
+        };
+        // This aca's, but the manifest says otherwise now: left alone, and nothing read
+        let current =
+            Entry { id: "t.m".into(), path: dir.to_string_lossy().into_owned(), enabled: true, schema: SCHEMA, ..Default::default() };
+        let mut reg = vec![current.clone(), current.clone()];
+        assert!(!mend(&mut reg, read));
+        assert!(asked.borrow().is_empty());
+        assert_eq!(reg, [current.clone(), current.clone()]);
+        // Saved by an older aca: no schema (and no role); one more whose directory is gone
+        let rest = serde_json::Map::from_iter([("later".to_string(), json!(1))]);
+        let old = Entry { schema: 0, enabled: false, source: first_party::SOURCE.into(), stamp: 5, rest, ..current.clone() };
+        let gone =
+            Entry { id: "t.gone".into(), path: dir.join("gone").to_string_lossy().into_owned(), enabled: true, ..Default::default() };
+        let mut reg = vec![current.clone(), old.clone(), gone.clone()];
+        assert!(mend(&mut reg, read));
+        assert_eq!(*asked.borrow(), [dir.clone(), dir.join("gone")]);
+        assert_eq!(reg[0], current);
+        assert_eq!(reg[1], Entry { role: "desk".into(), tools: vec!["on".into()], schema: SCHEMA, ..old });
+        assert_eq!(reg[2], gone);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn a_setting_you_type_is_read_as_the_defaults_type() {

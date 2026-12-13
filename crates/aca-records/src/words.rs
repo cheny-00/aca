@@ -14,6 +14,7 @@ pub fn agent_label(agent: Agent, who: &str) -> String {
         Agent::Claude => "Claude",
         Agent::Codex => "Codex",
         Agent::Pi => "Pi",
+        Agent::Omp => "omp",
         Agent::Opencode => "OpenCode",
         Agent::Agy => ANTIGRAVITY,
         Agent::None | Agent::Other => "",

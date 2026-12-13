@@ -68,7 +68,7 @@ pub fn context(session: &str) -> plugin::Context {
     if let Ok(s) = aca_core::store::Store::open().and_then(|st| st.get(session)) {
         (ctx.dir, ctx.parent) = (s.dir, s.parent);
     }
-    if let Some(p) = aca_core::tmux::find(session) {
+    if let Some(p) = aca_core::backend::find(session) {
         (ctx.tmux, ctx.pane) = (p.sid, p.pane);
     }
     ctx
@@ -90,7 +90,7 @@ pub fn run(req: &Req) -> (bool, String) {
 
 /// Start it: a pane while the interface isn't in tmux has to give up the terminal; everything else goes to the background
 pub(crate) fn start(req: Req, fx: &mut Fx) {
-    if req.item.kind == ItemKind::Pane && std::env::var_os("TMUX").is_none() {
+    if req.item.kind == ItemKind::Pane && aca_core::backend::get().here() == aca_core::backend::Here::Outside {
         fx.external = Some(crate::view::External::Plugin(req));
         return;
     }

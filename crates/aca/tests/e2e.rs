@@ -9,12 +9,34 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+mod compact;
+mod context;
 mod discord_threads;
+mod services;
 
 struct Sandbox {
     home: PathBuf,
     socket: String,
 }
+
+/// The directory in each sandbox, first in [`Sandbox::path`], with a curl that never reaches Discord. aca.discord's event
+/// handlers run detached with the PATH of whoever emitted the event: without it, an event from `sb.aca` or `sb.hook` in a
+/// sandbox with the plugin on goes to the real Discord (the stand-in curl of discord_threads is only in `discord.run`'s PATH)
+const NO_DISCORD: &str = "no-discord";
+
+/// That curl: anything for Discord fails as if it couldn't connect (curl's 7), the rest goes to the next curl in PATH
+const NO_DISCORD_CURL: &str = r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in *discord.com*|*discordapp.com*) echo "e2e: no real Discord in tests: $a" >&2; exit 7 ;; esac
+done
+me=$(dirname "$0")
+IFS=:
+for d in $PATH; do
+  if [ "$d" != "$me" ] && [ -x "$d/curl" ]; then exec "$d/curl" "$@"; fi
+done
+echo "e2e: no curl in PATH" >&2
+exit 127
+"#;
 
 /// Not a single identity variable of the outer session is kept: a tmux server hands every session the environment of the moment
 /// it started
@@ -55,12 +77,21 @@ impl Sandbox {
         std::fs::write(home.join("agent.sh"), "#!/bin/sh\nif [ -n \"$ACA_ROUTER_SHIFT\" ]; then exec python3 \"$ACA_HOME/router.py\" \"$@\"; fi\necho fake agent up\nexec sleep 600\n").unwrap();
         let cfg = format!("[tools.fake]\nkind = \"claude\"\ncmd = [\"/bin/sh\", \"{}\"]\n", home.join("agent.sh").display());
         std::fs::write(home.join("config/config.toml"), cfg).unwrap();
+        let curl = home.join(NO_DISCORD).join("curl");
+        std::fs::create_dir_all(curl.parent().unwrap()).unwrap();
+        std::fs::write(&curl, NO_DISCORD_CURL).unwrap();
+        std::fs::set_permissions(&curl, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         Some(Sandbox { socket: format!("aca-e2e-{}-{name}", std::process::id()), home })
+    }
+
+    /// PATH with the curl that refuses Discord first: what aca, its plugins and the tmux server it starts look curl up in
+    fn path(&self) -> String {
+        format!("{}:{}", self.home.join(NO_DISCORD).display(), std::env::var("PATH").unwrap_or_default())
     }
 
     fn cmd(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
-        scrub(&mut c).env("ACA_HOME", &self.home).env("ACA_TMUX_SOCKET", &self.socket);
+        scrub(&mut c).env("ACA_HOME", &self.home).env("ACA_TMUX_SOCKET", &self.socket).env("PATH", self.path());
         c
     }
 
@@ -100,7 +131,7 @@ impl Sandbox {
 
     fn tmux(&self, args: &[&str]) -> String {
         let mut c = Command::new("tmux");
-        let o = scrub(&mut c).args(["-u", "-L", &self.socket]).args(args).output().unwrap();
+        let o = scrub(&mut c).env("PATH", self.path()).args(["-u", "-L", &self.socket]).args(args).output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
@@ -130,14 +161,15 @@ impl Sandbox {
 
     /// Two fake agents whose screens are driven by files: `scr` is started the Claude way, `fcx` the Codex way. Whatever is written
     /// in `screens/<SESSION-ID>` is what its pane shows (running, waiting for you to pick, a draft in the input box… are all staged
-    /// this way); when called as `codex queue`, it records the arguments it got in queued.txt, one per line
+    /// this way); when called as `codex queue`, it records the arguments it got in queued.txt, one per line (taking a second
+    /// first while `slow-queue` exists)
     fn screen_tools(&self) {
         let home = self.home.display();
         write(
             &self.home.join("scr.sh"),
             &format!(
                 "#!/bin/sh\n\
-                 for a in \"$@\"; do [ \"$a\" = queue ] && {{ printf '%s\\n' \"$@\" '----' >> '{home}/queued.txt'; echo 'Queued message.'; exit 0; }}; done\n\
+                 for a in \"$@\"; do [ \"$a\" = queue ] && {{ [ -f '{home}/slow-queue' ] && sleep 1; printf '%s\\n' \"$@\" '----' >> '{home}/queued.txt'; echo 'Queued message.'; exit 0; }}; done\n\
                  f='{home}/screens/'\"$ACA_SESSION_ID\"\n\
                  last=''\n\
                  while :; do now=$(cat \"$f\" 2>/dev/null); [ \"$now\" != \"$last\" ] && {{ printf '\\033[H\\033[2J%s\\n' \"$now\"; last=$now; }}; sleep 0.1; done\n"
@@ -269,6 +301,51 @@ fn creating_two_sessions_in_the_same_directory_without_a_locale_keeps_both_live(
         assert_eq!(row["tmux"], name);
         assert_eq!(row["state"], "idle");
     }
+}
+
+#[test]
+fn after_a_restart_restore_starts_the_ones_that_carry_on_and_lists_the_rest() {
+    let Some(sb) = Sandbox::new("restore") else { return };
+    let busy = sb.aca(&["new", "fake", &sb.proj(), "-t", "巡检"]);
+    let waits = sb.aca(&["new", "fake", &sb.proj(), "-t", "等拍板"]);
+    let stopped = sb.aca(&["new", "fake", &sb.proj(), "-t", "已停"]);
+    // A scheduled inbox message: it has to be running when that comes due
+    sb.aca(&["msg", "--in", "1h", &busy, "回来看看"]);
+    // Listing notes the three running; one is stopped by hand after that
+    sb.aca(&["ls"]);
+    sb.aca(&["stop", &stopped]);
+    // As after a restart: tmux is gone entirely
+    sb.tmux(&["kill-server"]);
+    let plan = sb.aca(&["restore", "ls"]);
+    assert!(plan.contains("aca restore 会启动这 1 个") && plan.contains(&format!("{busy}  巡检  (收件箱里有定时消息)")), "{plan}");
+    assert!(plan.contains("这 1 个在等你") && plan.contains(&format!("{waits}  等拍板")), "{plan}");
+    assert!(!plan.contains(&stopped), "{plan}");
+    let state = |id: &str| sb.json(&["show", id, "--json"])["state"].as_str().unwrap().to_string();
+    assert_eq!((state(&busy), state(&waits)), ("stopped".into(), "stopped".into()));
+    // Only the one that has to carry on is started; the waiting one is listed
+    let out = sb.aca(&["restore"]);
+    assert!(out.contains(&format!("▶ {busy}")), "{out}");
+    assert_eq!((state(&busy) == "stopped", state(&waits), state(&stopped)), (false, "stopped".into(), "stopped".into()));
+    // Named: started too; then nothing is left to bring back, and the one stopped by hand stays stopped
+    sb.aca(&["restore", &waits]);
+    assert_ne!(state(&waits), "stopped");
+    let left = sb.aca(&["restore"]);
+    assert!(left.contains("没有要恢复的"), "{left}");
+    assert_eq!(state(&stopped), "stopped");
+    // Restarting again: what ran on the new server (both, brought back) becomes the table from before
+    sb.aca(&["ls"]);
+    sb.tmux(&["kill-server"]);
+    let again = sb.aca(&["restore", "ls"]);
+    let table = sb.json(&["restore", "ls", "--json"]);
+    assert_eq!(table["start"].as_array().unwrap().len() + table["later"].as_array().unwrap().len(), 2, "{table}");
+    // ls takes nothing else; --json lists only
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(err(&sb.run(&["restore", "ls", "--all"])).contains("只能用其中一个"));
+    assert!(err(&sb.run(&["restore", "--json"])).contains("restore ls"));
+    assert!(again.contains(&busy) && again.contains(&waits) && !again.contains(&stopped), "{again}");
+    sb.aca(&["rm", &busy]);
+    sb.aca(&["rm", &waits]);
+    sb.aca(&["rm", &stopped]);
 }
 
 #[test]
@@ -769,6 +846,48 @@ fn agy_changed_and_delayed_first_turn_titles_reach_the_event_stream() {
     assert_eq!(frame(&quiet, "quiet", "working"), "Delayed title\n");
 }
 
+#[test]
+fn output_folded_summaries_reopen_only_the_original_passage() {
+    let Some(sb) = Sandbox::new("folded-summaries") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let log = sb.home.join("first.jsonl");
+    let point_at = |log: &Path| {
+        let conv = log.file_stem().unwrap().to_str().unwrap();
+        let start = serde_json::json!({"hook_event_name":"SessionStart","session_id":conv,"transcript_path":log});
+        sb.hook(&id, "", &start.to_string());
+    };
+    let original = [
+        r#"{"type":"user","message":{"content":"what happened?"}}"#,
+        r#"{"type":"user","isCompactSummary":true,"message":{"content":"older\nfirst body"}}"#,
+        r#"{"type":"assistant","message":{"content":"a normal summary stays visible"}}"#,
+        r#"{"type":"user","isCompactSummary":true,"message":{"content":"second body"}}"#,
+    ]
+    .join("\n");
+    write(&log, &original);
+    point_at(&log);
+    let folded = sb.aca(&["output", &id, "--turns", "1", "--fold-summaries"]);
+    let keys: Vec<_> = folded.lines().filter_map(|l| l.split_once(" --summary ").map(|(_, key)| key)).collect();
+    assert_eq!(keys.len(), 2, "{folded}");
+    assert!(folded.contains("what happened?") && folded.contains("a normal summary stays visible"));
+    assert!(!folded.contains("first body") && !folded.contains("second body"));
+    assert!(sb.aca(&["output", &id, "--turns", "1"]).contains("older\nfirst body"));
+    assert_eq!(sb.aca(&["output", &id, "--summary", keys[0]]), "older\nfirst body");
+    assert_eq!(sb.aca(&["output", &id, "--summary", keys[1]]), "second body");
+
+    let later = format!("{original}\n{}", r#"{"type":"user","message":{"content":"next turn"}}"#);
+    write(&log, &later);
+    assert!(!sb.aca(&["output", &id, "--turns", "1", "--fold-summaries"]).contains("--summary "));
+    assert_eq!(sb.aca(&["output", &id, "--summary", keys[0]]), "older\nfirst body");
+    write(&log, &later.replace("first body", "rewritten body"));
+    assert!(!sb.run(&["output", &id, "--summary", keys[0]]).status.success());
+    let other = sb.home.join("second.jsonl");
+    write(&other, &original);
+    point_at(&other);
+    assert!(!sb.run(&["output", &id, "--summary", keys[0]]).status.success());
+    assert!(!sb.run(&["output", &id, "--fold-summaries"]).status.success());
+    assert!(!sb.run(&["output", &id, "--file", "--summary", keys[1]]).status.success());
+}
+
 /// Another agent reads a session with `aca output --turns N` / `--file`: found through the transcript the hook reported, a line
 /// on where it is now first, then what both sides said (a message another Claude session sent it counts as something said to
 /// it); --file writes the whole text version and says where
@@ -829,6 +948,53 @@ fn output_turns_and_file_read_the_conversation_the_hook_pointed_at() {
     assert_eq!(sb.aca(&["output", &id]), "收到,接着改");
     let o = sb.run(&["output", &id, "--turns", "0"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--turns 要一个正整数"));
+}
+
+/// Antigravity's record (brain/<conversation id>/…/transcript_full.jsonl, found from the title frames) reads like Claude's
+/// and Codex's: the reference offers --turns / --file, and they give whole replies, not the hook's clipped last one
+#[test]
+fn agy_references_offer_turns_and_file_read_from_its_full_record() {
+    use std::io::Write;
+    let Some(sb) = Sandbox::new("agy-output") else { return };
+    let cfg = sb.home.join("config/config.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    write(&cfg, &format!("{base}\n[tools.fakeagy]\nkind = \"agy\"\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("agent.sh").display()));
+    let id = sb.aca(&["new", "fakeagy", &sb.proj(), "-t", "修登录"]);
+    let log = sb.home.join(".gemini/antigravity-cli/brain/g1/.system_generated/logs/transcript_full.jsonl");
+    let long = "长".repeat(5000);
+    let lines = [
+        r#"{"type":"USER_INPUT","created_at":"2026-11-02T01:00:00Z","content":"<USER_REQUEST>\n登录页 500 了\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n…\n</ADDITIONAL_METADATA>"}"#.to_string(),
+        r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-02T01:01:00Z","content":"是 session 过期"}"#.to_string(),
+        r#"{"type":"USER_INPUT","created_at":"2026-11-02T01:02:00Z","content":"<USER_REQUEST>\n修吧\n</USER_REQUEST>"}"#.to_string(),
+        format!(r#"{{"type":"PLANNER_RESPONSE","created_at":"2026-11-02T01:03:00Z","content":"{long}","tool_calls":[{{"name":"write_file","args":{{"Path":"/r/login.rs"}}}}]}}"#),
+        r#"{"type":"GENERIC","status":"DONE","created_at":"2026-11-02T01:03:01Z","content":"Created file."}"#.to_string(),
+    ];
+    write(&log, &(lines.join("\n") + "\n"));
+    // The first title frame carrying the conversation id points the session at its record
+    let mut child = sb
+        .cmd()
+        .args(["hook-title", "agy"])
+        .env("HOME", &sb.home)
+        .env("ACA_SESSION_ID", &id)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"conversation_id":"g1","agent_state":"idle"}"#).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let out = sb.aca(&["ref", &id]);
+    assert!(out.contains(&format!("看它:aca output {id} --turns 5(整段:--file)")), "{out}");
+    let one = sb.aca(&["output", &id, "--turns", "1"]);
+    let mut it = one.lines();
+    assert!(it.next().unwrap().starts_with(&format!("{id}「修登录」· Antigravity")), "{one}");
+    assert_eq!(it.next(), Some(format!("最近 1 轮(共 2 轮;整段:aca output {id} --file)").as_str()), "{one}");
+    assert!(one.contains("=== 用户 · ") && one.contains("修吧") && one.contains("=== Antigravity · ") && one.ends_with(&long), "{one}");
+    assert!(!one.contains("登录页 500 了"), "{one}");
+    let file = sb.aca(&["output", &id, "--file"]);
+    let at = file.lines().nth(1).and_then(|l| l.strip_prefix("文字版:")).and_then(|l| l.split('(').next()).unwrap();
+    assert!(at.ends_with("/handoff/g1.md"), "{file}");
+    let text = std::fs::read_to_string(at).unwrap();
+    assert!(text.contains("登录页 500 了") && text.contains(&long) && text.contains(" /r/login.rs\n"), "{text}");
 }
 
 #[test]
@@ -1700,6 +1866,31 @@ fn a_message_to_codex_goes_into_its_own_queue_and_waits_while_it_is_busy() {
     let said = sb.aca(&["msg", &cx, "第三句"]);
     assert!(said.contains("中断"), "{said}");
     assert!(!sb.queued().contains("第三句"));
+}
+
+#[test]
+fn two_senders_at_once_queue_each_message_to_codex_only_once() {
+    let Some(sb) = Sandbox::new("queue2") else { return };
+    sb.screen_tools();
+    let cx = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&cx);
+    let hook = |json: &str| sb.hook_as("codex", &cx, &pane, json);
+    hook(r#"{"hook_event_name":"SessionStart","session_id":"th-1","source":"startup"}"#);
+    hook(r#"{"hook_event_name":"UserPromptSubmit","session_id":"th-1","prompt":"第一句"}"#);
+    hook(r#"{"hook_event_name":"Stop","session_id":"th-1","last_assistant_message":"好"}"#);
+    // `codex queue` takes a second: the second sender's delivery runs while the first one is still queueing, and both read the
+    // first message as undelivered
+    write(&sb.home.join("slow-queue"), "");
+    let first =
+        sb.cmd().args(["msg", &cx, "第一条"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    sb.aca(&["msg", &cx, "第二条"]);
+    first.wait_with_output().unwrap();
+    assert!(sb.until(|| sb.queued().contains("第二条")), "{}", sb.queued());
+    let q = sb.queued();
+    assert_eq!((q.matches("第一条").count(), q.matches("第二条").count()), (1, 1), "{q}");
+    let stages: Vec<Value> = sb.json(&["inbox", &cx, "--json"]).as_array().unwrap().iter().map(|m| m["stage"].clone()).collect();
+    assert_eq!(stages, ["queued", "queued"]);
 }
 
 #[test]
@@ -2774,6 +2965,39 @@ fn first_party_plugins_install_by_name_bring_what_they_need_and_running_sessions
     // Installing a built-in one again: rewritten in place and registered again, no "already there" error
     let o = sb.run(&["plugin", "install", "aca.delegate"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// An aca whose program file changed after it started (a newer one was installed while the interface, a session's
+/// `aca plugin tools` or `aca pty` kept running) leaves a built-in plugin's copy on disk alone instead of putting its own,
+/// older one back; one that wasn't replaced rewrites a copy that differs, as before
+#[test]
+fn an_aca_replaced_while_it_runs_leaves_the_built_in_plugins_copy_alone() {
+    let Some(sb) = Sandbox::new("bundled-replaced") else { return };
+    sb.aca(&["plugin", "install", "aca.bark"]);
+    let script = sb.home.join("data/first-party/bark/push.sh");
+    let shipped = std::fs::read_to_string(&script).unwrap();
+    let newer = format!("{shipped}# as a newer aca wrote it\n");
+    for replaced in [true, false] {
+        let exe = sb.home.join(if replaced { "replaced" } else { "current" }).join("aca");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_aca"), &exe).unwrap();
+        if replaced {
+            // Its file changes after the process below starts: as if a newer aca were installed over it then
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            std::fs::File::options().write(true).open(&exe).unwrap().set_modified(later).unwrap();
+        }
+        write(&script, &newer);
+        let mut c = Command::new(&exe);
+        scrub(&mut c).env("ACA_HOME", &sb.home).env("ACA_TMUX_SOCKET", &sb.socket);
+        let o = c.args(["plugin", "run", "aca.bark.test"]).output().unwrap();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("aca.bark: no url set"), "{o:?}");
+        let now = std::fs::read_to_string(&script).unwrap();
+        if replaced {
+            assert_eq!(now, newer, "the replaced aca put its own copy back");
+        } else {
+            assert_eq!(now, shipped, "the current aca didn't rewrite a copy that differs");
+        }
+    }
 }
 
 #[test]
@@ -3969,6 +4193,190 @@ fn your_own_plugin_is_there_without_linking_and_gets_the_sessions_text() {
 }
 
 #[test]
+fn a_desk_plugin_reaches_the_desk_and_no_other_session() {
+    use serde_json::json;
+    let Some(sb) = Sandbox::new("desk-role") else { return };
+    let dir = sb.proj();
+    let scratch = sb.home.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    add_config(&sb, &format!("[scratch]\ndir = {:?}\n", scratch));
+    sb.aca(&["group", "create", "p", &dir]);
+    sb.aca(&["group", "create", "else", scratch.to_str().unwrap()]);
+    let new = |g: &str, title: &str| sb.aca(&["new", "fake", &dir, "-g", g, "-t", title, "--hold"]);
+    let (worker, router, desk) = (new("p", "worker"), new("p", "router"), new("else", "desk"));
+    let plugin = sb.home.join("desk-plugin");
+    let action = |id: &str| format!("[[commands]]\nid = \"{id}\"\ntitle = \"{id}\"\nexpose = [\"agent\"]\ncommand = [\"true\"]\n");
+    let head = "id = \"t.desk\"\nrole = \"desk\"\nname = \"Desk\"\nversion = \"0.1.0\"\n";
+    write(&plugin.join("aca-plugin.toml"), &format!("{head}{}{}", action("on"), action("off")));
+    sb.aca(&["plugin", "link", &plugin.to_string_lossy()]);
+    sb.aca(&["group", "router", "p", &router]);
+    sb.aca(&["group", "router", "else", &desk]);
+    let names = |who: &str| {
+        let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let out = sb.as_session(who, &["plugin", "tools"], &format!("{msg}\n"));
+        assert!(out.status.success(), "{out:?}");
+        let v = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let mine = |who: &str| names(who).into_iter().filter(|n| n.starts_with("t-desk__")).collect::<Vec<_>>();
+    assert_eq!(mine(&desk), ["t-desk__on", "t-desk__off"]);
+    assert!(mine(&router).is_empty() && mine(&worker).is_empty());
+}
+
+/// What an aca from before a registry field was added does to plugins.json when it saves it: every entry goes through its
+/// own shape, so the fields it doesn't know are gone — `role` (added 11-27) and `schema`. Such processes live on for days
+/// (each session's `aca pty` and `aca plugin tools`)
+fn old_aca_saves_the_registry(sb: &Sandbox) {
+    let path = sb.home.join("config/plugins.json");
+    let mut reg: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for e in reg.as_array_mut().unwrap() {
+        let e = e.as_object_mut().unwrap();
+        e.remove("role");
+        e.remove("schema");
+    }
+    // Swapped in whole, as aca writes it: a process reading meanwhile never sees half of it
+    let tmp = path.with_extension("old-writer");
+    write(&tmp, &serde_json::to_string_pretty(&reg).unwrap());
+    std::fs::rename(&tmp, &path).unwrap();
+}
+
+/// One entry of plugins.json as it is on disk (null = not registered)
+fn registered(sb: &Sandbox, id: &str) -> Value {
+    let reg: Value = serde_json::from_str(&std::fs::read_to_string(sb.home.join("config/plugins.json")).unwrap()).unwrap();
+    reg.as_array().unwrap().iter().find(|e| e["id"] == id).cloned().unwrap_or(Value::Null)
+}
+
+/// A group with a router, a scratch group with the desk, a worker, and a linked plugin with one tool for agents (`role` as
+/// given, none when empty). Returns (worker, router, desk, the plugin's manifest)
+fn role_fixture(sb: &Sandbox, role: &str) -> (String, String, String, PathBuf) {
+    let dir = sb.proj();
+    let scratch = sb.home.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    add_config(sb, &format!("[scratch]\ndir = {:?}\n", scratch));
+    sb.aca(&["group", "create", "p", &dir]);
+    sb.aca(&["group", "create", "else", scratch.to_str().unwrap()]);
+    let new = |g: &str, title: &str| sb.aca(&["new", "fake", &dir, "-g", g, "-t", title, "--hold"]);
+    let (worker, router, desk) = (new("p", "worker"), new("p", "router"), new("else", "desk"));
+    let manifest = sb.home.join("role-plugin/aca-plugin.toml");
+    let role = if role.is_empty() { String::new() } else { format!("role = \"{role}\"\n") };
+    let action = "[[commands]]\nid = \"on\"\ntitle = \"on\"\nexpose = [\"agent\"]\ncommand = [\"true\"]\n";
+    write(&manifest, &format!("id = \"t.role\"\n{role}name = \"Role\"\nversion = \"0.1.0\"\n{action}"));
+    sb.aca(&["plugin", "link", &manifest.parent().unwrap().to_string_lossy()]);
+    sb.aca(&["group", "router", "p", &router]);
+    sb.aca(&["group", "router", "else", &desk]);
+    (worker, router, desk, manifest)
+}
+
+/// The tools of t.role a session is offered by `aca plugin tools`
+fn role_tools(sb: &Sandbox, who: &str) -> Vec<String> {
+    let msg = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+    let out = sb.as_session(who, &["plugin", "tools"], &format!("{msg}\n"));
+    assert!(out.status.success(), "{out:?}");
+    let v = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    let names = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string());
+    names.filter(|n| n.starts_with("t-role__")).collect()
+}
+
+/// An older aca saved the registry without `role`: the next start of a router still gets aca.router (it used to be refused
+/// with 账号未挂载 aca.router (aca.router is unavailable for this account)), and the registry has the role back
+#[test]
+fn a_router_starts_after_an_older_aca_saved_the_registry_without_its_role() {
+    let Some(sb) = Sandbox::new("old-writer-router") else { return };
+    write(
+        &sb.home.join("agent.sh"),
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$ACA_HOME/args-$ACA_SESSION_ID\"\nif [ -n \"$ACA_ROUTER_SHIFT\" ]; then exec python3 \"$ACA_HOME/router.py\" \"$@\"; fi\nexec sleep 600\n",
+    );
+    let r = sb.aca(&["new", "fake", &sb.proj(), "-g", "p", "-t", "router", "--hold"]);
+    sb.aca(&["group", "router", "p", &r]);
+    let args = sb.home.join(format!("args-{r}"));
+    // Started, it gets the router agent and aca.router's directory; then stopped again
+    let start = || {
+        let out = sb.run(&["start", &r]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(sb.until(|| args.is_file()));
+        let text = std::fs::read_to_string(&args).unwrap();
+        let args_given: Vec<&str> = text.trim_end_matches('\0').split('\0').collect();
+        assert!(args_given.windows(2).any(|w| w == ["--agent", "aca-router:router"]), "{args_given:?}");
+        let dirs: Vec<&str> = args_given.windows(2).filter_map(|w| (w[0] == "--plugin-dir").then_some(w[1])).collect();
+        assert!(dirs.iter().any(|d| Path::new(d).join("agents/router.md").is_file()), "{args_given:?}");
+        sb.aca(&["stop", &r]);
+        std::fs::remove_file(&args).unwrap();
+    };
+    // The first start installs aca.router, registered with its role
+    start();
+    assert_eq!(registered(&sb, "aca.router")["role"], "router");
+    old_aca_saves_the_registry(&sb);
+    assert_eq!(registered(&sb, "aca.router")["role"], Value::Null);
+    start();
+    assert_eq!(registered(&sb, "aca.router")["role"], "router");
+}
+
+/// A plugin of your own for the desk alone (like awake): after an older aca saved the registry without `role`, it still
+/// reaches the desk and no other session, and the registry has the role back
+#[test]
+fn a_desk_plugin_reaches_only_the_desk_after_an_older_aca_saved_the_registry_without_its_role() {
+    let Some(sb) = Sandbox::new("old-writer-desk") else { return };
+    let (worker, router, desk, _) = role_fixture(&sb, "desk");
+    assert_eq!(role_tools(&sb, &desk), ["t-role__on"]);
+    old_aca_saves_the_registry(&sb);
+    assert_eq!(registered(&sb, "t.role")["role"], Value::Null);
+    assert_eq!(role_tools(&sb, &desk), ["t-role__on"]);
+    assert!(role_tools(&sb, &router).is_empty() && role_tools(&sb, &worker).is_empty());
+    assert_eq!(registered(&sb, "t.role")["role"], "desk");
+}
+
+/// Reading a registry this aca wrote doesn't go to the manifests (it's read every few seconds): with the manifest changed
+/// underneath, reads keep going by the registry and nothing is saved. Only once an older aca has saved it is the manifest
+/// read again, and taken as it is now
+#[test]
+fn reading_a_registry_this_aca_wrote_leaves_the_manifests_alone() {
+    let Some(sb) = Sandbox::new("old-writer-reads") else { return };
+    let (worker, router, desk, manifest) = role_fixture(&sb, "desk");
+    let path = sb.home.join("config/plugins.json");
+    let before = std::fs::read(&path).unwrap();
+    // No role any more: for ordinary sessions, if anything went by the manifest
+    write(&manifest, &std::fs::read_to_string(&manifest).unwrap().replace("role = \"desk\"\n", ""));
+    for _ in 0..3 {
+        assert_eq!(role_tools(&sb, &desk), ["t-role__on"]);
+        assert!(role_tools(&sb, &worker).is_empty());
+        sb.aca(&["plugin", "ls"]);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    old_aca_saves_the_registry(&sb);
+    assert_eq!(role_tools(&sb, &worker), ["t-role__on"]);
+    assert!(role_tools(&sb, &desk).is_empty() && role_tools(&sb, &router).is_empty());
+    assert_eq!(registered(&sb, "t.role")["role"], "");
+}
+
+/// Fields a newer aca added to an entry (this one doesn't know them) are written back as they were when this aca saves the
+/// registry, and the newer one's `schema` with them: what it worked out from the manifest still stands. Registering the
+/// plugin again works out what this aca knows and marks it with this aca's `schema`, still keeping the unknown fields, so
+/// the newer one knows to work out its own again
+#[test]
+fn fields_a_newer_aca_added_to_the_registry_survive_this_ones_saves() {
+    use serde_json::json;
+    let Some(sb) = Sandbox::new("newer-writer") else { return };
+    let (_, _, _, manifest) = role_fixture(&sb, "");
+    let path = sb.home.join("config/plugins.json");
+    let mine = registered(&sb, "t.role")["schema"].clone();
+    let mut reg: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let later = json!({"kept": [1, "x"], "deep": {"a": null}});
+    for e in reg.as_array_mut().unwrap() {
+        e["later"] = later.clone();
+        e["schema"] = json!(9999);
+    }
+    write(&path, &serde_json::to_string_pretty(&reg).unwrap());
+    sb.aca(&["plugin", "disable", "t.role"]);
+    sb.aca(&["plugin", "enable", "t.role"]);
+    let e = registered(&sb, "t.role");
+    assert_eq!((&e["later"], &e["schema"], &e["enabled"]), (&later, &json!(9999), &json!(true)), "{e}");
+    sb.aca(&["plugin", "link", &manifest.parent().unwrap().to_string_lossy()]);
+    let e = registered(&sb, "t.role");
+    assert!(mine.as_u64().is_some_and(|n| n > 0), "{mine}");
+    assert_eq!((&e["later"], &e["schema"]), (&later, &mine), "{e}");
+}
+
+#[test]
 fn routers_get_only_their_own_tools_and_dispatch_literal_text() {
     use serde_json::json;
     let Some(sb) = Sandbox::new("router-tools") else { return };
@@ -4000,12 +4408,12 @@ fn routers_get_only_their_own_tools_and_dispatch_literal_text() {
             .map(|v| v["name"].as_str().unwrap().to_string())
             .collect::<Vec<_>>()
     };
-    let mut want: Vec<String> = "sessions look tickets ticket start give set message move note notes wake_me"
+    let mut want: Vec<String> = "sessions look tickets ticket start give set message move note notes wake_me compact"
         .split_whitespace()
         .map(|id| format!("aca-router__{id}"))
         .collect();
     assert_eq!(names(&router), want);
-    want.push("aca-router__groups".into());
+    want.extend(["groups", "restore", "stop"].map(|id| format!("aca-router__{id}")));
     assert_eq!(names(&desk), want);
     assert!(names(&worker).iter().all(|n| n.starts_with("aca-core__")));
     let call = |who: &str, tool: &str, args: Value, ok: bool| {
@@ -4013,6 +4421,10 @@ fn routers_get_only_their_own_tools_and_dispatch_literal_text() {
         assert_eq!(r["isError"], !ok, "{tool}: {r}");
         r["content"][0]["text"].as_str().unwrap().trim_end_matches('\n').to_owned()
     };
+    // The desk's restart tools reach aca: nothing noted before a restart here; stopping one that isn't running says so
+    assert!(call(&desk, "restore", json!({"list": true}), true).contains("没有要恢复的"));
+    let said = call(&desk, "stop", json!({"ids": worker}), true);
+    assert!(said.starts_with(&format!("{worker}: ")), "{said}");
     let payload = "  | > $ ; \x60ticks\x60 \"double\" 'single'\n--help\n";
     let run = |tool: &str, args| call(&router, tool, args, true);
     let inbox = |id: &str| sb.json(&["inbox", id, "--json"]);
@@ -4074,7 +4486,7 @@ fn routers_get_only_their_own_tools_and_dispatch_literal_text() {
     assert!(run("tickets", json!({})).lines().any(|l| l.contains("✓ renamed") && l.ends_with("finished")));
 
     sb.aca(&["plugin", "install", "aca.gateway"]);
-    for (who, expected) in [(&desk, want.as_slice()), (&router, &want[..12])] {
+    for (who, expected) in [(&desk, want.as_slice()), (&router, &want[..13])] {
         let mut c = GwConn::open(&sb, who);
         assert_eq!(c.tools(), expected);
         assert!(c.call(3, "aca-router__notes").contains("remember") || who == &desk);
@@ -4545,6 +4957,43 @@ fn the_next_key_also_goes_to_a_session_only_its_screen_says_is_waiting() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("无法进入「门口」"), "{o:?}");
 }
 
+/// Typed in a terminal outside tmux, `aca next` attaches that terminal to the one that waits, and returns once it's detached
+#[test]
+fn typed_in_a_terminal_outside_tmux_aca_next_goes_in() {
+    let Some(sb) = Sandbox::new("next-term") else { return };
+    sb.screen_tools();
+    let here = sb.aca(&["new", "fake", &sb.proj(), "-t", "我在这"]);
+    let w = sb.aca(&["new", "fcx", &sb.proj(), "-t", "门口"]);
+    let pane = sb.pane(&w);
+    sb.set_screen(
+        &w,
+        &pane,
+        "Folder access\n  /p/api\n  Trust this folder? Codex can read, edit, and run files here.\n› 1. Trust and continue\n  2. Quit\n  enter continue · esc quit",
+    );
+    // A terminal of its own outside tmux: a pane of another tmux server, with that server's variables taken out
+    let outer = format!("{}-outer", sb.socket);
+    let out = |args: &[&str]| {
+        let mut c = Command::new("tmux");
+        let o = scrub(&mut c).args(["-L", &outer, "-f", "/dev/null"]).args(args).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let typed = format!(
+        "env -u TMUX -u TMUX_PANE ACA_HOME={} ACA_TMUX_SOCKET={} ACA_LANG=zh {} next --session {here}; echo exit=$?; sleep 30",
+        q(&sb.home.to_string_lossy()),
+        q(&sb.socket),
+        q(env!("CARGO_BIN_EXE_aca"))
+    );
+    out(&["new-session", "-d", "-x", "160", "-y", "40", &typed]);
+    let at = || sb.tmux(&["list-clients", "-F", "#{@aca_id}"]);
+    assert!(sb.until(|| at() == w), "没进去:{} {}", at(), out(&["capture-pane", "-p"]));
+    // Detached: it comes back and says nothing went wrong
+    let client = sb.tmux(&["list-clients", "-F", "#{client_name}"]);
+    sb.tmux(&["detach-client", "-t", &client]);
+    assert!(sb.until(|| out(&["capture-pane", "-p"]).contains("exit=0")), "{}", out(&["capture-pane", "-p"]));
+    out(&["kill-server"]);
+}
+
 /// The key aca binds for putting a session's reference where you type (`[keys] ref`, the prefix key then b by default, `aca ui --ref`),
 /// really pressed inside a session, pops the list up on that client; ⏎ on a session pastes its reference (the two lines `B`
 /// copies) into the pane the key was pressed in, without Enter, and the list closes. The key changes and goes away like the
@@ -4679,7 +5128,7 @@ fn passing_through_the_session_just_left_on_the_way_in_does_not_count_as_seeing_
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
     let sid = |pane: &str| sb.tmux(&["display-message", "-p", "-t", pane, "#{session_id}"]);
-    let words: Vec<String> = aca_core::tmux::attach_via(&sid(&left_pane), &sid(&to_pane)).iter().map(|a| format!("'{a}'")).collect();
+    let words: Vec<String> = aca_core::backend::tmux::attach_via(&sid(&left_pane), &sid(&to_pane)).iter().map(|a| format!("'{a}'")).collect();
     out(&["new-session", "-d", "-x", "160", "-y", "40", &format!("tmux -L {} {}", sb.socket, words.join(" "))]);
     let at = || sb.tmux(&["list-clients", "-F", "#{@aca_id} #{client_last_session}"]);
     assert!(sb.until(|| at() == format!("{to} 刚离开的")), "客户端没落在要进的那个上、上一个不是路过的:{}", at());
@@ -5211,31 +5660,72 @@ fn restart_as_another_account_carries_the_conversation_over_and_back() {
         |t: &Path| format!("{{\"hook_event_name\":\"SessionStart\",\"session_id\":\"c1\",\"transcript_path\":\"{}\"}}", t.display());
     sb.hook(&id, &pane, &start(&ca.join(rel)));
 
-    // Switch to b: the three are copied to the same place under b, and it starts in place with b's directory, resuming c1
+    // Switch to b: the three are copied to the same place under b, and it starts in place with b's directory. Claude carries on
+    // in a copy of c1 (--fork-session, see Agent::rehome_in_copy) whose id is fixed now and is the session's conversation
     let (home, args, said) = relaunch(&id, &["restart", &id, "--as", "b"]);
     assert!(said.contains("已切换到 rc:b") && said.contains("3 个文件"), "{said}");
-    assert_eq!((home.as_str(), after(&args, "--resume").as_deref()), (cb.to_str().unwrap(), Some("c1")), "{args:?}");
+    let conv = |id: &str| sb.json(&["show", id, "--json"])["conv"].as_str().unwrap().to_string();
+    let n = conv(&id);
+    assert!(n != "c1" && !n.is_empty(), "{n}");
+    assert_eq!(
+        (home.as_str(), after(&args, "--resume").as_deref(), after(&args, "--session-id")),
+        (cb.to_str().unwrap(), Some("c1"), Some(n.clone())),
+        "{args:?}"
+    );
+    assert!(args.iter().any(|a| a == "--fork-session"), "{args:?}");
     assert_eq!(read(&cb.join(rel)), read(&ca.join(rel)));
     assert!(cb.join("projects/-proj/c1/subagents/agent-1.jsonl").is_file() && cb.join("file-history/c1/f@v1").is_file());
     let row = sb.json(&["show", &id, "--json"]);
     assert_eq!((row["tool"].as_str(), row["account"].as_str(), row["pane"].as_str()), (Some("rc"), Some("b"), Some(pane.as_str())));
-    assert!(sb.event_names().iter().any(|e| e == "session.rehomed"));
+    let names = sb.event_names();
+    assert!(names.iter().any(|e| e == "session.rehomed") && names.iter().any(|e| e == "conversation.changed"), "{names:?}");
 
-    // One more turn on b, then back to a: a's copy is the beginning of b's, so it's overwritten directly, no backup kept
-    write(&cb.join(rel), "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n");
-    sb.hook(&id, &pane, &start(&cb.join(rel)));
-    let (home, _, _) = relaunch(&id, &["restart", &id, "--as", "rc:a"]);
-    assert_eq!(home, ca.to_str().unwrap());
-    assert_eq!(read(&ca.join(rel)), read(&cb.join(rel)));
+    // The copy has no record before its first turn: starting again (the hook already reported it) forks c1 again, same id
+    let start = |conv: &str, t: &Path| {
+        format!("{{\"hook_event_name\":\"SessionStart\",\"session_id\":\"{conv}\",\"transcript_path\":\"{}\"}}", t.display())
+    };
+    let log = |dir: &Path, conv: &str| dir.join(format!("projects/-proj/{conv}.jsonl"));
+    sb.hook(&id, &pane, &start(&n, &log(&cb, &n)));
+    let (_, args, _) = relaunch(&id, &["restart", &id]);
+    assert_eq!((after(&args, "--resume").as_deref(), after(&args, "--session-id")), (Some("c1"), Some(n.clone())), "{args:?}");
+
+    // Back to a before it said anything: c1 is copied back (a's is the same, so overwritten directly, no backup kept) and it
+    // still carries on in the same copy
+    let (home, args, _) = relaunch(&id, &["restart", &id, "--as", "rc:a"]);
+    assert_eq!(
+        (home.as_str(), after(&args, "--resume").as_deref(), after(&args, "--session-id")),
+        (ca.to_str().unwrap(), Some("c1"), Some(n.clone())),
+        "{args:?}"
+    );
     let names =
         |d: &Path| std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
     assert!(!names(&ca.join("projects/-proj")).iter().any(|n| n.contains(".bak-")), "{:?}", names(&ca.join("projects/-proj")));
 
-    // b's copy doesn't match (not copied over from here): keep a backup first, then overwrite
-    write(&cb.join(rel), "{\"type\":\"别的\"}\n");
+    // One turn in the copy on a, then to b, whose record of it is the beginning of a's: overwritten directly, and it carries on in
+    // a new copy of the copy
+    write(&log(&ca, &n), "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n");
+    write(&log(&cb, &n), "{\"type\":\"user\"}\n");
+    sb.hook(&id, &pane, &start(&n, &log(&ca, &n)));
+    let (home, args, _) = relaunch(&id, &["restart", &id, "--as", "b"]);
+    let m = conv(&id);
+    assert!(m != n && m != "c1", "{m}");
+    assert_eq!(
+        (home.as_str(), after(&args, "--resume"), after(&args, "--session-id")),
+        (cb.to_str().unwrap(), Some(n.clone()), Some(m.clone())),
+        "{args:?}"
+    );
+    assert_eq!(read(&log(&cb, &n)), read(&log(&ca, &n)));
+    assert!(!names(&cb.join("projects/-proj")).iter().any(|n| n.contains(".bak-")), "{:?}", names(&cb.join("projects/-proj")));
+
+    // a's record of the conversation doesn't match (not copied over from here): keep a backup first, then overwrite
+    write(&log(&cb, &m), "{\"type\":\"user\"}\n");
+    write(&log(&ca, &m), "{\"type\":\"别的\"}\n");
+    sb.hook(&id, &pane, &start(&m, &log(&cb, &m)));
+    relaunch(&id, &["restart", &id, "--as", "a"]);
+    assert_eq!(read(&log(&ca, &m)), read(&log(&cb, &m)));
+    let bak = format!("{m}.jsonl.bak-");
+    assert!(names(&ca.join("projects/-proj")).iter().any(|n| n.starts_with(&bak)), "{:?}", names(&ca.join("projects/-proj")));
     relaunch(&id, &["restart", &id, "--as", "b"]);
-    assert_eq!(read(&cb.join(rel)), read(&ca.join(rel)));
-    assert!(names(&cb.join("projects/-proj")).iter().any(|n| n.starts_with("c1.jsonl.bak-")), "{:?}", names(&cb.join("projects/-proj")));
 
     // Ones that can't switch: another harness's tool, already on it, together with --fresh
     let fails = |args: &[&str]| {
@@ -7642,4 +8132,97 @@ fn following_the_events_reads_a_new_file_from_its_start_even_once_it_outgrew_the
     sb.until(|| marks().len() >= 2);
     assert_eq!(marks(), ["mark-a", "mark-b"]);
     assert_eq!(grown_seen().len() as u64, grown);
+}
+
+/// Whatever starts the tmux server first leaves it in that directory: started from a plugin's directory, which an upgrade
+/// later swaps out and deletes, every pane made after that would stay in the deleted directory whatever `-c` says (tmux 3.8
+/// on macOS; an agent like Claude exits at once there). aca's tmux commands run from the home directory, so the server never
+/// sits in one that can go away
+#[test]
+fn panes_start_in_their_own_directory_after_the_one_the_tmux_server_was_started_from_is_deleted() {
+    let Some(sb) = Sandbox::new("tmux-cwd") else { return };
+    let launch = sb.home.join("plugin-dir");
+    std::fs::create_dir_all(&launch).unwrap();
+    // The first aca command, from that directory, starts the server
+    let o = sb.cmd().current_dir(&launch).args(["new", "fake", &sb.proj(), "-t", "first"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    std::fs::remove_dir_all(&launch).unwrap();
+    let dir = sb.home.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = sb.aca(&["new", "fake", &dir.to_string_lossy(), "-t", "second"]);
+    let pane = sb.pane(&id);
+    sb.wait_screen(&pane, "fake agent up");
+    let here = sb.tmux(&["display-message", "-p", "-t", &pane, "#{pane_current_path}"]);
+    assert_eq!(here, std::fs::canonicalize(&dir).unwrap().to_string_lossy(), "{}", sb.tmux(&["display-message", "-p", "-t", &pane, "#{pane_start_path}"]));
+}
+
+/// `aca ref`: the two lines the interface's c → b pastes (who it is and where; how to read it and message it), for Rex's
+/// 「引用会话」 (quote a session) action; a key that finds no session is an error
+#[test]
+fn ref_prints_the_two_lines_quoting_a_session() {
+    let Some(sb) = Sandbox::new("ref") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "修登录"]);
+    let out = sb.aca(&["ref", &id]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].starts_with(&format!("aca 会话 {id}「修登录」(")), "{out}");
+    assert!(lines[0].ends_with(&format!("{})", sb.proj().rsplit('/').next().unwrap())), "{out}");
+    assert!(lines[1].starts_with(&format!("看它:aca output {id} --turns 5(整段:--file)")), "{out}");
+    assert!(lines[1].contains(&format!("给它传话:aca msg {id} \"…\"")), "{out}");
+    // By title too, as every command takes a session
+    assert_eq!(sb.aca(&["ref", "修登录"]), out);
+    let o = sb.run(&["ref", "nope-nope"]);
+    assert!(!o.status.success());
+}
+
+/// `aca names --json` (what Rex's new-agent list reads) is the `n` menu: [ui] menu's order, hidden ones left out, each row's
+/// id what `aca new` takes. Plain `aca names` (completion and scripts read it) stays as it was, byte for byte
+#[test]
+fn names_json_is_the_menu_in_its_order_and_plain_names_is_unchanged() {
+    let Some(sb) = Sandbox::new("names-json") else { return };
+    let cfg = sb.home.join("config/config.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    let (a, b) = (sb.home.join("acct-a"), sb.home.join("acct-b"));
+    write(
+        &cfg,
+        &format!(
+            "{base}\n[accounts.claude]\na = \"{}\"\nb = \"{}\"\n\n[ui]\nmenu = [\"b\", \"fake\", \"shell\", \"a\"]\nhide = [\"codex\"]\n",
+            a.display(),
+            b.display()
+        ),
+    );
+    let o = sb.run(&["names"]);
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "claude\ncodex\npi\nomp\nopencode\nagy\nshell\nfake\nclaude:a\nclaude:b\n");
+    let rows = sb.json(&["names", "--json"]);
+    let rows = rows.as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    // The ones [ui] menu names, in its order; others (pi, omp, opencode, agy when installed here) after them; codex hidden
+    assert_eq!(ids[..4], ["claude:b", "fake", "shell", "claude:a"], "{ids:?}");
+    assert!(!ids.contains(&"codex"), "{ids:?}");
+    assert_eq!((rows[0]["name"].as_str(), rows[0]["agent"].as_str()), (Some("b"), Some("claude")));
+    assert_eq!(rows[2]["text"].as_str(), Some("仅打开终端"));
+    // Each id is what `aca new` takes
+    let id = sb.aca(&["new", ids[1], &sb.proj(), "-t", "从列表开的"]);
+    assert_eq!(sb.json(&["show", &id, "--json"])["tool"], "fake");
+}
+
+/// `aca rm` with several ids (Rex's 「删除会话」 (delete sessions) list): running and stopped ones alike go, each said; one that
+/// isn't there doesn't hold up the rest, and the command fails naming it
+#[test]
+fn rm_takes_several_ids_and_names_the_ones_it_couldnt_delete() {
+    let Some(sb) = Sandbox::new("rm-many") else { return };
+    let ids: Vec<String> = ["甲", "乙", "丙", "丁"].iter().map(|t| sb.aca(&["new", "fake", &sb.proj(), "-t", t])).collect();
+    sb.aca(&["stop", &ids[1]]);
+    let o = sb.run(&["rm", &ids[0], &ids[1], "nope-nope", &ids[2]]);
+    assert!(!o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "已删除「甲」\n已删除「乙」\n已删除「丙」\n");
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with("nope-nope:"), "{}", String::from_utf8_lossy(&o.stderr));
+    // Only the one not named is left, registered and running
+    let left = sb.json(&["ls", "--json", "--no-screen"]);
+    assert_eq!(left.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [ids[3].as_str()]);
+    assert_eq!(sb.tmux(&["list-sessions", "-F", "#{@aca_id}"]), ids[3]);
+    // One id alone: as before, its error is the command's
+    let o = sb.run(&["rm", "nope-nope"]);
+    assert!(!o.status.success() && !String::from_utf8_lossy(&o.stderr).starts_with("nope-nope:"));
 }

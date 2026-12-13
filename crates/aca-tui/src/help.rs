@@ -58,7 +58,9 @@ pub fn legend(w: usize) -> Vec<Line<'static>> {
     let mut row = vec![Span::styled(label, dim())];
     let mut used = label.width();
     for (i, (name, a)) in
-        [("Claude", Agent::Claude), ("Codex", Agent::Codex), ("Pi", Agent::Pi), ("OpenCode", Agent::Opencode), ("Antigravity", Agent::Agy)].into_iter().enumerate()
+        [("Claude", Agent::Claude), ("Codex", Agent::Codex), ("Pi", Agent::Pi), ("omp", Agent::Omp), ("OpenCode", Agent::Opencode), ("Antigravity", Agent::Agy)]
+            .into_iter()
+            .enumerate()
     {
         if i > 0 && used + 2 + 1 + name.width() > w {
             out.push(Line::from(std::mem::take(&mut row)));

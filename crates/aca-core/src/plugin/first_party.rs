@@ -72,7 +72,8 @@ pub const ALL: &[Bundled] = &[
             file!("discord", "aca-plugin.toml"),
             file!("discord", "post.sh"),
             file!("discord", "pull.sh"),
-            file!("discord", "discord.py"),
+            file!("discord", "aca_discord.py"),
+            file!("discord", "bot.py"),
         ],
     },
     Bundled { id: "aca.notify", dir: "notify", files: &[file!("notify", "aca-plugin.toml"), file!("notify", "notify.sh")] },
@@ -167,10 +168,16 @@ pub fn refresh() -> Vec<String> {
 
 /// This one: rewrite and re-register if the written copy differs from the built-in one. Also checked before running its
 /// commands (right after an upgrade, before the plugins page has been opened or an agent started, what runs is already
-/// the new one). Only reads its own few small files
+/// the new one). Only reads its own few small files.
+///
+/// Not from an aca that was replaced while it ran (one installed since: [`crate::agent::replaced`]): what's built into this
+/// older process is older than what's on disk, or will be once the new one writes it. Processes like that live on for
+/// hours (the interface until ^L, each session's `aca plugin tools` and `aca pty`); putting their copy back would
+/// re-register it and restart its services on old code, then the next new aca would do it all again. It goes on with the
+/// copy on disk instead. Only asked once the copy differs, so dispatching an event costs nothing more
 pub fn refresh_one(id: &str) -> bool {
     let (Some(b), Some(dir)) = (get(id), dir_of(id)) else { return false };
-    stale(b, &dir) && unpack(id).is_ok() && super::reregister(&dir).is_ok()
+    stale(b, &dir) && !crate::agent::replaced() && unpack(id).is_ok() && super::reregister(&dir).is_ok()
 }
 
 #[cfg(test)]

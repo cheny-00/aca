@@ -1,0 +1,766 @@
+//! The Tern backend end to end, on a Tern daemon this test starts for itself (its own socket, config and logs; never the
+//! one your Tern runs): `aca new` opens a tab whose program is `aca tern-run`, in the Tern session named after the
+//! session's group; `aca ls` lists it; typing, the screen and renaming go through `tern`; `aca stop` ends the runner well
+//! and `aca start` opens a tab again; Tern brings a running session back after it's killed and started again, and leaves a
+//! stopped one alone; a session that runs under tmux isn't started in Tern as well, nor the other way round; and one that
+//! runs under tmux is brought over to Tern when nothing is lost by stopping it there. With a fake agent, so no account is
+//! used.
+//!
+//! Opt-in: runs only with `ACA_TEST_TERN=1` and a `tern` program (`$TERN_BIN`, PATH, or the Mac app's); skipped otherwise.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+fn tern_bin() -> Option<PathBuf> {
+    let given = std::env::var_os("TERN_BIN").map(PathBuf::from);
+    let on_path = || {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).map(|d| d.join("tern")).find(|f| f.is_file())
+    };
+    let app = || Some(PathBuf::from("/Applications/Tern.app/Contents/MacOS/tern")).filter(|p| p.is_file());
+    given.filter(|p| p.is_file()).or_else(on_path).or_else(app)
+}
+
+/// Nothing of the outer session's: not its aca, its tmux, its Claude, nor its Tern terminal
+fn scrub(c: &mut Command) -> &mut Command {
+    for (k, _) in std::env::vars() {
+        let ours = ["CLAUDE", "ACA_", "REX_", "TERN_", "TMUX", "STENCIL_"].iter().any(|p| k.starts_with(p));
+        if ours || k == "OSC7577_TOKEN" {
+            c.env_remove(k);
+        }
+    }
+    c.env("ACA_LANG", "en")
+}
+
+struct Lab {
+    home: PathBuf,
+    tern: PathBuf,
+    daemon: Child,
+    /// This lab's tmux server, for the tests that put a session there
+    tmux: String,
+}
+
+impl Lab {
+    /// `name`: this test's own, so tests running at once don't share a lab
+    fn new(name: &str) -> Option<Lab> {
+        if std::env::var("ACA_TEST_TERN").ok().as_deref() != Some("1") {
+            eprintln!("ACA_TEST_TERN isn't 1: skipped");
+            return None;
+        }
+        let Some(tern) = tern_bin() else {
+            eprintln!("no tern: skipped");
+            return None;
+        };
+        // Short: a unix socket path has to fit in about 100 bytes
+        let home = std::env::temp_dir().join(format!("aca-tern-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in ["config", "proj", "tern", "logs", "home"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        // The agent: says it's up, notes that it started, then writes what's typed into it to a file of the session's
+        let agent = format!(
+            "#!/bin/sh\necho fake agent up\necho start >> '{0}/starts-'$ACA_SESSION_ID\necho \"$CLAUDE_CONFIG_DIR\" >> '{0}/homes-'$ACA_SESSION_ID\nexec cat >> '{0}/typed-'$ACA_SESSION_ID\n",
+            home.join("proj").display()
+        );
+        std::fs::write(home.join("agent.sh"), agent).unwrap();
+        let cfg = format!("[tools.fake]\nkind = \"claude\"\ncmd = [\"/bin/sh\", \"{}\"]\n", home.join("agent.sh").display());
+        std::fs::write(home.join("config/config.toml"), cfg).unwrap();
+        // Tern on its own: no updates, reports, tray icon or notifications from a test
+        let quiet = r#"{ "auto_update": false, "crash_reports": false, "tray_icon": false,
+  "agents": { "notify_needs_attention": false, "notify_turn_finished": false } }"#;
+        std::fs::write(home.join("tern/settings.json"), quiet).unwrap();
+        let tmux = format!("aca-tern-{}-{name}", std::process::id());
+        let daemon = Lab::start_daemon(&tern, &home);
+        let lab = Lab { home, tern, daemon, tmux };
+        lab.wait_daemon();
+        Some(lab)
+    }
+
+    fn socket_in(home: &std::path::Path) -> PathBuf {
+        home.join("d.sock")
+    }
+
+    fn socket(&self) -> PathBuf {
+        Lab::socket_in(&self.home)
+    }
+
+    /// A `tern` command for this lab's daemon only
+    fn tern_in(tern: &std::path::Path, home: &std::path::Path) -> Command {
+        let mut c = Command::new(tern);
+        scrub(&mut c)
+            .env("HOME", home.join("home"))
+            .env("TERN_CONFIG_DIR", home.join("tern"))
+            .env("TERN_DAEMON_SOCKET", Lab::socket_in(home))
+            .env("STENCIL_LOG_DIR", home.join("logs"));
+        c
+    }
+
+    fn start_daemon(tern: &std::path::Path, home: &std::path::Path) -> Child {
+        let mut c = Lab::tern_in(tern, home);
+        c.arg("daemon").arg("--socket").arg(Lab::socket_in(home));
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    }
+
+    fn wait_daemon(&self) {
+        let t = Instant::now();
+        while !self.tern(&["inspect", "--json"]).status.success() {
+            assert!(t.elapsed() < Duration::from_secs(15), "the test's Tern daemon didn't come up");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Kills the daemon as a crash would, and starts it again
+    fn restart_daemon(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        let _ = std::fs::remove_file(self.socket());
+        self.daemon = Lab::start_daemon(&self.tern, &self.home);
+        self.wait_daemon();
+    }
+
+    fn tern(&self, args: &[&str]) -> std::process::Output {
+        Lab::tern_in(&self.tern, &self.home).args(args).output().unwrap()
+    }
+
+    /// Every block the daemon has, as (Tern session name, tab name, block)
+    fn blocks(&self) -> Vec<(String, String, Value)> {
+        let o = self.tern(&["inspect", "--json"]);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+        let mut out = vec![];
+        for s in v["sessions"].as_array().into_iter().flatten() {
+            for t in s["tabs"].as_array().into_iter().flatten() {
+                for b in t["blocks"].as_array().into_iter().flatten() {
+                    let name = |x: &Value| x["name"].as_str().unwrap_or_default().to_string();
+                    out.push((name(s), name(t), b.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The name of the Tern session the window shows
+    fn shown(&self) -> String {
+        let o = self.tern(&["inspect", "--json"]);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+        let s = v["sessions"].as_array().into_iter().flatten().find(|s| s["shown"] == true);
+        s.and_then(|s| s["name"].as_str()).unwrap_or_default().to_string()
+    }
+
+    fn block(&self, id: &str) -> Option<(String, String, Value)> {
+        self.blocks().into_iter().find(|(_, _, b)| b["id"].as_u64().is_some_and(|n| n.to_string() == id))
+    }
+
+    /// aca with this test's home, on the Tern backend, talking to this test's daemon
+    fn aca(&self, args: &[&str]) -> String {
+        let o = self.aca_with(&[], args);
+        assert!(o.status.success(), "aca {args:?}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// The same, with these variables too, whatever it ends with
+    fn aca_with(&self, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
+        scrub(&mut c)
+            .env("ACA_HOME", &self.home)
+            .env("ACA_BACKEND", "tern")
+            .env("ACA_TMUX_SOCKET", &self.tmux)
+            .env("TERN_EXE", &self.tern)
+            .env("TERN_DAEMON_SOCKET", self.socket())
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// What an agent's hook would report about session `id`, as Claude's hooks do
+    fn hook(&self, id: &str, event: &str) {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
+        scrub(&mut c).env("ACA_HOME", &self.home).env("ACA_SESSION_ID", id).args(["hook", "claude"]);
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(event.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    fn row(&self, id: &str) -> Value {
+        let rows: Value = serde_json::from_str(&self.aca(&["ls", "--json"])).unwrap();
+        rows.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or(Value::Null)
+    }
+
+    fn run_state(&self, id: &str) -> Value {
+        let text = std::fs::read_to_string(self.home.join("state/run").join(format!("{id}.json"))).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or(Value::Null)
+    }
+
+    /// Where session `id` runs: its block and its runner's pid
+    fn at(&self, id: &str) -> (String, u64) {
+        let b = self.run_state(id)["backend"].clone();
+        assert_eq!(b["kind"], "tern", "{b}");
+        (b["pane"].as_str().unwrap_or_default().to_string(), b["runner_pid"].as_u64().unwrap_or(0))
+    }
+
+    fn lines(&self, file: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(self.home.join("proj").join(file)).unwrap_or_default();
+        text.lines().map(String::from).collect()
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = Lab::tern_in(&self.tern, &self.home).arg("daemon").arg("stop").arg("--socket").arg(self.socket()).output();
+        let t = Instant::now();
+        while self.daemon.try_wait().ok().flatten().is_none() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        let _ = Command::new("tmux").args(["-L", &self.tmux, "kill-server"]).env_remove("TMUX").stderr(Stdio::null()).status();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn alive(pid: u64) -> bool {
+    pid != 0 && unsafe { libc_kill(pid as i32, 0) == 0 }
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !ok() {
+        assert!(t.elapsed() < Duration::from_secs(15), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_session_runs_in_a_tab_of_its_groups_tern_session_and_goes_with_rm() {
+    let Some(lab) = Lab::new("a") else { return };
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    let id = lab.aca(&["new", "fake", dir, "-t", "terny", "-g", "work/api"]);
+    assert_eq!(id.len(), 8, "{id}");
+
+    // Where it runs: the block, the runner in it (alive), and the daemon it's on
+    let (block, runner) = lab.at(&id);
+    assert!(alive(runner), "{}", lab.run_state(&id));
+    assert_eq!(lab.run_state(&id)["backend"]["server"], lab.socket().to_str().unwrap());
+    // Tern has that block in the session named after the group, in a tab named after the session, running the runner with
+    // what it needs on its command line (a block's program doesn't get the environment of what opened it)
+    let (session, tab, b) = lab.block(&block).expect("the block is in Tern");
+    assert_eq!((session.as_str(), tab.as_str()), ("work/api", "terny"), "{b}");
+    let cmd = b["command"].as_str().unwrap_or_default();
+    assert!(cmd.contains(&format!("aca' 'tern-run' '{id}' 'ACA_BACKEND=tern' ")), "{cmd}");
+    assert!(cmd.contains(&format!("'ACA_HOME={}'", lab.home.display())), "{cmd}");
+    // As Tern has it: with the links in the path followed (/var → /private/var)
+    assert_eq!(b["cwd"].as_str().map(PathBuf::from), std::fs::canonicalize(&proj).ok(), "{b}");
+
+    // The list has it running, in that block; a second one of the same group lands in the same Tern session, one of no
+    // group asked for from outside Tern in the one the window shows (none is kept for them: a session named aca may be a
+    // group's), and one asked for from a block in that block's
+    let row = lab.row(&id);
+    assert_eq!((row["pane"].as_str(), row["backend"].as_str()), (Some(block.as_str()), Some("tern")), "{row}");
+    assert!(!matches!(row["state"].as_str(), Some("stopped" | "exited")), "{row}");
+    let (same, none) = (lab.aca(&["new", "fake", dir, "-g", "work/api"]), lab.aca(&["new", "fake", dir, "-t", "loose"]));
+    assert_eq!(lab.block(&lab.at(&same).0).unwrap().0, "work/api");
+    assert_eq!(lab.block(&lab.at(&none).0).unwrap().0, lab.shown());
+    let o = lab.aca_with(&[("TERN_PANE", block.as_str())], &["new", "fake", dir, "-t", "here"]);
+    let here = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(lab.block(&lab.at(&here).0).unwrap().0, "work/api");
+    assert_eq!(lab.row(&here)["group"].as_str(), Some(""), "{}", lab.row(&here));
+
+    // Typing: the text and Enter reach the agent; the screen is read back; the tab follows a rename
+    wait_for("the agent to be up", || lab.aca(&["screen", &id]).contains("fake agent up"));
+    // The block's terminal title has the tool's word (a claude kind: Tern shows Claude's icon on the tab)
+    assert_eq!(lab.block(&block).unwrap().2["title"], "claude");
+    lab.aca(&["send", &id, "-m", "hello from aca"]);
+    wait_for("the text to arrive", || lab.lines(&format!("typed-{id}")).iter().any(|l| l.contains("hello from aca")));
+    lab.aca(&["rename", &id, "terny two"]);
+    assert_eq!(lab.block(&block).unwrap().1, "terny two");
+
+    // stop: the runner ends well (status 0: Tern closes the tab, nothing listed as failed); start: a new tab, a new runner
+    lab.aca(&["stop", &id]);
+    wait_for("the runner to exit", || !alive(runner));
+    wait_for("the block to end with 0 or be closed", || lab.block(&block).is_none_or(|(_, _, b)| b["exited"] == 0));
+    assert!(matches!(lab.row(&id)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(&id));
+    lab.aca(&["start", &id]);
+    let (again, runner) = lab.at(&id);
+    assert!(alive(runner) && again != block, "{}", lab.run_state(&id));
+    let (session, tab, _) = lab.block(&again).expect("the new block is in Tern");
+    assert_eq!((session.as_str(), tab.as_str()), ("work/api", "terny two"));
+    assert!(lab.block(&block).is_none(), "the old block is still there");
+    assert_eq!(lab.lines(&format!("starts-{id}")).len(), 2);
+
+    // rm: the runner and its tab are gone, and so is its state
+    lab.aca(&["rm", &id]);
+    wait_for("the runner to exit", || !alive(runner));
+    wait_for("the tab to close", || lab.block(&again).is_none_or(|(_, _, b)| !b["exited"].is_null()));
+    assert_eq!(lab.run_state(&id), Value::Null);
+}
+
+#[test]
+fn switching_accounts_and_restarting_keep_the_tab_and_its_runner() {
+    let Some(lab) = Lab::new("x") else { return };
+    // Two accounts of the fake tool's kind
+    let (one, two) = (lab.home.join("acct-one"), lab.home.join("acct-two"));
+    let cfg = std::fs::read_to_string(lab.home.join("config/config.toml")).unwrap();
+    let accounts = format!("\n[accounts.claude]\none = \"{}\"\ntwo = \"{}\"\n", one.display(), two.display());
+    std::fs::write(lab.home.join("config/config.toml"), cfg + &accounts).unwrap();
+    let dir = lab.home.join("proj");
+    let id = lab.aca(&["new", "fake:one", dir.to_str().unwrap(), "-t", "swap", "-g", "ops"]);
+    let (block, runner) = lab.at(&id);
+    wait_for("the agent to be up", || lab.aca(&["screen", &id]).contains("fake agent up"));
+    // The runner said it waits when paused
+    assert_eq!(std::fs::read_to_string(lab.home.join("state/tern").join(format!("{id}.waits"))).unwrap().trim(), runner.to_string());
+
+    // Another account: the same block and runner, the agent started again under the new account's directory
+    lab.aca(&["restart", &id, "--as", "two"]);
+    assert_eq!(lab.at(&id), (block.clone(), runner), "{}", lab.run_state(&id));
+    wait_for("the agent to start again", || lab.lines(&format!("starts-{id}")).len() == 2);
+    assert_eq!(lab.lines(&format!("homes-{id}")), [one.display().to_string(), two.display().to_string()]);
+    assert_eq!(lab.row(&id)["account"].as_str(), Some("two"), "{}", lab.row(&id));
+    let (session, tab, _) = lab.block(&block).expect("the tab is still there");
+    assert_eq!((session.as_str(), tab.as_str()), ("ops", "swap"));
+    // No hold left behind
+    assert!(!lab.home.join("state/tern").join(format!("{id}.hold")).exists());
+
+    // Asked for by the row picked on the jump page rather than by the block the page is over: that session, whichever
+    // block is named
+    let list: Value = serde_json::from_str(&lab.aca(&["tern", "switch", "--id", &id, "--from", "0"])).unwrap();
+    assert_eq!((list["id"].as_str(), list["title"].as_str()), (Some(id.as_str()), Some("swap")), "{list}");
+    assert!(list["items"].as_array().is_some_and(|i| i.iter().any(|i| i["arg"].as_str().is_some_and(|a| a.ends_with(":one")))), "{list}");
+
+    // A plain restart: in place as well
+    lab.aca(&["restart", &id]);
+    assert_eq!(lab.at(&id), (block.clone(), runner));
+    wait_for("the agent to start a third time", || lab.lines(&format!("starts-{id}")).len() == 3);
+
+    // A runner of an aca from before (it never said it waits) isn't paused, which would have it start the agent again at
+    // once under the old account: it's stopped, and a new tab opened in the same Tern session
+    std::fs::remove_file(lab.home.join("state/tern").join(format!("{id}.waits"))).unwrap();
+    lab.aca(&["restart", &id, "--as", "one"]);
+    let (again, second) = lab.at(&id);
+    assert!(again != block && second != runner && alive(second), "{}", lab.run_state(&id));
+    wait_for("the old runner to exit", || !alive(runner));
+    assert_eq!(lab.block(&again).unwrap().0, "ops");
+    wait_for("the agent to start under the first account", || {
+        lab.lines(&format!("homes-{id}")).last().is_some_and(|h| *h == one.display().to_string())
+    });
+}
+
+#[test]
+fn tern_brings_a_running_session_back_and_leaves_a_stopped_one() {
+    let Some(mut lab) = Lab::new("b") else { return };
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    // An agent that does as Claude does when its terminal goes away or it's told to go: its SessionEnd hook says the
+    // session ended, on its way out
+    let agent = format!(
+        "#!/bin/sh\necho fake agent up\necho start >> '{0}/starts-'$ACA_SESSION_ID\n\
+         trap 'echo \"{{\\\"hook_event_name\\\":\\\"SessionEnd\\\",\\\"reason\\\":\\\"other\\\",\\\"session_id\\\":\\\"c1\\\"}}\" | \"$ACA_BIN\" hook claude; \
+         echo end >> '{0}/ends-'$ACA_SESSION_ID; exit 0' HUP TERM\n\
+         cat >> '{0}/typed-'$ACA_SESSION_ID <&0 &\nwait\n",
+        proj.display()
+    );
+    std::fs::write(lab.home.join("agent.sh"), agent).unwrap();
+    let (keeps, stops) = (lab.aca(&["new", "fake", dir, "-t", "keeps"]), lab.aca(&["new", "fake", dir, "-t", "stops"]));
+    let (block, runner) = lab.at(&keeps);
+    let (_, stopped_runner) = lab.at(&stops);
+    wait_for("both agents to be up", || [&keeps, &stops].iter().all(|i| lab.lines(&format!("starts-{i}")).len() == 1));
+    lab.aca(&["stop", &stops]);
+    wait_for("the stopped one's runner to exit", || !alive(stopped_runner));
+
+    // Tern dies and comes back: the running session is started again by Tern itself, in the same block, once; the list has
+    // it running there again. Its agent said it ended when the terminal went away under it, and that isn't a stop. The
+    // stopped one stays stopped, whatever Tern still had of its tab
+    lab.restart_daemon();
+    wait_for("the hung-up agent to have said it ended", || lab.lines(&format!("ends-{keeps}")).len() == 1);
+    assert!(!alive(runner), "the runner hung up with its terminal is gone");
+    wait_for("the runner to be back", || {
+        let (b, r) = lab.at(&keeps);
+        b == block && r != runner && alive(r)
+    });
+    wait_for("the agent to be started again", || lab.lines(&format!("starts-{keeps}")).len() == 2);
+    let row = lab.row(&keeps);
+    assert_eq!(row["pane"].as_str(), Some(block.as_str()), "{row}");
+    assert!(!matches!(row["state"].as_str(), Some("stopped" | "exited")), "{row}");
+    assert_eq!(lab.block(&block).unwrap().1, "keeps");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(lab.lines(&format!("starts-{keeps}")).len(), 2);
+    assert_eq!(lab.lines(&format!("starts-{stops}")).len(), 1);
+    assert!(matches!(lab.row(&stops)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(&stops));
+}
+
+#[test]
+fn a_session_running_under_one_backend_isnt_started_under_the_other() {
+    let Some(lab) = Lab::new("c") else { return };
+    if !Command::new("tmux").arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        eprintln!("no tmux: skipped");
+        return;
+    }
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    let tmux = [("ACA_BACKEND", "tmux")];
+    let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
+
+    // Running in Tern: tmux's side of aca sees it stopped, and doesn't start a second agent on it
+    let in_tern = lab.aca(&["new", "fake", dir, "-t", "in tern"]);
+    wait_for("the agent to be up", || lab.lines(&format!("starts-{in_tern}")).len() == 1);
+    let o = lab.aca_with(&tmux, &["start", &in_tern]);
+    assert!(!o.status.success() && said(&o).contains("already runs in tern"), "{}", said(&o));
+
+    // Running in tmux: not started in Tern, by aca start or by a runner in a Tern block
+    let o = lab.aca_with(&tmux, &["new", "fake", dir, "-t", "in tmux"]);
+    assert!(o.status.success(), "{}", said(&o));
+    let in_tmux = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    wait_for("the agent to be up", || lab.lines(&format!("starts-{in_tmux}")).len() == 1);
+    let o = lab.aca_with(&[], &["start", &in_tmux]);
+    assert!(!o.status.success() && said(&o).contains("already runs in tmux"), "{}", said(&o));
+    // Asked by a program started from the Dock, whose PATH has none of the places tmux is installed to: seen all the same
+    // (where this machine's tmux is in one of the usual places)
+    if ["/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"].iter().any(|d| std::path::Path::new(d).join("tmux").is_file()) {
+        let o = lab.aca_with(&[("PATH", "/usr/bin:/bin")], &["start", &in_tmux]);
+        assert!(!o.status.success() && said(&o).contains("already runs in tmux"), "{}", said(&o));
+    }
+    let line = format!(
+        "exec /usr/bin/env ACA_HOME='{}' ACA_LANG=en ACA_TMUX_SOCKET='{}' PATH=\"$PATH\" '{}' tern-run {in_tmux}",
+        lab.home.display(),
+        lab.tmux,
+        env!("CARGO_BIN_EXE_aca")
+    );
+    let o = lab.tern(&["new", "tab", "--cwd", dir, "--json", "--", &line]);
+    assert!(o.status.success(), "{}", said(&o));
+    let made: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let by_hand = made["block"].to_string();
+    wait_for("the runner by hand to refuse", || lab.block(&by_hand).is_none_or(|(_, _, b)| b["exited"] == 1));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(lab.lines(&format!("starts-{in_tern}")).len(), 1);
+    assert_eq!(lab.lines(&format!("starts-{in_tmux}")).len(), 1);
+
+    // A runner hung up with its terminal leaves its pid on the record, and the number goes to another process in time
+    // (here: this test). That isn't the session running in Tern, and tmux's side starts it
+    let (_, runner) = lab.at(&in_tern);
+    lab.aca(&["stop", &in_tern]);
+    wait_for("the runner to exit", || !alive(runner));
+    let file = lab.home.join("state/run").join(format!("{in_tern}.json"));
+    let mut state = lab.run_state(&in_tern);
+    state["backend"] = serde_json::json!({ "kind": "tern", "pane": "1", "runner_pid": std::process::id(), "server": lab.socket() });
+    std::fs::write(&file, state.to_string()).unwrap();
+    let o = lab.aca_with(&tmux, &["start", &in_tern]);
+    assert!(o.status.success(), "{}", said(&o));
+    wait_for("the agent to be started in tmux", || lab.lines(&format!("starts-{in_tern}")).len() == 2);
+}
+
+/// A session that runs under tmux comes over to Tern: stopped there, its pane gone, resumed here on its conversation; one
+/// in the middle of a turn stays where it is, untouched, and the reason is said; afterwards tmux's side doesn't start it
+#[test]
+fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
+    let Some(lab) = Lab::new("t") else { return };
+    if !Command::new("tmux").arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        eprintln!("no tmux: skipped");
+        return;
+    }
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    // An agent with a conversation to resume: it says where its record is, as Claude's SessionStart hook does, and notes
+    // what it was started with
+    let agent = format!(
+        "#!/bin/sh\nconv=conv-$ACA_SESSION_ID\n: >> '{0}/'$conv.jsonl\n\
+         echo \"{{\\\"hook_event_name\\\":\\\"SessionStart\\\",\\\"source\\\":\\\"startup\\\",\\\"session_id\\\":\\\"$conv\\\",\\\"transcript_path\\\":\\\"{0}/$conv.jsonl\\\"}}\" | \"$ACA_BIN\" hook claude\n\
+         echo fake agent up\necho \"start $*\" >> '{0}/starts-'$ACA_SESSION_ID\nexec cat >> '{0}/typed-'$ACA_SESSION_ID\n",
+        proj.display()
+    );
+    std::fs::write(lab.home.join("agent.sh"), agent).unwrap();
+    let tmux = [("ACA_BACKEND", "tmux")];
+    let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let new_in_tmux = |title: &str| {
+        let o = lab.aca_with(&tmux, &["new", "fake", dir, "-t", title]);
+        assert!(o.status.success(), "{}", said(&o));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let in_tmux = |id: &str| {
+        let o = lab.aca_with(&tmux, &["ls", "--json"]);
+        let rows: Value = serde_json::from_slice(&o.stdout).unwrap();
+        rows.as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["state"].as_str().unwrap_or_default().to_string()).unwrap()
+    };
+    let page = || -> Value { serde_json::from_str(&lab.aca(&["tern", "jump"])).expect("aca tern jump prints JSON") };
+    let at = |v: &Value, id: &str| v["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["at"].clone()).unwrap();
+
+    let (idle, busy) = (new_in_tmux("idle one"), new_in_tmux("busy one"));
+    wait_for("both agents to be up", || [&idle, &busy].iter().all(|i| lab.lines(&format!("starts-{i}")).len() == 1));
+    lab.hook(&busy, &format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"conv-{busy}","prompt":"work"}}"#));
+    wait_for("the busy one to read as running", || in_tmux(&busy) == "running");
+
+    // From Tern both read as in tmux
+    let v = page();
+    assert_eq!((v["away"].as_u64(), at(&v, &idle).as_str(), at(&v, &busy).as_str()), (Some(2), Some("tmux"), Some("tmux")), "{v}");
+
+    // All of them asked for: the idle one comes, the busy one stays and why is said
+    let took: Value = serde_json::from_str(&lab.aca(&["tern", "take", "--all"])).unwrap();
+    assert_eq!(took["moved"].as_array().map(|a| a.len()), Some(1), "{took}");
+    assert_eq!(took["moved"][0]["id"], idle.as_str(), "{took}");
+    assert_eq!(took["left"][0]["id"], busy.as_str(), "{took}");
+    assert!(took["left"][0]["why"].as_str().unwrap().contains("isn't finished"), "{took}");
+
+    // The one that came runs in a Tern block, resumed on its conversation, and is gone from tmux, where it isn't started
+    // again
+    let (_, runner) = lab.at(&idle);
+    assert!(alive(runner), "{}", lab.run_state(&idle));
+    wait_for("the agent to be started in Tern", || lab.lines(&format!("starts-{idle}")).len() == 2);
+    assert!(
+        lab.lines(&format!("starts-{idle}"))[1].contains(&format!("--resume conv-{idle}")),
+        "{:?}",
+        lab.lines(&format!("starts-{idle}"))
+    );
+    assert_eq!(in_tmux(&idle), "stopped");
+    let o = lab.aca_with(&tmux, &["start", &idle]);
+    assert!(!o.status.success() && said(&o).contains("already runs in tern"), "{}", said(&o));
+
+    // The one that stayed wasn't touched: still its first start, still running in tmux, still not started in Tern
+    assert_eq!(in_tmux(&busy), "running");
+    let o = lab.aca_with(&[], &["start", &busy]);
+    assert!(!o.status.success() && said(&o).contains("already runs in tmux"), "{}", said(&o));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((lab.lines(&format!("starts-{idle}")).len(), lab.lines(&format!("starts-{busy}")).len()), (2, 1));
+
+    // Its turn over, going to it brings it over as well; nothing is left in tmux
+    lab.hook(&busy, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{busy}"}}"#));
+    wait_for("the busy one to be done", || in_tmux(&busy) != "running");
+    let went: Value = serde_json::from_str(&lab.aca(&["tern", "go", &busy])).unwrap();
+    let (block, runner) = lab.at(&busy);
+    assert!(alive(runner) && went["pane"].as_str() == Some(block.as_str()), "{went} {}", lab.run_state(&busy));
+    wait_for("the second agent to be started in Tern", || lab.lines(&format!("starts-{busy}")).len() == 2);
+    assert_eq!(page()["away"].as_u64(), Some(0));
+
+    // One whose agent exited in tmux keeps its pane there. Started in Tern, it isn't started in that pane as well
+    let exited = new_in_tmux("exited one");
+    wait_for("the third agent to be up", || lab.lines(&format!("starts-{exited}")).len() == 1);
+    let o = lab.aca_with(&tmux, &["ls", "--json"]);
+    let rows: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let pane =
+        rows.as_array().unwrap().iter().find(|r| r["id"] == exited.as_str()).map(|r| r["pane"].as_str().unwrap().to_string()).unwrap();
+    let typed = Command::new("tmux").args(["-L", &lab.tmux, "send-keys", "-t", &pane, "C-d"]).env_remove("TMUX").status();
+    assert!(typed.is_ok_and(|s| s.success()));
+    wait_for("its agent to have exited, the pane left", || in_tmux(&exited) == "exited");
+    lab.aca(&["start", &exited]);
+    wait_for("it to be started in Tern", || lab.lines(&format!("starts-{exited}")).len() == 2);
+    let o = lab.aca_with(&tmux, &["start", &exited]);
+    assert!(!o.status.success() && said(&o).contains("already runs in tern"), "{}", said(&o));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(lab.lines(&format!("starts-{exited}")).len(), 2);
+}
+
+/// What the Tern plugin asks aca for (`aca tern …`): the jump page with its letters, pins, going to a stopped one, a new one
+/// where the block asked from is
+#[test]
+fn the_plugins_page_has_letters_that_stay_and_going_starts_a_stopped_session() {
+    let Some(lab) = Lab::new("p") else { return };
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    let page = |args: &[&str]| -> Vec<Value> {
+        let mut all = vec!["tern", "jump"];
+        all.extend_from_slice(args);
+        let v: Value = serde_json::from_str(&lab.aca(&all)).expect("aca tern jump prints JSON");
+        v["rows"].as_array().cloned().unwrap_or_default()
+    };
+    let of = |rows: &[Value], id: &str| rows.iter().find(|r| r["id"] == id).cloned().unwrap_or(Value::Null);
+    let (one, two) = (lab.aca(&["new", "fake", dir, "-t", "one", "-g", "work"]), lab.aca(&["new", "fake", dir, "-t", "two"]));
+    let (block_one, _) = lab.at(&one);
+    let (block_two, runner_two) = lab.at(&two);
+
+    // Both run: both on the page with a letter each, in their blocks
+    let rows = page(&[]);
+    let (a, b) = (of(&rows, &one), of(&rows, &two));
+    assert_eq!((a["part"].as_str(), b["part"].as_str()), (Some("recent"), Some("recent")), "{rows:?}");
+    assert_eq!((a["pane"].as_str(), b["pane"].as_str()), (Some(block_one.as_str()), Some(block_two.as_str())));
+    let (key_one, key_two) = (a["key"].as_str().unwrap().to_string(), b["key"].as_str().unwrap().to_string());
+    assert!(key_one.len() == 1 && key_two.len() == 1 && key_one != key_two, "{rows:?}");
+
+    // Going to a block puts its session first among the recent ones; the letters stay
+    let rows = page(&["--visit", &block_one]);
+    assert_eq!(rows[0]["id"], one.as_str(), "{rows:?}");
+    assert_eq!((of(&rows, &one)["key"].as_str(), of(&rows, &two)["key"].as_str()), (Some(key_one.as_str()), Some(key_two.as_str())));
+
+    // Pinned: first, and still on the page with its letter once it is stopped; the other one stopped is found without one
+    let pinned: Value = serde_json::from_str(&lab.aca(&["tern", "pin", "--from", &block_two])).unwrap();
+    assert_eq!((pinned["id"].as_str(), pinned["pinned"].as_bool()), (Some(two.as_str()), Some(true)));
+    lab.aca(&["stop", &two]);
+    lab.aca(&["stop", &one]);
+    wait_for("the runners to exit", || !alive(runner_two) && matches!(lab.row(&one)["state"].as_str(), Some("stopped" | "exited")));
+    let rows = page(&[]);
+    let (a, b) = (of(&rows, &one), of(&rows, &two));
+    assert_eq!(
+        (b["part"].as_str(), b["key"].as_str(), b["state"].as_str()),
+        (Some("pin"), Some(key_two.as_str()), Some("stopped")),
+        "{rows:?}"
+    );
+    assert_eq!((a["part"].as_str(), a["key"].as_str(), a["pane"].as_str()), (Some("rest"), Some(""), Some("")), "{rows:?}");
+
+    // Going to a stopped one starts it: a new block, its agent started a second time
+    let went: Value = serde_json::from_str(&lab.aca(&["tern", "go", &two])).unwrap();
+    let (again, runner) = lab.at(&two);
+    assert!(alive(runner) && again != block_two, "{}", lab.run_state(&two));
+    assert_eq!(went["pane"].as_str(), Some(again.as_str()));
+    wait_for("the agent to start again", || lab.lines(&format!("starts-{two}")).len() == 2);
+
+    // A new one asked for from a session's block: in that session's directory and group, so in its Tern session
+    lab.aca(&["start", &one]);
+    let (block_one, _) = lab.at(&one);
+    let menu: Value = serde_json::from_str(&lab.aca(&["tern", "menu", "--from", &block_one])).unwrap();
+    // The directory as the session has it: with the links in the path followed (/var → /private/var)
+    assert_eq!(menu["dir"].as_str().map(PathBuf::from), std::fs::canonicalize(&proj).ok(), "{menu}");
+    assert_eq!(menu["group"].as_str(), Some("work"), "{menu}");
+    assert!(menu["items"].as_array().is_some_and(|i| i.iter().any(|x| x["arg"] == "fake")), "{menu}");
+    let made: Value = serde_json::from_str(&lab.aca(&["tern", "new", "fake", "--from", &block_one])).unwrap();
+    let new = made["id"].as_str().unwrap().to_string();
+    assert_eq!(lab.block(made["pane"].as_str().unwrap()).unwrap().0, "work");
+    assert_eq!(lab.row(&new)["group"].as_str(), Some("work"), "{}", lab.row(&new));
+
+    // From a plain shell: in a Tern session named after one of your groups, that group (one group, one Tern session)
+    let shell = |at: &[&str]| -> String {
+        let o = lab.tern(&[&["new"], at, &["--json"]].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["block"].to_string()
+    };
+    let in_work = shell(&["tab", "work", "--cwd", dir]);
+    let made: Value = serde_json::from_str(&lab.aca(&["tern", "new", "fake", "--from", &in_work])).unwrap();
+    let new = made["id"].as_str().unwrap().to_string();
+    assert_eq!((lab.block(made["pane"].as_str().unwrap()).unwrap().0.as_str(), lab.row(&new)["group"].as_str()), ("work", Some("work")));
+    // In one that isn't a group: the directory decides, as `aca new -g .` does (a group named after it, made with this as its
+    // directory), and the tab opens in that group's Tern session
+    let other = lab.home.join("lone");
+    std::fs::create_dir_all(&other).unwrap();
+    let in_scratch = shell(&["session", "scratch", "--cwd", other.to_str().unwrap()]);
+    let menu: Value = serde_json::from_str(&lab.aca(&["tern", "menu", "--from", &in_scratch])).unwrap();
+    assert_eq!(menu["group"].as_str(), Some("lone"), "{menu}");
+    let made: Value = serde_json::from_str(&lab.aca(&["tern", "new", "fake", "--from", &in_scratch])).unwrap();
+    let new = made["id"].as_str().unwrap().to_string();
+    assert_eq!((lab.block(made["pane"].as_str().unwrap()).unwrap().0.as_str(), lab.row(&new)["group"].as_str()), ("lone", Some("lone")));
+    // Another directory given (the picker's "换目录…"): that directory decides, not the block's session
+    let made: Value =
+        serde_json::from_str(&lab.aca(&["tern", "new", "fake", "--from", &in_work, "--dir", other.to_str().unwrap()])).unwrap();
+    assert_eq!(lab.row(made["id"].as_str().unwrap())["group"].as_str(), Some("lone"));
+    // A group the directory names, as `aca new -g .` finds one, comes before the name of the Tern session it is in: its own
+    // directory, and a directory named after a group of yours, even inside another group's (aca's own rule)
+    let astray = shell(&["tab", "work", "--cwd", other.to_str().unwrap()]);
+    let menu: Value = serde_json::from_str(&lab.aca(&["tern", "menu", "--from", &astray])).unwrap();
+    assert_eq!(menu["group"].as_str(), Some("lone"), "{menu}");
+    lab.aca(&["new", "fake", dir, "-g", "inner"]);
+    let inner = other.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let deep = shell(&["tab", "work", "--cwd", inner.to_str().unwrap()]);
+    let made: Value = serde_json::from_str(&lab.aca(&["tern", "new", "fake", "--from", &deep])).unwrap();
+    assert_eq!(lab.row(made["id"].as_str().unwrap())["group"].as_str(), Some("inner"));
+    // Short of one, the Tern session's name, and a group's own directory around it after that
+    let nowhere = lab.home.join("nowhere");
+    std::fs::create_dir_all(&nowhere).unwrap();
+    let plain = shell(&["tab", "work", "--cwd", nowhere.to_str().unwrap()]);
+    let menu: Value = serde_json::from_str(&lab.aca(&["tern", "menu", "--from", &plain])).unwrap();
+    assert_eq!(menu["group"].as_str(), Some("work"), "{menu}");
+}
+
+#[test]
+fn an_agent_started_by_hand_is_adopted_where_it_runs_and_its_shell_is_left_to_you() {
+    let Some(lab) = Lab::new("h") else { return };
+    let dir = lab.home.join("proj");
+    let dir = dir.to_str().unwrap();
+    // A program named claude (it only waits), as a Claude typed into a shell or opened by Tern as a block's program. Built
+    // here: a copy of the system's sleep is killed on start (a platform binary out of place)
+    let bin = lab.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("wait.c"), "#include <unistd.h>\nint main(void) { sleep(600); return 0; }\n").unwrap();
+    let cc = Command::new("cc").arg("-o").arg(bin.join("claude")).arg(bin.join("wait.c")).status();
+    assert!(cc.is_ok_and(|s| s.success()), "cc couldn't build the stand-in agent");
+    let claude = bin.join("claude").display().to_string();
+    // A Tern session to open tabs in (a fresh daemon has none)
+    assert!(lab.tern(&["new", "session", "work", "--cwd", dir, "--json", "--", "exec cat"]).status.success());
+    let open = |line: &str| -> String {
+        let o = lab.tern(&["new", "tab", "work", "--cwd", dir, "--json", "--", line]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["block"].to_string()
+    };
+    // The agent's pid: the block's program when that is it, else the claude under it
+    let agent_in = |block: &str| -> u64 {
+        let o = lab.tern(&["process", block, "--json"]);
+        let child = &serde_json::from_slice::<Value>(&o.stdout).unwrap_or(Value::Null)["child"];
+        let pid = child["pid"].as_u64().unwrap_or(0);
+        if pid == 0 || child["name"] == "claude" {
+            return pid;
+        }
+        let o = Command::new("pgrep").args(["-P", &pid.to_string(), "-x", "claude"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).lines().next().and_then(|l| l.trim().parse().ok()).unwrap_or(0)
+    };
+    let screen = |block: &str| String::from_utf8_lossy(&lab.tern(&["capture", block]).stdout).into_owned();
+    // In a shell: the agent first, what stays after it (the shell, here cat) once it's gone
+    let typed = open(&format!("'{claude}' 600; echo agent gone; exec cat"));
+    wait_for("the agent to run", || agent_in(&typed) != 0);
+
+    // Listed as adoptable, and the jump page over it offers it
+    let listed = || -> Value { serde_json::from_str(&lab.aca(&["adopt", "--json"])).unwrap() };
+    wait_for("it to be listed", || listed().as_array().unwrap().iter().any(|p| p["pane"] == typed.as_str()));
+    let page: Value = serde_json::from_str(&lab.aca(&["tern", "jump", "--from", &typed])).unwrap();
+    assert_eq!((page["adopt"]["pane"].as_str(), page["adopt"]["tool"].as_str()), (Some(typed.as_str()), Some("claude")), "{page}");
+
+    // Adopted as the fake tool (so that starting it again doesn't start a real Claude): its block and the agent's process are
+    // recorded, no runner; it runs there, and its tab, which had no name, takes the title (the directory's)
+    let agent = agent_in(&typed);
+    let adopted: Value = serde_json::from_str(&lab.aca(&["adopt", &typed, "--as", "fake", "--json"])).unwrap();
+    let id = adopted[0]["id"].as_str().unwrap().to_string();
+    let b = lab.run_state(&id)["backend"].clone();
+    assert_eq!((b["pane"].as_str(), b["agent_pid"].as_u64(), b["runner_pid"].as_u64()), (Some(typed.as_str()), Some(agent), None), "{b}");
+    let row = lab.row(&id);
+    assert_eq!(row["pane"].as_str(), Some(typed.as_str()), "{row}");
+    assert!(!matches!(row["state"].as_str(), Some("stopped" | "exited")), "{row}");
+    assert_eq!(lab.block(&typed).unwrap().1, "proj");
+    // Now aca's: nothing more to offer or adopt there
+    let page: Value = serde_json::from_str(&lab.aca(&["tern", "jump", "--from", &typed])).unwrap();
+    assert!(page["adopt"].is_null() && page["rows"].as_array().unwrap().iter().any(|r| r["id"] == id.as_str()), "{page}");
+    assert!(!lab.aca_with(&[], &["adopt", &typed]).status.success());
+
+    // stop: the agent goes, the shell it was typed into stays
+    lab.aca(&["stop", &id]);
+    wait_for("the agent to exit", || !alive(agent));
+    assert!(matches!(lab.row(&id)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(&id));
+    wait_for("the shell to go on", || screen(&typed).contains("agent gone"));
+    assert!(lab.block(&typed).is_some_and(|(_, _, b)| b["exited"].is_null()));
+    // start: a new tab in the same Tern session, with a runner; the old block is still yours
+    lab.aca(&["start", &id]);
+    let (again, runner) = lab.at(&id);
+    assert!(alive(runner) && again != typed, "{}", lab.run_state(&id));
+    assert_eq!(lab.block(&again).unwrap().0, lab.block(&typed).unwrap().0);
+    assert!(lab.run_state(&id)["backend"]["agent_pid"].is_null(), "{}", lab.run_state(&id));
+    wait_for("the fake agent to start", || lab.lines(&format!("starts-{id}")).len() == 1);
+    assert!(lab.block(&typed).is_some_and(|(_, _, b)| b["exited"].is_null()));
+    lab.aca(&["rm", &id]);
+    wait_for("the runner to exit", || !alive(runner));
+    assert!(lab.block(&typed).is_some_and(|(_, _, b)| b["exited"].is_null()), "the shell was closed");
+
+    // The agent as a block's own program, adopted from the plugin's verb: deleted, its block goes with it
+    let own = open(&format!("exec '{claude}' 600"));
+    wait_for("the agent to run", || agent_in(&own) != 0);
+    let agent = agent_in(&own);
+    let made: Value = serde_json::from_str(&lab.aca(&["tern", "adopt", "--from", &own])).unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(made["who"].as_str(), Some("claude"), "{made}");
+    lab.aca(&["rm", &id]);
+    wait_for("the agent to exit", || !alive(agent));
+    wait_for("its block to close", || lab.block(&own).is_none());
+    // A plain shell isn't made a session from there; and letting go of an adopted one leaves its agent running
+    let plain = open("exec cat");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!lab.aca_with(&[], &["tern", "adopt", "--from", &plain]).status.success());
+    let held = open(&format!("exec '{claude}' 600"));
+    wait_for("the agent to run", || agent_in(&held) != 0);
+    let agent = agent_in(&held);
+    let made: Value = serde_json::from_str(&lab.aca(&["tern", "adopt", "--from", &held])).unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    lab.aca(&["release", &id]);
+    assert!(alive(agent) && lab.block(&held).is_some() && lab.run_state(&id).is_null());
+    unsafe { libc_kill(agent as i32, 15) };
+}

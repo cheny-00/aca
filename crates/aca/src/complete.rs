@@ -23,7 +23,7 @@ use aca_core::runtime;
 use aca_core::session::BY_DIR;
 use aca_core::status;
 use aca_core::store::Store;
-use aca_core::{config, tmux, tr};
+use aca_core::{config, tr};
 
 use crate::help::{self, GROUPS};
 
@@ -148,6 +148,7 @@ const FREE: &[&str] = &[
     "名字…",
     "插件",
     "窗格",
+    "字母",
     "任务 id",
     "本机端口",
     "地址",
@@ -511,13 +512,12 @@ fn values(k: Kind, cmd: &str) -> Vec<Cand> {
             aca_core::agent::names(&cfg).into_iter().map(|n| ("tool", n.clone(), tool_note(&cfg, &n))).collect()
         }
         Kind::Tmux => {
-            let f = "#{session_name}\t#{@aca_id}\t#{pane_current_command}\t#{pane_current_path}";
-            let out = tmux::run(&["list-sessions", "-F", f]).unwrap_or_default();
-            out.lines()
-                .filter_map(|l| {
-                    let f: Vec<&str> = l.split('\t').collect();
-                    (f.len() == 4 && f[1].is_empty()).then(|| ("tmux", f[0].to_string(), format!("{} · {}", f[2], tilde(f[3]))))
-                })
+            // Ones aca doesn't know yet. A field holding a tab can't be told apart from the next: left out
+            aca_core::backend::get()
+                .sessions()
+                .into_iter()
+                .filter(|s| s.tag.is_empty() && !s.name.contains('\t'))
+                .map(|s| ("tmux", s.name, format!("{} · {}", s.cmd, tilde(&s.path))))
                 .collect()
         }
     }

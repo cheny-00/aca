@@ -15,7 +15,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aca_core::{t, tr};
 use aca_records::agent::Agent;
@@ -78,7 +78,14 @@ pub fn source(s: &Session) -> Result<Source, String> {
 
 /// Runs in the background: first extract the text version and write the note (nothing is created if the record can't be
 /// read), then create the new session, finally send it over
-pub fn run(from: &Source, req: &NewReq, _to: Agent) -> Outcome {
+pub fn run(from: &Source, req: &NewReq, to: Agent) -> Outcome {
+    run_within(from, req, to, None)
+}
+
+/// [`run`], done by `by` when given: what's left of it once the session is made is how long it waits for the new one to be
+/// ready (else [`SEND_WAIT`]). For a caller cut off at a fixed time (a Rex action ends after 30 seconds, and what it ran
+/// with it): one that doesn't get there keeps the note as the new session's draft, as on any timeout
+pub fn run_within(from: &Source, req: &NewReq, _to: Agent, by: Option<Instant>) -> Outcome {
     let d = match dialog(&from.log, from.agent) {
         Ok(d) => d,
         Err(e) => return Outcome::Failed(tr!("交接失败:{e}", "not handed off: {e}")),
@@ -94,7 +101,8 @@ pub fn run(from: &Source, req: &NewReq, _to: Agent) -> Outcome {
         Ok(made) => made.id,
         Err(e) => return Outcome::Failed(tr!("新建失败:{e}", "creating it failed: {e}")),
     };
-    match send(&id, &msg) {
+    let wait = by.map_or(SEND_WAIT, |t| t.saturating_duration_since(Instant::now()));
+    match send(&id, &msg, wait) {
         Ok(()) => Outcome::Made { msg: t!("已交接", "handed off").into(), id },
         Err(e) => Outcome::Handed {
             msg: tr!("发送失败:{e} · 交接说明已存入便签,s 回话发出", "not sent: {e} · the draft has it, s replies with it"),
@@ -107,9 +115,9 @@ pub fn run(from: &Source, req: &NewReq, _to: Agent) -> Outcome {
 /// A new session takes a while to start: wait until it has drawn its screen and gone idle before sending
 const SEND_WAIT: Duration = Duration::from_secs(60);
 
-fn send(id: &str, text: &str) -> Result<(), String> {
+fn send(id: &str, text: &str, wait: Duration) -> Result<(), String> {
     let store = aca_core::store::Store::open()?;
-    aca_core::session::send_fresh(&store, &aca_core::config::load(), id, text, SEND_WAIT)
+    aca_core::session::send_fresh(&store, &aca_core::config::load(), id, text, wait)
 }
 
 /// The handoff note written for the new session
@@ -151,14 +159,13 @@ pub fn prompt(from: &Source, digest: &Path, lines: usize, now: &Found) -> String
     if from.pane.is_empty() {
         p.push_str(t!("4. 原会话已经没在跑了。\n", "4. The original session isn't running any more.\n"));
     } else {
-        let sock = std::env::var("ACA_TMUX_SOCKET").ok().filter(|s| !s.is_empty()).map(|s| format!("-L {s} ")).unwrap_or_default();
+        let look = aca_core::backend::get().look_command(&from.pane);
         let _ = writeln!(
             p,
             "{}",
             tr!(
-                "4. 原会话还开着:别往它的终端里发东西、别动它的进程。想看它现在的屏幕:tmux {sock}capture-pane -p -t {}",
-                "4. The original session is still open: don't send anything to its terminal and don't touch its processes. To see its screen now: tmux {sock}capture-pane -p -t {}",
-                from.pane
+                "4. 原会话还开着:别往它的终端里发东西、别动它的进程。想看它现在的屏幕:{look}",
+                "4. The original session is still open: don't send anything to its terminal and don't touch its processes. To see its screen now: {look}"
             )
         );
     }
@@ -233,7 +240,9 @@ mod tests {
         s.note = Some("  顺便把测试补上\n".into());
         s.info = String::new();
         let p = prompt(&s, Path::new("/h/s-1.md"), 3, &Found::default());
-        assert!(p.contains("原会话还开着:别往它的终端里发东西、别动它的进程。想看它现在的屏幕:tmux capture-pane -p -t %7"), "{p}");
+        // The command itself depends on which tmux server this runs against (ACA_TMUX_SOCKET): the backend writes it
+        let look = aca_core::backend::get().look_command("%7");
+        assert!(p.contains(&format!("原会话还开着:别往它的终端里发东西、别动它的进程。想看它现在的屏幕:{look}")), "{p}");
         assert!(p.contains("- 目录:/Users/x/code/web\n"), "{p}");
         assert!(!p.contains("最后在"), "{p}");
         assert!(p.ends_with("\n\n另外交代:\n顺便把测试补上"), "{p}");

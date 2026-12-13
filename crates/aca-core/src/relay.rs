@@ -5,12 +5,16 @@
 //! reports on. Claude Code only reports after the terminal answers the query, so inside tmux it never turns it on; Codex
 //! reports without asking, and tmux drops them. The relay answers the query, takes the reports out of the output and records
 //! the root record in the session's state file ([`crate::runtime::Program`]); every other byte passes through untouched, both
-//! ways.
+//! ways, but for ⌃Z on its way to the agent ([`NoSuspend`]).
 //!
 //! With a report on record, [`crate::status::merge`] goes by it instead of the screen: pressing Esc to interrupt and approving
 //! a permission prompt — the two things hooks don't report — are known the moment they happen. An agent that never reports
 //! (one that doesn't speak the protocol, an old version) changes nothing: screen + hooks as before. That is the detection:
 //! nothing is configured per tool, a report showing up is what turns it on, for this start of the agent only.
+//!
+//! Under Rex (`aca rex-run`, see [`crate::rex_run`]) the terminal outside knows the protocol itself, so the relay runs in
+//! [`Mode::Pass`]: the query and the reports go on to Rex untouched (Rex answers, and shows the state in its tabs), and the
+//! reports are recorded on the side all the same. tmux keeps [`Mode::Answer`].
 //!
 //! Rules: never get in the way. Output is passed on first; recording happens on its own thread, and a failure there is
 //! dropped. The relay exits when the agent does, with the agent's exit status.
@@ -20,7 +24,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::{paths, runtime};
@@ -186,7 +190,56 @@ pub fn record(id: &str, pid: u32, r: &Report) {
     crate::hook::record(id, ps);
 }
 
-/// The master side, for the SIGWINCH handler
+/// What the relay does with the program status sequences in the agent's output
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    /// The terminal outside doesn't know OSC 7501 (tmux): answer the query for it and take the reports out of the output
+    Answer,
+    /// The terminal outside knows it (Rex): every byte goes on as it came, the query and the reports too, so that terminal
+    /// answers and shows the state itself; the reports are still recorded on the side
+    Pass,
+}
+
+/// What one piece of the agent's output comes to
+#[derive(Debug, Default, PartialEq)]
+pub struct Step {
+    /// For our terminal
+    pub out: Vec<u8>,
+    /// For the agent: the answer to its query
+    pub reply: Vec<u8>,
+    /// Reports to record
+    pub reports: Vec<Report>,
+}
+
+/// The agent's output, piece by piece, in one [`Mode`]
+pub struct Filter {
+    scan: Scan,
+    mode: Mode,
+}
+
+impl Filter {
+    pub fn new(mode: Mode) -> Filter {
+        Filter { scan: Scan::default(), mode }
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> Step {
+        let (out, seqs) = self.scan.feed(data);
+        // Passing on: the bytes as they came, not what's left with the sequences out; a sequence cut in two isn't held back
+        // either, the scan only keeps its own copy to read it whole
+        let out = if self.mode == Mode::Pass { data.to_vec() } else { out };
+        let mut step = Step { out, ..Step::default() };
+        for s in seqs {
+            match s {
+                Seq::Query if self.mode == Mode::Answer => step.reply.extend_from_slice(REPLY),
+                Seq::Query => {}
+                Seq::Report(body) => step.reports.extend(parse(&body)),
+            }
+        }
+        step
+    }
+}
+
+/// The master side of the agent running now, for the SIGWINCH handler (-1 = none)
 static MASTER: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_winch(_: libc::c_int) {
@@ -213,15 +266,27 @@ fn cloexec(fd: RawFd) {
     }
 }
 
-/// A new pty pair, starting with the terminal settings and window size of our own terminal (when stdin is one)
-fn open_pty() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let (mut m, mut s) = (-1, -1);
+/// Our own terminal's settings, when stdin is one
+fn settings() -> Option<libc::termios> {
     unsafe {
         let mut t: libc::termios = std::mem::zeroed();
+        (libc::isatty(0) == 1 && libc::tcgetattr(0, &mut t) == 0).then_some(t)
+    }
+}
+
+/// A new pty pair, starting with these terminal settings (our own terminal's, from before it went raw) and our terminal's
+/// window size
+fn open_pty(start: Option<&libc::termios>) -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let (mut m, mut s) = (-1, -1);
+    unsafe {
+        let mut t = start.copied();
         let mut ws: libc::winsize = std::mem::zeroed();
-        let tty = libc::isatty(0) == 1;
-        let tp = if tty && libc::tcgetattr(0, &mut t) == 0 { &mut t as *mut libc::termios } else { std::ptr::null_mut() };
-        let wp = if tty && libc::ioctl(0, libc::TIOCGWINSZ, &mut ws) == 0 { &mut ws as *mut libc::winsize } else { std::ptr::null_mut() };
+        let tp = t.as_mut().map_or(std::ptr::null_mut(), |t| t as *mut libc::termios);
+        let wp = if libc::isatty(0) == 1 && libc::ioctl(0, libc::TIOCGWINSZ, &mut ws) == 0 {
+            &mut ws as *mut libc::winsize
+        } else {
+            std::ptr::null_mut()
+        };
         if libc::openpty(&mut m, &mut s, std::ptr::null_mut(), tp as _, wp as _) != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -231,31 +296,25 @@ fn open_pty() -> std::io::Result<(OwnedFd, OwnedFd)> {
     }
 }
 
-/// Our own terminal in raw mode (the agent's pty does the line discipline); the old settings come back when dropped
-struct Raw(Option<libc::termios>);
-
-impl Raw {
-    fn on() -> Raw {
-        unsafe {
-            let mut t: libc::termios = std::mem::zeroed();
-            if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
-                return Raw(None);
-            }
-            let mut raw = t;
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(0, libc::TCSANOW, &raw);
-            Raw(Some(t))
+/// Puts our own terminal in raw mode (the agent's pty does the line discipline), or back to `saved`
+fn set_raw(saved: Option<&libc::termios>, raw: bool) {
+    let Some(t) = saved else { return };
+    let mut t = *t;
+    unsafe {
+        if raw {
+            libc::cfmakeraw(&mut t);
         }
+        libc::tcsetattr(0, libc::TCSANOW, &t);
     }
 }
 
-impl Drop for Raw {
-    fn drop(&mut self) {
-        if let Some(t) = &self.0 {
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, t);
-            }
-        }
+/// Hangs the agent's process group up, as closing its terminal would. SIGCONT after it: a stopped process only takes the
+/// hangup once it runs again, and one waiting on its own for a SIGCONT (a suspend that didn't hold, see [`NoSuspend`]) may
+/// be deaf to the rest until then
+fn hang_up(agent: u32) {
+    unsafe {
+        libc::kill(-(agent as i32), libc::SIGHUP);
+        libc::kill(-(agent as i32), libc::SIGCONT);
     }
 }
 
@@ -264,62 +323,178 @@ fn code(st: ExitStatus) -> i32 {
     st.code().or_else(|| st.signal().map(|s| 128 + s)).unwrap_or(1)
 }
 
-/// Runs `argv` behind the relay; returns its exit status
-pub fn run(argv: &[String]) -> i32 {
-    let Some((prog, args)) = argv.split_first() else {
-        eprintln!("aca pty: no command");
-        return 2;
-    };
-    let (master, slave) = match open_pty() {
-        Ok(p) => p,
-        // No pty to be had: run it directly, without status reports
-        Err(_) => return Command::new(prog).args(args).status().map_or(127, code),
-    };
-    let io = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
-    let (Ok(i), Ok(o), Ok(e)) = (io(&slave), io(&slave), io(&slave)) else { return 1 };
-    let mut cmd = Command::new(prog);
-    cmd.args(args).stdin(i).stdout(o).stderr(e);
-    // Its own session with the new pty as its controlling terminal: job control, ^C and SIGWINCH reach it as before
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("aca pty: {prog}: {e}");
-            return 127;
-        }
-    };
-    drop(slave);
-    let raw = Raw::on();
-    MASTER.store(master.as_raw_fd(), Ordering::Relaxed);
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_winch as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
-    }
-    // The size may have changed between opening the pty and installing the handler
-    copy_size(0, master.as_raw_fd());
+/// How one run behind the relay went
+#[derive(Debug, PartialEq)]
+pub enum Ran {
+    /// It ran behind the relay and exited with this status
+    Exited(i32),
+    /// No pty to be had: it ran directly on our terminal, without status reports; its exit status (127: it couldn't start)
+    Direct(i32),
+    /// It couldn't be started: why
+    NoStart(String),
+    /// The new pty couldn't be handed to it
+    Broken,
+}
 
-    let Ok(m) = master.try_clone() else { return 1 };
-    let to_agent = Arc::new(Mutex::new(File::from(m)));
-    // Keys: our terminal → the agent
-    {
-        let to_agent = to_agent.clone();
+/// Changes the agent's output on its way to our terminal (`aca rex-run`: the session's letter before the tab's title, see
+/// [`crate::backend::rex::keys::Titles`]). A [`Term`] without one passes it on as it came
+pub trait Retouch: Send {
+    /// One piece of output, as it goes on
+    fn pass(&mut self, out: Vec<u8>) -> Vec<u8>;
+    /// Nothing came for a while: what to write now, if anything
+    fn quiet(&mut self) -> Vec<u8>;
+}
+
+/// Our own terminal, held while one agent after another runs behind the relay (only `aca rex-run` runs more than one).
+/// Nothing is done to it until the first agent is running on its own pty (as `aca pty` always did): then it goes raw and
+/// window size changes are passed on. Keys are passed on by a thread started once an agent is there to take them. Between
+/// two agents that thread is still waiting on the terminal: the first keys typed then are read by it and dropped as it stops
+/// (there's no agent to take them), and later ones wait in the terminal for the thread the next agent starts. A next agent
+/// that comes before any key is typed takes the same thread over. Dropping it gives the terminal its old settings back
+pub struct Term {
+    mode: Mode,
+    /// Our terminal's settings from before: each new pty starts with them, and they come back at the end
+    saved: Option<libc::termios>,
+    /// Where keys go: the agent running now, none between two
+    to_agent: Arc<Mutex<Keys>>,
+    /// An agent has been put on its own pty: the terminal is raw and window size changes are passed on
+    started: AtomicBool,
+    /// What the output goes through on its way (see [`Retouch`]), for every agent this runs
+    retouch: Mutex<Option<Box<dyn Retouch>>>,
+}
+
+/// Where keys go, and whether a thread is passing them on (both changed only under the one lock, so an agent coming never
+/// misses a thread going)
+#[derive(Default)]
+struct Keys {
+    to: Option<File>,
+    passing: bool,
+}
+
+/// Takes ⌃Z out of the keys on their way to the agent. The agent runs in a session of its own (see [`Term::run`]), so its
+/// process group is orphaned and the kernel discards the SIGTSTP it sends itself on ⌃Z. Claude Code (and Codex) then
+/// still say "suspended, run `fg`", leave raw mode and wait for a SIGCONT that never comes: the pane takes no more keys.
+/// There is no shell behind the relay to `fg` it anyway. Every encoding goes: the plain control byte, the kitty keyboard
+/// protocol's `CSI 122;5u` (any event: press, repeat, release), xterm's modifyOtherKeys `CSI 27;5;122~`; with Alt the same
+/// (the plain byte's ESC prefix goes with it, or the agent would take it for Esc and interrupt). Inside a bracketed paste
+/// nothing is touched. A sequence cut across two reads passes on as it came
+#[derive(Default)]
+struct NoSuspend {
+    /// Between a paste's start and end markers (they may come in different reads)
+    paste: bool,
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+const CTRL_Z: u8 = 0x1a;
+
+impl NoSuspend {
+    fn keys(&mut self, buf: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(buf.len());
+        let mut i = 0;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if self.paste {
+                if rest.starts_with(PASTE_END) {
+                    self.paste = false;
+                    out.extend_from_slice(PASTE_END);
+                    i += PASTE_END.len();
+                } else {
+                    out.push(buf[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            if rest.starts_with(PASTE_START) {
+                self.paste = true;
+                out.extend_from_slice(PASTE_START);
+                i += PASTE_START.len();
+                continue;
+            }
+            if buf[i] == CTRL_Z {
+                // Alt+⌃Z: the ESC just before it is part of the key
+                if i > 0 && buf[i - 1] == 0x1b && out.last() == Some(&0x1b) {
+                    out.pop();
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(n) = rest.strip_prefix(b"\x1b[").and_then(ctrl_z_csi) {
+                i += 2 + n;
+                continue;
+            }
+            out.push(buf[i]);
+            i += 1;
+        }
+        out
+    }
+}
+
+/// `rest` (what follows `ESC [`) starts with ⌃Z as a CSI sequence (kitty `122;5u`, modifyOtherKeys `27;5;122~`; Alt and
+/// the lock keys may be in the modifiers too): its length
+fn ctrl_z_csi(rest: &[u8]) -> Option<usize> {
+    let end = rest.iter().position(|b| !(0x30..=0x3f).contains(b))?;
+    let params = std::str::from_utf8(&rest[..end]).ok()?;
+    let fields: Vec<&str> = params.split(';').collect();
+    let first = |f: &str| f.split(':').next().unwrap_or("").to_string();
+    // Modifiers are 1 + a bit set: shift 1, alt 2, ctrl 4, …, caps lock 64, num lock 128
+    let ctrl = |m: &str| first(m).parse::<u32>().is_ok_and(|m| m >= 1 && (m - 1) & !(2 | 64 | 128) == 4);
+    let is = match rest.get(end)? {
+        b'u' => fields.len() >= 2 && first(fields[0]) == "122" && ctrl(fields[1]),
+        b'~' => fields.len() == 3 && fields[0] == "27" && ctrl(fields[1]) && fields[2] == "122",
+        _ => false,
+    };
+    is.then_some(end + 1)
+}
+
+impl Term {
+    pub fn open(mode: Mode) -> Term {
+        Term { mode, saved: settings(), to_agent: Arc::default(), started: AtomicBool::new(false), retouch: Mutex::new(None) }
+    }
+
+    /// The agents' output goes through `r` on its way
+    pub fn retouched(self, r: Box<dyn Retouch>) -> Term {
+        *self.retouch.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        self
+    }
+
+    /// One piece of output through the [`Retouch`], if there is one
+    fn touch(&self, out: Vec<u8>) -> Vec<u8> {
+        match self.retouch.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(r) => r.pass(out),
+            None => out,
+        }
+    }
+
+    /// What the [`Retouch`] has to write while the agent is quiet
+    fn quiet(&self) -> Vec<u8> {
+        self.retouch.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or(vec![], |r| r.quiet())
+    }
+
+    /// Keys from now on go to `agent`, by a thread passing them on (started if none is)
+    fn keys_to(&self, agent: File) {
+        let mut keys = self.to_agent.lock().unwrap_or_else(|e| e.into_inner());
+        keys.to = Some(agent);
+        if std::mem::replace(&mut keys.passing, true) {
+            return;
+        }
+        let to_agent = self.to_agent.clone();
         std::thread::spawn(move || {
             let mut stdin = unsafe { File::from_raw_fd(0) };
             let mut buf = [0u8; 4096];
+            let mut no_suspend = NoSuspend::default();
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if to_agent.lock().unwrap_or_else(|e| e.into_inner()).write_all(&buf[..n]).is_err() {
+                        let keys_out = no_suspend.keys(&buf[..n]);
+                        if keys_out.is_empty() {
+                            continue;
+                        }
+                        let mut keys = to_agent.lock().unwrap_or_else(|e| e.into_inner());
+                        if !keys.to.as_mut().is_some_and(|f| f.write_all(&keys_out).is_ok()) {
+                            keys.to = None;
+                            keys.passing = false;
                             break;
                         }
                     }
@@ -327,75 +502,168 @@ pub fn run(argv: &[String]) -> i32 {
                     Err(_) => break,
                 }
             }
+            to_agent.lock().unwrap_or_else(|e| e.into_inner()).passing = false;
             std::mem::forget(stdin);
         });
     }
-    // Recording: off the output path
-    let (tx, rx) = mpsc::channel::<Report>();
-    let recorder = std::thread::spawn(move || {
-        let (id, pid) = (std::env::var("ACA_SESSION_ID").unwrap_or_default(), std::process::id());
-        for r in rx {
-            record(&id, pid, &r);
-        }
-    });
-    // Output: the agent → our terminal, with the sequences taken out
-    let mut from_agent = File::from(master);
-    let mut stdout = unsafe { File::from_raw_fd(1) };
-    let mut scan = Scan::default();
-    let mut buf = vec![0u8; 65536];
-    let fd = from_agent.as_raw_fd();
-    loop {
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let n = unsafe { libc::poll(&mut pfd, 1, 1000) };
-        if n == 0 {
-            // Quiet: if the agent is gone (something it started may still hold the pty open), stop here
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                break;
+
+    /// Runs one agent behind the relay until it exits. Its reports are recorded for session `id`. `stop`: once raised, the
+    /// agent is hung up as if its terminal closed (it's then up to the caller what comes next)
+    pub fn run(&self, mut cmd: Command, id: &str, stop: Option<&AtomicBool>) -> Ran {
+        let (master, slave) = match open_pty(self.saved.as_ref()) {
+            Ok(p) => p,
+            // No pty to be had: run it directly, without status reports. Nothing of ours is set up for it (a terminal an
+            // earlier agent left raw is put back for it)
+            Err(_) => {
+                let raw = self.started.load(Ordering::Relaxed);
+                if raw {
+                    set_raw(self.saved.as_ref(), false);
+                }
+                let st = cmd.status().map_or(127, code);
+                if raw {
+                    set_raw(self.saved.as_ref(), true);
+                }
+                return Ran::Direct(st);
             }
-            continue;
+        };
+        let io = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
+        let (Ok(i), Ok(o), Ok(e)) = (io(&slave), io(&slave), io(&slave)) else { return Ran::Broken };
+        cmd.stdin(i).stdout(o).stderr(e);
+        // Its own session with the new pty as its controlling terminal: job control, ^C and SIGWINCH reach it as before
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-        if n < 0 {
-            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return Ran::NoStart(e.to_string()),
+        };
+        drop(slave);
+        let first = !self.started.swap(true, Ordering::Relaxed);
+        if first {
+            set_raw(self.saved.as_ref(), true);
+        }
+        MASTER.store(master.as_raw_fd(), Ordering::Relaxed);
+        if first {
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_winch as *const () as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+            }
+        }
+        // The size may have changed between opening the pty and installing the handler
+        copy_size(0, master.as_raw_fd());
+        let Ok(m) = master.try_clone() else { return Ran::Broken };
+        self.keys_to(File::from(m));
+        // Recording: off the output path
+        let (tx, rx) = mpsc::channel::<Report>();
+        let recorder = {
+            let (id, pid) = (id.to_string(), std::process::id());
+            std::thread::spawn(move || {
+                for r in rx {
+                    record(&id, pid, &r);
+                }
+            })
+        };
+        // Output: the agent → our terminal
+        let mut from_agent = File::from(master);
+        let mut stdout = unsafe { File::from_raw_fd(1) };
+        let mut filter = Filter::new(self.mode);
+        let mut buf = vec![0u8; 65536];
+        let fd = from_agent.as_raw_fd();
+        let mut hung_up = false;
+        loop {
+            if !hung_up && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                hang_up(child.id());
+                hung_up = true;
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let n = unsafe { libc::poll(&mut pfd, 1, if stop.is_some() { 200 } else { 1000 }) };
+            if n == 0 {
+                // Quiet: if the agent is gone (something it started may still hold the pty open), stop here
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                let late = self.quiet();
+                if !late.is_empty() && stdout.write_all(&late).is_err() {
+                    break;
+                }
                 continue;
             }
-            break;
-        }
-        let got = match from_agent.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            // EIO: every holder of the agent's side has closed it
-            Err(_) => break,
-        };
-        let (out, seqs) = scan.feed(&buf[..got]);
-        if !out.is_empty() && stdout.write_all(&out).is_err() {
-            break;
-        }
-        for s in seqs {
-            match s {
-                Seq::Query => {
-                    let _ = to_agent.lock().unwrap_or_else(|e| e.into_inner()).write_all(REPLY);
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
                 }
-                Seq::Report(body) => {
-                    if let Some(r) = parse(&body) {
-                        let _ = tx.send(r);
-                    }
-                }
+                break;
+            }
+            let got = match from_agent.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                // EIO: every holder of the agent's side has closed it
+                Err(_) => break,
+            };
+            let step = filter.feed(&buf[..got]);
+            let out = self.touch(step.out);
+            if !out.is_empty() && stdout.write_all(&out).is_err() {
+                break;
+            }
+            if !step.reply.is_empty() {
+                let mut keys = self.to_agent.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = keys.to.as_mut().map(|f| f.write_all(&step.reply));
+            }
+            for r in step.reports {
+                let _ = tx.send(r);
             }
         }
+        let _ = stdout.flush();
+        std::mem::forget(stdout);
+        self.to_agent.lock().unwrap_or_else(|e| e.into_inner()).to = None;
+        MASTER.store(-1, Ordering::Relaxed);
+        // Our terminal went away while the agent still runs (the pane was closed): hang it up, as closing its terminal would
+        if matches!(child.try_wait(), Ok(None)) {
+            hang_up(child.id());
+        }
+        let status = child.wait().map_or(1, code);
+        drop(tx);
+        let _ = recorder.join();
+        Ran::Exited(status)
     }
-    let _ = stdout.flush();
-    std::mem::forget(stdout);
-    // Our terminal went away while the agent still runs (the pane was closed): hang it up, as closing its terminal would
-    if matches!(child.try_wait(), Ok(None)) {
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGHUP);
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        if self.started.load(Ordering::Relaxed) {
+            set_raw(self.saved.as_ref(), false);
         }
     }
-    let status = child.wait().map_or(1, code);
-    drop(tx);
-    let _ = recorder.join();
-    drop(raw);
+}
+
+/// Runs `argv` behind the relay, answering the query for the terminal outside (tmux); returns its exit status
+pub fn run(argv: &[String]) -> i32 {
+    let Some((prog, args)) = argv.split_first() else {
+        eprintln!("aca pty: no command");
+        return 2;
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    let id = std::env::var("ACA_SESSION_ID").unwrap_or_default();
+    // The terminal gets its settings back (the Term is dropped at the end of this statement) before anything else happens
+    let ran = Term::open(Mode::Answer).run(cmd, &id, None);
+    let status = match ran {
+        Ran::Exited(st) => st,
+        Ran::Direct(st) => return st,
+        Ran::Broken => return 1,
+        Ran::NoStart(e) => {
+            eprintln!("aca pty: {prog}: {e}");
+            return 127;
+        }
+    };
     // Ended by itself (/exit): a session inside a sandbox has no hook to say so
     if let Ok(id) = std::env::var("ACA_SESSION_ID") {
         crate::hook::reported(&id, "exited", "", "");
@@ -456,6 +724,89 @@ mod tests {
         let (out, seqs) = feed_all(&[b"\x1b]7501;state=idle\x1b[0m"]);
         assert_eq!(out, b"\x1b[0m");
         assert_eq!(seqs, vec![Seq::Report("state=idle".into())]);
+    }
+
+    /// The pieces' steps put together
+    fn steps(mode: Mode, parts: &[&[u8]]) -> Step {
+        let mut f = Filter::new(mode);
+        let mut all = Step::default();
+        for p in parts {
+            let s = f.feed(p);
+            all.out.extend(s.out);
+            all.reply.extend(s.reply);
+            all.reports.extend(s.reports);
+        }
+        all
+    }
+
+    const QUERY_AND_REPORT: &[u8] = b"a\x1b]7501;?\x1b\\b\x1b]7501;state=blocked:kind=permission:msg=YXBwcm92ZQ==\x07c";
+
+    #[test]
+    fn passing_on_leaves_every_byte_as_it_was_and_still_records_the_reports() {
+        let report = parse("state=blocked:kind=permission:msg=YXBwcm92ZQ==").unwrap();
+        for cut in 0..QUERY_AND_REPORT.len() {
+            let s = steps(Mode::Pass, &[&QUERY_AND_REPORT[..cut], &QUERY_AND_REPORT[cut..]]);
+            // The query and the report reach the terminal outside as they are, and the terminal answers the query itself
+            assert_eq!(s.out, QUERY_AND_REPORT, "cut at {cut}");
+            assert!(s.reply.is_empty(), "cut at {cut}");
+            assert_eq!(s.reports, vec![report.clone()], "cut at {cut}");
+        }
+        assert_eq!(report.msg, "approve");
+    }
+
+    #[test]
+    fn answering_takes_the_sequences_out_and_answers_the_query() {
+        let s = steps(Mode::Answer, &[QUERY_AND_REPORT]);
+        assert_eq!((s.out.as_slice(), s.reply.as_slice()), (&b"abc"[..], REPLY));
+        assert_eq!(s.reports.len(), 1);
+    }
+
+    fn keys(parts: &[&[u8]]) -> Vec<u8> {
+        let mut n = NoSuspend::default();
+        parts.iter().flat_map(|p| n.keys(p)).collect()
+    }
+
+    #[test]
+    fn ctrl_z_never_reaches_the_agent_in_any_encoding() {
+        for z in [
+            &b"\x1a"[..],
+            b"\x1b\x1a",               // Alt+⌃Z, plain
+            b"\x1b[122;5u",            // kitty: disambiguate
+            b"\x1b[122;5:1u",          // kitty: press event
+            b"\x1b[122;5:3u",          // kitty: release event
+            b"\x1b[122:90;5u",         // kitty: alternate keys
+            b"\x1b[122;7u",            // kitty: Alt+⌃Z
+            b"\x1b[122;69u",           // kitty: ⌃Z with caps lock on
+            b"\x1b[122;133u",          // kitty: ⌃Z with num lock on
+            b"\x1b[122;5;26u",         // kitty: with the text field
+            b"\x1b[27;5;122~",         // modifyOtherKeys
+        ] {
+            assert_eq!(keys(&[b"a", z, b"b"]), b"ab", "{z:?}");
+            assert_eq!(keys(&[&[b"a", z, b"b"].concat()]), b"ab", "{z:?} in one read");
+        }
+    }
+
+    #[test]
+    fn other_keys_pass_through_as_they_came() {
+        for k in [
+            &b"\x1b"[..],          // Esc alone
+            b"\x1b[122;6u",        // ⌃⇧Z
+            b"\x1b[122;3u",        // Alt+Z
+            b"\x1b[99;5u",         // ⌃C
+            b"\x1b[27;5;99~",      // ⌃C, modifyOtherKeys
+            b"\x1b[1;5A",          // ⌃↑
+            b"\x03\x04\x19\x1b",   // ⌃C ⌃D ⌃Y, Esc
+            b"\x1b[122",           // cut: passes on
+            "中文 z Z 122".as_bytes(),
+        ] {
+            assert_eq!(keys(&[k]), k, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_is_left_alone_even_across_reads() {
+        let pasted: &[&[u8]] = &[b"x\x1b[200~a\x1a", b"b\x1b[122;5u", b"\x1b[201~", b"\x1ay"];
+        assert_eq!(keys(pasted), b"x\x1b[200~a\x1ab\x1b[122;5u\x1b[201~y");
     }
 
     #[test]

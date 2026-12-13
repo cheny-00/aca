@@ -2,7 +2,7 @@
 //! see [`crate::relay`]) and what's on the screen into one row per session.
 //!
 //! One refresh = one `tmux list-panes -a` + one database read + one small file per session + (when reading screens) one
-//! tmux command that captures the screens of all running sessions together (`tmux::capture_many`). Without screens
+//! tmux command that captures the screens of all running sessions together (`Backend::capture_many`). Without screens
 //! (`--no-screen`) only the first three remain: a few milliseconds.
 
 use std::collections::{BTreeMap, HashMap};
@@ -17,7 +17,7 @@ use crate::paths::{self, Res};
 use crate::runtime::{self, Program, Run};
 use crate::screen::{self, Seen};
 use crate::store::{Session, Store};
-use crate::tmux::{self, Pane};
+use crate::backend::{self, Pane, Shot};
 use crate::{event, hook, relay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -94,6 +94,9 @@ pub struct Row {
     pub tokens: BTreeMap<String, String>,
     /// When aca stopped it for sitting idle (see [`crate::session::stop_idle`]); 0 otherwise (running, stopped by a person)
     pub idle_stopped: u64,
+    /// How full its context is (Claude, Codex): only filled in by [`with_context`], for what's read by people and routers
+    /// (`aca ls` / `show`, a router's view of its project and the desk's handoff); None otherwise
+    pub context: Option<crate::agent::context::Usage>,
 }
 
 impl Row {
@@ -119,7 +122,7 @@ pub fn title(s: &Session, r: &Run) -> String {
 pub fn follow_titles(cfg: &Config, sessions: &[Session], panes: &[Pane]) -> bool {
     let mut renamed = false;
     for s in sessions {
-        let Some(p) = tmux::agent_pane(panes, &s.id).filter(|p| !p.dead) else { continue };
+        let Some(p) = backend::agent_pane(panes, &s.id).filter(|p| !p.dead) else { continue };
         let Some(agent) = agent_of(cfg, s) else { continue };
         let r = runtime::load(&s.id);
         if agent.live_title(&r, &p.title).is_none_or(|t| t == r.auto_title) {
@@ -177,7 +180,7 @@ fn reported<'a>(p: &Pane, r: &'a Run) -> Option<&'a Program> {
 /// no key was pressed inside after it finished. A key press in the same second as finishing doesn't count: the order can't be
 /// told, and tmux also records "someone touched it" when a session is created
 fn unread(p: &Pane, r: &Run, done: u64) -> bool {
-    p.attached == 0 && done > r.seen.max(p.last_attached) && done >= p.activity
+    p.seen.attached == 0 && done > r.seen.max(p.seen.last_attached) && done >= p.seen.touched
 }
 
 /// The state, the question when it needs you, and seconds run. What the agent reports itself decides when there is a report
@@ -266,7 +269,7 @@ fn row(s: &Session, pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64)
         fork_of: s.fork_of.clone(),
         tmux: pane.map(|p| p.session.clone()).unwrap_or_default(),
         pane: pane.map(|p| p.pane.clone()).unwrap_or_default(),
-        attached: pane.map_or(0, |p| p.attached),
+        attached: pane.map_or(0, |p| p.seen.attached),
         conv: if r.conv.is_empty() { s.conv.clone() } else { r.conv.clone() },
         ask,
         ran,
@@ -274,7 +277,7 @@ fn row(s: &Session, pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64)
             // An agent that isn't running but is still open goes by what the hook reported (see [`Run::hook_at`]): an idle one
             // redrawing would make the window's activity time "just now"
             at if at > 0 && matches!(state, State::Idle | State::Unread | State::Ask | State::Error) => at,
-            _ => pane.map_or(0, |p| p.activity).max(r.ts).max(r.restored).max(s.created),
+            _ => pane.map_or(0, |p| p.seen.touched).max(r.ts).max(r.restored).max(s.created),
         },
         bg: r.bg,
         locked: s.title_locked,
@@ -282,6 +285,15 @@ fn row(s: &Session, pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64)
         order: s.order,
         tokens: r.live_tokens(now),
         idle_stopped: if matches!(state, State::Exited | State::Stopped) { r.idle_stopped } else { 0 },
+        context: None,
+    }
+}
+
+/// Fills in how full each row's context is ([`Row::context`]), from the end of its conversation record. Not done for every
+/// list: the interface refreshing every two seconds and the tmux status bar don't show it, so they don't read the records
+pub fn with_context(cfg: &Config, rows: &mut [Row]) {
+    for row in rows {
+        row.context = crate::agent::context::of(cfg, &row.tool, &row.account, &runtime::load(&row.id));
     }
 }
 
@@ -323,27 +335,32 @@ fn agent_of(cfg: &Config, s: &Session) -> Option<Handle> {
 
 /// All registered sessions, in group order, then their order within the group
 pub fn collect(store: &Store, cfg: &Config, read_screen: bool) -> Res<Vec<Row>> {
+    collect_placed(store, cfg, read_screen).map(|(rows, _)| rows)
+}
+
+/// [`collect`], with the panes the rows were read from (where each runs: `aca ls --json`)
+pub fn collect_placed(store: &Store, cfg: &Config, read_screen: bool) -> Res<(Vec<Row>, Vec<Pane>)> {
     let sessions = store.sessions(false)?;
-    let mut panes = tmux::panes();
+    let mut panes = backend::get().panes();
     // If session names changed, list again (the rows carry the session name)
     if follow_titles(cfg, &sessions, &panes) {
-        panes = tmux::panes();
+        panes = backend::get().panes();
     }
     let now = paths::now();
-    let picked: Vec<Option<&Pane>> = sessions.iter().map(|s| tmux::agent_pane(&panes, &s.id)).collect();
+    let picked: Vec<Option<&Pane>> = sessions.iter().map(|s| backend::agent_pane(&panes, &s.id)).collect();
     let agents: Vec<Option<Handle>> = sessions.iter().map(|s| if read_screen { agent_of(cfg, s) } else { None }).collect();
     // Capture the panes whose screens are needed with one tmux command: one tmux process per pane would mean dozens of
     // processes per refresh with dozens of sessions
     let want: Vec<Option<&Pane>> = agents.iter().zip(&picked).map(|(a, p)| a.as_ref().and_then(|_| p.filter(|p| !p.dead))).collect();
     let ids: Vec<&str> = want.iter().flatten().map(|p| p.pane.as_str()).collect();
-    let mut screens = tmux::capture_many(&ids, false).into_iter();
+    let mut screens = backend::get().capture_many(&ids, Shot::default()).into_iter();
     let seen: Vec<Option<Seen>> = sessions
         .iter()
         .zip(&agents)
         .zip(&want)
         .map(|((s, a), w)| {
             let agent: &dyn Agent = a.as_deref()?;
-            w.and_then(|_| screens.next()).map(|out| look(&s.id, agent, &tmux::plain_lines(&out)))
+            w.and_then(|_| screens.next()).map(|out| look(&s.id, agent, &backend::plain_lines(&out)))
         })
         .collect();
     let rank: HashMap<String, i64> = store.groups()?.into_iter().map(|g| (g.path, g.order)).collect();
@@ -358,15 +375,25 @@ pub fn collect(store: &Store, cfg: &Config, read_screen: bool) -> Res<Vec<Row>> 
         let key = |r: &Row| (rank.get(&r.group).copied().unwrap_or(i64::MAX), r.group.clone(), r.order, r.created);
         key(a).cmp(&key(b))
     });
-    Ok(rows)
+    Ok((rows, panes))
+}
+
+/// The rows of the sessions with a live pane among `panes`, another backend's (tmux's, [`backend::tmux_agents`], seen from
+/// Tern): from the backend in use they have none and [`collect_placed`] lists them as stopped, though a turn may be on
+/// there. What the hooks last reported, read like a list that reads no screens
+pub fn placed_in(store: &Store, panes: &[Pane]) -> Res<Vec<Row>> {
+    let now = paths::now();
+    let sessions = store.sessions(false)?;
+    let placed = sessions.iter().filter_map(|s| backend::agent_pane(panes, &s.id).filter(|p| !p.dead).map(|p| (s, p)));
+    Ok(placed.map(|(s, p)| row(s, Some(p), &load(&s.id), None, now)).collect())
 }
 
 /// A read-only look at all sessions: no screens, no filling in unreported turn ends, no following renames. For callers that
 /// keep asking, like the tmux status bar (`aca tmux-status`), which shouldn't change anything each time they ask
 pub fn peek(store: &Store) -> Res<Vec<Row>> {
-    let panes = tmux::panes();
+    let panes = backend::get().panes();
     let now = paths::now();
-    Ok(store.sessions(false)?.iter().map(|s| row(s, tmux::agent_pane(&panes, &s.id), &load(&s.id), None, now)).collect())
+    Ok(store.sessions(false)?.iter().map(|s| row(s, backend::agent_pane(&panes, &s.id), &load(&s.id), None, now)).collect())
 }
 
 /// A session as it is now (`show`, waiting for it to go idle before sending a message)
@@ -376,9 +403,9 @@ pub fn one(cfg: &Config, s: &Session, read_screen: bool) -> Row {
 }
 
 pub(crate) fn observe(cfg: &Config, s: &Session, read_screen: bool) -> (Option<Pane>, Run, Option<Seen>) {
-    let pane = tmux::find(&s.id);
+    let pane = backend::find(&s.id);
     let agent = agent_of(cfg, s);
-    let seen = pane.as_ref().filter(|p| read_screen && !p.dead).and_then(|p| Some(look(&s.id, agent.as_deref()?, &tmux::capture(&p.pane))));
+    let seen = pane.as_ref().filter(|p| read_screen && !p.dead).and_then(|p| Some(look(&s.id, agent.as_deref()?, &backend::capture(&p.pane))));
     let r = settled(cfg, s, pane.as_ref(), agent.as_deref(), seen.as_ref());
     (pane, r, seen)
 }
@@ -408,7 +435,7 @@ pub fn settle(cfg: &Config, sessions: &[Session], panes: &[Pane], screen: &dyn F
         if runtime::load(&s.id).status != "running" {
             continue;
         }
-        let Some(p) = tmux::agent_pane(panes, &s.id).filter(|p| !p.dead) else { continue };
+        let Some(p) = backend::agent_pane(panes, &s.id).filter(|p| !p.dead) else { continue };
         let Some(agent) = agent_of(cfg, s) else { continue };
         settled(cfg, s, Some(p), Some(&*agent), Some(&look(&s.id, &*agent, &screen(p))));
     }
@@ -417,6 +444,7 @@ pub fn settle(cfg: &Config, sessions: &[Session], panes: &[Pane], screen: &dyn F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Attention;
 
     /// The outer layer of `aca ls --json` / `aca show --json` is plugin interface: every field is written up in "The contract"
     /// in docs/plugins.md (English) and its section in plugins.zh-CN.md. Adding a field to Row fails here — add it, then
@@ -446,6 +474,7 @@ mod tests {
             order: 0,
             tokens: BTreeMap::new(),
             idle_stopped: 0,
+            context: None,
         };
         for (file, docs, from, to) in [
             ("plugins.md", include_str!("../../../docs/plugins.md"), "**JSON that aca prints**", "**Names**"),
@@ -545,18 +574,18 @@ mod tests {
         let st = |p: &Pane, r: &Run| merge(Some(p), r, None, 100).0;
         assert_eq!(st(&pane(), &done), State::Unread);
         // Attached after it finished
-        assert_eq!(st(&Pane { last_attached: 60, ..pane() }, &done), State::Idle);
+        assert_eq!(st(&Pane { seen: Attention { last_attached: 60, ..Default::default() }, ..pane() }, &done), State::Idle);
         // Attached right now
-        assert_eq!(st(&Pane { attached: 1, ..pane() }, &done), State::Idle);
+        assert_eq!(st(&Pane { seen: Attention { attached: 1, ..Default::default() }, ..pane() }, &done), State::Idle);
         // Someone was attached the moment it finished (recorded by the hook), or it was marked read by hand
         assert_eq!(st(&pane(), &Run { seen: 50, ..done.clone() }), State::Idle);
         // Stayed attached watching it finish (attached before it finished), and pressed a key inside before switching away
-        assert_eq!(st(&Pane { last_attached: 40, activity: 55, ..pane() }, &done), State::Idle);
+        assert_eq!(st(&Pane { seen: Attention { last_attached: 40, touched: 55, ..Default::default() }, ..pane() }, &done), State::Idle);
         // Key press before it finished (sent a prompt and switched away), or in the same second it finished: not read
-        assert_eq!(st(&Pane { last_attached: 40, activity: 45, ..pane() }, &done), State::Unread);
-        assert_eq!(st(&Pane { activity: 50, ..pane() }, &done), State::Unread);
+        assert_eq!(st(&Pane { seen: Attention { last_attached: 40, touched: 45, ..Default::default() }, ..pane() }, &done), State::Unread);
+        assert_eq!(st(&Pane { seen: Attention { touched: 50, ..Default::default() }, ..pane() }, &done), State::Unread);
         // Finished another turn after being read
-        assert_eq!(st(&Pane { last_attached: 60, ..pane() }, &Run { done: 70, ..done }), State::Unread);
+        assert_eq!(st(&Pane { seen: Attention { last_attached: 60, ..Default::default() }, ..pane() }, &Run { done: 70, ..done }), State::Unread);
     }
 
     #[test]
@@ -597,7 +626,7 @@ mod tests {
         assert_eq!(m(&Run { ps: said("blocked", 95), ..run("") }, Some(Seen::Ask("Run touch?".into()))).1, "Run touch?");
         // Done: unread until looked at, the same way as the hook's done
         assert_eq!(m(&Run { ps: said("done", 95), ..run("running") }, None).0, State::Unread);
-        assert_eq!(merge(Some(&Pane { attached: 1, ..p.clone() }), &Run { ps: said("done", 95), ..run("done") }, None, 100).0, State::Idle);
+        assert_eq!(merge(Some(&Pane { seen: Attention { attached: 1, ..p.seen }, ..p.clone() }), &Run { ps: said("done", 95), ..run("done") }, None, 100).0, State::Idle);
         // A failure the hook reported stays until the next turn
         assert_eq!(m(&Run { ps: said("done", 95), ..run("error") }, None).0, State::Error);
         assert_eq!(m(&Run { ps: said("working", 99), ..run("error") }, None).0, State::Running);

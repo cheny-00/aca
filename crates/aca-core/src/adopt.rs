@@ -4,6 +4,10 @@
 //! its window) + renaming the session to the title. The processes inside keep running as they are; not a single key is pressed
 //! into them. From then on it's an ordinary aca session: rename, move groups, stop, restart in place, fork.
 //!
+//! Under Tern the same goes for a block (a tab's first block, or one named by its id): Tern keeps no marks, so the block and
+//! the agent's process are recorded in the session's state ([`crate::runtime::BackendState::agent_pid`]), and the tab takes the
+//! title as its name. Restarting it opens a new tab, as Tern can't start a program again in a block aca didn't open.
+//!
 //! How much it can recognize:
 //! - **Which tool**: from the process running in the pane ([`proc::agent_at`]); if unrecognized, it's registered as shell, or
 //!   named with `--as`
@@ -30,7 +34,7 @@ use crate::import::{self, Record};
 use crate::paths::{self, Res};
 use crate::proc::{self, Image, Kids};
 use crate::store::{Session, Store};
-use crate::tmux::{self, Pane};
+use crate::backend::{self, Pane};
 use crate::{event, runtime, session, status};
 use crate::{t, tr};
 
@@ -54,10 +58,12 @@ pub struct Plan {
     /// The registry already has this id (the row moved over from agent-deck that's still stopped): don't register anew, attach this
     /// tmux session to it
     pub known: bool,
-    /// tmux's session id, the current session name, the agent's pane
+    /// tmux's session id, the current session name, the agent's pane (Tern: the tab, its name, the block)
     pub sid: String,
     pub tmux: String,
     pub pane: String,
+    /// The agent's own process (the pane's, when no agent was recognized)
+    pub pid: u32,
     pub transcript: String,
     /// The title the agent set itself (shown when the name isn't locked)
     pub auto_title: String,
@@ -90,7 +96,26 @@ struct World {
 
 impl World {
     fn read() -> World {
-        World { panes: tmux::panes(), kids: proc::fg_kids() }
+        Self::of(backend::get().panes(), |_| true)
+    }
+
+    /// With the pid of every pane `ask` picks that the backend listed without one ([`backend::Backend::pid_of`]; asked side
+    /// by side, Tern takes a call for each)
+    fn of(mut panes: Vec<Pane>, ask: impl Fn(&Pane) -> bool + Sync) -> World {
+        std::thread::scope(|sc| {
+            for p in panes.iter_mut().filter(|p| p.pid == 0 && !p.dead && p.id.is_empty() && ask(p)) {
+                sc.spawn(move || p.pid = backend::get().pid_of(p));
+            }
+        });
+        World { panes, kids: proc::fg_kids() }
+    }
+}
+
+/// What the backend calls what's adopted, and its panes: for messages
+pub fn host() -> (&'static str, &'static str) {
+    match backend::get().kind() {
+        backend::tern::KIND => (t!("Tern 标签页", "Tern tab"), t!("格子", "block")),
+        _ => (t!("tmux 会话", "tmux session"), t!("窗格", "pane")),
     }
 }
 
@@ -99,23 +124,26 @@ fn registered(store: &Store, id: &str) -> Option<Session> {
     store.sessions(true).ok()?.into_iter().find(|s| s.id == id)
 }
 
-/// "Which one to adopt" → (tmux session id, the named pane). Accepts: `%pane-id`, `$session-id`, a session name, or part of a
-/// session name (when it matches only one)
+/// "Which one to adopt" → (tmux session id, the named pane). Accepts: `%pane-id` (Tern: a block id), `$session-id`, a session
+/// name, or part of a session name (when it matches only one)
 fn locate<'a>(panes: &'a [Pane], target: &str) -> Res<(&'a str, Option<&'a Pane>)> {
-    if target.starts_with('%') {
-        let p = panes.iter().find(|p| p.pane == target).ok_or_else(|| tr!("tmux 中没有窗格 {target}", "no pane {target} in tmux"))?;
+    let (what, part) = host();
+    if let Some(p) = panes.iter().find(|p| p.pane == target && !target.is_empty()) {
         return Ok((&p.sid, Some(p)));
     }
-    let exact = panes.iter().find(|p| p.sid == target || p.session == target);
+    if target.starts_with('%') {
+        return Err(tr!("没有{part} {target}", "no {part} {target}"));
+    }
+    let exact = panes.iter().find(|p| p.sid == target || (!p.session.is_empty() && p.session == target));
     if let Some(p) = exact {
         return Ok((&p.sid, None));
     }
-    let mut hits: Vec<&Pane> = panes.iter().filter(|p| p.session.contains(target)).collect();
+    let mut hits: Vec<&Pane> = panes.iter().filter(|p| !target.is_empty() && p.session.contains(target)).collect();
     hits.dedup_by_key(|p| p.sid.as_str());
     match hits.as_slice() {
         [] => Err(tr!(
-            "tmux 中没有会话 {target}(不带参数运行 aca adopt 可列出能接管的会话)",
-            "no tmux session {target} (aca adopt with no arguments lists what can be adopted)"
+            "没有 {what} {target}(不带参数运行 aca adopt 可列出能接管的)",
+            "no {what} {target} (aca adopt with no arguments lists what can be adopted)"
         )),
         [one] => Ok((&one.sid, None)),
         many => Err(tr!(
@@ -200,6 +228,10 @@ fn draft(
     let (title, locked) = match (title.is_empty(), rec) {
         (false, _) => (title.to_string(), true),
         (true, Some(r)) => (r.title.clone(), r.title_locked),
+        // A tab Tern didn't give a name: the directory's, following the title the agent sets
+        (true, None) if pane.session.is_empty() => {
+            (std::path::Path::new(&pane.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), false)
+        }
         // A tmux session name you gave yourself stays as it is (to follow the title the agent sets: aca rename <id> --auto)
         (true, None) => (pane.session.clone(), !default_name(&pane.session)),
     };
@@ -256,7 +288,7 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
         .or(all.first().copied())
         .ok_or(t!("该会话中没有窗格", "this session has no panes"))?;
     if pane.dead {
-        return Err(tr!("窗格 {} 中的程序已退出,无法接管", "the program in pane {} has exited; nothing to adopt", pane.pane));
+        return Err(tr!("{} {} 中的程序已退出,无法接管", "the program in {} {} has exited; nothing to adopt", host().1, pane.pane));
     }
     let running = found(pane);
     let mut notes = vec![];
@@ -337,9 +369,13 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
         sid: sid.to_string(),
         tmux: pane.session.clone(),
         pane: pane.pane.clone(),
+        pid,
         transcript: live.transcript,
-        // What's written in the pane title wins: after adopting, the list follows it too (`status::follow_titles`)
-        auto_title: agent.live_title(&runtime::Run::default(), &pane.title).unwrap_or(live.title),
+        // What's written in the pane title wins: after adopting, the list follows it too (`status::follow_titles`). Asked
+        // knowing the directory, as it will be afterwards (omp shows the directory's name before it has a title)
+        auto_title: agent
+            .live_title(&runtime::Run { cwd: s.dir.clone(), ..Default::default() }, &pane.title)
+            .unwrap_or(live.title),
         deck: record.map(|r| (r.profile, r.s.id)),
         notes,
         s,
@@ -351,6 +387,18 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
 /// first one)
 pub fn plan(store: &Store, cfg: &Config, target: &str, opts: &Opts) -> Res<Plan> {
     plan_in(store, cfg, &World::read(), target, opts)
+}
+
+/// What the agent in pane `pane` would be adopted as ([`plan`]) when one runs there that isn't aca's, to offer it (Tern's jump
+/// page, over that block). Only that pane's process is looked up. None: nothing to offer (aca's already, no agent recognized,
+/// or it can't be adopted)
+pub fn offer(store: &Store, cfg: &Config, pane: &str) -> Option<Plan> {
+    let w = World::of(backend::get().panes(), |p| p.pane == pane);
+    let p = w.panes.iter().find(|p| p.pane == pane && !pane.is_empty())?;
+    if !p.id.is_empty() || p.dead || proc::agent_at(&w.kids, p.pid).is_none() {
+        return None;
+    }
+    plan_in(store, cfg, &w, pane, &Opts::default()).ok()
 }
 
 /// The ones that can be adopted directly: unregistered tmux sessions with a recognizable agent running in the first pane.
@@ -370,7 +418,7 @@ pub fn candidates(store: &Store, cfg: &Config) -> Res<(Vec<Plan>, Vec<String>)> 
         let Some(first) = all.first() else { continue };
         match (!first.dead && proc::agent_at(&w.kids, first.pid).is_some()).then(|| plan_in(store, cfg, &w, sid, &Opts::default())) {
             Some(Ok(p)) => plans.push(p),
-            _ => others.push(first.session.clone()),
+            _ => others.push(if first.session.is_empty() { first.pane.clone() } else { first.session.clone() }),
         }
     }
     Ok((plans, others))
@@ -392,25 +440,12 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     let mut s = p.s.clone();
     let target = &p.pane;
     // Mark it on tmux first: if that session has just gone, this step fails and the registry is left alone
-    let mut a: Vec<String> = vec![];
-    for opt in [
-        vec!["set-option", "-t", &p.sid, "@aca_id", &s.id],
-        vec!["set-option", "-p", "-t", target, "@aca_agent", "1"],
-        vec!["set-option", "-w", "-t", target, "remain-on-exit", "on"],
-        vec!["set-option", "-w", "-t", target, "automatic-rename", "off"],
-    ] {
-        if !a.is_empty() {
-            a.push(";".into());
-        }
-        a.extend(opt.iter().map(|x| x.to_string()));
-    }
-    tmux::run(&a).map_err(|e| tr!("无法在 tmux 中记录:{e}", "can't mark it in tmux: {e}"))?;
-    tmux::bind_detach(crate::plugin::hotkey_binds);
+    backend::get().mark(&p.sid, target, &s.id, p.pid).map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
+    backend::get().ensure_keys(&crate::plugin::hotkey_binds);
     if !p.known
         && let Err(e) = by_dir(store, &mut s).and_then(|()| store.insert(&s))
     {
-        let _ = tmux::run(&["set-option", "-u", "-t", &p.sid, "@aca_id"]);
-        let _ = tmux::run(&["set-option", "-p", "-u", "-t", target, "@aca_agent"]);
+        let _ = backend::get().unmark(&p.sid, target, backend::Unmark::Undo);
         return Err(e);
     }
     if p.known {
@@ -422,6 +457,10 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
         r.locked = s.title_locked;
         r.note_conv(&s.conv);
         r.transcript = p.transcript.clone();
+        // Where it runs, until its hooks say: omp's pane title shows this directory's name before it has a title of its own
+        if r.cwd.is_empty() {
+            r.cwd = s.dir.clone();
+        }
         if !p.auto_title.is_empty() {
             r.auto_title = p.auto_title.clone();
         }
@@ -432,7 +471,7 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
         }
     });
     let title = status::title(&s, &r);
-    let name = tmux::sync_name(&s.id, &title).unwrap_or_else(|| p.tmux.clone());
+    let name = backend::get().rename(&s.id, &title).unwrap_or_else(|| p.tmux.clone());
     event::emit(
         "session.created",
         &s.id,
@@ -470,6 +509,12 @@ mod tests {
         assert!(at("agentdeck_iron").unwrap_err().contains("2 个"));
         assert!(at("nope").unwrap_err().contains("没有"));
         assert!(at("%9").unwrap_err().contains("%9"));
+        // Tern: a block by its id; a tab nobody named isn't matched by an empty name, nor by part of one
+        let tern = vec![pane("tab:2", "", "3", 0), pane("tab:4", "fun", "5", 0)];
+        let at = |t: &str| locate(&tern, t).map(|(sid, p)| (sid.to_string(), p.map(|p| p.pane.clone())));
+        assert_eq!(at("3"), Ok(("tab:2".into(), Some("3".into()))));
+        assert_eq!(at("fun"), Ok(("tab:4".into(), None)));
+        assert!(at("").is_err());
     }
 
     #[test]
@@ -565,6 +610,10 @@ mod tests {
         }
         // A shell has no conversation, so nothing to mention
         assert!(draft(&mine, "shell", String::new(), &Live::default(), &known, false, None, &Opts::default()).1.is_empty());
+        // A Tern tab with no name: the directory's, following the agent's own title
+        let unnamed = pane("tab:2", "", "3", 0);
+        let (s, _) = draft(&unnamed, "claude", String::new(), &quiet, &known, false, None, &Opts::default());
+        assert_eq!((s.title.as_str(), s.title_locked), ("app", false));
     }
 
     #[test]
@@ -581,6 +630,7 @@ mod tests {
             sid: "$1".into(),
             tmux: "t".into(),
             pane: "%1".into(),
+            pid: 1,
             transcript: String::new(),
             auto_title: auto.into(),
             deck: None,

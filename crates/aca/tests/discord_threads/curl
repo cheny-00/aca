@@ -23,7 +23,8 @@ if [ -f "$file" ]; then
   exit 0
 fi
 case "$method $path" in
-  'POST channels/111/threads') sleep 0.1; printf '{"id":"12000000000000%05d"}\n' "$$" ;;
+  'POST channels/'*/threads) sleep 0.1; printf '{"id":"12000000000000%05d"}\n' "$$" ;;
+  'POST guilds/'*/channels) printf '{"id":"13000000000000%05d"}\n' "$$" ;;
   'POST channels/'*/messages) echo '{}' ;;
   'PATCH channels/'*)
     archive="archived-${path##*/}"
@@ -35,5 +36,16 @@ case "$method $path" in
     esac
     echo '{}' ;;
   'GET channels/'*/messages\?*) echo '[]' ;;
+  # The bot's calls (bot.rs): a thread as the PATCH above left it, and the endpoints that answer with nothing worth reading
+  'GET channels/'*/*) echo "unexpected request: $method $path" >&2; exit 1 ;;
+  'GET channels/'*)
+    id=${path##*/}
+    archived=false
+    if [ -f "archived-$id" ]; then archived=true; fi
+    printf '{"id":"%s","type":11,"parent_id":"111","thread_metadata":{"archived":%s}}\n' "$id" "$archived" ;;
+  'POST channels/'*/typing | 'POST interactions/'*/callback) ;;
+  'POST webhooks/'* | 'PATCH webhooks/'*) echo '{}' ;;
+  'GET applications/'*) echo '[]' ;;
+  'PUT applications/'*) printf '%s\n' "$body" ;;
   *) echo "unexpected request: $method $path" >&2; exit 1 ;;
 esac

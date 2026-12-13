@@ -245,11 +245,7 @@ impl Job {
 /// What to call several sessions together: one is "<title>", several are "<first>" and n-1 more. In Chinese no space goes
 /// before it (「已删除{}」 (deleted {}))
 pub fn named(first: &str, n: usize) -> String {
-    let more = n.saturating_sub(1);
-    match n {
-        0 | 1 => tr!("「{}」", "“{}”", short(first)),
-        _ => tr!("「{}」等 {n} 个", "“{}” and {more} more", short(first)),
-    }
+    aca_core::trash::named(first, n)
 }
 
 /// What the bottom bar says when `Job::Many` is done: how many worked, and why the first failed one didn't

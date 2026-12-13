@@ -159,8 +159,9 @@ fn still(idle: Option<u64>, watched: impl FnOnce() -> bool) -> bool {
 /// Whether anyone is watching this session: its tmux session has a client attached (an aca popup open over it counts too).
 /// Not in tmux, or unable to ask: treated as watched, drawn as usual
 fn watched() -> bool {
-    let Some(pane) = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty()) else { return true };
-    !aca_core::tmux::run(&["display-message", "-p", "-t", &pane, "#{session_attached}"]).is_ok_and(|n| n.trim() == "0")
+    let b = aca_core::backend::get();
+    let Some(pane) = b.self_pane() else { return true };
+    !b.pane(&pane).is_ok_and(|p| p.seen.attached == 0)
 }
 
 /// The session id goes into a file name: only letters, digits and - are accepted
@@ -190,12 +191,18 @@ fn render(v: &Value, f: &Facts) -> String {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).filter(|x| !x.is_empty());
     let n = |p: &str| v.pointer(p).and_then(Value::as_f64);
     let mut l1: Vec<String> = vec![];
+    // Since Claude Code 2.1.336 the percentage is of the auto-compact window (about 400K on 1M models), not of the full
+    // window, so the token count goes next to it: the percentage says how close compaction is, the count what's really used
     if let Some(used) = n("/context_window/used_percentage") {
         const W: usize = 15;
         let u = used.max(0.0) as usize;
         let filled = (u * W / 100).min(W);
         let bar = format!("{}{}", "━".repeat(filled), "╌".repeat(W - filled));
-        l1.push(format!("{} {}", paint(level(u as f64), "", bar), paint(SUBTEXT, "", format!("{u}%"))));
+        let mut seg = format!("{} {}", paint(level(u as f64), "", bar), paint(SUBTEXT, "", format!("{u}%")));
+        if let Some(t) = n("/context_window/total_input_tokens").filter(|t| *t > 0.0) {
+            seg.push_str(&paint(SUBTEXT, "2;", format!(" · {}", tokens(t as u64))));
+        }
+        l1.push(seg);
     }
     if let Some(m) = s("/model/display_name") {
         l1.push(paint(MAUVE, "1;", format!("{I_MODEL} {m}")));
@@ -226,10 +233,20 @@ fn render(v: &Value, f: &Facts) -> String {
     [l1, l2].iter().filter(|l| !l.is_empty()).map(|l| l.join(&sep)).collect::<Vec<_>>().join("\n")
 }
 
+/// A token count the way the context segment shows it: 850, 46k, 131k, 1.2M
+fn tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        // 999_500 and up would round to "1000k"
+        1000..=999_499 => format!("{}k", (n + 500) / 1000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
 /// The sample shown on the settings page: made-up numbers, drawn the same way as the real thing
 pub fn sample(who: &str) -> String {
     let v = serde_json::json!({
-        "context_window": {"used_percentage": 42},
+        "context_window": {"used_percentage": 42, "total_input_tokens": 168_000},
         "model": {"display_name": "Opus"},
         "workspace": {"current_dir": "/home/me/app", "project_dir": "/home/me/app"},
         "cost": {"total_cost_usd": 1.2, "total_duration_ms": 754_000},
@@ -514,7 +531,7 @@ mod tests {
         let v = serde_json::json!({
             "model": {"display_name": "Opus"},
             "workspace": {"current_dir": "/w/app/src", "project_dir": "/w/app"},
-            "context_window": {"used_percentage": 42.7},
+            "context_window": {"used_percentage": 42.7, "total_input_tokens": 170_812},
             "cost": {"total_cost_usd": 1.5, "total_duration_ms": 65000}
         });
         let f = Facts {
@@ -531,7 +548,7 @@ mod tests {
             out.lines().map(strip).collect::<Vec<_>>(),
             [
                 format!(
-                    "━━━━━━╌╌╌╌╌╌╌╌╌ 42% │ {I_MODEL} Opus │ {I_GIT} dev_ye {I_STAGED} 2 {I_MODIFIED} 11 {I_UNTRACKED} 12 +3845-1816 ⇡10 ⇣1 │ {I_DIR} app/src"
+                    "━━━━━━╌╌╌╌╌╌╌╌╌ 42% · 171k │ {I_MODEL} Opus │ {I_GIT} dev_ye {I_STAGED} 2 {I_MODIFIED} 11 {I_UNTRACKED} 12 +3845-1816 ⇡10 ⇣1 │ {I_DIR} app/src"
                 ),
                 format!("sub 5h 9% · 7d 87% 2h10m │ $1.50 1m5s │ {I_PY} .venv(3.11.4) │ {I_NODE} v22.1.0"),
             ]
@@ -554,6 +571,19 @@ mod tests {
         // Context over 100 is drawn just full
         let full = strip(&render(&serde_json::json!({"context_window": {"used_percentage": 130}}), &Facts::default()));
         assert_eq!(full, format!("{} 130%", "━".repeat(15)));
+    }
+
+    #[test]
+    fn the_context_shows_tokens_in_use_beside_the_percentage() {
+        assert_eq!([0, 850, 999, 1000, 45_829, 131_462, 999_499].map(tokens), ["0", "850", "999", "1k", "46k", "131k", "999k"]);
+        assert_eq!([999_500, 1_000_000, 1_234_567].map(tokens), ["1.0M", "1.0M", "1.2M"]);
+        // The percentage is Claude Code's own (of the auto-compact window); the count is what the window really holds
+        let v = serde_json::json!({"context_window": {"used_percentage": 33, "total_input_tokens": 131_462}});
+        assert_eq!(strip(&render(&v, &Facts::default())), "━━━━╌╌╌╌╌╌╌╌╌╌╌ 33% · 131k");
+        // No count, or a zero one (before the first reply): just the percentage, as before
+        for ctx in [serde_json::json!({"used_percentage": 0}), serde_json::json!({"used_percentage": 0, "total_input_tokens": 0})] {
+            assert_eq!(strip(&render(&serde_json::json!({"context_window": ctx}), &Facts::default())), format!("{} 0%", "╌".repeat(15)));
+        }
     }
 
     #[test]

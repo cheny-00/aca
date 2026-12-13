@@ -170,6 +170,24 @@ pub struct Run {
     /// state stays "done" the whole time; only this tells it's compacting, so it isn't stopped then ([`crate::session::stop_idle`])
     #[serde(skip_serializing_if = "is_zero")]
     pub compacting: u64,
+    /// When compacting last finished (PostCompact): `aca compact` sees by it that the one it started is done, even when it
+    /// was over before it looked again
+    #[serde(skip_serializing_if = "is_zero")]
+    pub compacted: u64,
+    /// `aca compact` asked while its turn ran (itself, or `--after-turn`): compacted once the turn ends, with this hint
+    /// (empty = none). Dropped when it exits or starts a new conversation
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_after: Option<String>,
+    /// When a compaction was set on its way and its PreCompact hasn't come yet: `aca compact` about to type it (the one
+    /// left for after the turn, once that ends; one starting a stopped session first, from before the start). Messages for it
+    /// wait meanwhile, as they do while it compacts ([`crate::session::compaction_hold`]); cleared by PreCompact /
+    /// PostCompact / exiting, or by `aca compact` when it gives up
+    #[serde(skip_serializing_if = "is_zero")]
+    pub compact_pending: u64,
+    /// The moment a delivery waiting for a compaction was last set to look again ([`crate::inbox::deliver`]): one look per
+    /// moment, however many messages wait
+    #[serde(skip_serializing_if = "is_zero")]
+    pub compact_wake: u64,
     /// Account changes it carried on through ([`crate::session::rehome`]), one row each. The turns before a change are in both account
     /// directories; billing uses this to assign them back to the original one
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -178,6 +196,33 @@ pub struct Run {
     /// nothing ever reported
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ps: Option<Program>,
+    /// Where a backend other than tmux runs it ([`crate::backend`]): tmux marks its sessions itself, so None there
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendState>,
+}
+
+/// Where the session runs, for a backend that can't mark its panes itself (Rex): written by the backend when it opens the
+/// pane and by the runner in it when that starts (`aca rex-run`); always through [`update`], so a hook writing the state at the
+/// same moment doesn't drop it
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct BackendState {
+    /// Which backend: "rex"
+    pub kind: String,
+    /// The pane handle (Rex: the block id, as `$REX_BLOCK`)
+    pub pane: String,
+    /// The process running the session in that pane (`aca rex-run`); it's what the backend gives as the pane's pid
+    pub runner_pid: Option<u32>,
+    /// An agent aca didn't start, adopted where it ran (`aca adopt`, Tern): its own process, with no runner around it
+    /// (`runner_pid` is None). The session runs in `pane` while this process lives; what else runs there (the shell it was
+    /// typed into) isn't aca's
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_pid: Option<u32>,
+    /// The server the pane is on, as the runner first had it (Rex: `REX_SERVER`). A tab Rex brings back after a restart of a
+    /// server with its own `--listen` comes back without it, and the runner puts this one back ([`crate::rex_run`]), so what
+    /// runs in the tab doesn't go to the default server
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -203,17 +248,28 @@ pub struct Program {
     /// One line on what it's doing or waiting for
     pub msg: String,
     pub at: u64,
-    /// The turn witnessed by this local Codex relay. A startup prompt or a bare done has no completed turn.
+    /// The turn witnessed by this local Codex relay; opening its conversation isn't one ([`CodexTurn::Opening`]). A bare done
+    /// has no completed turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_turn: Option<CodexTurn>,
     /// A late hook from the preceding turn must not supply the reply for an OSC-only submit.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub previous_turn_id: String,
+    /// When this local Codex began opening its conversation ([`CodexTurn::Opening`]): where a turn that runs straight on from
+    /// it without a hook began
+    #[serde(skip_serializing_if = "is_zero")]
+    pub opened: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexTurn {
+    /// A new process that hasn't opened its conversation yet
+    Starting,
+    /// Opening its conversation: the first "working" of a process is Codex starting or resuming the thread (thread/start, MCP
+    /// servers), not a turn. It ends in "idle", or goes straight on into a turn when a prompt is submitted (one passed at
+    /// startup)
+    Opening,
     Ready,
     Working,
     Done,
@@ -297,23 +353,59 @@ impl Run {
 }
 
 pub fn load(id: &str) -> Run {
-    std::fs::read_to_string(paths::run_file(id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    load_from(&paths::run_file(id))
+}
+
+fn load_from(path: &std::path::Path) -> Run {
+    let mut r: Run = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    r.forget_future(paths::now());
+    r
+}
+
+impl Run {
+    /// Times written while the clock was wrong ([`paths::not_future`]) are dropped as unknown on reading; the next
+    /// [`update`] writes the corrected state back
+    fn forget_future(&mut self, now: u64) {
+        let f = |t: &mut u64| *t = paths::not_future(*t, now);
+        for t in [
+            &mut self.ts,
+            &mut self.turn,
+            &mut self.done,
+            &mut self.seen,
+            &mut self.native_seen,
+            &mut self.started,
+            &mut self.idle_stopped,
+            &mut self.restored,
+            &mut self.compacting,
+            &mut self.compacted,
+            &mut self.compact_pending,
+            &mut self.compact_wake,
+        ] {
+            f(t);
+        }
+        if let Some(ps) = &mut self.ps {
+            f(&mut ps.at);
+        }
+    }
 }
 
 /// Take the lock, read, change, write back; returns (before the change, after the change)
 pub fn update(id: &str, f: impl FnOnce(&mut Run)) -> (Run, Run) {
-    let path = paths::run_file(id);
+    update_at(&paths::run_file(id), f)
+}
+
+fn update_at(path: &std::path::Path, f: impl FnOnce(&mut Run)) -> (Run, Run) {
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     // Lock a separate file that stays put: the state file itself is replaced by a new one every time
     let lock = std::fs::OpenOptions::new().create(true).append(true).open(path.with_extension("lock"));
     if let Ok(l) = &lock {
         let _ = l.lock();
     }
-    let before = load(id);
+    let before = load_from(path);
     let mut after = before.clone();
     f(&mut after);
     if after != before {
-        let _ = paths::write_atomic(&path, &serde_json::to_string(&after).unwrap_or_default());
+        let _ = paths::write_atomic(path, &serde_json::to_string(&after).unwrap_or_default());
     }
     (before, after)
 }
@@ -367,6 +459,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn times_written_while_the_clock_was_in_2099_are_forgotten_on_reading() {
+        let now = 1_796_287_535;
+        let glitch = 4_099_134_902;
+        let mut r = Run {
+            ts: glitch,
+            idle_stopped: glitch,
+            turn: now - 60,
+            ps: Some(Program { at: glitch, ..Default::default() }),
+            ..Default::default()
+        };
+        r.forget_future(now);
+        assert_eq!((r.ts, r.idle_stopped, r.turn, r.ps.unwrap().at), (0, 0, now - 60, 0));
+    }
+
+    #[test]
     fn account_switches_outlive_the_session() {
         let dir = std::env::temp_dir().join(format!("aca-moves-{}", paths::short_id()));
         let log = dir.join("moves.jsonl");
@@ -408,6 +515,54 @@ mod tests {
     fn clipping_counts_characters_not_bytes() {
         assert_eq!(clip("修登录bug", 3), "修登录…");
         assert_eq!(clip("ok", 3), "ok");
+    }
+
+    #[test]
+    fn where_a_backend_runs_it_outlives_a_hook_writing_the_state() {
+        let dir = std::env::temp_dir().join(format!("aca-run-backend-{}", paths::short_id()));
+        let file = dir.join("run").join("ab12.json");
+        let here = BackendState { kind: "rex".into(), pane: "block:01a2".into(), runner_pid: Some(4242), agent_pid: None, server: None };
+        update_at(&file, |r| r.backend = Some(here.clone()));
+        // A hook's event: it only knows the fields it changes
+        update_at(&file, |r| {
+            r.status = "running".into();
+            r.event = "UserPromptSubmit".into();
+        });
+        let r = load_from(&file);
+        assert_eq!((r.status.as_str(), r.backend), ("running", Some(here)));
+        // Written only when there is one: the state files of tmux sessions don't change
+        assert!(!serde_json::to_string(&Run::default()).unwrap().contains("backend"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_server_a_runner_recorded_outlives_other_writes() {
+        let dir = std::env::temp_dir().join(format!("aca-run-server-{}", paths::short_id()));
+        let file = dir.join("run").join("ab12.json");
+        let lab = Some("unix:///lab/rex.sock".to_string());
+        let here = BackendState { kind: "rex".into(), pane: "block:01a2".into(), runner_pid: Some(4242), agent_pid: None, server: lab.clone() };
+        update_at(&file, |r| r.backend = Some(here.clone()));
+        // A hook's event, a read mark, and the backend noting a new block for the same session (as `create` does before the
+        // runner comes up): none of them knows the server, and none drops it
+        update_at(&file, |r| {
+            r.status = "done".into();
+            r.done = 7;
+        });
+        update_at(&file, |r| r.seen = 9);
+        update_at(&file, |r| {
+            let b = r.backend.get_or_insert_with(Default::default);
+            b.pane = "block:01b3".into();
+            b.runner_pid = None;
+        });
+        let r = load_from(&file);
+        assert_eq!(r.backend.as_ref().and_then(|b| b.server.clone()), lab);
+        assert_eq!((r.status.as_str(), r.seen), ("done", 9));
+        // Written only when there is one, and an older file without it still reads
+        let none = BackendState { server: None, ..here };
+        assert!(!serde_json::to_string(&none).unwrap().contains("server"));
+        let old: BackendState = serde_json::from_str(r#"{"kind":"rex","pane":"block:1","runner_pid":5}"#).unwrap();
+        assert_eq!(old.server, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

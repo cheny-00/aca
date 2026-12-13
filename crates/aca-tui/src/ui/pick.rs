@@ -358,6 +358,11 @@ impl App {
     /// nobody attached, with no child session hanging under them and no extra window inside still running; plus archived ones
     /// equally long idle, with no note, not pinned (archiving doesn't clear pins; restored they're back in place). Not ones in the trash
     pub(super) fn stale(&self, after: u64, now: u64, archived: Vec<(Target, u64)>) -> Vec<Target> {
+        // A clock that jumped ahead makes every stopped session look long idle: take none by age this round
+        let newest = self.all.iter().map(|s| s.active_at).chain(archived.iter().map(|(_, at)| *at)).max().unwrap_or(0);
+        if !aca_core::paths::clock_sane(now, newest) {
+            return vec![];
+        }
         let hangs = hangs(&self.all);
         let needed: HashSet<&str> =
             self.all.iter().filter(|s| open(s)).flat_map(|s| s.ancestors(&hangs).chain(s.sub.as_ref().map(|x| x.parent.as_str()))).collect();

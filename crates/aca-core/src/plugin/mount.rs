@@ -17,9 +17,10 @@
 //!   `codex-plugins/mcp-<name>/local/`, also turned on per session (see [`codex_mcp_copy`], which also says why not
 //!   `-c mcp_servers`). Only when the link can't be made is it `-c mcp_servers.<name>={…}`; that passes only allowlisted
 //!   variables to the MCP child process, so the session id has to be written in `env`
-//! - **pi / opencode**: MCP only, no plugin directory (the skill and command formats haven't been checked yet). For pi,
-//!   aca's extension calls `registerMcpServer` for each one when it starts (that list's path is in `ACA_PI_MCP`, see
-//!   agent/pi.rs); for opencode they're written into `mcp` of the config layered on at launch (see agent/opencode.rs)
+//! - **pi / omp / opencode**: MCP only, no plugin directory (the skill and command formats haven't been checked yet). For
+//!   pi, aca's extension calls `registerMcpServer` for each one when it starts (that list's path is in `ACA_PI_MCP`, see
+//!   agent/pi.rs); omp gets them in the `.mcp.json` of a directory passed with `-e`, which it reads as an extension package
+//!   (see agent/omp.rs); for opencode they're written into `mcp` of the config layered on at launch (see agent/opencode.rs)
 //! - For every agent a plugin's MCP server is `aca plugin mcp <plugin id>`: aca changes to the plugin directory, adds the
 //!   plugin's environment (settings, session), then replaces itself with its command
 //! - Commands exposed to agents (`expose = ["agent"]`) are wrapped as tools by aca's own `aca plugin tools`; this MCP
@@ -169,10 +170,10 @@ pub fn signature(kind: &str, tool: &str, account: &str, role: Option<crate::stor
 /// Running sessions whose plugin offerings differ from what they started with (a restart is needed to get them): (id, title)
 pub fn stale() -> Vec<(String, String)> {
     let (Ok(store), cfg) = (crate::store::Store::open(), crate::config::load()) else { return vec![] };
-    let panes = crate::tmux::panes();
+    let panes = crate::backend::get().panes();
     let mut out = vec![];
     for s in store.sessions(false).unwrap_or_default() {
-        if crate::tmux::agent_pane(&panes, &s.id).is_none() {
+        if crate::backend::agent_pane(&panes, &s.id).is_none() {
             continue;
         }
         let kind = crate::agent::tool(&cfg, &s.tool).map(|t| t.kind).unwrap_or_default();
@@ -409,7 +410,7 @@ pub(crate) fn command_as_skill(name: &str, text: &str) -> String {
 
 /// Variables aca puts in the agent's environment when starting a session that MCP servers need (Codex's plugin MCP servers
 /// pass them along by name from its own environment)
-pub const MCP_ENV: &[&str] = &["ACA_SESSION_ID", "ACA_TOOL", "ACA_BIN", "ACA_HOME", "ACA_TMUX_SOCKET"];
+pub const MCP_ENV: &[&str] = &["ACA_SESSION_ID", "ACA_TOOL", "ACA_BIN", "ACA_HOME", "ACA_TMUX_SOCKET", "ACA_BACKEND"];
 
 /// An MCP server for Codex: a plugin holding only `.mcp.json`, `codex-plugins/mcp-<name>/local/`, left alone if its content
 /// didn't change. Returns the plugin name.

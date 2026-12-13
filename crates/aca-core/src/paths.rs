@@ -89,6 +89,27 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// How far ahead of now a recorded time may be before it's taken for a clock glitch rather than a real moment. Generous, so
+/// ordinary clock corrections never trip it
+pub const CLOCK_SLACK: u64 = 86_400;
+
+/// Longer than this without anything happening anywhere means the clock jumped, not that time passed: acting on it would
+/// stop every session at once or sweep every stopped one into the trash (2026-11-24 the system clock flickered to 2099 for
+/// about a minute; `aca stop --idle` ran then and stopped six sessions as 73 years idle)
+pub const CLOCK_JUMP: u64 = 365 * 86_400;
+
+/// A recorded time that lies in the future (beyond [`CLOCK_SLACK`]) was written while the clock was wrong: 0 = unknown, like
+/// a time never recorded. Otherwise it would read as "just now" until that future date
+pub fn not_future(t: u64, now: u64) -> u64 {
+    if t > now.saturating_add(CLOCK_SLACK) { 0 } else { t }
+}
+
+/// The clock looks right compared with the newest time aca knows of (any session's last activity): if even that is over
+/// [`CLOCK_JUMP`] ago, don't take anything by age this round
+pub fn clock_sane(now: u64, newest: u64) -> bool {
+    newest == 0 || now.saturating_sub(newest) < CLOCK_JUMP
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -172,6 +193,19 @@ fn write_as(path: &Path, text: &str, perm: Option<std::fs::Permissions>) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_from_a_clock_glitch_are_unknown_and_a_jumped_clock_takes_nothing_by_age() {
+        let now = 1_796_287_535;
+        // 2099-11-24, written while the clock flickered 73 years ahead
+        assert_eq!(not_future(4_099_134_902, now), 0);
+        assert_eq!(not_future(now + 3600, now), now + 3600);
+        assert_eq!(not_future(now - 9, now), now - 9);
+        assert_eq!(not_future(0, now), 0);
+        assert!(clock_sane(now, now - 30 * 86_400));
+        assert!(clock_sane(now, 0));
+        assert!(!clock_sane(4_099_134_902, now));
+    }
 
     #[test]
     fn ids_have_the_shape_tools_expect() {

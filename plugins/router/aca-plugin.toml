@@ -77,7 +77,7 @@ command = ["sh", "router.sh", "set"]
 id = "message"
 title = "给会话传话"
 title_en = "Message a session"
-desc = "Deliver text verbatim to session to."
+desc = "Deliver text verbatim to session to (an id, or desk for the desk)."
 args = { to = "string", text = "string" }
 expose = ["agent"]
 command = ["sh", "router.sh", "message"]
@@ -118,9 +118,36 @@ expose = ["agent"]
 command = ["sh", "router.sh", "wake_me"]
 
 [[commands]]
+id = "compact"
+title = "压缩会话的上下文"
+title_en = "Compact a session's context"
+desc = "Have session id (me for yourself) compact its context, with an optional hint on what the summary should keep. One running a turn, you included, is compacted once that turn ends. One that's stopped (not archived) is started first, resuming its conversation. Messages you send it meanwhile wait until the compaction is done."
+args = { id = "string", hint = "string?" }
+expose = ["agent"]
+command = ["sh", "router.sh", "compact"]
+
+[[commands]]
 id = "groups"
 title = "查看项目和 router"
 title_en = "List projects and routers"
 desc = "List the project names, directories and their current routers."
 expose = ["agent"]
 command = ["sh", "router.sh", "groups"]
+
+[[commands]]
+id = "restore"
+title = "重启后恢复会话"
+title_en = "Bring sessions back after a restart"
+desc = "After the computer (or tmux) restarted: start the sessions that were running before and have to carry on by themselves (a turn running, background tasks, a schedule of their own, a scheduled inbox message, dispatched sessions open), and list the rest, which were waiting for the user. list only lists (both kinds), starting nothing. all starts every one. ids (space-separated) starts just those."
+args = { list = "bool?", all = "bool?", ids = "string?" }
+expose = ["agent"]
+command = ["sh", "router.sh", "restore"]
+
+[[commands]]
+id = "stop"
+title = "停止会话"
+title_en = "Stop sessions"
+desc = "Stop the sessions in ids (space-separated): the agent exits, the conversation is kept and aca start resumes it. Only ones the user named."
+args = { ids = "string" }
+expose = ["agent"]
+command = ["sh", "router.sh", "stop"]

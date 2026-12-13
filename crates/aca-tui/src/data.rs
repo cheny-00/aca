@@ -10,7 +10,7 @@
 //! (the registered id / a plain session's name); tmux commands use `tmux` (session id `$3`) and `pane` (pane id `%12`).
 
 use std::collections::{HashMap, HashSet};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{LazyLock, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use aca_core::config::Config;
 use aca_core::proc::{self, Kids};
 use aca_core::runtime::Run;
 use aca_core::store::{self, Store};
-use aca_core::tmux::Pane;
+use aca_core::backend::{self, Client, Going, Here, Key, Open, Opened, Pane, Paste, PasteError, Place, Program, Shot, Target, Viewer, Visit, Want};
 use aca_core::i18n::{self, Lang};
 use aca_core::{answer, paths, status};
 use aca_core::{t, tr};
@@ -278,34 +278,13 @@ const SPINNER: &str = "⠁⠂⠄⡀⢀⠠⠐⠈⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 static HOST: LazyLock<String> = LazyLock::new(|| sh(&["hostname", "-s"]).trim().to_string());
 
-/// Every tmux call goes through here. With ACA_TMUX_SOCKET set it connects to `tmux -L <it>` instead — tests point it at a
-/// separate server holding only fake sessions, so they can't possibly read or enter real ones.
-pub fn tmux_cmd() -> Command {
-    let mut c = Command::new("tmux");
-    c.arg("-u");
-    if let Some(sock) = std::env::var_os("ACA_TMUX_SOCKET").filter(|s| !s.is_empty()) {
-        c.arg("-L").arg(sock);
-    }
-    c
-}
-
-fn tmux(args: &[&str]) -> String {
-    tmux_cmd().args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-}
-
 fn sh(args: &[&str]) -> String {
     Command::new(args[0]).args(&args[1..]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
 
-/// Attach to the session; returns on detach (success = tmux exited normally).
-/// Every attach is a new tmux client, and tmux doesn't know where this terminal just was, so ^` / prefix L can't go back:
-/// so first connect to the one just left and switch straight to the target (the first frame is drawn only after both commands
-/// finish, so the first one never shows), and tmux records the "previous session".
-/// stdout isn't printed to the terminal: on detach the tmux client prints "[detached (from session …)]" to stdout, landing on
-/// the terminal's main screen, and after a few round trips a string of them shows once the UI exits; here it's read to learn
-/// which session it ended in (it may have switched inside).
-/// The tmux server writes the picture to the terminal fd on stdin, unaffected; errors go to stderr, kept as is.
-/// The UI does this in three steps (see [`prepare`], [`go_in`], [`remember_left`]), giving up and taking back the terminal in between
+/// Attach to the session; returns on detach (true = got in).
+/// The UI does this in three steps (see [`prepare`], [`go_in`], [`remember_left`]), giving up and taking back the terminal in
+/// between
 pub fn attach(name: &str) -> bool {
     let e = prepare(name);
     let Some(left) = go_in(&e) else { return false };
@@ -313,149 +292,66 @@ pub fn attach(name: &str) -> bool {
     true
 }
 
-/// What's prepared before entering a session: the target, the one just left (if still there), the sessions this terminal has been in
-pub struct Entry {
-    name: String,
-    back: Option<String>,
-    been: Vec<String>,
-}
+/// What's prepared before entering a session: the way in, and the way back (see `Visit` in aca-core's backend)
+pub struct Entry(Option<Box<dyn Visit>>);
 
 /// Nothing that has to happen before entering a session needs the terminal: add the Ctrl+Q and hotkey bindings, find the one
 /// just left. The UI calls it before giving up the terminal — the list is still on screen then, tmux draws right after,
-/// and the shell underneath never shows. The three are each a tmux command, done at the same time
+/// and the shell underneath never shows. They're done at the same time.
+/// Only for a terminal outside tmux (`Here::Outside`, which is how its callers choose it): inside, the same `go` would switch
+/// the client there and then
 pub fn prepare(name: &str) -> Entry {
-    let (been, live) = thread::scope(|s| {
-        s.spawn(|| aca_core::tmux::bind_detach(aca_core::plugin::hotkey_binds));
-        let live = s.spawn(live_sessions);
-        (been(), live.join().unwrap_or_default())
-    });
-    let back = been.iter().find(|s| *s != name && live.contains(*s)).filter(|_| live.contains(name)).cloned();
-    Entry { name: name.to_string(), back, been }
+    thread::scope(|s| {
+        s.spawn(|| backend::get().ensure_keys(&aca_core::plugin::hotkey_binds));
+        let to = Target { session: name, pane: None };
+        match backend::get().go(&to, &Viewer { trail: true, ..Viewer::default() }) {
+            Ok(Going::Foreground(v)) => Entry(Some(v)),
+            _ => Entry(None),
+        }
+    })
 }
 
 /// Attach; on detach returns which session it ended in (session id; it may have switched inside, e.g. a clicked notification;
 /// empty if tmux didn't say or it's gone).
 /// None = didn't get in.
-/// If there's one just left, pass through it first (so ^` can go back once inside); passing through doesn't count as seen
-/// (see `tmux::attach_via`)
+/// If there's one just left, it passes through it first (so ^` can go back once inside); passing through doesn't count as seen
 pub fn go_in(e: &Entry) -> Option<String> {
-    let run = |back: Option<&String>| {
-        let mut c = tmux_cmd();
-        match back {
-            Some(b) => c.args(aca_core::tmux::attach_via(b, &e.name)),
-            None => c.args(["attach-session", "-t", &e.name]),
-        };
-        c.stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::inherit()).output().ok()
-    };
-    let mut out = run(e.back.as_ref());
-    // The one just left vanished at this very moment: didn't connect (nothing printed), try again without it
-    if e.back.is_some() && out.as_ref().is_none_or(|o| !o.status.success() && o.stdout.is_empty()) {
-        out = run(None);
-    }
-    let o = out.filter(|o| o.status.success())?;
-    let text = String::from_utf8_lossy(&o.stdout);
-    // tmux gives the session name (= title, changes); turn it into the session id
-    let left = text.lines().find_map(|l| l.strip_prefix("[detached (from session ")?.strip_suffix(")]")).unwrap_or_default();
-    Some((!left.is_empty()).then(|| session_id(left)).flatten().unwrap_or_default())
+    e.0.as_ref()?.run().ok()
 }
 
 /// Once back, record the sessions this terminal has been in, in order (one tmux command): called on the first frame the UI draws
 /// after coming back. left is what [`go_in`] gave
 pub fn remember_left(e: &Entry, left: &str) {
-    remember(if left.is_empty() { &e.name } else { left }, &e.name, &e.been);
-}
-
-/// Session name → session id (`$3`)
-fn session_id(name: &str) -> Option<String> {
-    tmux(&["list-sessions", "-F", "#{session_id}\t#{session_name}"])
-        .lines()
-        .find_map(|l| l.split_once('\t').filter(|x| x.1 == name).map(|x| x.0.to_string()))
-}
-
-/// Which tmux server option records the sessions (session ids) this terminal has been in (@aca_been_ttys000):
-/// survives ^L restarts and quitting and reopening the UI; phone and desktop are different terminals, each with its own.
-/// Not recorded if there's no tty
-fn been_opt() -> Option<&'static str> {
-    static OPT: OnceLock<Option<String>> = OnceLock::new();
-    OPT.get_or_init(|| {
-        let o = Command::new("tty").stdin(Stdio::inherit()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
-        let tty = String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("/dev/").replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-        (!tty.is_empty()).then(|| format!("@aca_been_{tty}"))
-    })
-    .as_deref()
-}
-
-/// Sessions this terminal has been in, newest first
-fn been() -> Vec<String> {
-    let Some(opt) = been_opt() else { return vec![] };
-    tmux(&["show-options", "-gqv", opt]).trim_end_matches('\n').split('\t').filter(|s| !s.is_empty()).map(String::from).collect()
-}
-
-/// Entered name, finally came out of left: both move to the front (left first), keep the latest 8
-fn remember(left: &str, name: &str, been: &[String]) {
-    let Some(opt) = been_opt() else { return };
-    let v = been_after(left, name, been);
-    let _ = tmux_cmd().args(["set-option", "-gq", opt, &v.join("\t")]).status();
-}
-
-fn been_after<'a>(left: &'a str, name: &'a str, been: &'a [String]) -> Vec<&'a str> {
-    let mut v: Vec<&str> = vec![];
-    for s in [left, name].into_iter().chain(been.iter().map(String::as_str)) {
-        if !v.contains(&s) {
-            v.push(s);
-        }
+    if let Some(v) = &e.0 {
+        v.back(left);
     }
-    v.truncate(8);
-    v
-}
-
-/// Sessions now in tmux: both session ids and session names are in it (one command, no has-session one by one)
-fn live_sessions() -> HashSet<String> {
-    tmux(&["list-sessions", "-F", "#{session_id}\t#{session_name}"]).lines().flat_map(|l| l.split('\t')).map(String::from).collect()
 }
 
 /// Paste text into the session's input box: bracketed paste (if the program enabled that mode; Claude / Codex both do), no Enter,
 /// so multiple lines aren't taken as sending.
-/// target: pane id (%12), or `session id:` (its current pane)
+/// When the pane sits in a mode like copy-mode (scrolled up with the wheel and never left), it's left first; if it still won't
+/// leave, nothing is pasted.
+/// target: a pane, or a session's current pane (`Backend::session_pane`)
 pub fn paste_into(target: &str, text: &str) -> Result<(), &'static str> {
-    let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
-    leave_mode(target)?;
-    let pasted = ok(tmux_cmd().args(["set-buffer", "-b", "aca-note", "--", text]))
-        && ok(tmux_cmd().args(["paste-buffer", "-p", "-d", "-b", "aca-note", "-t", target]));
-    if pasted { Ok(()) } else { Err(t!("会话可能刚结束", "the session may have just ended")) }
+    backend::get().paste(target, Paste::Text(text)).map_err(|e| match e {
+        PasteError::InMode => t!("窗格处于 tmux 模式中", "the pane is in a tmux mode"),
+        PasteError::Failed(_) => t!("会话可能刚结束", "the session may have just ended"),
+    })
 }
 
-/// When the pane sits in a mode like copy-mode (scrolled up with the wheel and never left), a paste goes in without brackets,
-/// typed straight into the program char by char (newlines become Enter), and the following Enter is eaten by copy-mode —
-/// so leave it first (`copy-mode -q` leaves any mode). If it still won't leave, don't paste
-fn leave_mode(target: &str) -> Result<(), &'static str> {
-    let in_mode = || tmux(&["display-message", "-p", "-t", target, "#{pane_in_mode}"]).trim() == "1";
-    if in_mode() {
-        let _ = tmux_cmd().args(["copy-mode", "-q", "-t", target]).status();
-        if in_mode() {
-            return Err(t!("窗格处于 tmux 模式中", "the pane is in a tmux mode"));
-        }
-    }
-    Ok(())
-}
-
-/// s: paste into the input box, then Enter to send it. First pin down which pane (`session id:` turned into a pane id, so
-/// switching panes midway can't send to the wrong one); the Enter has to wait a moment: an Enter right after a bracketed paste
-/// is swallowed by Claude (Ink) as part of the paste
+/// s: paste into the input box, then Enter to send it. First pin down which pane (a session's current pane turned into the pane
+/// itself, so switching panes midway can't send to the wrong one); the Enter has to wait a moment: an Enter right after a
+/// bracketed paste is swallowed by Claude (Ink) as part of the paste
 pub fn send_into(target: &str, text: &str) -> Result<(), &'static str> {
-    let pane = tmux(&["display-message", "-p", "-t", target, "#{pane_id}"]).trim().to_string();
-    if !pane.starts_with('%') {
-        return Err(t!("会话可能刚结束", "the session may have just ended"));
-    }
-    paste_into(&pane, text)?;
+    let Ok(p) = backend::get().pane(target) else { return Err(t!("会话可能刚结束", "the session may have just ended")) };
+    paste_into(&p.pane, text)?;
     thread::sleep(Duration::from_millis(150));
-    let sent = tmux_cmd().args(["send-keys", "-t", &pane, "Enter"]).status().is_ok_and(|s| s.success());
-    if sent { Ok(()) } else { Err(t!("会话可能刚结束", "the session may have just ended")) }
+    backend::get().keys(&p.pane, &[Key::Enter]).map_err(|_| t!("会话可能刚结束", "the session may have just ended"))
 }
 
 /// Before entering the session, switch to that pane (that window, that pane), so you land on it
 pub fn focus_pane(pane: &str) {
-    let _ = tmux_cmd().args(["select-window", "-t", pane, ";", "select-pane", "-t", pane]).stderr(Stdio::null()).status();
+    backend::get().focus(pane);
 }
 
 /// `--client`: when the UI runs in a tmux popup, which client pressed the key. A bare switch-client in a popup switches the client
@@ -473,9 +369,9 @@ pub fn insert_to() -> Option<&'static str> {
     INSERT.get().map(String::as_str)
 }
 
-/// The UI runs in a tmux popup: TMUX set, TMUX_PANE not
+/// The UI runs in a popup
 pub fn in_popup() -> bool {
-    std::env::var_os("TMUX").is_some() && std::env::var_os("TMUX_PANE").is_none()
+    backend::get().here() == Here::Popup
 }
 
 pub fn set_client(c: String) {
@@ -489,18 +385,13 @@ pub fn client() -> Option<&'static str> {
 
 /// This client's terminal type (kitty's is xterm-kitty): in a popup it's the --client one, in a pane the one that last used this session
 pub fn client_term() -> String {
-    let mut args = vec!["display-message", "-p"];
-    if let Some(cl) = CLIENT.get() {
-        args.extend(["-c", cl.as_str()]);
-    }
-    args.push("#{client_termname}");
-    tmux(&args).trim().to_string()
+    backend::get().client(client()).map(|c| c.term).unwrap_or_default()
 }
 
 /// Whether the screen is a terminal on this machine (kitty / Ghostty / WezTerm) rather than a phone over mosh or a session over
 /// ssh: inside tmux, this client's terminal type (a phone over mosh is xterm-256color or the like); outside tmux, TERM
 pub fn local_term() -> bool {
-    let term = if std::env::var_os("TMUX").is_some() {
+    let term = if backend::get().here() != Here::Outside {
         client_term()
     } else if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
         return false;
@@ -511,65 +402,44 @@ pub fn local_term() -> bool {
 }
 
 /// Already inside tmux: switch this client to that session (no nested attach). Callers add the Ctrl+Q binding first
-/// (`tmux::bind_detach`)
-pub fn switch_to(name: &str) -> std::io::Result<std::process::ExitStatus> {
-    let mut c = tmux_cmd();
-    c.arg("switch-client");
-    if let Some(cl) = CLIENT.get() {
-        c.args(["-c", cl]);
-    }
-    c.args(["-t", name]).status()
+/// (`Backend::ensure_keys`)
+pub fn switch_to(name: &str) -> std::io::Result<()> {
+    let to = Target { session: name, pane: None };
+    backend::get().go(&to, &Viewer { client: client(), quiet: true, ..Viewer::default() }).map(drop).map_err(std::io::Error::other)
 }
 
 /// Follow (see follow.rs): take this client to that session's pane without quitting the UI — the popup belongs to the client and
 /// stays when the session switches. Done in one tmux command (switch to the pane first, then the session); without `--client`
 /// it does nothing, since a bare switch-client might switch another terminal
 pub fn show(session: &str, pane: &str) {
-    let Some(cl) = CLIENT.get() else { return };
-    let mut c = tmux_cmd();
-    if !pane.is_empty() {
-        c.args(["select-window", "-t", pane, ";", "select-pane", "-t", pane, ";"]);
-    }
-    let _ = c.args(["switch-client", "-c", cl, "-t", session]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let to = Target { session, pane: Some(pane) };
+    let _ = backend::get().go(&to, &Viewer { client: client(), stay: true, ..Viewer::default() });
 }
 
 /// Which session and pane this client is in now (highlighted as soon as the popup opens)
 pub fn client_at() -> Option<(String, String)> {
     let cl = CLIENT.get()?;
-    tmux(&["list-clients", "-F", "#{client_name}\t#{session_id}\t#{pane_id}"]).lines().find_map(|l| {
-        let mut f = l.split('\t');
-        (f.next() == Some(cl.as_str())).then(|| (f.next().unwrap_or("").to_string(), f.next().unwrap_or("").to_string()))
-    })
+    backend::get().clients().into_iter().find(|c| &c.name == cl).map(|c| (c.session, c.pane))
 }
 
 /// This client's previous session (the one tmux's `switch-client -l` goes back to); none right after connecting, before any switch
 pub fn last_session() -> Option<String> {
-    let mut args = vec!["display-message", "-p"];
-    if let Some(cl) = CLIENT.get() {
-        args.extend(["-c", cl.as_str()]);
-    }
-    args.push("#{client_last_session}");
-    Some(tmux(&args).trim().to_string()).filter(|s| !s.is_empty()).and_then(|n| session_id(&n))
+    let name = backend::get().client(client()).map(|c| c.last_session).unwrap_or_default();
+    Some(name).filter(|s| !s.is_empty()).and_then(|n| backend::get().sessions().into_iter().find(|s| s.name == n).map(|s| s.id))
 }
 
 /// Open a shell in a split beside this pane (yazi = zoomed to fill, running yazi), in dir (side = left/right split, else
 /// top/bottom), returns the new pane's id.
 /// Environment as in `open_in`
 pub fn split(session: &str, target: &str, dir: &str, side: bool, yazi: bool, env: &[(String, String)]) -> Option<String> {
-    let mut c = tmux_cmd();
-    c.args(["split-window", if side { "-h" } else { "-v" }, "-t", target, "-P", "-F", "#{pane_id}"]);
-    if yazi {
-        c.arg("-Z"); // zoomed to fill; when yazi exits the pane closes and the zoom goes with it
-    }
-    open_in(c, session, dir, yazi, env)
+    // yazi: zoomed to fill; when yazi exits the pane closes and the zoom goes with it
+    open_in(Place::Split { beside: target, side, share: None, zoom: yazi }, session, dir, yazi, env)
 }
 
 /// Open a new window in this session running a shell (like prefix c, placed last), in dir, returns the new pane's id.
 /// Environment as in `open_in`
 pub fn new_window(session: &str, dir: &str, env: &[(String, String)]) -> Option<String> {
-    let mut c = tmux_cmd();
-    c.args(["new-window", "-t", &format!("{session}:"), "-P", "-F", "#{pane_id}"]);
-    open_in(c, session, dir, false, env)
+    open_in(Place::Window { session, name: None }, session, dir, false, env)
 }
 
 /// The account a shell opened beside the session carries: the environment of the registered "tool:account" layer (the same
@@ -584,33 +454,19 @@ pub fn shell_env(s: &Session) -> Vec<(String, String)> {
 }
 
 /// Second half of split / new window: open in dir, run a shell (or yazi), get the new pane's id. session is the tmux session id.
-/// Account: env (see `shell_env`) goes with `-e` to the new pane only, not into the session's environment.
-/// Sessions made earlier still have their session id in the tmux environment (ACA_SESSION_ID, CLAUDE_SESSION_ID…), which the new
-/// pane would inherit; the new pane is your own shell, not this session's agent (an `aca new` in it shouldn't hang as its child,
-/// remote task results shouldn't be sent to it) → those are removed
-fn open_in(mut c: Command, session: &str, dir: &str, yazi: bool, env: &[(String, String)]) -> Option<String> {
-    for (k, v) in env {
-        c.args(["-e", &format!("{k}={v}")]);
+/// Account: env (see `shell_env`) goes to the new pane only, not into the session's environment. It's your own shell, not this
+/// session's agent: the session's ids aren't carried (`Open::own`)
+fn open_in(place: Place, session: &str, dir: &str, yazi: bool, env: &[(String, String)]) -> Option<String> {
+    let dir = if std::path::Path::new(dir).is_dir() { dir } else { "" };
+    let run = if yazi { Program::Line("yazi") } else { Program::Shell };
+    match backend::get().open(&Open { place, dir, env, run, want: Want::Pane, own: Some(session) }) {
+        Ok(Opened::Pane(p)) => Some(p),
+        _ => None,
     }
-    let env = tmux(&["show-environment", "-t", session]);
-    if std::path::Path::new(dir).is_dir() {
-        c.args(["-c", dir]);
-    }
-    let strip = strip_env(&env);
-    if yazi {
-        c.arg(format!("exec env{strip} yazi"));
-    } else if !strip.is_empty() {
-        c.arg(format!("exec env{strip} \"${{SHELL:-/bin/sh}}\" -l"));
-    }
-    let out = c.output().ok().filter(|o| o.status.success())?;
-    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    id.starts_with('%').then_some(id)
 }
 
 /// Each vendor's session id (ACA_SESSION_ID, CLAUDE_SESSION_ID, the old AGENTDECK_*): not carried into a newly opened shell
-pub fn session_id_var(k: &str) -> bool {
-    k.starts_with("AGENTDECK_") || k.ends_with("_SESSION_ID")
-}
+pub use aca_core::backend::tmux::session_id_var;
 
 /// The account a temporary terminal carries: each vendor's config dir (CLAUDE_CONFIG_DIR / CODEX_HOME / PI_CODING_AGENT_DIR)
 /// from the registered account layer (`shell_env`); if the agent is running, what's in its process wins. s is the registered
@@ -636,16 +492,6 @@ fn agent_home(s: &Session) -> Option<String> {
     let set = account_env(Some(s), s.pid, s.agent).into_iter().find(|(k, _)| k == var).map(|(_, d)| d);
     let d = set.or_else(|| builtin(s.agent)?.default_home().map(String::from))?;
     Some(expand(&d).trim_end_matches('/').to_string())
-}
-
-/// What to drop from show-environment: each vendor's session id. Joined as ` -u A -u B`
-fn strip_env(env: &str) -> String {
-    env.lines()
-        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
-        .filter(|k| session_id_var(k))
-        .filter(|k| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        .map(|k| format!(" -u {k}"))
-        .collect()
 }
 
 /// Duration (short form, the list's last column, at most [`age_w`] cells wide): now / 40s / 12m / 2h / 3d, in Chinese
@@ -685,19 +531,27 @@ pub fn hangs(v: &[Session]) -> HashMap<String, String> {
 /// order they started;
 /// sub-panes come after them, by window and pane index; child sessions hanging under it (with their windows and whatever
 /// they spawned) come after the parent's windows, in their own order within the group.
-/// Same at every depth: after a session comes its whole family, then its next sibling
+/// Same at every depth: after a session comes its whole family, then its next sibling.
+/// A group's router leads its siblings whatever its order and creation time say: flush left (as it is unless it hangs under
+/// another session) it is the group's first row, its family behind it. Only the interface's list sorts this way; `aca ls`
+/// keeps the registry's order
 pub fn sort_sessions(v: &mut [Session]) {
-    let slots: HashMap<String, (usize, i64, i64)> = v.iter().filter(|s| s.sub.is_none()).map(|s| (s.name.clone(), s.slot)).collect();
+    // (group's rank, not the router, order within the group, creation time)
+    let place = |s: &Session| (s.slot.0, !s.router, s.slot.1, s.slot.2);
+    let slots: HashMap<String, (usize, bool, i64, i64)> =
+        v.iter().filter(|s| s.sub.is_none()).map(|s| (s.name.clone(), place(s))).collect();
     let hangs = hangs(v);
     v.sort_by_cached_key(|s| {
         // Walk from the flush-left one down to this family level by level, each step (position in group, key); if a parent
         // isn't in the list, count flush left from there
         let mut path: Vec<_> = s.ancestors(&hangs).map_while(|p| Some((1, *slots.get(p)?, p.to_string(), (0, 0, 0)))).collect();
         path.reverse();
-        path.push((1, s.slot, s.family().to_string(), (0, 0, 0)));
+        // A window or subagent row sorts at its session's place (it isn't marked the router itself)
+        let own = slots.get(s.family()).copied().unwrap_or_else(|| place(s));
+        path.push((1, own, s.family().to_string(), (0, 0, 0)));
         // Windows and subagents come before this family's child sessions (first element smaller than the session step's)
         if let Some(x) = &s.sub {
-            path.push((0, (0, 0, 0), String::new(), (if s.subagent.is_some() { 1 } else { 2 }, x.win, x.pane)));
+            path.push((0, (0, false, 0, 0), String::new(), (if s.subagent.is_some() { 1 } else { 2 }, x.win, x.pane)));
         }
         path
     });
@@ -746,8 +600,8 @@ fn trim_tail(out: String) -> Vec<String> {
 /// wrapped itself; the UI rewraps by width.
 /// target as in paste_into
 pub fn capture_history(target: &str) -> Vec<String> {
-    const HISTORY: &str = "-3000";
-    trim_tail(tmux(&["capture-pane", "-p", "-e", "-J", "-S", HISTORY, "-t", target]))
+    const HISTORY: u32 = 3000;
+    trim_tail(backend::get().capture(target, Shot { ansi: true, join: true, back: HISTORY }))
 }
 
 /// The title the pane wrote itself: Claude's "✳ project title" minus the status symbol; never written (tmux defaults to
@@ -785,18 +639,29 @@ fn copy_info(path: &str, conv: &str) -> String {
 /// What `B` copies for a registered agent session: a reference another agent can act on, two lines that don't go stale —
 /// which session, the vendor and the directory it works in, then the command to read it and the one to message it. State,
 /// last reply, record path, conversation id, account are left out: they change, or the reader has no use for them (`aca
-/// output` prints where it is now when run). None for an unregistered or a shell session: `B` copies [`copy_text`] then
+/// output` prints where it is now when run). Recorded sessions also offer the folded read for recent progress.
+/// None for an unregistered or a shell session: `B` copies [`copy_text`] then
 pub fn reference(s: &Session) -> Option<String> {
     if s.profile != REGISTERED || s.deck_id.is_empty() || s.agent == Agent::None {
         return None;
     }
-    let work = aca_records::workdir::find(&where_of(s)).dir;
+    let location = where_of(s);
+    let work = aca_records::workdir::find(&location).dir;
     let dir = aca_records::words::tilde(if work.is_empty() { &s.dir } else { &work });
-    Some(reference_text(&s.deck_id, &s.title, &agent_label(s.agent, ""), &s.who, &dir, matches!(s.agent, Agent::Claude | Agent::Codex)))
+    let readable = matches!(s.agent, Agent::Claude | Agent::Codex | Agent::Agy);
+    let mut text = reference_text(&s.deck_id, &s.title, &agent_label(s.agent, ""), &s.who, &dir, readable);
+    if readable && (!location.id.is_empty() || !aca_core::runtime::load(&s.deck_id).transcript.is_empty()) {
+        let id = aca_core::agent::sh_quote(&s.deck_id);
+        text.push_str(&tr!(
+            "　接近期进度: aca output {id} --turns 5 --fold-summaries",
+            " · For recent progress: aca output {id} --turns 5 --fold-summaries"
+        ));
+    }
+    Some(text)
 }
 
 /// The two lines of a reference. vendor empty (a declared tool) = named by `who`; `readable` = aca can read its conversation
-/// record (Claude, Codex), so `--turns` / `--file` work
+/// record (Claude, Codex, Antigravity), so `--turns` / `--file` work
 fn reference_text(id: &str, title: &str, vendor: &str, who: &str, dir: &str, readable: bool) -> String {
     let vendor = if vendor.is_empty() { who } else { vendor };
     let head = tr!("aca 会话 {id}「{title}」({vendor},{dir})", "aca session {id} “{title}” ({vendor}, {dir})");
@@ -954,17 +819,17 @@ pub fn project_dirs() -> Vec<String> {
 
 /// Sessions someone is attached to in a terminal (by tmux session id). Not `#{session_attached}`: it counts control-mode clients too
 fn attached_sessions() -> HashSet<String> {
-    humans(&tmux(&["list-clients", "-F", "#{client_control_mode}\t#{session_id}"]))
+    humans(&backend::get().clients())
 }
 
-fn humans(out: &str) -> HashSet<String> {
-    out.lines().filter_map(|l| l.split_once('\t')).filter(|(ctl, _)| *ctl == "0").map(|(_, name)| name.to_string()).collect()
+fn humans(clients: &[Client]) -> HashSet<String> {
+    clients.iter().filter(|c| !c.control).map(|c| c.session.clone()).collect()
 }
 
 /// When there was last output (used both to compare with read marks and to compute idle time): the window's activity time;
 /// the session's is when someone last touched it, which doesn't follow output
 fn output_at(p: &Pane, now: u64) -> u64 {
-    match (p.win_activity, p.activity) {
+    match (p.seen.output, p.seen.touched) {
         (0, 0) => now,
         (0, a) => a,
         (w, _) => w,
@@ -1017,7 +882,7 @@ fn gather(schedules: bool) -> Vec<Session> {
         Ok(st) => (st.sessions(false).unwrap_or_default(), st.groups().unwrap_or_default(), st.routers().unwrap_or_default()),
         Err(_) => (vec![], vec![], vec![]),
     };
-    let panes = aca_core::tmux::panes();
+    let panes = backend::get().panes();
     // Record pane titles whose title changed first (so the state files read below are current); no need to relist when the
     // session name follows, since registered sessions aren't identified by session name
     status::follow_titles(&cfg, &sessions, &panes);
@@ -1027,7 +892,7 @@ fn gather(schedules: bool) -> Vec<Session> {
     let (screens, (attached, kids)) = thread::scope(|s| {
         let other = s.spawn(|| (attached_sessions(), proc::fg_kids()));
         let ids: Vec<&str> = panes.iter().map(|p| p.pane.as_str()).collect();
-        let screens: Vec<Vec<String>> = aca_core::tmux::capture_many(&ids, true).into_iter().map(trim_tail).collect();
+        let screens: Vec<Vec<String>> = backend::get().capture_many(&ids, Shot { ansi: true, ..Shot::default() }).into_iter().map(trim_tail).collect();
         (screens, other.join().unwrap_or_default())
     });
     // Fill in turn ends it didn't report (Codex errors, an untrusted Stop hook) first: so the state files read below are current
@@ -1519,6 +1384,7 @@ pub fn blank_row(group: &str, rank: usize) -> Session {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use aca_core::backend::Attention;
     use aca_records::agent::accounts;
 
     #[test]
@@ -1543,17 +1409,6 @@ pub(crate) mod tests {
         assert!(!by_you("[aca] 定时到点了(你 2 分钟前定的):\n回来看看 CI"));
     }
 
-    #[test]
-    fn the_session_left_last_comes_first_then_the_one_entered() {
-        let been: Vec<String> = ["乙", "甲", "丙"].map(String::from).into();
-        // Entered 甲, switched to 丁 inside, came out of 丁: 丁 newest, 甲 next, older ones move back, no duplicates
-        assert_eq!(been_after("丁", "甲", &been), ["丁", "甲", "乙", "丙"]);
-        // Came out of the same one it entered
-        assert_eq!(been_after("丙", "丙", &been), ["丙", "乙", "甲"]);
-        let many: Vec<String> = (0..10).map(|i| i.to_string()).collect();
-        assert_eq!(been_after("x", "y", &many).len(), 8);
-    }
-
     fn v(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| s.to_string()).collect()
     }
@@ -1561,11 +1416,12 @@ pub(crate) mod tests {
     #[test]
     fn only_terminal_clients_count_as_open_elsewhere() {
         // $1 has someone attached (plus a control-mode client); $2 has only a control-mode client, the person left long ago
-        let got = humans("0\t$1\n1\t$1\n1\t$2\n0\t$3\n");
+        let c = |control: bool, session: &str| Client { control, session: session.into(), ..Default::default() };
+        let got = humans(&[c(false, "$1"), c(true, "$1"), c(true, "$2"), c(false, "$3")]);
         let mut got: Vec<_> = got.into_iter().collect();
         got.sort();
         assert_eq!(got, ["$1", "$3"]);
-        assert!(humans("").is_empty());
+        assert!(humans(&[]).is_empty());
     }
 
     #[test]
@@ -1601,9 +1457,9 @@ pub(crate) mod tests {
     #[test]
     fn output_time_is_the_window_activity_not_the_last_attach() {
         // Entered and looked at 100, came back; Claude kept running and finished at 500. The session's activity stays at 100
-        let p = Pane { activity: 100, win_activity: 500, ..Default::default() };
+        let p = Pane { seen: Attention { touched: 100, output: 500, ..Default::default() }, ..Default::default() };
         assert_eq!(output_at(&p, 7), 500);
-        assert_eq!(output_at(&Pane { activity: 100, ..Default::default() }, 7), 100);
+        assert_eq!(output_at(&Pane { seen: Attention { touched: 100, ..Default::default() }, ..Default::default() }, 7), 100);
         assert_eq!(output_at(&Pane::default(), 7), 7); // unreadable counts as now
     }
 
@@ -1840,6 +1696,46 @@ pub(crate) mod tests {
         assert_eq!(order, ["a", "a2", "a1", "a1#2", "a1#3", "a1y", "a1y#2", "a1x", "b", "b1"]);
     }
 
+    #[test]
+    fn a_router_leads_its_group_and_subgroup_whatever_its_order_and_its_family_follows_it() {
+        let mk = |name: &str, group: &str, slot: (usize, i64, i64), up: &str| Session {
+            name: name.into(),
+            title: name.into(),
+            group: group.into(),
+            slot,
+            up: if up.is_empty() { Up::Top } else { Up::Under(up.into(), up.into()) },
+            ..mk_session()
+        };
+        let router = |s: Session| Session { router: true, ..s };
+        let win = |of: &Session| Session {
+            name: format!("{}#2", of.name),
+            sub: Some(Sub { parent: of.name.clone(), parent_title: of.title.clone(), win: 2, pane: 0, split: false }),
+            router: false,
+            ..of.clone()
+        };
+        // Each router is ordered last by hand and was made last; the worker it sent out is ordered before everything
+        let r = router(mk("r", "g", (0, 9, 99), ""));
+        let w = mk("w", "g", (0, -5, 98), "r");
+        let mut v = vec![
+            mk("a", "g", (0, 0, 1), ""),
+            win(&w),
+            mk("b", "g", (0, 1, 2), ""),
+            win(&r),
+            w,
+            r,
+            mk("s1", "g/sub", (1, 0, 1), ""),
+            router(mk("r2", "g/sub", (1, 3, 50), "")),
+            mk("s2", "g/sub", (1, 1, 2), ""),
+            router(mk("hr", "h", (2, 1, 9), "")),
+            mk("x", "h", (2, 0, 1), ""),
+        ];
+        sort_sessions(&mut v);
+        let order: Vec<&str> = v.iter().map(|s| s.name.as_str()).collect();
+        // The router first in its group, then its windows and the worker hanging under it; a subgroup's router leads that
+        // subgroup's rows; the rest keep their order
+        assert_eq!(order, ["r", "r#2", "w", "w#2", "a", "b", "r2", "s1", "s2", "hr", "x"]);
+    }
+
     /// Forks don't hang under the original: flush left, they only remember what they forked from (the title as shown in the
     /// list); original not listed = deleted
     #[test]
@@ -2071,14 +1967,6 @@ account = \"alt\"
         assert_eq!(screen_state(&[]).0, None);
     }
 
-    #[test]
-    fn a_split_drops_the_session_ids_but_keeps_the_account() {
-        let env = "ACA_SESSION_ID=ab12\nACA_TOOL=claude\nAGENTDECK_INSTANCE_ID=abc\nCLAUDE_CONFIG_DIR=/h/.ct\nCLAUDE_SESSION_ID=1-2\n-SSH_AGENT_PID\nDISPLAY=:0\n";
-        assert_eq!(strip_env(env), " -u ACA_SESSION_ID -u AGENTDECK_INSTANCE_ID -u CLAUDE_SESSION_ID");
-        assert_eq!(strip_env("DISPLAY=:0\n"), "");
-        assert_eq!(strip_env("AGENTDECK_X;rm=1\n"), ""); // odd names aren't spliced into the command
-    }
-
     /// A scene with everything: a registered Claude session (running, with an extra window), one opened as a shell (codex started
     /// by hand inside), one registered but not in tmux (exited on an error last time), a plain tmux session
     fn scene() -> Vec<Session> {
@@ -2101,7 +1989,7 @@ account = \"alt\"
                 cmd: "2.1.290".into(),
                 path: "/p/api/src".into(),
                 title: "⠐ 修登录".into(),
-                win_activity: 990,
+                seen: Attention { output: 990, ..Default::default() },
                 ..pane("$1", "aa11", true, "%1", 1, 0)
             },
             Pane {
@@ -2109,16 +1997,16 @@ account = \"alt\"
                 cmd: "zsh".into(),
                 path: "/p/api".into(),
                 win_name: "zsh".into(),
-                win_activity: 800,
+                seen: Attention { output: 800, ..Default::default() },
                 ..pane("$1", "aa11", false, "%2", 2, 0)
             },
-            Pane { pid: 200, cmd: "zsh".into(), path: "/q/web".into(), win_activity: 700, ..pane("$2", "bb22", true, "%3", 1, 0) },
+            Pane { pid: 200, cmd: "zsh".into(), path: "/q/web".into(), seen: Attention { output: 700, ..Default::default() }, ..pane("$2", "bb22", true, "%3", 1, 0) },
             Pane {
                 pid: 300,
                 cmd: "zsh".into(),
                 path: "/tmp".into(),
                 session: "scratch".into(),
-                activity: 600,
+                seen: Attention { touched: 600, ..Default::default() },
                 ..pane("$3", "", false, "%4", 0, 0)
             },
         ];
@@ -2224,7 +2112,7 @@ account = \"alt\"
             reg("cc33", "shell", "", 3, 30),
             reg("dd44", "claude", "", 4, 40),
         ];
-        let at = |sid: &str, id: &str| Pane { pid: 0, cmd: "2.1.300".into(), win_activity: 995, ..pane(sid, id, true, sid, 1, 0) };
+        let at = |sid: &str, id: &str| Pane { pid: 0, cmd: "2.1.300".into(), seen: Attention { output: 995, ..Default::default() }, ..pane(sid, id, true, sid, 1, 0) };
         let panes = vec![at("$1", "aa11"), at("$2", "bb22"), Pane { cmd: "zsh".into(), ..at("$3", "cc33") }, at("$4", "dd44")];
         let run = |id: &str| match id {
             // Started at 800, finished at 900, the one at 960 is the idle-for-a-minute reminder, not activity

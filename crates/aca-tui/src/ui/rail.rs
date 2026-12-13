@@ -429,6 +429,31 @@ pub(super) fn draw_rail(f: &mut Frame, app: &mut App, area: Rect) {
     app.rail_top = off;
 }
 
+impl App {
+    /// Each group's letter for Rex's jump mode (rex-aca; `aca_tui::rexkeys`): the one `group_keys` gives it in its own
+    /// workspace (Rex has none: every group's Rex session is in sight at once), the workspaces taken in the order of their keys;
+    /// a letter a group of an earlier workspace has leaves a later one with none. Only real groups: no session of the rows for
+    /// ungrouped and plain tmux sessions is in a group's Rex session
+    pub fn rex_group_letters(&mut self) -> std::collections::BTreeMap<String, char> {
+        let mut spaces: Vec<char> = self.all.iter().map(|s| s.space).collect();
+        spaces.sort();
+        spaces.dedup();
+        let was = self.space;
+        let (mut out, mut used) = (std::collections::BTreeMap::new(), HashSet::new());
+        for sp in spaces {
+            self.space = sp;
+            for (c, g) in self.group_keys() {
+                if g == crate::data::UNGROUPED || g == "-" || out.contains_key(&g) || !used.insert(c) {
+                    continue;
+                }
+                out.insert(g, c);
+            }
+        }
+        self.space = was;
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::*;
@@ -1300,5 +1325,36 @@ mod tests {
         let narrow = reader_rows(&mut app, 120, 30);
         assert!(!narrow.iter().any(|r| r.contains("回收站")), "{narrow:#?}");
         assert!(narrow[1].starts_with("    全部分组") && narrow[3].starts_with("      fun"), "{narrow:#?}");
+    }
+
+    /// Rex's letters for groups are the interface's own: the same as ⇧ and a letter go to in its jump mode, in the rail's
+    /// order (the scratch group first). A group in another workspace keeps the letter it has there unless an earlier
+    /// workspace's group has it; the rows of ungrouped and plain tmux sessions get none
+    #[test]
+    fn rexs_group_letters_are_the_interfaces() {
+        let mut v = grouped(&["fun", "work", "fast", "lab"], vec![
+            ("问", "fun", State::Ask, 9),
+            ("跑", "work", State::Running, 5),
+            ("快", "fast", State::Idle, 5),
+            ("散", crate::data::UNGROUPED, State::Idle, 5),
+        ]);
+        v.push(crate::data::blank_row("lab", 3));
+        let mut app = App::new(String::new(), v);
+        reader_rows(&mut app, 150, 40);
+        let ui: std::collections::BTreeMap<String, char> =
+            app.group_keys().into_iter().filter(|(_, g)| g != crate::data::UNGROUPED).map(|(c, g)| (g, c)).collect();
+        let rex = app.rex_group_letters();
+        assert_eq!(rex, ui);
+        assert_eq!((rex["fun"], rex["work"], rex["lab"]), ('F', 'W', 'L'));
+        assert!(rex["fast"] != 'F');
+        assert!(!rex.contains_key(crate::data::UNGROUPED));
+        // lab in workspace 2, alone there: it has the letter it'd have in workspace 2's own rail, L; fast moved there too
+        // would take F there, which fun (workspace 1) has: none
+        for s in app.all.iter_mut().filter(|s| s.group == "lab" || s.group == "fast") {
+            s.space = '2';
+        }
+        let rex = app.rex_group_letters();
+        assert_eq!((rex.get("fun"), rex.get("work"), rex.get("lab"), rex.get("fast")), (Some(&'F'), Some(&'W'), Some(&'L'), None));
+        assert_eq!(app.space, crate::spaces::HOME);
     }
 }

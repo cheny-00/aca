@@ -860,7 +860,7 @@ fn path_bytes(p: &Path) -> &[u8] {
     p.as_os_str().as_bytes()
 }
 
-const AGENTS: [Agent; 7] = [Agent::None, Agent::Claude, Agent::Codex, Agent::Other, Agent::Pi, Agent::Opencode, Agent::Agy];
+const AGENTS: [Agent; 8] = [Agent::None, Agent::Claude, Agent::Codex, Agent::Other, Agent::Pi, Agent::Opencode, Agent::Agy, Agent::Omp];
 
 impl Scanner {
     /// Read the saved copy; one not written by this aca, corrupt, or missing all count as none (read from the start)
@@ -1022,7 +1022,7 @@ pub struct Range {
     pub saved: f64,
     /// Spent in the previous period of the same length: yesterday / the 7 days before / the 30 days before (none for All)
     pub prev: f64,
-    /// How many days this period has (All counts from the day of the earliest record), and on how many of them money was spent
+    /// Days in this period (All starts at the earliest record), and days with counted calls
     pub days: u32,
     pub active: u32,
     /// Today by hour (midnight to now), 7 / 30 days by day, All by month (from the first month to this one); newest first
@@ -1297,7 +1297,20 @@ fn tilde(dir: &str, home: &str) -> String {
 impl Scanner {
     /// Totals: dedupe (see the file header), split by period, and within each period by account / model / session / directory.
     /// only: show only these accounts (see `picked`); empty = all
-    pub fn report(&self, now: i64, off: i64, deck: &Deck, mut quotas: Vec<Quota>, only: &[String]) -> Report {
+    pub fn report(&self, now: i64, off: i64, deck: &Deck, quotas: Vec<Quota>, only: &[String]) -> Report {
+        self.report_with_usage(now, off, deck, quotas, only, false)
+    }
+
+    /// Usage views count every call in each breakdown. Spend and savings always require a known price.
+    fn report_with_usage(
+        &self,
+        now: i64,
+        off: i64,
+        deck: &Deck,
+        mut quotas: Vec<Quota>,
+        only: &[String],
+        include_unpriced: bool,
+    ) -> Report {
         for (i, ts, r) in self.codex_rates() {
             if let Some(q) = self.srcs.get(i).and_then(|s| codex_quota(s, ts, &r)) {
                 quotas.push(q);
@@ -1427,7 +1440,7 @@ impl Scanner {
             };
             // When everything is shown, the account list is just the All period's by-account rows; no separate tally needed
             if !only.is_empty() {
-                accounts.add(&hit);
+                accounts.add(&hit, include_unpriced);
             }
             if !pick {
                 continue;
@@ -1446,7 +1459,7 @@ impl Scanner {
                     1 | 2 => d,
                     _ => month(d),
                 };
-                a.add(&Hit { bucket, ..hit });
+                a.add(&Hit { bucket, ..hit }, include_unpriced);
             }
         }
         let first_day = first.map(day);
@@ -1557,9 +1570,20 @@ impl Acc {
         }
     }
 
-    fn add(&mut self, h: &Hit) {
+    fn add(&mut self, h: &Hit, include_unpriced: bool) {
         let tokens: u64 = h.tok.iter().sum();
-        let Some((parts, saved)) = h.cost else {
+        let cost = if let Some((parts, saved)) = h.cost {
+            let cost: f64 = parts.iter().sum();
+            self.r.cost += cost;
+            for (a, b) in self.r.parts.iter_mut().zip(parts) {
+                *a += b;
+            }
+            self.r.saved += saved;
+            self.r.heat[h.wd][h.hour] += cost;
+            *self.series.entry(h.bucket).or_default() += cost;
+            *self.src_series.entry((h.src, h.bucket)).or_default() += cost;
+            cost
+        } else {
             let name = if h.model_name.is_empty() { "?" } else { h.model_name };
             match self.unpriced.get_mut(name) {
                 Some(n) => *n += tokens,
@@ -1567,23 +1591,17 @@ impl Acc {
                     self.unpriced.insert(name.to_string(), tokens);
                 }
             }
-            return;
+            if !include_unpriced {
+                return;
+            }
+            0.0
         };
-        let cost: f64 = parts.iter().sum();
-        self.r.cost += cost;
-        for (a, b) in self.r.parts.iter_mut().zip(parts) {
-            *a += b;
-        }
         for (a, b) in self.r.toks.iter_mut().zip(h.tok) {
             *a += b;
         }
         self.r.tokens += tokens;
         self.r.calls += 1;
-        self.r.saved += saved;
-        self.r.heat[h.wd][h.hour] += cost;
         self.days.insert(h.day);
-        *self.series.entry(h.bucket).or_default() += cost;
-        *self.src_series.entry((h.src, h.bucket)).or_default() += cost;
         self.src[h.src].bump(cost, tokens);
         self.model[h.model].bump(cost, tokens);
         self.session[h.session].bump(cost, tokens);
@@ -1646,9 +1664,14 @@ impl Acc {
 
 /// Like `build`, but carries on from the saved copy of what was read before (see `Scanner::load`), and saves it back afterwards
 pub fn build_cached(only: &[String], palette: usize, quota_note: fn(&Config) -> String) -> Report {
+    build_cached_with_usage(only, palette, quota_note, false)
+}
+
+/// As in `build_cached`, optionally including unpriced calls in usage totals and rows.
+pub fn build_cached_with_usage(only: &[String], palette: usize, quota_note: fn(&Config) -> String, include_unpriced: bool) -> Report {
     let path = cache_file();
     let mut sc = path.as_deref().and_then(Scanner::load).unwrap_or_default();
-    let r = build(&mut sc, only, palette, quota_note);
+    let r = build_with_usage(&mut sc, only, palette, quota_note, include_unpriced);
     if let Some(p) = &path {
         sc.save(p);
     }
@@ -1658,6 +1681,16 @@ pub fn build_cached(only: &[String], palette: usize, quota_note: fn(&Config) -> 
 /// The whole flow: read the config → read newly written records → total up. `palette`: how many colors the billing page has
 /// for accounts (see `slots`); `quota_note`: the line atop the quotas, written by the interface
 pub fn build(sc: &mut Scanner, only: &[String], palette: usize, quota_note: fn(&Config) -> String) -> Report {
+    build_with_usage(sc, only, palette, quota_note, false)
+}
+
+fn build_with_usage(
+    sc: &mut Scanner,
+    only: &[String],
+    palette: usize,
+    quota_note: fn(&Config) -> String,
+    include_unpriced: bool,
+) -> Report {
     let home = std::env::var("HOME").unwrap_or_default();
     let cfg = aca_core::config::load();
     let accounts = crate::agent::accounts(&cfg);
@@ -1667,7 +1700,7 @@ pub fn build(sc: &mut Scanner, only: &[String], palette: usize, quota_note: fn(&
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     // Claude's quota is what the statusLine recorded (with the data's time, see limits)
     let quotas = crate::limits::dir().map(|d| crate::limits::quotas(&d, &srcs, now)).unwrap_or_default();
-    let mut r = sc.report(now, local_offset(), &deck(), quotas, only);
+    let mut r = sc.report_with_usage(now, local_offset(), &deck(), quotas, only, include_unpriced);
     r.quotas = subscribed(std::mem::take(&mut r.quotas), &accounts, &home);
     r.quota_note = quota_note(&cfg);
     // Order for handing out slots the first time: biggest spenders over the last 30 days first (the first few, adjacent palette colors
@@ -1822,6 +1855,37 @@ mod tests {
             Source { agent: Agent::Codex, who: "cx".into(), dir: PathBuf::from("/x") },
         ];
         Scanner { srcs, files: files.into_iter().map(|(p, s)| (PathBuf::from(p), s)).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn usage_includes_unpriced_calls_once_without_changing_spend() {
+        let now = parse_ts("2026-09-30T01:00:00Z");
+        let mut cx = Seen::new(1, Agent::Codex, Path::new("/x/sessions/rollout-x.jsonl"));
+        cx.models = vec!["unknown-codex".into()];
+        cx.recs.push(Rec { key: 1, ts: now, tok: [10, 20, 30, 40, 50], ..Default::default() });
+        let mut cc = Seen::new(0, Agent::Claude, Path::new("/c/projects/p/a.jsonl"));
+        cc.models = vec!["claude-opus-5".into()];
+        cc.recs.push(Rec { key: 2, ts: now - 86400, tok: [100, 0, 0, 0, 0], ..Default::default() });
+        let sc = scanner_with(vec![("/x/sessions/rollout-x.jsonl", cx), ("/c/projects/p/a.jsonl", cc)]);
+        let deck = Deck::default();
+        let billed = sc.report(now, 0, &deck, vec![], &[]);
+        let usage = sc.report_with_usage(now, 0, &deck, vec![], &[], true);
+        let (week, priced) = (&usage.ranges[1], &billed.ranges[1]);
+        assert_eq!((week.tokens, week.calls, week.active), (250, 2, 2));
+        assert_eq!((priced.tokens, priced.calls, priced.active), (100, 1, 1));
+        assert_eq!((week.cost, week.parts, week.saved, &week.series), (priced.cost, priced.parts, priced.saved, &priced.series));
+        assert_eq!(week.unpriced, vec![("unknown-codex".into(), 150)]);
+        for rows in [&week.by_src, &week.by_model, &week.by_session, &week.by_dir] {
+            assert_eq!(rows.iter().map(|r| r.tokens).sum::<u64>(), week.tokens);
+            assert_eq!(rows.iter().map(|r| r.calls).sum::<u64>(), week.calls);
+        }
+        let filtered = sc.report_with_usage(now, 0, &deck, vec![], &["Codex cx".into()], true);
+        assert_eq!(filtered.accounts, usage.accounts);
+        let today = &filtered.ranges[0];
+        assert_eq!(today.toks, [10, 50, 40, 50]);
+        assert_eq!((today.tokens, today.calls, today.cost), (150, 1, 0.0));
+        assert_eq!(today.by_src[0].name, "Codex cx");
+        assert_eq!(today.by_model[0].name, "unknown-codex");
     }
 
     #[test]

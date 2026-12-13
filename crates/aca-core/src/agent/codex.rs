@@ -27,6 +27,7 @@ use regex::Regex;
 
 use super::{Agent, How, Live, tail};
 use crate::config::Tool;
+use crate::key::Key;
 use crate::paths::Res;
 use crate::runtime::Run;
 use crate::screen::Seen;
@@ -88,7 +89,7 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
     }
     // Inside a sandbox: only its own arguments, none of what follows is there (see crate::sandbox)
     if tool.bare {
-        argv.extend(super::extra(tool, s));
+        argv.extend(super::model::launch_args("codex", &tool.args, &s.args));
         return argv;
     }
     for (ev, matcher) in EVENTS {
@@ -119,7 +120,7 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
     for p in &tool.codex_plugins {
         argv.extend(["-c".to_string(), format!("plugins.{p}@aca.enabled=true")]);
     }
-    argv.extend(super::extra(tool, s));
+    argv.extend(super::model::launch_args("codex", &tool.args, &s.args));
     argv
 }
 
@@ -215,38 +216,38 @@ fn rollout_in(dir: &Path, tail: &str, depth: u32) -> Option<PathBuf> {
 }
 
 /// The model used by the record's last turn (recorded in `turn_context`)
-fn last_model(log: &Path) -> Option<String> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(log).ok()?;
-    let mut model = None;
-    for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-        if !line.contains("\"turn_context\"") {
-            continue;
-        }
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-        if v["type"] == "turn_context"
-            && let Some(m) = v["payload"]["model"].as_str().filter(|m| !m.is_empty())
-        {
-            model = Some(m.to_string());
-        }
-    }
-    model
+fn last_model(log: &Path) -> Option<super::ModelChoice> {
+    super::model::transcript_model(log, "turn_context", |v| {
+        let p = &v["payload"];
+        let model = p["model"].as_str().filter(|m| !m.is_empty())?.into();
+        let effort = p["effort"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .or_else(|| p["collaboration_mode"]["settings"]["reasoning_effort"].as_str().filter(|e| !e.is_empty()))
+            .map(String::from);
+        Some(super::ModelChoice { model, effort })
+    })
 }
 
 /// What an account uses by default: config.toml's `model` and `model_provider` (openai if unset); with a profile selected
 /// (`--profile` / `-p` in the arguments, or `profile` in config.toml), `[profiles.<it>]` is checked first
-struct Defaults {
-    model: Option<String>,
+pub(super) struct Defaults {
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
     provider: String,
 }
 
-fn defaults(home: &Path, args: &[String]) -> Defaults {
+pub(super) fn defaults(home: &Path, args: &[String]) -> Defaults {
     let t: toml::Table = std::fs::read_to_string(home.join("config.toml")).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
     let named = args.iter().position(|a| a == "--profile" || a == "-p").and_then(|i| args.get(i + 1)).cloned();
     let profile = named.or_else(|| t.get("profile").and_then(|v| v.as_str()).map(String::from));
     let section = profile.and_then(|p| t.get("profiles")?.get(&p)?.as_table().cloned()).unwrap_or_default();
     let get = |k: &str| section.get(k).or_else(|| t.get(k)).and_then(|v| v.as_str()).map(String::from);
-    Defaults { model: get("model"), provider: get("model_provider").unwrap_or_else(|| "openai".into()) }
+    Defaults {
+        model: get("model"),
+        effort: get("model_reasoning_effort"),
+        provider: get("model_provider").unwrap_or_else(|| "openai".into()),
+    }
 }
 
 /// If the record's last turn has already ended: the event to fill in for it, with the end time `at`. Still running or
@@ -391,10 +392,10 @@ impl Agent for Codex {
     /// model follows the new account, with a note
     fn rehome_args(&self, args: &[String], log: &Path, from: &Path, to: &Path, fixed: &[String]) -> (Vec<String>, String) {
         let keep = || (args.to_vec(), String::new());
-        let Some(was) = last_model(log) else { return keep() };
         if fixed.iter().enumerate().any(|(i, _)| super::valued(&fixed[i..], MODEL) > 0) {
             return keep();
         }
+        let Some(was) = last_model(log).map(|c| c.model) else { return keep() };
         let (old, new) = (defaults(from, &[]), defaults(to, fixed));
         if old.provider != new.provider {
             let now = new.model.unwrap_or_default();
@@ -434,6 +435,10 @@ impl Agent for Codex {
 
     fn conv_started_in(&self, home: &Path, dir: &Path, since: u64) -> Option<(String, PathBuf)> {
         started_in(&home.join("sessions"), dir, since)
+    }
+
+    fn last_model(&self, r: &Run) -> Option<super::ModelChoice> {
+        last_model(Path::new(&r.transcript))
     }
 
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>> {
@@ -492,15 +497,26 @@ impl Agent for Codex {
         Some('›')
     }
 
+    /// `/compact`, with nothing after it: its compaction has no instructions to pass (0.172 says "summarize conversation to
+    /// prevent hitting the context limit", and its hooks carry no instructions field); PreCompact reports it (0.163)
+    fn compact(&self) -> Option<super::Compact> {
+        Some(super::Compact { command: "/compact", hint: false })
+    }
+
+    /// The status line above the input box while it compacts: "• Compacting context (4s • esc to interrupt)"
+    fn compacting(&self, lines: &[String]) -> bool {
+        super::near_bottom(lines, "Compacting context")
+    }
+
     /// "› 1. Yes, proceed (y) / 2. Yes, and don't ask again … (p) / 3. No, and tell Codex what to do differently (esc)":
     /// approve with y; deny with Esc, which stops the turn and it reports Interrupt itself (tested on 0.163)
-    fn permission_keys(&self) -> Option<(&'static str, &'static str)> {
-        Some(("y", "Escape"))
+    fn permission_keys(&self) -> Option<(Key, Key)> {
+        Some((Key::Char('y'), Key::Escape))
     }
 
     /// "esc to interrupt": one press stops it, and it reports Interrupt itself
-    fn interrupt_keys(&self) -> Option<&'static [&'static str]> {
-        Some(&["Escape"])
+    fn interrupt_keys(&self) -> Option<&'static [Key]> {
+        Some(&[Key::Escape])
     }
 
     fn reports_interrupt(&self) -> bool {
@@ -513,7 +529,7 @@ impl Agent for Codex {
 
     /// "Folder access … Trust this folder? … › 1. Trust and continue / 2. Quit". The hook review gate ("2. Trust all and
     /// continue") doesn't count: that's `hook_trust`'s business
-    fn trust_keys(&self, lines: &[String]) -> Option<Vec<&'static str>> {
+    fn trust_keys(&self, lines: &[String]) -> Option<Vec<Key>> {
         let g = crate::screen::gate(lines)?;
         let yes = g.opts.iter().position(|o| o == "Trust and continue")?;
         (g.opts.len() == 2 && g.opts.iter().any(|o| o == "Quit")).then(|| crate::screen::gate_keys(&g, yes + 1))
@@ -663,10 +679,10 @@ mod tests {
     fn the_folder_trust_question_is_answered_but_the_hook_review_is_not() {
         // Copied from 0.162
         let ask = "  Folder access\n\n  /p/api\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your\n  permission settings. Folder settings can run code automatically, even\n  without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Quit\n\n  enter continue · esc quit\n";
-        assert_eq!(Codex.trust_keys(&lines(ask)), Some(vec!["Enter"]));
+        assert_eq!(Codex.trust_keys(&lines(ask)), Some(vec![Key::Enter]));
         // The cursor was moved to Quit: move it back
         let moved = ask.replace("› 1. Trust and continue\n  2. Quit", "  1. Trust and continue\n› 2. Quit");
-        assert_eq!(Codex.trust_keys(&lines(&moved)), Some(vec!["Up", "Enter"]));
+        assert_eq!(Codex.trust_keys(&lines(&moved)), Some(vec![Key::Up, Key::Enter]));
         // The hook review gate is hook_trust's business; neither a confirmation prompt while running nor the usual input box is it
         let review = "  Hooks need review\n  6 hooks are new or changed.\n  Hooks can run outside the sandbox after you trust them.\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n  enter confirm · esc skip";
         assert_eq!(Codex.trust_keys(&lines(review)), None);
@@ -701,7 +717,7 @@ mod tests {
 
     #[test]
     fn a_permission_is_granted_with_y_and_refused_with_escape() {
-        assert_eq!(Codex.permission_keys(), Some(("y", "Escape")));
+        assert_eq!(Codex.permission_keys(), Some((Key::Char('y'), Key::Escape)));
     }
 
     #[test]
@@ -877,6 +893,13 @@ mod tests {
             Codex.screen(&lines("› /compact\n\n• Compacting context (4s • esc to interrupt)\n\n› Ask Codex to do anything")),
             Seen::Running(4)
         );
+    }
+
+    #[test]
+    fn its_compact_takes_no_hint_and_its_compacting_line_is_recognized() {
+        assert_eq!(Codex.compact(), Some(super::super::Compact { command: "/compact", hint: false }));
+        assert!(Codex.compacting(&lines("› /compact\n\n• Compacting context (4s • esc to interrupt)\n\n› Ask Codex to do anything")));
+        assert!(!Codex.compacting(&lines("› /compact\n\n• Context compacted\n\n› Ask Codex to do anything")));
     }
 
     #[test]

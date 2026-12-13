@@ -33,6 +33,8 @@ remove_after = "30d"                      # 删除已停止超过这么久的会
 model = "sonnet"
 effort = "high"                           # 可选 low、medium、high、xhigh、max
 idle = "1h"                               # "never" 关闭空闲换班
+compact_at = 50                           # 会话的上下文到了窗口的这个百分比,aca ls / show 里标「需压缩」,
+                                          # router 交新活之前先压缩它。0 = 不标
 
 [keys]
 next = "M-n"                              # 「进入下一个待处理的会话」改用 Alt+N,而不是 Ctrl+Alt+N
@@ -51,6 +53,8 @@ busy = ['Working\.\.\.']
 
 在 `[router]` 下写 `idle = "never"` 可以让空闲的 Claude router 一直运行。手动停止后再启动仍会开新对话。等你回答或有人连着时不会因空闲停止。写错的 router 设置会用默认值,设置页会提示。
 
+`aca ls`、`aca show` 会写出每个 Claude、Codex 会话的上下文用量(「上下文 62%」)。Codex 的窗口是它自己报的;Claude 的照 Claude Code 自己的规矩,查它在账号配置目录里缓存的模型目录。查不到时只显示 token 数(「上下文 674k」),也不会标「需压缩」;想按自己定的窗口算,在那个工具的 `[tools.<名字>]` 下写 `context_window = <token 数>`。`compact_at`、`context_window` 写错时命令行会提示,并使用默认值。
+
 全部的配置节,以及去哪里看详细说明:
 
 | 配置节 | 用来做什么 | 详细说明 |
@@ -59,7 +63,7 @@ busy = ['Working\.\.\.']
 | `[tools.<名字>]` | 内置的 Claude、Codex、shell 的默认设置(账号、参数、环境变量、外层包装的启动命令);自己命名的变体;不用写代码就能接入的其他 agent | `aca help config` |
 | `[trust]` | 替你回答「是否信任这个目录」 | [上手指南](onboarding.zh-CN.md#第一次会被问到的两个问题) |
 | `[idle]` | 把空闲了一段时间的会话停掉 | `aca help stop` |
-| `[router]` | Claude router 每一班启动时使用的模型、档位。界面和投递来话时按它自己的时限判闲 | [router 换班](many-sessions.zh-CN.md#让一个会话替你分发) |
+| `[router]` | Claude router 每一班启动时使用的模型、档位。界面和投递来话时按它自己的时限判闲。会话的上下文多满时 router 先压缩它再交新活 | [router 换班](many-sessions.zh-CN.md#让一个会话替你分发) |
 | `[inbox]` | 派出去的会话在哪些情况下通知派它的会话:完成、失败等 | `aca help msg` |
 | `[keys]` | aca 绑定在 tmux 上、进入下一个待处理会话的键 | [按键](keys.zh-CN.md) |
 | `[login]` | 登录链接可以用哪些浏览器打开;通过 SSH 连接时改为在其他设备上完成登录 | `aca help config` |

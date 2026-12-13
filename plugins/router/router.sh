@@ -55,6 +55,27 @@ case "$1" in
   note) printf %s "$ACA_ARG_TEXT" | "$a" note add "-g=$group" ;;
   notes) exec "$a" note ls "-g=$group" ;;
   wake_me) printf %s "$ACA_ARG_TEXT" | "$a" msg "--in=$ACA_ARG_AFTER" "$ACA_SESSION_ID" ;;
+  compact)
+    id=$ACA_ARG_ID
+    [ "$id" != me ] || id=$ACA_SESSION_ID
+    # Busy (you, mid-turn, included): compacted once its turn ends instead of refused. Stopped: started first, resuming its
+    # conversation; messages sent to it meanwhile wait for the compaction
+    if [ -n "$ACA_ARG_HINT" ]; then exec "$a" compact "$id" "$ACA_ARG_HINT" --after-turn --start; fi
+    exec "$a" compact "$id" --after-turn --start
+    ;;
   groups) exec "$a" group ls --routers ;;
+  restore)
+    set -- restore
+    [ "${ACA_ARG_LIST-}" != true ] || set -- "$@" ls
+    [ "${ACA_ARG_ALL-}" != true ] || set -- "$@" --all
+    # Word splitting is intentional for this list of ids. Globbing is disabled above.
+    exec "$a" "$@" ${ACA_ARG_IDS-}
+    ;;
+  stop)
+    # Word splitting is intentional for this list of ids. Globbing is disabled above.
+    for id in $ACA_ARG_IDS; do
+      if out=$("$a" stop "$id" 2>&1); then echo "$id stopped"; else echo "$id: $out"; fi
+    done
+    ;;
   *) exit 2 ;;
 esac

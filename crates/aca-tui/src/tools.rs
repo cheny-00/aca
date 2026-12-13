@@ -49,6 +49,12 @@ impl Tool {
         self.google_login() || (!self.account.is_empty() && matches!(self.agent, Agent::Claude | Agent::Codex))
     }
 
+    /// An account's row: the menu writes its tool, login and quota after the name (a named tool writes its command, a terminal
+    /// says so)
+    pub(crate) fn is_account(&self) -> bool {
+        self.note.is_empty() && (matches!(self.agent, Agent::Claude | Agent::Codex) || self.google_login())
+    }
+
     /// The form passed to `aca new`: `tool` / `tool:account`
     #[cfg(test)]
     pub fn spec(&self) -> String {
@@ -198,6 +204,59 @@ pub(crate) fn menu_with(cfg: &Config, lay: &Layout, installed: fn(&str) -> bool)
     out
 }
 
+/// The menu for a program (`aca names --json`, which Rex's "在这里开 Agent" (open an agent here), hand off and switch account
+/// lists read): one object per row, in the menu's order, saying what the row says. `id` is what `aca new`, `aca handoff --to`
+/// and `aca restart --as` take for it, as `aca names` writes it; `agent` its family (claude / codex / pi / omp / opencode / agy,
+/// empty for a terminal or a tool of no family); `text` what the menu writes after the name. `login` answers for a row the
+/// menu shows a login on, `quota` gives an account row's quota as the menu writes it (empty: none recorded)
+pub fn rows(
+    menu: &[Tool],
+    login: &dyn Fn(&Tool) -> Option<crate::accounts::Login>,
+    quota: &dyn Fn(&Tool) -> String,
+) -> Vec<serde_json::Value> {
+    use crate::accounts::Login;
+    menu.iter()
+        .map(|t| {
+            let label = aca_records::words::agent_label(t.agent, "");
+            let usable = t.problem.is_none();
+            let login = if usable && t.has_login() { login(t) } else { None };
+            let quota = if usable && t.is_account() { quota(t) } else { String::new() };
+            // The menu's login cell, without the padding that lines the quotas up
+            let login_text = login.as_ref().map(|l| crate::rehome::login_cell(Some(l)).content.trim().to_string()).unwrap_or_default();
+            let text = match &t.problem {
+                Some(p) => p.clone(),
+                None if t.is_account() => {
+                    [label.as_str(), &login_text, &quota].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ")
+                }
+                None if matches!(t.agent, Agent::Pi | Agent::Omp | Agent::Opencode | Agent::Agy) && t.note.is_empty() => label.clone(),
+                None => t.note.clone(),
+            };
+            let said = |l: &Login| match l {
+                Login::In(_) => "in",
+                Login::Out => "out",
+                Login::Unknown(_) => "unknown",
+                Login::Unsafe(_) => "unusable",
+            };
+            serde_json::json!({
+                "id": spec(&t.tool, &t.account),
+                "name": t.name,
+                "tool": t.tool,
+                "account": t.account,
+                "agent": aca_records::agent::builtin(t.agent).map(|a| a.name()).unwrap_or_default(),
+                "label": label,
+                "login": login.as_ref().map(said),
+                "login_text": login_text,
+                "quota": quota,
+                "note": t.note,
+                "problem": t.problem,
+                "within": t.within,
+                "under": t.under,
+                "text": text,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +376,35 @@ mod tests {
     fn the_layout_orders_and_hides() {
         let lay = Layout { menu: vec!["alt".into(), "mycx".into()], hide: vec!["aider".into(), "bad".into()] };
         assert_eq!(names(&menu_with(&cfg(), &lay, none)), ["shell", "alt", "mycx", "bed", "team"]);
+    }
+
+    /// `aca names --json` (what Rex's new-agent list shows): the menu's own rows in its order, each saying what its row says
+    #[test]
+    fn rows_for_programs_are_the_menus_rows_in_its_order_saying_what_each_says() {
+        use crate::accounts::Login;
+        let lay = Layout { menu: vec!["team".into(), "mycx".into(), "shell".into()], hide: vec!["aider".into(), "bed".into()] };
+        let menu = menu_with(&cfg(), &lay, none);
+        let asked = std::cell::RefCell::new(vec![]);
+        let login = |t: &Tool| {
+            asked.borrow_mut().push(spec(&t.tool, &t.account));
+            Some(if t.account == "team" { Login::In("plan".into()) } else { Login::Out })
+        };
+        let quota = |t: &Tool| if t.account == "team" { "5h 40% · 7d 88%".to_string() } else { String::new() };
+        let rows = rows(&menu, &login, &quota);
+        let field = |k: &str| rows.iter().map(|r| r[k].as_str().unwrap_or("-").to_string()).collect::<Vec<_>>();
+        // The menu's order ([ui] menu's first, the rest after as before), hidden ones not there; the id is what `aca new` takes
+        assert_eq!(field("id"), menu.iter().map(Tool::spec).collect::<Vec<_>>());
+        assert_eq!(field("id"), ["claude:team", "mycx", "shell", "codex:alt", "bad"]);
+        assert_eq!(field("name"), ["team", "mycx", "shell", "alt", "bad"]);
+        assert_eq!(field("agent"), ["claude", "codex", "", "codex", "claude"]);
+        // Only the accounts' logins are asked (not a named tool's, a terminal's, or an unusable one's)
+        assert_eq!(*asked.borrow(), ["claude:team", "codex:alt"]);
+        assert_eq!(field("login"), ["in", "-", "-", "out", "-"]);
+        // What the menu writes after the name: an account's tool, login and quota; a named tool's command; a terminal says so;
+        // an unusable one why
+        let text = field("text");
+        assert_eq!(text[..4], ["Claude  ✓  5h 40% · 7d 88%", "codex · alt", "仅打开终端", "Codex  未登录"]);
+        assert_eq!(rows[4]["problem"].as_str(), Some(text[4].as_str()));
+        assert!(rows.iter().all(|r| r["within"] == ""));
     }
 }

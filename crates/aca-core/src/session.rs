@@ -13,15 +13,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::agent::{self, How, Launch};
+use crate::agent::{self, How};
 use crate::config::Config;
 use crate::event;
+use crate::i18n::Tr;
 use crate::paths::{self, Res};
 use crate::proc;
 use crate::runtime::{self, Run};
 use crate::status::{self, State};
 use crate::store::{Session, Store};
-use crate::tmux::{self, Pane};
+use crate::backend::{self, Pane};
 use crate::{t, tr};
 
 #[derive(Clone, Debug, Default)]
@@ -116,7 +117,12 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         p => Some(store.get(p)?),
     };
     let group = match n.group.trim_matches('/') {
-        _ if n.group.is_empty() => parent.as_ref().map(|p| p.group.clone()).unwrap_or_default(),
+        // No group named: the parent's; with no parent, the group of where it's asked from (Rex: the Rex session of the
+        // terminal it's run in, when that session holds one)
+        _ if n.group.is_empty() => match &parent {
+            Some(p) => p.group.clone(),
+            None => group_here(store),
+        },
         BY_DIR => store.group_claim(&dir.to_string_lossy())?.0,
         g => g.to_string(),
     };
@@ -184,7 +190,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         Err(e) => {
             // Never started at all (the program isn't on PATH and the like): take back the registration, clean up the just-created
             // clean worktree too, and leave no row in the list that can't start
-            if tmux::find(&s.id).is_none() {
+            if backend::find(&s.id).is_none() {
                 if let Some((old, watch)) = previous
                     && store.undo_task_start(&old, &s.id, watch)?
                 {
@@ -247,26 +253,113 @@ fn inside_record(cfg: &Config, s: &Session, conv: &str, r: &Run) -> Option<Run> 
     Some(Run { conv, transcript: file, ..r.clone() })
 }
 
-/// Starts the agent in the target pane. The account's environment goes only to this one process via `respawn-pane -e`, not
-/// into the tmux session's environment: `new-session -e` writes the session's environment, which every window opened in
-/// the session later inherits, and switching accounts only overrides the variables it writes itself, so things like keys
-/// from env_file still leak through (tested on tmux 3.7c)
-fn respawn(target: &str, dir: &str, l: &Launch, argv: Vec<String>) -> Vec<String> {
-    let mut a: Vec<String> = ["respawn-pane", "-k", "-t", target, "-c", dir].iter().map(|x| x.to_string()).collect();
-    a.extend(l.env.iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]));
-    a.extend(argv);
-    a
-}
-
-/// Starts the agent: in place if there's a pane (`respawn-pane`), otherwise creates a tmux session named after the title
+/// Starts the agent: in place if there's a pane, otherwise creates a session named after the title
 fn launch(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How) -> Res<()> {
     launch_saying(cfg, s, pane, how, None).map(drop)
 }
 
+/// [`backend::elsewhere`], looked at twice: a runner another backend recorded counts only while that process still is the
+/// runner (`aca <kind>-run <id>`). One hung up with its terminal leaves its pid on the record, and the system gives the
+/// number to another process sooner or later; taken for the runner, that would keep the session from ever starting here.
+/// A process whose command line can't be read counts as the runner. An agent adopted where it ran there has no runner: it
+/// counts while it is an agent still
+pub(crate) fn elsewhere(id: &str) -> Option<String> {
+    let kind = backend::elsewhere(id)?;
+    let b = runtime::load(id).backend.filter(|b| b.kind == kind);
+    if let Some(agent) = b.as_ref().filter(|b| b.runner_pid.is_none()).and_then(|b| b.agent_pid) {
+        if proc::agent_at(&proc::fg_kids(), agent).is_some_and(|a| a.1 == agent) {
+            return Some(kind);
+        }
+        return backend::in_tmux().contains(id).then(|| backend::Backend::kind(&backend::tmux::Tmux).to_string());
+    }
+    let Some(pid) = b.and_then(|b| b.runner_pid) else { return Some(kind) };
+    let run = format!("{kind}-run");
+    if proc::image(pid).is_none_or(|im| im.argv.contains(&run) && im.argv.iter().any(|a| a == id)) {
+        return Some(kind);
+    }
+    // Not the runner any more: what tmux says still stands
+    backend::in_tmux().contains(id).then(|| backend::Backend::kind(&backend::tmux::Tmux).to_string())
+}
+
+/// Whether session `s` runs under the backend in use somewhere that can't be seen from here. A Tern window has its own
+/// sessions, and a tab of another window isn't among the panes of this one, so the session looks stopped; started here
+/// as well it would be a second agent on the conversation. Its runner says where things stand: still running (really
+/// it, `aca tern-run <id>`, not another process that got its pid since) with no pane here to go with it. For one adopted
+/// where it ran, the agent itself
+fn out_of_sight(s: &Session) -> bool {
+    let b = backend::get();
+    if b.kind() != backend::tern::KIND {
+        return false;
+    }
+    let Some(r) = runtime::load(&s.id).backend.filter(|r| r.kind == b.kind()) else { return false };
+    let runs = match (r.runner_pid, r.agent_pid) {
+        (Some(pid), _) => proc::image(pid).is_some_and(|im| im.argv.iter().any(|a| a == "tern-run") && im.argv.contains(&s.id)),
+        (None, Some(agent)) => proc::agent_at(&proc::fg_kids(), agent).is_some_and(|a| a.1 == agent),
+        (None, None) => false,
+    };
+    runs && !b.panes().iter().any(|p| p.id == s.id && !p.dead)
+}
+
 /// [`launch`], with the opening prompt. Returns whether the launch has already sent it.
 fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: Option<&str>) -> Res<bool> {
+    // Running under another backend (the registry is shared): not a second agent on the same conversation. Also with a pane
+    // of it left here: tmux keeps the pane of one that stopped or exited, and starting in it is starting all the same
+    if let Some(kind) = elsewhere(&s.id) {
+        return Err(tr!(
+            "{} 已在 {kind} 中运行:先在那边停掉(ACA_BACKEND={kind} aca stop {})再在这里启动",
+            "{} already runs in {kind}: stop it there first (ACA_BACKEND={kind} aca stop {}), then start it here",
+            s.id,
+            s.id
+        ));
+    }
     let l = crate::launch::launch(cfg, s, &how, say)?;
-    // A previous agy process may have exited mid-turn; its final redraw is not part of this launch.
+    forget_agy(s);
+    let run = backend::Spawn { dir: &s.dir, env: &l.env, argv: &l.argv };
+    match pane {
+        Some(p) => {
+            let title = status::title(s, &runtime::load(&s.id));
+            backend::get().respawn_as(&p.pane, &backend::New { title: &title, id: &s.id, group: &s.group, run })?
+        }
+        None => {
+            if out_of_sight(s) {
+                return Err(tr!(
+                    "{} 已在 Tern 的另一个窗口里运行,没有在这里再启动一份",
+                    "{} already runs in another Tern window; not started here as well",
+                    s.id
+                ));
+            }
+            let r = runtime::load(&s.id);
+            // Where the backend holds groups (Rex), in the one holding this session's group
+            let held = match backend::get().holds_groups() {
+                true => held_for(&Store::open()?, &s.group)?,
+                false => None,
+            };
+            backend::get().create_in(&backend::New { title: &status::title(s, &r), id: &s.id, group: &s.group, run }, held.as_deref())?;
+            backend::get().ensure_keys(&crate::plugin::hotkey_binds);
+        }
+    }
+    started(cfg, s, &how);
+    if let Some(text) = l.handoff {
+        submit_handoff(cfg, s, &text)?;
+        return Ok(true);
+    }
+    Ok(l.said)
+}
+
+/// What to start for a session whose pane is already there and runs nothing yet: the runner in its Rex tab (`aca rex-run`)
+/// when Rex brought it back after a restart, or someone ran it by hand. Worked out as [`start`] would (resume the
+/// conversation), with the same bookkeeping; the caller starts it. Returns the session as started (its current conversation)
+pub(crate) fn relaunch(cfg: &Config, s: &Session) -> Res<(Session, crate::agent::Launch)> {
+    let (how, conv) = how_to_resume(cfg, s, &runtime::load(&s.id));
+    let s = Session { conv, ..s.clone() };
+    let l = crate::launch::launch(cfg, &s, &how, None)?;
+    forget_agy(&s);
+    started(cfg, &s, &how);
+    Ok((s, l))
+}
+
+/// A previous agy process may have exited mid-turn; its final redraw is not part of this launch.
+fn forget_agy(s: &Session) {
     if runtime::load(&s.id).agy.is_some() {
         runtime::update(&s.id, |r| {
             r.agy = None;
@@ -277,42 +370,10 @@ fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: 
             }
         });
     }
-    let argv: Vec<String> = l.argv.iter().map(|a| tmux::arg(a)).collect();
-    match pane {
-        Some(p) => {
-            tmux::run(&respawn(&p.pane, &s.dir, &l, argv))?;
-        }
-        None => {
-            let r = runtime::load(&s.id);
-            let mut taken: Vec<String> = tmux::panes().into_iter().map(|p| p.session).collect();
-            taken.dedup();
-            let name = tmux::unique_name(&tmux::safe_name(&status::title(s, &r)), &taken);
-            let target = format!("={name}:");
-            // The session is created without -e (so its environment is clean), first running a placeholder, and at the end of the
-            // same command the pane is replaced with the agent (see `respawn`). The placeholder exits by itself: if that last step
-            // doesn't run, the pane is left "not running", same as an agent that exits right away, and `start` can start it again in
-            // place
-            let mut a: Vec<String> = ["new-session", "-d", "-s", &name, "-n", &name, "-c", &s.dir, "/usr/bin/env", "sleep", "5"]
-                .iter()
-                .map(|x| x.to_string())
-                .collect();
-            // Set in the same command: if the agent exits right after starting (bad arguments), the pane is already kept, so the
-            // error can be seen
-            for opt in [
-                vec!["set-option", "-t", &target, "@aca_id", &s.id],
-                vec!["set-option", "-p", "-t", &target, "@aca_agent", "1"],
-                vec!["set-option", "-w", "-t", &target, "remain-on-exit", "on"],
-                vec!["set-option", "-w", "-t", &target, "automatic-rename", "off"],
-            ] {
-                a.push(";".into());
-                a.extend(opt.iter().map(|x| x.to_string()));
-            }
-            a.push(";".into());
-            a.extend(respawn(&target, &s.dir, &l, argv));
-            tmux::run(&a)?;
-            tmux::bind_detach(crate::plugin::hotkey_binds);
-        }
-    }
+}
+
+/// The bookkeeping of a start: the state of this run, messages waiting, the trust question, the event
+fn started(cfg: &Config, s: &Session, how: &How) {
     runtime::update(&s.id, |r| {
         // A fast router may already have connected its bell or reported a question.
         if r.shift == s.conv && !r.shift.is_empty() {
@@ -341,11 +402,6 @@ fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: 
         How::Fork(_) => "fork",
     };
     event::emit("session.started", &s.id, json!({ "how": how }));
-    if let Some(text) = l.handoff {
-        submit_handoff(cfg, s, &text)?;
-        return Ok(true);
-    }
-    Ok(l.said)
 }
 
 /// The caller owns the shift lock until Enter. The MCP writer takes only the runtime lock.
@@ -365,7 +421,7 @@ fn submit_handoff(cfg: &Config, s: &Session, text: &str) -> Res<()> {
     let file = paths::state_dir().join("opening").join(&s.id);
     let sent = paths::write_private(&file, text)
         .map_err(|e| e.to_string())
-        .and_then(|()| send_when_ready(cfg, s, tmux::Paste::File(&file), Duration::from_secs(60)));
+        .and_then(|()| send_when_ready(cfg, s, backend::Paste::File(&file), Duration::from_secs(60)));
     let _ = std::fs::remove_file(file);
     if let Err(e) = sent {
         runtime::update(&s.id, |r| {
@@ -398,7 +454,7 @@ pub(crate) fn wake_shift(cfg: &Config, s: &Session, pane: Option<&Pane>) -> Res<
 pub fn start(store: &Store, cfg: &Config, key: &str) -> Res<&'static str> {
     let s = store.get(key)?;
     let shift = crate::router::shift_lock(store, cfg, &s)?;
-    let pane = tmux::find(&s.id);
+    let pane = backend::find(&s.id);
     if pane.as_ref().is_some_and(|p| !p.dead) {
         return Ok(t!("已在运行", "already running"));
     }
@@ -437,7 +493,7 @@ fn halt(p: &Pane) {
         return;
     }
     let kill = |pid: u32, sig: libc::c_int| unsafe { libc::kill(pid as i32, sig) };
-    let dead = || !tmux::run(&["display-message", "-p", "-t", &p.pane, "#{pane_dead}"]).is_ok_and(|o| o.trim() == "0");
+    let dead = || !backend::get().pane(&p.pane).is_ok_and(|x| !x.dead);
     // In an adopted session the agent isn't the pane's root process (wrapped in a shell, or started by hand in a shell):
     // first have the agent exit cleanly, then reap the outer layer. Killing only the outer layer frees the pane, but the
     // agent may still be wrapping up, and one started in place right after would collide with it on the same conversation
@@ -470,7 +526,7 @@ fn sync_conv(store: &Store, s: &Session) {
 pub fn stop(store: &Store, key: &str) -> Res<()> {
     let s = store.get(key)?;
     let _shift = crate::router::shift_lock(store, &crate::config::load(), &s)?;
-    let p = tmux::find(&s.id).ok_or(t!("未运行", "not running"))?;
+    let p = backend::find(&s.id).ok_or(t!("未运行", "not running"))?;
     halt(&p);
     sync_conv(store, &s);
     runtime::update(&s.id, |r| {
@@ -479,6 +535,112 @@ pub fn stop(store: &Store, key: &str) -> Res<()> {
     });
     event::emit("session.stopped", &s.id, json!({}));
     Ok(())
+}
+
+/// Why session `s`, whose agent runs in pane `p` here, can't be handed to another backend right now; None when it can.
+/// Handing over stops the agent here and resumes the conversation there, so what lives only in this process or on its
+/// screen would be lost: a turn that isn't finished, a question waiting for you, a compaction, background tasks, text
+/// typed and not sent, what it scheduled for itself; and sessions it sent out that are still open report back to it.
+/// Read by the backend the session runs in, the only one that sees its screen. [`idle_for`] decides the same for
+/// stopping an idle one by itself, and asks for more (nobody looking, read, sat a while): here you asked for it
+fn unsettled(store: &Store, cfg: &Config, s: &Session, p: &Pane) -> Option<String> {
+    let r = runtime::load(&s.id);
+    let now = paths::now();
+    let row = status::one(cfg, s, true);
+    let why = match row.state {
+        State::Running => Some(t!("这一轮还没做完", "its turn isn't finished")),
+        State::Ask => Some(t!("在等你回答", "it's waiting for your answer")),
+        _ if compacting(&r, now) || compact_pending(&r, now) => Some(t!("正在压缩上下文", "it's compacting its context")),
+        _ if row.bg > 0 => Some(t!("有后台任务在跑", "it has background tasks running")),
+        _ if crate::schedule::pending(&r, now) => {
+            Some(t!("它给自己排了定时任务,停掉就没了", "it has tasks scheduled for itself, lost if it stops"))
+        }
+        _ => None,
+    };
+    if let Some(why) = why {
+        return Some(why.into());
+    }
+    let mark = agent::of(cfg, s).ok().and_then(|(a, _)| a.prompt_mark());
+    if mark.and_then(|m| crate::inbox::draft(m, &backend::capture_ansi(&p.pane))) == Some(true) {
+        return Some(t!("输入框里有没发出去的字", "there's unsent text in its input box").into());
+    }
+    let panes = backend::get().panes();
+    let open = |id: &str| backend::agent_pane(&panes, id).is_some_and(|p| !p.dead);
+    let kids = store.sessions(false).unwrap_or_default().into_iter().filter(|k| k.parent == s.id && open(&k.id)).count();
+    (kids > 0).then(|| tr!("它派出去的 {kids} 个会话还开着", "{kids} sessions it sent out are still open"))
+}
+
+/// Stops session `key` here so that another backend can take it ([`take`], which runs this under the backend the session
+/// is in): only when nothing is lost by stopping ([`unsettled`] says what would be), and its pane goes too, so nothing of
+/// it is left here to be started again by mistake. One that isn't running here has nothing to let go of. Its state says
+/// `ended`, as after [`stop`]
+pub fn hand_over(store: &Store, cfg: &Config, key: &str) -> Res<()> {
+    let s = store.get(key)?;
+    let _shift = crate::router::shift_lock(store, cfg, &s)?;
+    let Some(p) = backend::find(&s.id) else { return Ok(()) };
+    if !p.dead {
+        if let Some(why) = unsettled(store, cfg, &s, &p) {
+            return Err(why);
+        }
+        halt(&p);
+        sync_conv(store, &s);
+        runtime::update(&s.id, |r| {
+            r.status = "ended".into();
+            r.idle_stopped = 0;
+        });
+        event::emit("session.stopped", &s.id, json!({}));
+    }
+    let _ = backend::get().kill_pane(&p.pane);
+    Ok(())
+}
+
+/// Brings session `key` to the backend in use and starts it here. One that runs under another backend is first let go of
+/// there: `aca stop --hand-over`, run under that backend ([`hand_over`]), which refuses and says why when stopping would
+/// lose something; then it resumes here as [`start`] does. One that runs nowhere is just started. Before anything is
+/// stopped, what would keep it from coming up here is looked at: this backend has to answer, and the conversation has to
+/// be one that can be resumed (a terminal, or one never spoken to, would start empty: make a new one here instead). Two
+/// kinds stay where they are: a router, which doesn't resume but begins a new shift whenever it starts, and a session in
+/// a sandbox, whose start hasn't been tried under every backend
+pub fn take(store: &Store, cfg: &Config, key: &str) -> Res<&'static str> {
+    let s = store.get(key)?;
+    let Some(kind) = elsewhere(&s.id) else { return start(store, cfg, key) };
+    if store.router_role(&s.id)?.is_some() {
+        return Err(tr!(
+            "留在 {kind}:路由会话不转,在这里启动会开新的一班",
+            "stays in {kind}: a router isn't brought over, starting it here would begin a new shift"
+        ));
+    }
+    if crate::sandbox::of_session(cfg, &s).is_some() {
+        return Err(tr!(
+            "留在 {kind}:沙箱里的会话不转,还没在这边验过",
+            "stays in {kind}: a sandboxed session isn't brought over, untested here"
+        ));
+    }
+    backend::get().reachable()?;
+    if how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh {
+        return Err(tr!(
+            "留在 {kind}:没有可以接着的对话(终端,或还没说过话),要用就新建一个",
+            "stays in {kind}: no conversation to resume (a terminal, or never spoken to); make a new one instead"
+        ));
+    }
+    let out = std::process::Command::new(agent::self_exe())
+        .args(["stop", "--hand-over", s.id.as_str()])
+        .env("ACA_BACKEND", &kind)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(tr!("留在 {kind}:{why}", "stays in {kind}: {why}"));
+    }
+    start(store, cfg, key).map_err(|e| {
+        tr!(
+            "{} 已在 {kind} 那边停下,但没能在这里启动:{e}。对话还在,aca start {} 再启动",
+            "{} was stopped in {kind} but didn't start here: {e}. Its conversation is intact: aca start {} starts it",
+            s.id,
+            s.id
+        )
+    })
 }
 
 /// One session stopped for sitting idle
@@ -512,7 +674,7 @@ pub fn stop_idle(store: &Store, cfg: &Config, after: Option<u64>, spare: &dyn Fn
         if shift.is_some() && crate::inbox::wants_wake(&s.id) {
             continue;
         }
-        let Some(p) = tmux::find(&s.id).filter(|p| !p.dead) else { continue };
+        let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else { continue };
         halt(&p);
         sync_conv(store, &s);
         runtime::update(&s.id, |r| {
@@ -535,6 +697,9 @@ fn candidates<'a>(
     routers: &HashSet<String>,
     cfg: &Config,
 ) -> Vec<(&'a status::Row, u64)> {
+    if !paths::clock_sane(now, rows.iter().map(|r| r.active).max().unwrap_or(0)) {
+        return vec![];
+    }
     let open_kids: HashSet<&str> =
         rows.iter().filter(|r| !matches!(r.state, State::Exited | State::Stopped)).map(|r| r.parent.as_str()).collect();
     rows.iter()
@@ -573,18 +738,19 @@ fn quiet(r: &status::Row, router: bool) -> bool {
 /// - It isn't compacting the conversation ([`compacting`]). An idle Claude compacts by itself after nearly an hour (before
 ///   the prompt cache expires), and then the hook state is still "finished"
 fn idle_for(cfg: &Config, s: &Session, after: u64, router: bool) -> Option<u64> {
-    let p = tmux::find(&s.id).filter(|p| !p.dead)?;
+    let p = backend::find(&s.id).filter(|p| !p.dead)?;
     let r = runtime::load(&s.id);
     if paths::now().saturating_sub(r.started.max(r.hook_at()).max(s.created)) < after
         || !matches!(r.status.as_str(), "" | "idle" | "done")
         || compacting(&r, paths::now())
+        || compact_pending(&r, paths::now())
         || !quiet(&status::one(cfg, s, true), router)
     {
         return None;
     }
     let (agent, _) = agent::of(cfg, s).ok()?;
     if let Some(m) = agent.prompt_mark()
-        && crate::inbox::draft(m, &tmux::capture_ansi(&p.pane)) != Some(false)
+        && crate::inbox::draft(m, &backend::capture_ansi(&p.pane)) != Some(false)
     {
         return None;
     }
@@ -607,6 +773,40 @@ fn compacting(r: &Run, now: u64) -> bool {
     r.compacting != 0 && now.saturating_sub(r.compacting) < COMPACT_LONGEST
 }
 
+/// A compaction set on its way ([`Run::compact_pending`]) counts for this long at most before its PreCompact. The longest
+/// legitimate wait: [`START_READY`] for a stopped one to come up, [`START_IDLE`] for it to go idle, [`COMPACT_START`] for it
+/// to start; for the one left for after the turn, `AFTER_TURN_WAIT` plus `COMPACT_START`
+const COMPACT_PENDING: u64 = 180;
+
+pub(crate) fn compact_pending(r: &Run, now: u64) -> bool {
+    r.compact_pending != 0 && now.saturating_sub(r.compact_pending) < COMPACT_PENDING
+}
+
+/// Why messages for it wait for a compaction, by its state alone ([`compaction_hold`])
+pub(crate) const HELD_COMPACTING: Tr = Tr::new("它正在压缩上下文:压完再送达", "it's compacting its context: delivered once that's done");
+/// Why messages wait while a compaction is left for after its turn ([`Run::compact_after`])
+pub(crate) const HELD_AFTER_TURN: Tr =
+    Tr::new("它这一轮结束后要压缩上下文:压完再送达", "it compacts its context once this turn ends: delivered after that");
+
+/// Messages for it wait: it's compacting ([`compacting`]), or a compaction is on its way ([`compact_pending`]). `until` = the
+/// moment this stops holding them even if no hook ever says it's over (a compaction that failed reports nothing): its start
+/// plus [`COMPACT_LONGEST`], or the moment it was set on its way plus [`COMPACT_PENDING`]
+pub(crate) fn compaction_hold(r: &Run, now: u64) -> Option<(&'static str, u64)> {
+    if compacting(r, now) {
+        return Some((HELD_COMPACTING.get(), r.compacting + COMPACT_LONGEST));
+    }
+    compact_pending(r, now).then(|| (HELD_COMPACTING.get(), r.compact_pending + COMPACT_PENDING))
+}
+
+/// A compaction set on its way won't come after all (`aca compact` gave up, or it's left for after the turn now): messages
+/// held for it go now
+fn not_on_its_way(id: &str) {
+    let (before, _) = runtime::update(id, |r| r.compact_pending = 0);
+    if before.compact_pending != 0 {
+        crate::inbox::deliver_soon(id);
+    }
+}
+
 /// For sessions whose hooks have reported events, screen output and record writes only count as activity within this long
 /// of now (see [`stirred`])
 const FRESH: u64 = 60;
@@ -621,9 +821,9 @@ const FRESH: u64 = 60;
 /// says the turn is finished (see [`idle_for`])
 fn stirred(p: &Pane, r: &Run, created: u64, now: u64) -> u64 {
     let (main, subs) = written(r);
-    let screen = p.win_activity.max(main);
+    let screen = p.seen.output.max(main);
     let screen = if r.hook_at() == 0 || now.saturating_sub(screen) < FRESH { screen } else { 0 };
-    [r.hook_at(), screen, p.activity, p.last_attached, r.started, created, subs].into_iter().max().unwrap_or(0)
+    [r.hook_at(), screen, p.seen.touched, p.seen.last_attached, r.started, created, subs].into_iter().max().unwrap_or(0)
 }
 
 /// When the conversation record, and the subagents' records in `subagents/` next to it (Claude), were each last written;
@@ -633,8 +833,10 @@ fn written(r: &Run) -> (u64, u64) {
         return (0, 0);
     }
     let t = Path::new(&r.transcript);
+    let now = paths::now();
     let at = |p: &Path| {
-        p.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+        let t = p.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+        paths::not_future(t.map_or(0, |d| d.as_secs()), now)
     };
     let subs = std::fs::read_dir(t.with_extension("").join("subagents")).into_iter().flatten().flatten().map(|e| at(&e.path()));
     (at(t), subs.max().unwrap_or(0))
@@ -644,8 +846,11 @@ fn written(r: &Run) -> (u64, u64) {
 pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
     let s = store.get(key)?;
     let shift = crate::router::shift_lock(store, cfg, &s)?;
-    let pane = tmux::find(&s.id);
-    if let Some(p) = &pane {
+    let pane = backend::find(&s.id);
+    // Where the backend can, the pane waits for the agent started next (Rex, Tern: the same block, the runner kept)
+    if let Some(p) = &pane
+        && !backend::get().pause(&p.pane)?
+    {
         halt(p);
     }
     if shift.is_some() {
@@ -689,7 +894,8 @@ fn rehome_spec(cfg: &Config, s: &Session, to: &str) -> String {
 /// account), restarts in place and resumes this conversation. For when one account's limits run out with the work
 /// unfinished: the context comes along as is, and the row, tmux session, title and note stay. The conversation record is
 /// copied from the old account's config directory to the same place in the new one (what's copied: see
-/// [`agent::Agent::conv_files`]), and the old account keeps its copy (billing for the earlier turns still counts against
+/// [`agent::Agent::conv_files`]); a tool that won't take another account's conversation as its own carries on in a copy of
+/// it there ([`agent::Agent::rehome_in_copy`]). The old account keeps its copy (billing for the earlier turns still counts against
 /// it, see [`Run::moves`]). Only within the same tool: two tools' conversation records don't mix, so switching tools
 /// means handing off with `H` in the interface. The turn running now is interrupted (as with a restart); a session never
 /// spoken to is just restarted on the other account
@@ -731,6 +937,9 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
         (Some(a), Some(b)) if !carry.is_empty() => (!same_dir(a, b)).then(|| (a.clone(), b.clone())),
         _ => None,
     };
+    // A tool that carries on in a copy ([`agent::Agent::rehome_in_copy`]): the copy's id is fixed now, the same way a fork's is
+    let in_copy = moving.is_some() && agent.rehome_in_copy() && matches!(how, How::Resume(_));
+    let (how, conv) = if in_copy { (How::Fork(carry.clone()), agent.new_conv()) } else { (how, conv) };
     let files = match &moving {
         Some((a, _)) => {
             let f = agent.conv_files(a, &carry);
@@ -752,8 +961,11 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     };
     // Stop first (so the record stops changing), then copy; if copying fails, stop here: the registration is still on the
     // old account, and ⏎ starts it as before
-    let pane = tmux::find(&s.id);
-    if let Some(x) = &pane {
+    let pane = backend::find(&s.id);
+    // Where the backend can, the pane waits for the agent on the new account (Rex: the same block, the runner kept)
+    if let Some(x) = &pane
+        && !backend::get().pause(&x.pane)?
+    {
         halt(x);
     }
     let mut copied = 0;
@@ -767,6 +979,9 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     if args != s.args {
         store.set_args(&s.id, &args)?;
     }
+    if in_copy {
+        store.set_conv(&s.id, &conv)?;
+    }
     if let Some((a, b)) = &moving {
         let move_ = runtime::Move { at: paths::now(), conv: carry.clone(), from: a.display().to_string(), to: b.display().to_string() };
         runtime::update(&s.id, |r| {
@@ -776,9 +991,18 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
                 r.transcript = b.join(rest).display().to_string();
             }
             r.moves.push(move_);
+            // The copy has no record until its first turn: a start before that forks from the carried conversation again, as a
+            // fork does (see the agent's `resume`)
+            if in_copy {
+                r.note_conv(&conv);
+                r.fork_from = carry.clone();
+            }
         });
     }
     event::emit("session.rehomed", &s.id, json!({ "tool": p.tool, "account": p.account, "from": label(&s.tool, &s.account) }));
+    if in_copy {
+        event::emit("conversation.changed", &s.id, json!({ "conv": conv, "from": carry }));
+    }
     let moved = Session { tool: p.tool, account: p.account, args, conv, ..s };
     if shift.is_some() {
         new_shift(cfg, &moved, pane.as_ref())?;
@@ -909,7 +1133,7 @@ pub fn rename(store: &Store, key: &str, title: &str) -> Res<String> {
             r.named = title.to_string();
         }
     });
-    let name = tmux::sync_name(&s.id, title).unwrap_or_default();
+    let name = backend::get().rename(&s.id, title).unwrap_or_default();
     event::emit("session.renamed", &s.id, json!({ "title": title, "tmux": name }));
     Ok(name)
 }
@@ -920,7 +1144,7 @@ pub fn unlock(store: &Store, key: &str) -> Res<()> {
     store.set_title(&s.id, &s.title, false)?;
     let (_, r) = runtime::update(&s.id, |r| r.locked = false);
     if !r.auto_title.is_empty() {
-        tmux::sync_name(&s.id, &r.auto_title);
+        backend::get().rename(&s.id, &r.auto_title);
     }
     Ok(())
 }
@@ -948,6 +1172,12 @@ fn place(store: &Store, s: &Session, group: &str, by: &str) -> Res<()> {
     store.set_group(&s.id, group)?;
     let by = if by.is_empty() { serde_json::Value::Null } else { json!(by) };
     event::emit("session.moved", &s.id, json!({ "group": group, "from": s.group, "by": by }));
+    // Its tab goes along where the backend holds groups' tabs (Rex: to the group's Rex session, still running)
+    if s.group != group && backend::get().holds_groups() {
+        held_for(store, group)
+            .and_then(|to| backend::get().regroup(&s.id, to.as_deref()))
+            .map_err(|e| tr!("已移到分组 {group},但标签页没有跟过去:{e}", "moved to group {group}, but its tab didn't follow: {e}"))?;
+    }
     Ok(())
 }
 
@@ -985,9 +1215,9 @@ pub fn move_all(store: &Store, keys: &[String], group: &str, tree: bool, by: &st
 }
 
 fn kill_tmux(s: &Session) {
-    if let Some(p) = tmux::find(&s.id) {
+    if let Some(p) = backend::find(&s.id) {
         halt(&p);
-        let _ = tmux::run(&["kill-session", "-t", &p.sid]);
+        let _ = backend::get().kill_session(&p.sid);
     }
 }
 
@@ -996,6 +1226,13 @@ fn kill_tmux(s: &Session) {
 pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
     let s = store.get(key)?;
     if on {
+        // Hiding the registration would orphan a process this backend cannot stop.
+        if let Some(kind) = elsewhere(&s.id) {
+            return Err(tr!("{} 仍在 {kind} 运行，请先在那边停止", "{} still runs in {kind}, stop it there first", s.id));
+        }
+        if out_of_sight(&s) {
+            return Err(t!("会话仍在另一个 Tern 窗口运行", "session is still open in another Tern window").into());
+        }
         sync_conv(store, &s);
         kill_tmux(&s);
     }
@@ -1025,6 +1262,24 @@ pub fn remove(store: &Store, key: &str) -> Res<(String, Option<String>)> {
     Ok((title, worktree))
 }
 
+/// Deletes several (`aca rm a b c`), each as [`remove`] does, in the order given. The running ones' agents are stopped side
+/// by side first: each may take up to 6 seconds to go, so a batch takes about as long as its slowest one instead of the sum
+/// (Rex ends a palette action after 30 seconds). One that can't be deleted (no such session) gets its error in its place;
+/// the rest go on
+pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<String>)>> {
+    let found: Vec<Session> = keys.iter().filter_map(|k| store.get(k).ok()).collect();
+    let panes = backend::get().panes();
+    std::thread::scope(|sc| {
+        for p in found.iter().filter_map(|s| backend::agent_pane(&panes, &s.id)) {
+            sc.spawn(move || {
+                halt(p);
+                let _ = backend::get().kill_session(&p.sid);
+            });
+        }
+    });
+    keys.iter().map(|k| remove(store, k)).collect()
+}
+
 /// Lets go (the reverse of [`crate::adopt`]): the registration is deleted, the tmux session stays as is with its processes
 /// running, and becomes an ordinary tmux session again. The session name isn't changed back. Returns (displayed title,
 /// tmux session name; empty if not running)
@@ -1032,29 +1287,8 @@ pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
     let s = store.get(key)?;
     let title = status::title(&s, &runtime::load(&s.id));
     let mut name = String::new();
-    if let Some(p) = tmux::find(&s.id) {
-        // remain-on-exit was turned on by aca: take it back, or the pane would stay around forever after it exits
-        tmux::run(&[
-            "set-option",
-            "-u",
-            "-t",
-            &p.sid,
-            "@aca_id",
-            ";",
-            "set-option",
-            "-p",
-            "-u",
-            "-t",
-            &p.pane,
-            "@aca_agent",
-            ";",
-            "set-option",
-            "-w",
-            "-u",
-            "-t",
-            &p.pane,
-            "remain-on-exit",
-        ])?;
+    if let Some(p) = backend::find(&s.id) {
+        backend::get().unmark(&p.sid, &p.pane, backend::Unmark::Release)?;
         name = p.session;
     }
     store.remove(&s.id)?;
@@ -1085,7 +1319,283 @@ pub fn send(store: &Store, cfg: &Config, key: &str, text: &str, wait: Option<Dur
             _ => break row.pane,
         }
     };
-    type_in(&pane, tmux::Paste::Text(text))
+    type_in(&pane, backend::Paste::Text(text))
+}
+
+/// How long after typing the command it has to show it started compacting before [`compact`] says it didn't. Its PreCompact
+/// hook comes as soon as the command runs
+const COMPACT_START: Duration = Duration::from_secs(8);
+/// A compaction left for after the turn: how long the detached `aca compact` waits for the agent to go idle once the turn
+/// ended ([`compact_after_turn`])
+const AFTER_TURN_WAIT: &str = "60";
+/// `aca compact --done`: started per its hook, but the screen has shown it neither compacting nor running for this many
+/// seconds with no finish reported. Claude reports nothing when a compaction fails
+const COMPACT_STALLED: u32 = 15;
+
+/// What [`compact`] did
+#[derive(Debug, PartialEq)]
+pub enum Compaction {
+    /// Typed in, and it started compacting; [`compact_done`] waits for it to finish
+    Started(Started),
+    /// Busy, and it's the caller itself (a router compacting itself) or `after_turn` asked so: compacted once this turn ends
+    AfterTurn,
+    /// Running a turn or waiting for an answer, and not waited for: these words say what to do
+    Busy(String),
+}
+
+/// A compaction [`compact`] started
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Started {
+    /// Its last finish before the command was typed ([`Run::compacted`])
+    before: u64,
+    /// Its hook said it started; false = only the screen showed it (no hooks: adopted and not restarted yet, in a sandbox)
+    hooked: bool,
+}
+
+/// `aca compact --start`: how long a stopped session it started has to come up with its input box empty
+const START_READY: Duration = Duration::from_secs(60);
+/// `aca compact --start`, once it's up: how long it has to go idle (resuming, it may run a moment)
+const START_IDLE: Duration = Duration::from_secs(60);
+
+/// `aca compact`: has the session compact its context, with `hint` for what the summary should keep (empty = none; runs of
+/// whitespace, line breaks too, become one space). Typed into its input box only when you aren't typing in that pane and the
+/// box has nothing unsent, then it has to show it started (its PreCompact hook, or the screen) within [`COMPACT_START`].
+/// While it runs a turn or waits for an answer: with `wait`, waits that long for it to go idle; without, it's left for after
+/// the turn when it's the caller itself or `after_turn` asks so (see [`compact_after_turn`]), and [`Compaction::Busy`] otherwise.
+/// Stopped: refused, unless `start` says to start it first (resuming its conversation; see [`start_to_compact`]).
+///
+/// From the moment it's about to type (or to start it) until its PreCompact, the compaction is on its way
+/// ([`Run::compact_pending`]) and messages for it wait; giving up anywhere after that lets them go ([`not_on_its_way`])
+pub fn compact(
+    store: &Store,
+    cfg: &Config,
+    key: &str,
+    hint: &str,
+    wait: Option<Duration>,
+    after_turn: bool,
+    start: bool,
+) -> Res<Compaction> {
+    let s = store.get(key)?;
+    let got = compact_in(store, cfg, &s, hint, wait, after_turn, start);
+    // Started on the screen alone (no hooks): no PreCompact will clear it, the screen tells delivery from here on
+    if !matches!(got, Ok(Compaction::Started(Started { hooked: true, .. }))) {
+        not_on_its_way(&s.id);
+    }
+    got
+}
+
+fn compact_in(
+    store: &Store,
+    cfg: &Config,
+    s: &Session,
+    hint: &str,
+    mut wait: Option<Duration>,
+    after_turn: bool,
+    start: bool,
+) -> Res<Compaction> {
+    let (agent, _) = agent::of(cfg, s)?;
+    let Some(how) = agent.compact() else {
+        return Err(match agent.delivery() {
+            agent::Delivery::Keep => tr!("{} 是 shell 会话,没有上下文可压缩", "{} is a shell session: there's no context to compact", s.id),
+            _ => tr!("{} 不支持从外面压缩上下文", "{} can't have its context compacted from outside", agent.name()),
+        });
+    };
+    let hint = hint.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !hint.is_empty() && !how.hint {
+        return Err(tr!("{} 的 {} 不接受提示:去掉提示再试", "{}'s {} takes no hint: try again without one", agent.name(), how.command));
+    }
+    if s.archived != 0 {
+        return Err(tr!("{} 已归档,未在运行:没有可压缩的上下文", "{} is archived and not running: there's nothing to compact", s.id));
+    }
+    if start && matches!(status::one(cfg, s, false).state, State::Stopped | State::Exited) {
+        start_to_compact(store, cfg, s, &*agent)?;
+        wait = Some(wait.unwrap_or(START_IDLE));
+    }
+    let me = std::env::var("ACA_SESSION_ID").is_ok_and(|id| id == s.id);
+    let t = Instant::now();
+    // Waited for: idle twice in a row, half a second apart (right after a turn ends the agent may still be finishing it)
+    let mut idle_once = false;
+    let pane = loop {
+        let row = status::one(cfg, s, true);
+        let busy = matches!(row.state, State::Running | State::Ask);
+        match wait {
+            _ if matches!(row.state, State::Stopped | State::Exited) => {
+                return Err(tr!(
+                    "{} 未在运行:先 aca start {} 再压缩(或加 --start,先启动再压缩)",
+                    "{} isn't running: aca start {} first, then compact it (or add --start to have it started first)",
+                    s.id,
+                    s.id
+                ));
+            }
+            Some(w) if busy && t.elapsed() < w => idle_once = false,
+            Some(_) if busy => return Err(t!("会话一直未空闲,未压缩", "it never went idle; not compacted").into()),
+            Some(_) if !idle_once => idle_once = true,
+            None if busy && (me || after_turn) => {
+                runtime::update(&s.id, |r| r.compact_after = Some(hint.clone()));
+                return Ok(Compaction::AfterTurn);
+            }
+            None if row.state == State::Ask => {
+                return Ok(Compaction::Busy(tr!(
+                    "{} 正在等待回应:回答后(aca answer {})、这一轮结束后再压缩",
+                    "{} is waiting for an answer: compact it once that's answered (aca answer {}) and the turn ends",
+                    s.id,
+                    s.id
+                )));
+            }
+            None if busy => {
+                return Ok(Compaction::Busy(tr!(
+                    "{} 正在运行:这一轮结束后再压缩(或加 --wait <秒> 等它空闲)",
+                    "{} is running a turn: compact it once the turn ends (or add --wait <secs> to wait for that)",
+                    s.id
+                )));
+            }
+            _ => break row.pane,
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let r = runtime::load(&s.id);
+    if compacting(&r, paths::now()) || agent.compacting(&backend::capture(&pane)) {
+        return Err(tr!("{} 正在压缩上下文", "{} is compacting its context already", s.id));
+    }
+    if backend::typing(&pane, crate::inbox::TYPING_SECS) {
+        return Err(t!("你正在该窗格中输入,未压缩", "you're typing in that pane; not compacted").into());
+    }
+    if let Some(mark) = agent.prompt_mark() {
+        match crate::inbox::draft(mark, &backend::capture_ansi(&pane)) {
+            Some(false) => {}
+            Some(true) => return Err(t!("输入框中有未发送的内容,未压缩", "its input box has text not sent yet; not compacted").into()),
+            None => return Err(t!("屏幕上找不到它的输入框,未压缩", "can't find its input box on screen; not compacted").into()),
+        }
+    }
+    let text = if hint.is_empty() { how.command.to_string() } else { format!("{} {hint}", how.command) };
+    let (before, since) = (r.compacted, paths::now());
+    // From here until its PreCompact, nothing else is typed in ahead of it
+    runtime::update(&s.id, |r| r.compact_pending = since);
+    type_in(&pane, backend::Paste::Text(&text))?;
+    let t = Instant::now();
+    loop {
+        let r = runtime::load(&s.id);
+        // Its PreCompact came, or it's over already
+        let hooked = r.compacting >= since || r.compacted > before;
+        let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else {
+            return Err(tr!("已输入 {text},但 {} 随后退出了", "typed {text}, but {} exited", s.id));
+        };
+        if hooked || agent.compacting(&backend::capture(&p.pane)) {
+            return Ok(Compaction::Started(Started { before, hooked }));
+        }
+        if t.elapsed() > COMPACT_START {
+            return Err(tr!(
+                "已输入 {text},但 {} 秒内没有开始压缩(看看屏幕:aca screen {})",
+                "typed {text}, but it didn't start compacting within {} seconds (look at its screen: aca screen {})",
+                COMPACT_START.as_secs(),
+                s.id
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `aca compact --start` on one that isn't running: starts it resuming its conversation (as `aca start` does), and waits
+/// for it to come up idle with its input box empty, [`START_READY`] at most. The compaction is on its way from before the
+/// start, so what's sent to it meanwhile waits for it (its startup's own delivery included). Refused for a router (it starts a
+/// new conversation each shift) and for one that has never said anything: there's nothing to compact
+fn start_to_compact(store: &Store, cfg: &Config, s: &Session, agent: &dyn agent::Agent) -> Res<()> {
+    if crate::router::shift_lock(store, cfg, s)?.is_some() {
+        return Err(tr!(
+            "{} 是 router,每次启动都是新对话:没有可压缩的上下文",
+            "{} is a router, which starts a new conversation each time: there's nothing to compact",
+            s.id
+        ));
+    }
+    if how_to_resume(cfg, s, &runtime::load(&s.id)).0 == How::Fresh {
+        return Err(tr!("{} 还没有对话:没有可压缩的上下文", "{} has no conversation yet: there's nothing to compact", s.id));
+    }
+    runtime::update(&s.id, |r| r.compact_pending = paths::now());
+    start(store, cfg, &s.id)?;
+    let t = Instant::now();
+    let mut last: Vec<String> = vec![];
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let p = backend::find(&s.id).filter(|p| !p.dead).ok_or_else(|| tr!("{} 启动后退出了", "{} exited after starting", s.id))?;
+        let now = backend::capture(&p.pane);
+        let settled = now.iter().any(|l| !l.trim().is_empty()) && now == last;
+        let idle = !matches!(status::one(cfg, s, true).state, State::Running | State::Ask);
+        let empty = agent.prompt_mark().is_none_or(|m| crate::inbox::draft(m, &backend::capture_ansi(&p.pane)) == Some(false));
+        if settled && idle && empty {
+            return Ok(());
+        }
+        if t.elapsed() > START_READY {
+            return Err(tr!(
+                "已启动 {},但 {} 秒内没有空闲下来、出现空的输入框,未压缩(看看屏幕:aca screen {})",
+                "started {}, but it didn't come up idle with an empty input box within {} seconds; not compacted (look at its screen: aca screen {})",
+                s.id,
+                START_READY.as_secs(),
+                s.id
+            ));
+        }
+        last = now;
+    }
+}
+
+/// `aca compact --done`: waits for the compaction [`compact`] started to finish. Done once PostCompact comes; when only the
+/// screen showed it start (no hooks), once the screen no longer shows it. Started per its hook, but neither compacting nor
+/// running on screen for [`COMPACT_STALLED`] seconds with no finish reported: it stopped without finishing
+pub fn compact_done(store: &Store, cfg: &Config, key: &str, started: Started) -> Res<()> {
+    let s = store.get(key)?;
+    let (agent, _) = agent::of(cfg, &s)?;
+    let t = Instant::now();
+    let mut still = 0;
+    loop {
+        if runtime::load(&s.id).compacted > started.before {
+            return Ok(());
+        }
+        let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else {
+            return Err(tr!("{} 在压缩时退出了", "{} exited while compacting", s.id));
+        };
+        let busy = agent.compacting(&backend::capture(&p.pane)) || status::one(cfg, &s, true).state == State::Running;
+        still = if busy { 0 } else { still + 1 };
+        if !started.hooked && still >= 2 {
+            return Ok(());
+        }
+        if still >= COMPACT_STALLED {
+            return Err(tr!(
+                "{} 已停下,但没有报告压缩完成:可能失败了(看看屏幕:aca screen {})",
+                "{} stopped without reporting the compaction finished: it may have failed (look at its screen: aca screen {})",
+                s.id,
+                s.id
+            ));
+        }
+        if t.elapsed().as_secs() > COMPACT_LONGEST {
+            return Err(tr!("等了 {} 分钟,{} 仍未压缩完", "waited {} minutes and {} still hasn't finished compacting", COMPACT_LONGEST / 60, s.id));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Its turn ended (Stop, StopFailure, Interrupt): a compaction asked for while it ran ([`Run::compact_after`]) is typed in now,
+/// by a detached `aca compact … --wait` (a hook doesn't wait, and the agent is still finishing its turn). Run as the session
+/// itself, so one that has started another turn by then is left for after that one
+pub(crate) fn compact_after_turn(id: &str) {
+    let mut hint = None;
+    // Taken off the turn and put on its way in one go: a delivery looking in between sees one or the other, never neither
+    runtime::update(id, |r| {
+        hint = r.compact_after.take();
+        if hint.is_some() {
+            r.compact_pending = paths::now();
+        }
+    });
+    let Some(hint) = hint else { return };
+    let mut c = std::process::Command::new(agent::self_exe());
+    c.args(["compact", id]);
+    if !hint.is_empty() {
+        c.arg(&hint);
+    }
+    c.args(["--wait", AFTER_TURN_WAIT]);
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // In unit tests this program is the test binary
+    if !cfg!(test) {
+        let _ = proc::detach(&mut c);
+    }
 }
 
 /// Why [`say`] didn't type it in: the interface words it, with the key to press next
@@ -1113,16 +1623,13 @@ pub fn say(store: &Store, cfg: &Config, key: &str, text: &str) -> Result<(), Uns
             crate::inbox::send_as(store, cfg, None, &s.id, text, 0, "").map(drop).map_err(Unsent::Failed)
         }
         State::Stopped | State::Exited => Err(Unsent::Stopped),
-        _ => type_in(&row.pane, tmux::Paste::Text(text)).map_err(Unsent::Failed),
+        _ => type_in(&row.pane, backend::Paste::Text(text)).map_err(Unsent::Failed),
     }
 }
 
-/// Pastes into the input box, then presses Enter
-fn type_in(pane: &str, source: tmux::Paste<'_>) -> Res<()> {
-    tmux::paste_from(pane, source)?;
-    // Enter needs a short pause: Claude swallows an Enter right after a bracketed paste as part of the paste
-    std::thread::sleep(Duration::from_millis(150));
-    tmux::run(&["send-keys", "-t", pane, "Enter"]).map(|_| ())
+/// Pastes into the input box, then presses Enter ([`backend::Backend::paste_and_enter`])
+fn type_in(pane: &str, source: backend::Paste<'_>) -> Res<()> {
+    backend::get().paste_and_enter(pane, source)
 }
 
 /// Types into a freshly started session (handoffs, remote jobs; `aca new --say` only comes here when the tool can't take
@@ -1132,20 +1639,31 @@ fn type_in(pane: &str, source: tmux::Paste<'_>) -> Res<()> {
 /// longer asking but the interface isn't up yet, so anything typed then reaches no one
 pub fn send_fresh(store: &Store, cfg: &Config, key: &str, text: &str, wait: Duration) -> Res<()> {
     let s = store.get(key)?;
-    send_when_ready(cfg, &s, tmux::Paste::Text(text), wait)
+    send_when_ready(cfg, &s, backend::Paste::Text(text), wait)
 }
 
-fn send_when_ready(cfg: &Config, s: &Session, source: tmux::Paste<'_>, wait: Duration) -> Res<()> {
+fn send_when_ready(cfg: &Config, s: &Session, source: backend::Paste<'_>, wait: Duration) -> Res<()> {
     let t = Instant::now();
     let mut last: Vec<String> = vec![];
+    // A pane that shows something before the agent does (Rex: the tab's shell and the runner's command line): a screen that
+    // stopped changing isn't the agent's yet. There it's up once its own empty input box is drawn, or, for an agent without
+    // one, once the screen has changed since the first look
+    let before = backend::get().screen_before_agent();
+    let mark = agent::of(cfg, s).ok().and_then(|(a, _)| a.prompt_mark());
+    let mut first: Option<Vec<String>> = None;
     let pane = loop {
-        let p = tmux::find(&s.id).filter(|p| !p.dead).ok_or(t!("会话未运行", "the session isn't running"))?;
-        let now = tmux::capture(&p.pane);
-        let settled = now.iter().any(|l| !l.trim().is_empty()) && now == last;
+        let p = backend::find(&s.id).filter(|p| !p.dead).ok_or(t!("会话未运行", "the session isn't running"))?;
+        let now = backend::capture(&p.pane);
+        let drawn = !before
+            || match mark {
+                Some(m) => crate::inbox::draft(m, &backend::capture_ansi(&p.pane)) == Some(false),
+                None => *first.get_or_insert_with(|| now.clone()) != now,
+            };
+        let settled = now.iter().any(|l| !l.trim().is_empty()) && now == last && drawn;
         let busy = matches!(status::one(cfg, s, true).state, State::Running | State::Ask);
         if settled
             && !busy
-            && (!matches!(source, tmux::Paste::File(_)) || crate::inbox::draft('❯', &tmux::capture_ansi(&p.pane)) == Some(false))
+            && (!matches!(source, backend::Paste::File(_)) || crate::inbox::draft('❯', &backend::capture_ansi(&p.pane)) == Some(false))
         {
             break p.pane;
         }
@@ -1162,6 +1680,61 @@ fn send_when_ready(cfg: &Config, s: &Session, source: tmux::Paste<'_>, wait: Dur
     type_in(&pane, source)
 }
 
+// Groups the backend holds in sessions of its own (Rex: a Rex session per group, see `backend::rex::group`): which one
+// holds which group is recorded in the registry (`groups.rex_session`), read and written only here
+
+/// The backend's session holding group `group` (empty: none, None): the recorded one while the backend has it, else a new one,
+/// recorded. None too where the backend doesn't hold groups
+fn held_for(store: &Store, group: &str) -> Res<Option<String>> {
+    if group.is_empty() || !backend::get().holds_groups() {
+        return Ok(None);
+    }
+    hold_group(store, group, "").map(Some)
+}
+
+/// The group of where this command is run from: the one the backend's session of this terminal holds (Rex: the Rex session
+/// of `$REX_BLOCK`). Empty: none, and none is made
+fn group_here(store: &Store) -> String {
+    let Some(held) = backend::get().held_here() else { return String::new() };
+    store.group_of_rex(&held).ok().flatten().unwrap_or_default()
+}
+
+/// Makes sure the backend holds group `group` and records which of its sessions does (`aca group rex`); a new one gets a
+/// shell in `dir` (empty: none). Its handle
+pub fn hold_group(store: &Store, group: &str, dir: &str) -> Res<String> {
+    let b = backend::get();
+    if !b.holds_groups() {
+        return Err(backend::unsupported(b.kind()));
+    }
+    let group = group.trim_matches('/');
+    if group.is_empty() {
+        return Err(t!("需要一个分组", "needs a group").into());
+    }
+    let recorded = store.group_rex(group)?;
+    let held = backend::get().hold_group(group, &recorded, dir)?;
+    if held != recorded {
+        store.group_set_rex(group, &held)?;
+        // Its letter for jumping on its name (Rex), once it's recorded as the group's. Not having it is no reason to fail
+        let _ = backend::get().show_letters();
+    }
+    Ok(held)
+}
+
+/// Group `to` was just renamed, its subgroups with it: the backend's sessions holding them take the new names
+pub fn groups_renamed(store: &Store, to: &str) -> Res<()> {
+    if !backend::get().holds_groups() {
+        return Ok(());
+    }
+    let to = to.trim_matches('/');
+    let under = |p: &str| p == to || p.strip_prefix(to).is_some_and(|rest| rest.starts_with('/'));
+    for (path, held) in store.groups_rex()?.into_iter().filter(|(p, _)| under(p)) {
+        backend::get().rename_held(&held, &path)?;
+    }
+    // The letters again: the new names may give the groups other ones
+    let _ = backend::get().show_letters();
+    Ok(())
+}
+
 /// Marks it as read
 pub fn seen(store: &Store, key: &str) -> Res<()> {
     let s = store.get(key)?;
@@ -1172,6 +1745,24 @@ pub fn seen(store: &Store, key: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Messages wait while it compacts and while a compaction is on its way, each with the moment the hold runs out even if no
+    /// hook ever says it's over; past that, or with neither, they don't
+    #[test]
+    fn a_compaction_holds_messages_until_its_hooks_say_so_or_its_limit() {
+        let now = 1_000_000;
+        assert_eq!(compaction_hold(&Run::default(), now), None);
+        let compacting = Run { compacting: now - 60, ..Default::default() };
+        assert_eq!(compaction_hold(&compacting, now).map(|h| h.1), Some(now - 60 + COMPACT_LONGEST));
+        assert_eq!(compaction_hold(&Run { compacting: now - COMPACT_LONGEST, ..Default::default() }, now), None);
+        let pending = Run { compact_pending: now - 10, ..Default::default() };
+        assert_eq!(compaction_hold(&pending, now).map(|h| h.1), Some(now - 10 + COMPACT_PENDING));
+        assert_eq!(compaction_hold(&Run { compact_pending: now - COMPACT_PENDING, ..Default::default() }, now), None);
+        crate::i18n::with(crate::i18n::Lang::Zh, || {
+            assert_eq!(compaction_hold(&pending, now).map(|h| h.0), Some("它正在压缩上下文:压完再送达"));
+        });
+    }
+    use crate::backend::Attention;
 
     #[test]
     fn the_conversation_to_resume_is_the_one_the_hook_last_reported() {
@@ -1209,6 +1800,7 @@ mod tests {
             order: 0,
             tokens: Default::default(),
             idle_stopped: 0,
+            context: None,
         };
         let now = 100_000;
         let mut rows = vec![
@@ -1244,19 +1836,23 @@ mod tests {
         rows[11].tool = "codex".into();
         let shifts = candidates(&rows, now, None, &routers, &Config::default());
         assert_eq!(shifts.iter().map(|(r, limit)| (r.id.as_str(), *limit)).collect::<Vec<_>>(), [("old", 3600)]);
+        // The clock jumped 73 years ahead (2026-11-24): every session looks idle that long, so none is taken
+        let ahead = now + 2_303_683_200;
+        assert!(candidates(&rows, ahead, Some(60), &none, &cfg).is_empty());
+        assert!(candidates(&rows, ahead, None, &routers, &Config::default()).is_empty());
     }
 
     #[test]
     fn an_agent_that_reported_counts_from_its_hooks_not_from_an_old_redraw() {
         // Started at 700, finished at 900, 960 is the reminder after idling a while; nobody touched it since (attached at 800,
         // key at 850), redrawn once at 15000
-        let p = Pane { activity: 850, last_attached: 800, win_activity: 15_000, ..Default::default() };
+        let p = Pane { seen: Attention { touched: 850, last_attached: 800, output: 15_000, ..Default::default() }, ..Default::default() };
         let done = Run { status: "done".into(), ts: 960, turn: 700, done: 900, started: 100, ..Default::default() };
         assert_eq!(stirred(&p, &done, 500, 20_000), 900);
         // The screen was refreshing just now: it may be working (a turn the hook didn't report), so count it for now
         assert_eq!(stirred(&p, &done, 500, 15_030), 15_000);
         // Someone attached and pressed a key: counts
-        assert_eq!(stirred(&Pane { activity: 2000, ..p.clone() }, &done, 500, 20_000), 2000);
+        assert_eq!(stirred(&Pane { seen: Attention { touched: 2000, ..p.seen }, ..p.clone() }, &done, 500, 20_000), 2000);
         // The hook never reported anything (shell, tools that don't report): only the screen to go by, however long ago
         assert_eq!(stirred(&p, &Run { started: 100, ..Default::default() }, 500, 20_000), 15_000);
     }

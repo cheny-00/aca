@@ -1,10 +1,13 @@
 id = "aca.discord"
+# Who gets its agent tool (tidy): the desk alone. A role only decides what goes to agents (their tools, MCP, folders);
+# its events, service, timer and commands run whoever they're for
+role = "desk"
 name = "Discord"
 version = "0.1.0"
 api = 1
 needs = ["curl", "jq", "python3"]
-description = "用 bot 在频道主线和总台对话,在以会话标题命名的公开串里接收该会话的完成、提问和出错消息。每分钟收一次你的回话。只填 webhook 地址时沿用原来的通知方式"
-description_en = "Talk to the desk in the main channel and to each session in a public thread named after it. The bot posts replies, questions and errors and reads your messages once a minute. A webhook URL alone keeps the original notifications."
+description = "用 bot 在频道主线和总台对话,在每个项目自己的频道里和它的 router 对话,在以会话标题命名的公开串里接收该会话的完成、提问和出错消息。bot 在线时立即收到你的话,并提供 /aca 指令和提问按钮;不在线时每分钟收一次。只填 webhook 地址时沿用原来的通知方式"
+description_en = "Talk to the desk in the main channel, to each project's router in that project's channel, and to each session in a public thread named after it. The bot posts replies, questions and errors. While it's online it takes your messages in at once and offers /aca and buttons for questions; otherwise it reads them once a minute. A webhook URL alone keeps the original notifications."
 
 [channel]
 name = "Discord"
@@ -51,8 +54,29 @@ desc_en = "Bot token for sending and receiving. Set token and channel to post. B
 label = "总台所在频道"
 label_en = "Desk channel"
 default = ""
-desc = "频道 ID。给 bot 查看频道、发送消息、读取消息历史、创建公开串、在串中发送消息、管理串(改名、收起)权限"
-desc_en = "Channel ID. Grant the bot View Channel, Send Messages, Read Message History, Create Public Threads, Send Messages in Threads and Manage Threads (rename and archive)."
+desc = "频道 ID。给 bot 查看频道、发送消息、读取消息历史、创建公开串、在串中发送消息、管理串(改名、收起)权限;要项目频道还要管理频道"
+desc_en = "Channel ID. Grant the bot View Channel, Send Messages, Read Message History, Create Public Threads, Send Messages in Threads and Manage Threads (rename and archive); project channels also take Manage Channels."
+
+[settings.projects]
+label = "项目频道"
+label_en = "Project channels"
+default = true
+desc = "每个有 router 的分组一个频道,和总台频道在同一个分类、权限相同:在那里说的话交给它的 router,组里会话的串开在它下面。要给 bot「管理频道」权限;没有时项目的串照旧开在总台频道下"
+desc_en = "A channel for each group with a router, in the desk channel's category and with its permissions: what you say there goes to that router, and the group's sessions get their threads under it. The bot needs Manage Channels; without it a project's threads stay under the desk channel."
+
+[settings.new_tool]
+label = "/aca new 用的工具"
+label_en = "Tool for /aca new"
+default = ""
+desc = "在 Discord 用 /aca new 新建会话时的工具,可带账号(claude:work)。留空则用总台的工具和账号"
+desc_en = "The tool, optionally with an account (claude:work), for sessions made with /aca new in Discord. Empty: the desk's tool and account."
+
+[settings.python]
+label = "bot 用的 Python"
+label_en = "Python for the bot"
+default = ""
+desc = "用哪个 Python(路径)建 bot 的 venv,装 discord.py。留空则先用 PATH 里的 python3(只装现成的 wheel),装不上再用 /usr/bin/python3"
+desc_en = "Which Python (a path) the bot's venv, with discord.py in it, is made with. Empty: python3 from PATH (prebuilt wheels only), then /usr/bin/python3 if that can't install it."
 
 [settings.user]
 label = "只收谁的"
@@ -74,11 +98,19 @@ on = "turn.failed"
 command = ["sh", "post.sh"]
 
 [[events]]
+on = "ask.answered"
+command = ["sh", "post.sh"]
+
+[[events]]
 on = "session.renamed"
 command = ["sh", "post.sh"]
 
 [[events]]
 on = "session.titled"
+command = ["sh", "post.sh"]
+
+[[events]]
+on = "session.stopped"
 command = ["sh", "post.sh"]
 
 [[events]]
@@ -112,7 +144,36 @@ title_en = "Check access to the channel, your messages and active threads"
 expose = ["cli"]
 command = ["sh", "pull.sh", "check"]
 
-# Once a minute, the shortest a timer goes. With token, channel or user not set the script asks Discord nothing
+[[commands]]
+id = "bot"
+title = "运行 bot:保持连接,立即收话,提供 /aca 指令和按钮"
+title_en = "Run the bot: stay connected, take messages in at once, offer /aca and buttons"
+desc = "Keep the Discord gateway connection (discord.py, installed into the plugin's own venv on first start)."
+expose = ["cli"]
+command = ["sh", "pull.sh", "bot"]
+
+# Kept running while the plugin is on; with token, channel or user not set it waits a minute between starts
+[[services]]
+run = "bot"
+
+[[commands]]
+id = "tidy"
+title = "收起 Discord 的串"
+title_en = "Archive Discord threads"
+desc = "Archive aca's Discord threads now, by the rules the bot follows every 10 minutes: threads of sessions that ended or are gone, of idle sessions quiet for 2 hours, the desk's and project routers' old threads, and threads left without a session. With sessions (ids, apart by spaces), only those sessions' threads. Only threads are archived: no session is stopped, archived or removed, and nothing is deleted; a new message opens a thread again. Says how many it archived, and which."
+args = { sessions = "string?" }
+expose = ["agent"]
+command = ["sh", "pull.sh", "tidy"]
+
+[[commands]]
+id = "event"
+title = "处理标准输入中的 Discord 事件(调试用)"
+title_en = "Handle Discord events from standard input (for debugging)"
+desc = "Handle gateway events (JSON lines on stdin) the way the bot does."
+expose = ["cli"]
+command = ["sh", "pull.sh", "event"]
+
+# Once a minute, the shortest a timer goes; it does nothing while the bot's heartbeat is fresh. With token, channel or user not set the script asks Discord nothing
 [[timers]]
 run = "pull"
 every = "1m"

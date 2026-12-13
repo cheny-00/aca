@@ -18,7 +18,6 @@ use serde_json::json;
 use super::decl::{self, Want};
 use super::{Entry, MENU_KEYS_TAKEN, registry};
 use crate::paths::Res;
-use crate::tmux::hotkey_ok;
 use crate::tr;
 
 /// The tools this plugin gives agents now (command ids, in manifest order)
@@ -97,7 +96,7 @@ pub fn settle(wants: &[KeyWant]) -> (Vec<Option<char>>, Vec<(String, String)>) {
 
 /// Hands out hotkeys, the same way
 pub fn settle_hotkeys(wants: &[KeyWant<String>]) -> (Vec<Option<String>>, Vec<(String, String)>) {
-    settle_by(wants, |k| hotkey_ok(k).map(|_| k.to_string()), "hotkeys")
+    settle_by(wants, |k| crate::backend::get().hotkey_ok(k).map(|_| k.to_string()), "hotkeys")
 }
 
 /// `ok`: whether the key you wrote works; `field`: which field of plugins.toml this kind of key goes in (the note tells
@@ -195,7 +194,7 @@ pub fn set_hotkey(id: &str, pane: &str, key: Option<&str>) -> Res<()> {
         return Err(tr!("{id} 没有窗格 {pane}(热键只能打开窗格)", "{id} has no pane {pane} (hotkeys open panes only)"));
     }
     if let Some(k) = key.filter(|k| !k.is_empty()) {
-        hotkey_ok(k)?;
+        crate::backend::get().hotkey_ok(k)?;
     }
     let mut keys = decl::want(id).hotkeys;
     match key {
