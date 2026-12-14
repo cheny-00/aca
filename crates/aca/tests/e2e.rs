@@ -8268,3 +8268,37 @@ fn rm_never_removes_a_foreign_worktree_or_ignored_data() {
     assert!(wt.join(".git").exists());
     assert_eq!(std::fs::read_to_string(ignored).unwrap(), "preserve");
 }
+
+#[test]
+fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
+    let Some(sb) = Sandbox::new("compat-lookup") else { return };
+    let title = "review desk";
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", title]);
+    let lookup = |args: &[&str], me: &str| {
+        let mut cmd = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../compat/agent-deck"));
+        let bin = Path::new(env!("CARGO_BIN_EXE_aca")).parent().unwrap();
+        scrub(&mut cmd)
+            .args(args)
+            .env("ACA_HOME", &sb.home)
+            .env("ACA_TMUX_SOCKET", &sb.socket)
+            .env("ACA_SESSION_ID", me)
+            .env("PATH", format!("{}:{}", bin.display(), sb.path()))
+            .output()
+            .unwrap()
+    };
+    let current = lookup(&["session", "current"], &id);
+    assert!(current.status.success());
+    assert_eq!(String::from_utf8_lossy(&current.stdout), format!("ID: {id}\nTool: shell\n"));
+    let by_title = lookup(&["session", "show", title, "-json"], "");
+    let row: Value = serde_json::from_slice(&by_title.stdout).unwrap();
+    assert_eq!(row["id"], id);
+    assert_eq!(row["path"], sb.proj());
+    assert!(row.get("args").is_none());
+    assert!(!lookup(&["session", "current"], title).status.success());
+    assert!(!lookup(&["session", "show", &id[..4]], "").status.success());
+    assert!(!lookup(&["session", "send", &id, "no"], "").status.success());
+    sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", title]);
+    assert!(!lookup(&["session", "show", title], "").status.success());
+    sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &id]);
+    assert!(!lookup(&["session", "show", &id], "").status.success());
+}

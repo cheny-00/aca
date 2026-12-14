@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Opt-in lookup adapter for testing Agent Deck callers against ACA.
+
+Use only on a per-process PATH. Never install over Agent Deck. This adapter
+does not forward sends, invoke a second backend or claim delivery.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+
+def run_aca(*args):
+    return subprocess.check_output(["aca", *args], encoding="utf-8")
+
+
+def registry():
+    for row in json.loads(run_aca("ls", "--json")):
+        # Only expose the lookup fields. In particular, never expose launch args.
+        yield {
+            "id": row["id"],
+            "title": row["title"],
+            "tool": row["tool"],
+            "path": row["dir"],
+            "tmux_session": row["tmux"],
+            "group": row["group"],
+            "parent_session_id": row["parent"],
+        }
+
+
+def main(args):
+    if args == ["version"]:
+        print("ACA lookup adapter", run_aca("version").strip())
+        return
+    as_json = args[-1:] in (["-json"], ["--json"])
+    if as_json:
+        args = args[:-1]
+    if args == ["list"] and as_json:
+        print(json.dumps(list(registry()), ensure_ascii=False))
+        return
+    current = args == ["session", "current"]
+    if current:
+        key = os.environ.get("ACA_SESSION_ID")
+    elif len(args) == 3 and args[:2] == ["session", "show"]:
+        key = args[2]
+    else:
+        sys.exit("ACA lookup adapter: unsupported operation")
+    if not key:
+        sys.exit("ACA lookup adapter: missing session identity")
+
+    # Require an exact identity for current. For show, reject ambiguous titles
+    # and collisions between an id and another session's title.
+    matches = [r for r in registry() if key == r["id"] or (not current and key == r["title"])]
+    if len(matches) != 1:
+        sys.exit("ACA lookup adapter: unknown or ambiguous session")
+    row = matches[0]
+    if as_json:
+        print(json.dumps(row, ensure_ascii=False))
+    else:
+        for label, field in (("ID", "id"), ("Tool", "tool")):
+            value = row[field]
+            if not value or not value.isprintable() or any(c.isspace() for c in value):
+                sys.exit("ACA lookup adapter: invalid identity field")
+        print("ID:", row["id"])
+        print("Tool:", row["tool"])
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        sys.exit("ACA lookup adapter: cannot read ACA registry")
