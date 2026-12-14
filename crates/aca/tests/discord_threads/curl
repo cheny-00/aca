@@ -22,9 +22,10 @@ if [ -f "$file" ]; then
   [ ! -f "$file.status" ] || cat "$file.status" >&2
   exit 0
 fi
+# Keep mock snowflakes within u64 even on hosts with seven-digit process ids.
 case "$method $path" in
-  'POST channels/'*/threads) sleep 0.1; printf '{"id":"12000000000000%05d"}\n' "$$" ;;
-  'POST guilds/'*/channels) printf '{"id":"13000000000000%05d"}\n' "$$" ;;
+  'POST channels/'*/threads) sleep 0.1; printf '{"id":"120000000000%07d"}\n' "$$" ;;
+  'POST guilds/'*/channels) printf '{"id":"130000000000%07d"}\n' "$$" ;;
   'POST channels/'*/messages) echo '{}' ;;
   'PATCH channels/'*)
     archive="archived-${path##*/}"
