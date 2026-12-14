@@ -432,6 +432,11 @@ One JSON object per line. Common fields: `ts` (milliseconds), `event`, `session`
 | `task.done` | `n` `group` `title` `by` (who marked it) `result` (what was said of the result) `routers` (IDs of routers whose exchange shows the result, when present) | the ticket was marked done |
 | `task.changed` | `n` `group` `title` `by` | its title, completion criteria, note or watch setting changed |
 | `task.removed` | `n` `group` `title` `by` | the ticket was deleted |
+| `task.ref.published` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | The acting session committed this revision change. Content and result stay in SQLite. |
+| `task.ref.accepted` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | The acting session committed this revision change. Content and result stay in SQLite. |
+| `task.ref.submitted` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | The acting session committed this revision change. Content and result stay in SQLite. |
+| `task.ref.reviewed` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | The acting session committed this revision change. Content and result stay in SQLite. |
+| `task.ref.revoked` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | The acting session committed this revision change. Content and result stay in SQLite. |
 
 For ticket results, `routers` lists the project router and any router that assigned the ticket at the time of the event,
 regardless of its watch setting. A worker turn can cover several open tickets. On turn events, `via` can appear

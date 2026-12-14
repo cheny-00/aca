@@ -8694,6 +8694,110 @@ fn independent_delayed_thread_same_launch_only() {
 }
 
 #[test]
+fn task_ref_persists_across_processes_and_separates_wake_accept_and_review() {
+    let Some(sb) = Sandbox::new("task-ref") else { return };
+    let new = |name: &str, g: &str| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-t", name, "-g", g]);
+    let (source, worker, reviewer, other, outsider) = (
+        sb.aca(&["new", "fake", &sb.proj(), "-t", "source", "-g", "p"]),
+        new("worker", "p"),
+        new("reviewer", "p"),
+        new("other", "p"),
+        new("outside", "q"),
+    );
+    sb.aca(&["group", "dir", "p", &sb.proj()]);
+    sb.aca(&["group", "router", "p", &source]);
+    sb.hook(&source, &sb.pane(&source), r#"{"hook_event_name":"SessionStart","session_id":"conv-one"}"#);
+    let n = sb.aca(&["task", "add", "-g", "p", "-t", "fixture"]);
+    let call = |id: &str, args: &[&str], input: &str| sb.as_session(id, &[&["task", "ref"][..], args, &["--json"]].concat(), input);
+    let ok = |out: Output| -> Value {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let denied = |out: Output| {
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    };
+    let text = "  selected v1\n";
+    let publish = |rev: &str, body: &str| call(&source, &["publish", &n, rev, &worker, &reviewer], body);
+    denied(call(&source, &["publish", &n, "1", &outsider, &reviewer], text));
+    denied(call(&other, &["publish", &n, "1", &worker, &reviewer], text));
+    let db = rusqlite::Connection::open(sb.home.join("data/aca.db")).unwrap();
+    assert_eq!(ok(call(&worker, &["mine"], "")), serde_json::json!([]));
+    db.execute_batch("create trigger fail_publish before insert on task_refs begin select raise(abort,'injected'); end;").unwrap();
+    denied(publish("1", text));
+    assert_eq!(sb.json(&["task", "show", &n, "--json"])["state"], "todo");
+    db.execute_batch("drop trigger fail_publish").unwrap();
+    // Mailbox write failure must not erase the committed assignment.
+    let path = sb.home.join(format!("state/inbox/{worker}.jsonl"));
+    std::fs::create_dir_all(&path).unwrap();
+    let one = ok(publish("1", text));
+    let sha = one["sha256"].as_str().unwrap();
+    assert_eq!(one["wake"], "pending");
+    assert_eq!(one["accepted"], false);
+    assert_eq!(sb.json(&["task", "show", &n, "--json"])["state"], "doing");
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(ok(publish("1", text))["ref"], one["ref"]);
+    assert!(!path.exists());
+    denied(publish("1", "changed"));
+    sb.hook(&source, &sb.pane(&source), r#"{"hook_event_name":"SessionStart","session_id":"conv-two"}"#);
+    denied(publish("1", text));
+    let mine = ok(call(&worker, &["mine"], ""));
+    assert_eq!(mine[0]["ref"], one["ref"]);
+    assert!(mine[0].get("content").is_none());
+    let get = |id: &str, rev: &str| call(id, &["get", &n, rev], "");
+    denied(get(&outsider, "1"));
+    denied(get(&other, "1"));
+    denied(get(&worker, "999"));
+    assert_eq!(ok(get(&worker, "1"))["content"], text);
+    denied(call(&worker, &["submit", &n, "1", sha], "premature"));
+    denied(sb.as_session(&worker, &["task", "done", &n, "bypass"], ""));
+    denied(sb.run(&["task", "give", &n, &other]));
+    let claim = |id: &str, digest: &str| call(id, &["accept", &n, "1", digest], "");
+    denied(claim(&reviewer, sha));
+    denied(claim(&worker, "bad"));
+    let mut claims = std::thread::scope(|scope| {
+        let a = scope.spawn(|| ok(claim(&worker, sha))["first_accept"].as_bool().unwrap());
+        let b = ok(claim(&worker, sha))["first_accept"].as_bool().unwrap();
+        [a.join().unwrap(), b]
+    });
+    claims.sort();
+    assert_eq!(claims, [false, true]);
+    let result = ok(call(&worker, &["submit", &n, "1", sha], "approved result"));
+    let result_sha = result["result_sha256"].as_str().unwrap();
+    let review = |id: &str, rev: &str, digest: &str| call(id, &["review", &n, rev, sha, digest, "pass"], "");
+    denied(review(&worker, "1", result_sha));
+    denied(review(&reviewer, "1", "tampered"));
+    assert_eq!(ok(review(&reviewer, "1", result_sha))["review"], "pass");
+    let two = ok(publish("2", "selected v2"));
+    assert_ne!(two["ref"], one["ref"]);
+    assert_eq!(two["wake"], "stored");
+    assert_eq!(two["source_conv"], "conv-two");
+    assert_eq!(two["conversation_received"], "unknown");
+    assert_eq!(two["processing_started"], "unknown");
+    assert!(two["review"].is_null());
+    assert_eq!(two["accepted"], false);
+    assert_eq!(sb.json(&["inbox", &worker, "--json"])[0]["text"], format!("#{}@2", n.trim_start_matches('#')));
+    denied(review(&reviewer, "2", result_sha));
+    denied(claim(&worker, sha));
+    sb.aca(&["release", &source]);
+    let old = ok(get(&worker, "1"));
+    assert_eq!(old["content"], text);
+    assert_eq!(old["source_conv"], "conv-one");
+    assert_eq!(old["review"], "pass");
+    assert_eq!(ok(get(&worker, "2"))["content"], "selected v2");
+
+    println!("published={one} mine={mine} claims={claims:?} reviewed={old} next={two}");
+    assert_eq!(db.query_row("select count(*) from task_refs", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    db.execute("update task_refs set content='mutated' where revision=1", []).unwrap();
+    denied(get(&worker, "1"));
+    let events = std::fs::read_to_string(sb.home.join("state/events.jsonl")).unwrap();
+    assert!(!events.contains("selected v1") && !events.contains("selected v2") && !events.contains("approved result"));
+    assert_eq!(events.matches("task.ref.submitted").count(), 1);
+    assert_eq!(events.matches("task.ref.reviewed").count(), 1);
+    assert_eq!(events.matches("task.ref.accepted").count(), 1);
+    assert_eq!(events.matches("task.ref.published").count(), 2);
+}
+
+#[test]
 fn independent_legacy_receipts_upgrade_without_replaying_history() {
     let sb = Sandbox::new("legacy-ledger").expect("tmux");
     for marker in [None, Some("1")] {
@@ -8720,4 +8824,169 @@ fn independent_legacy_receipts_upgrade_without_replaying_history() {
         assert_eq!(take().status.code(), Some(1));
         assert_eq!(delivery_methods(&sb, &id).len(), 1);
     }
+}
+
+// Each call starts a fresh process. Check the public work list after every transition.
+fn lifecycle_scenario(case: &str) {
+    let sb = Sandbox::new(case).expect("private tmux");
+    let source = sb.aca(&["new", "fake", &sb.proj(), "-t", "source", "-g", "p"]);
+    let new = |name: &str| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-t", name, "-g", "p"]);
+    let worker = new("worker");
+    let reviewer = new("reviewer");
+    sb.aca(&["group", "dir", "p", &sb.proj()]);
+    sb.aca(&["group", "router", "p", &source]);
+    sb.hook(&source, &sb.pane(&source), r#"{"hook_event_name":"SessionStart","session_id":"conv-one"}"#);
+    let n = sb.aca(&["task", "add", "-g", "p", "-t", "fixture"]);
+    let call = |id: &str, args: &[&str], input: &str| sb.as_session(id, &[&["task", "ref"][..], args, &["--json"]].concat(), input);
+    let ok = |out: Output| -> Value {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let replacement = new("replacement");
+    // No participant can rely on an inbox notification.
+    for id in [&worker, &replacement, &reviewer] {
+        std::fs::create_dir_all(sb.home.join(format!("state/inbox/{id}.jsonl"))).unwrap();
+    }
+    let one = ok(call(&source, &["publish", &n, "1", &worker, &reviewer], "v1"));
+    let sha = one["sha256"].as_str().unwrap();
+    let mine = |who: &str| ok(call(who, &["mine"], ""));
+    let state = || sb.json(&["task", "show", &n, "--json"])["state"].clone();
+    assert_eq!(one["wake"], "pending");
+    let check = |owner: &str, action: &str, phase: &str, rev: i64| {
+        let mut count = 0;
+        for id in [&source, &worker, &reviewer, &replacement] {
+            let rows = mine(id);
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), usize::from(id == owner), "{phase} {id}");
+            for item in rows {
+                assert_eq!(item["owner"], owner);
+                assert_eq!(item["next_action"], action);
+                assert_eq!(item["phase"], phase);
+                assert_eq!(item["revision"], rev);
+                assert!(item.get("content").is_none() && item.get("result").is_none());
+                count += 1;
+            }
+        }
+        assert_eq!(count, usize::from(phase != "approved"));
+        assert_eq!(state(), if phase == "approved" { "done" } else { "doing" });
+    };
+    check(&worker, "accept", "assigned", 1);
+    assert_eq!(ok(call(&worker, &["accept", &n, "1", sha], ""))["first_accept"], true);
+    check(&worker, "submit", "accepted", 1);
+    let publish = || call(&source, &["publish", &n, "2", &replacement, &reviewer], "v1");
+    let submit = |body: &str| call(&worker, &["submit", &n, "1", sha], body);
+    let revoke = |who: &str| call(who, &["revoke", &n, "1", sha], "");
+    if case == "race" {
+        let (submitted, revoked) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| submit("first").status.success());
+            let b = revoke(&source).status.success();
+            (a.join().unwrap(), b)
+        });
+        assert_ne!(submitted, revoked);
+        if submitted {
+            check(&reviewer, "review", "submitted", 1)
+        } else {
+            check(&source, "publish", "revoked", 1)
+        }
+        return;
+    }
+    if case == "removed" {
+        for op in ["rm", "release", "archive"] {
+            assert!(!sb.run(&[op, &worker]).status.success());
+        }
+        assert!(!sb.run(&["rm", &reviewer]).status.success());
+        assert!(!publish().status.success());
+        assert!(!revoke(&worker).status.success());
+        assert!(!revoke(&reviewer).status.success());
+        let revoked = ok(revoke(&source));
+        assert_eq!(revoked["revoked_by"], source);
+        assert_eq!(ok(revoke(&source)), revoked);
+        assert!(!submit("late").status.success());
+        check(&source, "publish", "revoked", 1);
+        ok(publish());
+        check(&replacement, "accept", "assigned", 2);
+        assert!(!submit("stale").status.success());
+        assert!(!call(&worker, &["submit", &n, "2", sha], "wrong worker").status.success());
+        assert!(!call(&worker, &["accept", &n, "1", sha], "").status.success());
+        assert!(!revoke(&source).status.success());
+        let events = std::fs::read_to_string(sb.home.join("state/events.jsonl")).unwrap();
+        assert_eq!(events.matches("task.ref.revoked").count(), 1);
+        sb.aca(&["rm", &worker]);
+        assert_eq!(ok(call(&replacement, &["accept", &n, "2", sha], ""))["first_accept"], true);
+        ok(call(&replacement, &["submit", &n, "2", sha], "replacement result"));
+        assert_eq!(mine(&reviewer)[0]["revision"], 2);
+        return;
+    }
+    let out = ok(submit("first"));
+    let digest = out["result_sha256"].as_str().unwrap();
+    let review = |decision: &str| call(&reviewer, &["review", &n, "1", sha, digest, decision], "");
+    check(&reviewer, "review", "submitted", 1);
+    assert!(!publish().status.success());
+    assert!(!revoke(&source).status.success());
+    if case == "discover" {
+        assert_eq!(mine(&reviewer)[0]["ref"], one["ref"]);
+        assert_eq!(ok(call(&reviewer, &["get", &n, "1"], ""))["result"], "first");
+    } else if case == "redo" {
+        let redo = ok(review("redo"));
+        assert_eq!(ok(review("redo")), redo);
+        assert!(!review("pass").status.success());
+        assert!(!submit("different").status.success());
+        check(&source, "publish", "redo", 1);
+        assert!(!sb.run(&["release", &source]).status.success());
+        ok(publish());
+        check(&replacement, "accept", "assigned", 2);
+        let old = ok(call(&source, &["get", &n, "1"], ""));
+        assert_eq!(old["review"], "redo");
+        assert_eq!(old["result"], "first");
+        assert!(old["next_action"].is_null());
+        assert!(!review("pass").status.success());
+    } else if case == "fallback" {
+        sb.aca(&["release", &source]);
+        let redone = ok(review("redo"));
+        assert_eq!(redone["owner"], reviewer);
+        assert_eq!(mine(&reviewer)[0]["next_action"], "restore_router");
+        let retry = || call(&reviewer, &["publish", &n, "2", &replacement, &reviewer], "repair");
+        assert!(!retry().status.success());
+        sb.aca(&["group", "router", "p", &reviewer]);
+        assert_eq!(mine(&reviewer)[0]["next_action"], "publish");
+        ok(retry());
+        assert_eq!(mine(&replacement)[0]["revision"], 2);
+    } else {
+        assert_eq!(ok(submit("first"))["result_sha256"], digest);
+        assert!(!submit("different").status.success());
+        assert_eq!(ok(review("pass"))["review"], "pass");
+        assert_eq!(ok(review("pass"))["review"], "pass");
+        assert!(!review("redo").status.success());
+        check("", "", "approved", 1);
+        for args in [vec!["task", "set", &n, "-t", "changed"], vec!["task", "rm", &n]] {
+            assert!(!sb.run(&args).status.success());
+        }
+        let saved = ok(call(&reviewer, &["get", &n, "1"], ""));
+        assert_eq!(saved["review"], "pass");
+        assert_eq!(saved["result"], "first");
+    }
+}
+#[test]
+fn lifecycle_source_release_requires_explicit_router_recovery() {
+    lifecycle_scenario("fallback");
+}
+#[test]
+fn lifecycle_submit_races_revocation() {
+    lifecycle_scenario("race");
+}
+#[test]
+fn lifecycle_discovery() {
+    lifecycle_scenario("discover");
+}
+#[test]
+fn lifecycle_redo() {
+    lifecycle_scenario("redo");
+}
+#[test]
+fn lifecycle_replay() {
+    lifecycle_scenario("repeat");
+}
+#[test]
+fn lifecycle_removed() {
+    lifecycle_scenario("removed");
 }

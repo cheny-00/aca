@@ -1,0 +1,528 @@
+//! Local, version-pinned work. Only explicitly selected stdin is shared.
+//! The task, snapshot and pending wake commit together. The mailbox is a hint.
+use super::{Session, Store, Task, e};
+use crate::{
+    config::Config,
+    event, inbox,
+    paths::{self, Res},
+    runtime,
+};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const TABLE: &str = "
+create table if not exists task_refs(
+ task_id integer not null, revision integer not null check(revision>0),
+ ref_id text not null unique, manifest text not null, content text not null,
+ assignee text not null, published_at integer not null,
+ wake_message text, accepted_at integer,
+ submitted_at integer, result text, result_sha256 text,
+ reviewed_at integer, verdict text check(verdict in ('pass','redo')),
+ primary key(task_id,revision)
+);
+create index if not exists task_refs_mine on task_refs(assignee,submitted_at);
+";
+const DENIED: &str = "reference unavailable for this session or project";
+const INVALID: &str = "invalid or inconsistent task reference";
+const STALE: &str = "wrong revision or digest";
+
+pub enum Action<'a> {
+    Mine,
+    Publish { worker: &'a str, reviewer: &'a str, content: &'a str },
+    Get,
+    Accept(&'a str),
+    Submit(&'a str, &'a str),
+    Revoke(&'a str),
+    Review(&'a str, &'a str, &'a str),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    task_id: i64,
+    revision: i64,
+    project: String,
+    root: String,
+    source: String,
+    source_tool: String,
+    source_conv: String,
+    source_created: u64,
+    assignee: String,
+    assignee_created: u64,
+    reviewer: String,
+    reviewer_created: u64,
+    sha256: String,
+}
+
+struct Snapshot {
+    spec: Manifest,
+    content: String,
+    result: Option<String>,
+    info: Value,
+}
+
+impl Snapshot {
+    // A new write must match the work currently visible to this actor.
+    // Replays return the stored outcome without issuing a new transition.
+    fn require_next(&self, actor: &str, action: &str) -> Res<()> {
+        if self.info["owner"] != actor || self.info["next_action"] != action {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+}
+
+fn hash(body: &str) -> String {
+    format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
+fn root(path: &str) -> Res<String> {
+    let dir = std::path::Path::new(path);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(DENIED.into());
+    }
+    Ok(dir.canonicalize().map_err(|_| DENIED)?.to_str().ok_or(DENIED)?.to_owned())
+}
+
+impl Store {
+    fn lifecycle_ready(&self) -> Res<bool> {
+        self.conn.query_row("select exists(select 1 from sqlite_schema where type='view' and name='ref_work')", [], |r| r.get(0)).map_err(e)
+    }
+
+    // Called under the same immediate transaction as initial publication, or
+    // at registry open for databases written by the preceding prototype.
+    pub(super) fn install_lifecycle(&self) -> Res<()> {
+        if !self.lifecycle_ready()? {
+            self.conn
+                .execute_batch(
+                    "alter table task_refs add column revoked_at integer;
+                                     alter table task_refs add column revoked_by text;",
+                )
+                .map_err(e)?;
+            self.conn.execute_batch(include_str!("ref_work.sql")).map_err(e)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn upgrade_references(&self) -> Res<()> {
+        if self.conn.table_exists(None, "task_refs").map_err(e)? && !self.lifecycle_ready()? {
+            self.edit_tasks(|| self.install_lifecycle())?;
+        }
+        Ok(())
+    }
+
+    /// Check before touching the backend. SQLite triggers also enforce this at mutation time.
+    pub(crate) fn may_detach(&self, id: &str) -> Res<()> {
+        if self.lifecycle_ready()?
+            && self.conn.query_row("select exists(select 1 from ref_required where id=?1)", [id], |r| r.get::<_, bool>(0)).map_err(e)?
+        {
+            return Err(format!("{id} required by active task reference; review or revoke before removal"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ordinary_task(&self, n: i64) -> Res<()> {
+        if self.conn.table_exists(None, "task_refs").map_err(e)? && self.latest_ref(n)? != 0 {
+            return Err("versioned task: use aca task ref".into());
+        }
+        Ok(())
+    }
+
+    fn latest_ref(&self, n: i64) -> Res<i64> {
+        self.conn.query_row("select coalesce(max(revision),0) from task_refs where task_id=?1", [n], |r| r.get(0)).map_err(e)
+    }
+
+    fn participant(&self, id: &str, group: &str, dir: &str) -> Res<Session> {
+        let s = self.get(id).map_err(|_| DENIED)?;
+        if id != s.id || s.archived != 0 || s.group != group || root(&s.dir)? != dir {
+            return Err(DENIED.into());
+        }
+        Ok(s)
+    }
+
+    fn snapshot(&self, n: i64, rev: i64, actor: &Session, dir: &str) -> Res<Snapshot> {
+        let row=self.conn.query_row("select ref_id,manifest,content,assignee,published_at,wake_message,accepted_at,submitted_at,result,result_sha256,reviewed_at,verdict,revoked_at,revoked_by
+        from task_refs where task_id=?1 and revision=?2",params![n,rev],|r|{
+            let text=|i|r.get::<_,String>(i);
+            let optional=|i|r.get::<_,Option<String>>(i);
+            let time=|i|r.get::<_,Option<i64>>(i);
+            Ok((text(0)?,text(1)?,text(2)?,text(3)?,time(4)?,optional(5)?,time(6)?,time(7)?,optional(8)?,optional(9)?,time(10)?,optional(11)?,time(12)?,optional(13)?))
+        }).optional().map_err(e)?.ok_or(DENIED)?;
+        let (key, manifest, content, worker, published, wake, accepted, submitted, result, digest, reviewed, verdict, revoked, revoked_by) =
+            row;
+        let m: Manifest = serde_json::from_str(&manifest).map_err(|_| INVALID)?;
+        if m.project != actor.group
+            || m.root != dir
+            || ![(&m.source, m.source_created), (&m.assignee, m.assignee_created), (&m.reviewer, m.reviewer_created)]
+                .contains(&(&actor.id, actor.created))
+        {
+            return Err(DENIED.into());
+        }
+        if m.task_id != n
+            || m.revision != rev
+            || worker != m.assignee
+            || key != hash(&manifest)
+            || hash(&content) != m.sha256
+            || result.as_deref().map(hash) != digest
+            || submitted.is_some() != result.is_some()
+            || submitted.is_some() && accepted.is_none()
+            || revoked.is_some() != revoked_by.is_some()
+            || revoked.is_some() && submitted.is_some()
+            || reviewed.is_some() != verdict.is_some()
+            || reviewed.is_some() && submitted.is_none()
+        {
+            return Err(INVALID.into());
+        }
+        let mut info = serde_json::to_value(&m).map_err(|_| INVALID)?;
+        let (phase, owner, next, publisher) = self
+            .conn
+            .query_row("select phase,owner,next_action,publisher from ref_work where task_id=?1 and revision=?2", params![n, rev], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+            })
+            .optional()
+            .map_err(e)?
+            .unwrap_or_else(|| ("superseded".into(), None, None, None));
+        let fields = json!({"ref":key,"published_at":published,"wake":if wake.is_some(){"stored"}else{"pending"},
+            "phase":phase,"owner":owner,"next_action":next,"publisher":publisher,"revoked_at":revoked,"revoked_by":revoked_by,
+            "message_id":wake,"conversation_received":"unknown","processing_started":"unknown","accepted":accepted.is_some(),"accepted_at":accepted,"submitted_at":submitted,
+            "result_sha256":digest,"review":verdict,"reviewed_at":reviewed});
+        info.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        Ok(Snapshot { spec: m, content, result, info })
+    }
+
+    fn publish(&self, t: &Task, rev: i64, actor: &Session, dir: &str, worker: &str, reviewer: &str, content: &str) -> Res<bool> {
+        if !self.routers()?.contains(&(actor.group.clone(), actor.id.clone())) || worker == reviewer || worker == actor.id {
+            return Err(DENIED.into());
+        }
+        let w = self.participant(worker, &t.group, dir)?;
+        let r = self.participant(reviewer, &t.group, dir)?;
+        let run = runtime::load(&actor.id);
+        let conv = if run.conv.is_empty() { actor.conv.clone() } else { run.conv };
+        if conv.trim().is_empty() || content.trim().is_empty() {
+            return Err("missing source conversation or selection".into());
+        }
+        let spec = Manifest {
+            task_id: t.n,
+            revision: rev,
+            project: t.group.clone(),
+            root: dir.into(),
+            source: actor.id.clone(),
+            source_tool: actor.tool.clone(),
+            source_conv: conv,
+            source_created: actor.created,
+            assignee: w.id,
+            assignee_created: w.created,
+            reviewer: r.id,
+            reviewer_created: r.created,
+            sha256: hash(content),
+        };
+        let manifest = serde_json::to_string(&spec).map_err(|_| INVALID)?;
+        let key = hash(&manifest);
+        let latest = self.latest_ref(t.n)?;
+        if latest != 0 {
+            let old = self.snapshot(t.n, latest, actor, dir)?;
+            if old.info["publisher"] != actor.id {
+                return Err(DENIED.into());
+            }
+            if rev == latest && old.info["ref"] == key {
+                return Ok(false);
+            }
+            // Preserve replacement before acceptance and a fresh revision after approval.
+            if !matches!(old.info["phase"].as_str(), Some("assigned" | "approved")) {
+                old.require_next(&actor.id, "publish")?;
+            }
+        } else if !t.session.is_empty() || t.done != 0 {
+            return Err("publish the first revision on a todo task".into());
+        }
+        if rev != latest + 1 {
+            return Err(STALE.into());
+        }
+        self.assign_ticket(t.n, worker, &actor.id, &format!("#{}@{rev}", t.n))?;
+        self.conn
+            .execute(
+                "insert into task_refs(task_id,revision,ref_id,manifest,content,assignee,published_at)
+           values(?1,?2,?3,?4,?5,?6,?7)",
+                params![t.n, rev, key, manifest, content, worker, paths::now() as i64],
+            )
+            .map_err(e)?;
+        Ok(true)
+    }
+
+    /// Every authorization check is inside the same transaction as the corresponding mutation.
+    pub fn reference(&self, cfg: &Config, n: i64, rev: i64, action: Action<'_>) -> Res<Value> {
+        let id = std::env::var("ACA_SESSION_ID").map_err(|_| DENIED)?;
+        let mut changed = None;
+        let mut wake = None;
+        let mut out = self.edit_tasks(|| {
+            let actor = self.get(&id).map_err(|_| DENIED)?;
+            let group = self.groups()?.into_iter().find(|g| g.path == actor.group && !g.path.is_empty()).ok_or(DENIED)?;
+            let dir = root(&group.default_path)?;
+            let actor = self.participant(&id, &group.path, &dir)?;
+            if !self.lifecycle_ready()? {
+                self.conn.execute_batch(TABLE).map_err(e)?;
+                self.install_lifecycle()?;
+            }
+            if matches!(action, Action::Mine) {
+                let mut stmt = self
+                    .conn
+                    .prepare("select task_id,revision from ref_work where owner=?1 and group_path=?2 order by task_id")
+                    .map_err(e)?;
+                let keys = stmt.query_map(params![id, actor.group], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+                let mut list = vec![];
+                for key in keys {
+                    let (n, v) = key.map_err(e)?;
+                    list.push(self.snapshot(n, v, &actor, &dir)?.info);
+                }
+                return Ok(Value::Array(list));
+            }
+            let t = self.task(n)?;
+            if t.group != actor.group || rev < 1 {
+                return Err(DENIED.into());
+            }
+            if let Action::Publish { worker, reviewer, content } = action {
+                if self.publish(&t, rev, &actor, &dir, worker, reviewer, content)? {
+                    changed = Some("task.ref.published");
+                    wake = Some((actor.clone(), worker.to_owned()));
+                }
+                return Ok(self.snapshot(n, rev, &actor, &dir)?.info);
+            }
+            let mut snap = self.snapshot(n, rev, &actor, &dir)?;
+            let expected = match action {
+                Action::Get => {
+                    snap.info["content"] = json!(snap.content);
+                    snap.info["result"] = json!(snap.result);
+                    return Ok(snap.info);
+                }
+                Action::Accept(sha) | Action::Revoke(sha) | Action::Submit(sha, _) | Action::Review(sha, _, _) => sha,
+                _ => unreachable!(),
+            };
+            if rev != self.latest_ref(n)? || snap.spec.sha256 != expected {
+                return Err(STALE.into());
+            }
+            if matches!(action, Action::Accept(_) | Action::Submit(..)) && (snap.spec.assignee != id || !snap.info["revoked_at"].is_null())
+            {
+                return Err(DENIED.into());
+            }
+            match action {
+                Action::Revoke(_) => {
+                    if snap.info["publisher"] != id || group.router != id {
+                        return Err(DENIED.into());
+                    }
+                    if snap.info["revoked_by"] == id {
+                        return Ok(snap.info);
+                    }
+                    if !matches!(snap.info["phase"].as_str(), Some("accepted" | "assigned" | "orphaned")) {
+                        return Err(STALE.into());
+                    }
+                    self.conn
+                        .execute(
+                            "update task_refs set revoked_at=?3, revoked_by=?4 where task_id=?1 and revision=?2",
+                            params![n, rev, paths::now() as i64, id],
+                        )
+                        .map_err(e)?;
+                    changed = Some("task.ref.revoked");
+                }
+                Action::Accept(_) => {
+                    if snap.info["accepted"] != true {
+                        snap.require_next(&id, "accept")?;
+                    }
+                    let first = self
+                        .conn
+                        .execute(
+                            "update task_refs set accepted_at=?3 where task_id=?1 and revision=?2 and accepted_at is null",
+                            params![n, rev, paths::now() as i64],
+                        )
+                        .map_err(e)?
+                        == 1;
+                    if first {
+                        changed = Some("task.ref.accepted");
+                    }
+                    let mut info = self.snapshot(n, rev, &actor, &dir)?.info;
+                    info["first_accept"] = json!(first);
+                    return Ok(info);
+                }
+                Action::Submit(_, body) => {
+                    if snap.info["accepted"] != true || body.trim().is_empty() {
+                        return Err("accept before submitting a nonempty result".into());
+                    }
+                    if let Some(existing) = &snap.result {
+                        if existing != body {
+                            return Err(STALE.into());
+                        }
+                        return Ok(snap.info);
+                    }
+                    snap.require_next(&id, "submit")?;
+                    self.conn
+                        .execute(
+                            "update task_refs set submitted_at=?3,result=?4,result_sha256=?5 where task_id=?1 and revision=?2",
+                            params![n, rev, paths::now() as i64, body, hash(body)],
+                        )
+                        .map_err(e)?;
+                    changed = Some("task.ref.submitted");
+                }
+                Action::Review(_, digest, verdict) => {
+                    if snap.spec.reviewer != id || !matches!(verdict, "pass" | "redo") {
+                        return Err(DENIED.into());
+                    }
+                    if snap.info["result_sha256"] != digest {
+                        return Err(STALE.into());
+                    }
+                    if !snap.info["review"].is_null() {
+                        if snap.info["review"] != verdict {
+                            return Err(STALE.into());
+                        }
+                        return Ok(snap.info);
+                    }
+                    snap.require_next(&id, "review")?;
+                    self.conn
+                        .execute(
+                            "update task_refs set reviewed_at=?3,verdict=?4 where task_id=?1 and revision=?2",
+                            params![n, rev, paths::now() as i64, verdict],
+                        )
+                        .map_err(e)?;
+                    changed = Some("task.ref.reviewed");
+                }
+                _ => unreachable!(),
+            }
+            let info = self.snapshot(n, rev, &actor, &dir)?.info;
+            // Project the single authoritative lifecycle into the legacy ticket.
+            if info["phase"] == "approved" {
+                self.finish_ticket(n, &format!("#{n}@{rev}"))?;
+            } else {
+                let owner = info["owner"].as_str().ok_or(INVALID)?;
+                self.participant(owner, &group.path, &dir)?;
+                self.conn.execute("update tasks set session=?2 where n=?1", params![n, owner]).map_err(e)?;
+            }
+            Ok(info)
+        })?;
+        if let Some(name) = changed {
+            event::emit(
+                name,
+                &id,
+                json!({"task_id":n,"revision":rev,"ref":out["ref"],"sha256":out["sha256"],
+                "assignee":out["assignee"],"reviewer":out["reviewer"],"result_sha256":out["result_sha256"],"review":out["review"]}),
+            );
+        }
+        if let Some((actor, worker)) = wake {
+            let hint = inbox::Msg { text: format!("#{n}@{rev}"), what: "task.ref".into(), ..Default::default() };
+            if let Ok((msg, _)) = inbox::send_message(self, cfg, Some(actor), &worker, hint) {
+                // An ambiguous write after posting must never trigger a second wake.
+                match self.conn.execute("update task_refs set wake_message=?3 where task_id=?1 and revision=?2", params![n, rev, msg.id]) {
+                    Ok(1) => {
+                        out["wake"] = json!("stored");
+                        out["message_id"] = json!(msg.id);
+                    }
+                    _ => out["wake"] = json!("unknown"),
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy() -> Store {
+        let db = Store::memory();
+        db.conn.execute_batch(TABLE).unwrap();
+        db.conn
+            .execute_batch(
+                "
+          insert into groups(path,router) values('p','source');
+          insert into sessions(id,title,group_path,tool,dir,created_at)
+            values ('source','s','p','fake','/',1),('worker','w','p','fake','/',1),('reviewer','r','p','fake','/',1);
+          insert into tasks(n,group_path,title,session,created_at) values(1,'p','fixture','worker',1);
+        ",
+            )
+            .unwrap();
+        db
+    }
+
+    fn revision(db: &Store, rev: i64, phase: &str) {
+        let accepted = (phase != "assigned").then_some(2);
+        let submitted = matches!(phase, "submitted" | "redo" | "approved").then_some(3);
+        let verdict = match phase {
+            "redo" => Some("redo"),
+            "approved" => Some("pass"),
+            _ => None,
+        };
+        let manifest = json!({"source":"source","source_created":1,"reviewer":"reviewer","assignee_created":1});
+        db.conn
+            .execute(
+                "insert into task_refs(task_id,revision,ref_id,manifest,content,assignee,published_at,
+            accepted_at,submitted_at,reviewed_at,verdict) values(1,?1,?2,?3,'body','worker',1,?4,?5,?6,?7)",
+                params![rev, rev.to_string(), manifest.to_string(), accepted, submitted, verdict.map(|_| 4), verdict],
+            )
+            .unwrap();
+        if phase == "revoked" {
+            db.conn.execute("update task_refs set revoked_by='source',revoked_at=3 where revision=?1", [rev]).unwrap();
+        }
+    }
+
+    #[test]
+    fn lifecycle_only_latest_revision_assigns_one_next_action_until_approval() {
+        // Exhaust the Cartesian product so even a stale, open historical row cannot create a second owner.
+        let states = [
+            ("assigned", Some("worker"), Some("accept")),
+            ("accepted", Some("worker"), Some("submit")),
+            ("submitted", Some("reviewer"), Some("review")),
+            ("redo", Some("source"), Some("publish")),
+            ("revoked", Some("source"), Some("publish")),
+            ("approved", None, None),
+        ];
+        let db = legacy();
+        db.upgrade_references().unwrap();
+        for (old, ..) in states {
+            for (new, owner, action) in states {
+                db.conn.execute("delete from task_refs", []).unwrap();
+                revision(&db, 1, old);
+                revision(&db, 2, new);
+                let mut stmt = db.conn.prepare("select revision,phase,owner,next_action from ref_work").unwrap();
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(rows, vec![(2, new.to_owned(), owner.map(str::to_owned), action.map(str::to_owned))], "{old} -> {new}");
+            }
+        }
+    }
+
+    #[test]
+    fn lifecycle_upgrades_legacy_work_before_any_cli_mutation() {
+        for (phase, owner) in [("submitted", "reviewer"), ("redo", "source"), ("approved", "worker"), ("accepted", "source")] {
+            let db = legacy();
+            revision(&db, 1, phase);
+            if phase == "accepted" {
+                db.remove("worker").unwrap();
+            } else {
+                db.conn.execute_batch("update tasks set done_at=3, result='#1@1'").unwrap();
+            }
+            let db = Store::at(db.conn).unwrap();
+            db.upgrade_references().unwrap();
+            let t = db.task(1).unwrap();
+            assert_eq!(t.done != 0, phase == "approved");
+            assert_eq!(t.session, owner);
+            if phase == "approved" {
+                db.remove("reviewer").unwrap();
+                continue;
+            }
+            if phase == "accepted" {
+                let action: String = db.conn.query_row("select next_action from ref_work", [], |r| r.get(0)).unwrap();
+                assert_eq!(action, "revoke");
+            }
+            assert!(db.remove(owner).is_err());
+            assert!(db.set_archived(owner, 1).is_err());
+            assert!(db.set_group(owner, "other").is_err());
+            assert!(db.group_remove("p").is_err());
+            assert!(db.group_drop("p").is_err());
+            assert!(db.group_create("p", "/other").is_err());
+        }
+    }
+}

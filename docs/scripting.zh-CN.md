@@ -154,6 +154,25 @@ notify = ["done", "failed"]    # 还有 "exited"、"waiting";"all" 表示全部
 是谁、发生了什么、它最后一句话,以及查看全文的 `aca output <id>`。盯单通知另按单上的设置。
 父会话已经用 `aca wait` 等过的子会话,它的消息会标为已送达,不会再唤醒一次。
 
+## 本机版本任务
+
+参与会话使用同一分组和组目录。来源 router 用完整会话 ID 在待办单上运行
+`aca task ref publish N 1 WORKER REVIEWER < selection.txt`，只发布选中的正文，收件箱只收到短编号。
+启动时及收到通知后执行 `aca task ref mine`，即使通知丢失也能找到自己负责的 `phase` 与 `next_action`。
+用 `aca task ref get N REV` 读取指定版本并核对包含空白在内的 SHA-256。
+
+| 阶段 | 负责人 | 下一步 |
+|---|---|---|
+| assigned | 执行者 | `aca task ref accept N REV SHA`，只在 `first_accept=true` 时开始执行 |
+| accepted | 执行者 | `aca task ref submit N REV SHA < result.txt` |
+| submitted | 审查者 | `aca task ref review N REV SHA RESULT_SHA pass`，退件时把 `pass` 换成 `redo` |
+| redo 或 revoked | 来源 router | 指定执行者和审查者发布下一版 |
+| approved | 无 | 工单已完成 |
+
+提交前来源 router 可用 `aca task ref revoke N REV SHA` 撤销。撤销阻止旧版提交，无法停止外部程序，交接前须核实已产生的影响。
+旧工单的执行者若已消失，仍须明确撤销。来源消失时原审查者可查到恢复待办。
+遇到 `restore_router`，须由操作人通过 `aca group router GROUP ID` 明确任命该会话，才能撤销或发布新版。
+
 ## 更多
 
 - [常用命令](commands.zh-CN.md):每条命令的说明

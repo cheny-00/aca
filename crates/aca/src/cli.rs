@@ -1024,6 +1024,27 @@ fn task_text(store: &Store, t: &Task, now: u64) -> String {
 /// `json`: `--json` (already taken out of the arguments before getting here)
 fn task_cmd(store: &Store, cfg: &config::Config, mut a: Args, json: bool, literal: Option<Vec<String>>) -> Res<i32> {
     let sub = a.next(SUB)?;
+    if sub == "ref" {
+        use aca_core::store::references::Action;
+        let mut body = String::new();
+        if matches!(a.0.first().map(String::as_str), Some("publish" | "submit")) {
+            std::io::stdin().read_to_string(&mut body).map_err(|e| e.to_string())?;
+        }
+        let args: Vec<_> = a.0.iter().map(String::as_str).collect();
+        let action = match args.as_slice() {
+            ["mine"] => Action::Mine,
+            ["publish", _, _, worker, reviewer] => Action::Publish { worker, reviewer, content: &body },
+            ["get", _, _] => Action::Get,
+            ["accept", _, _, sha] => Action::Accept(sha),
+            ["revoke", _, _, sha] => Action::Revoke(sha),
+            ["submit", _, _, sha] => Action::Submit(sha, &body),
+            ["review", _, _, sha, result, verdict] => Action::Review(sha, result, verdict),
+            _ => return Err("aca task ref publish|get|mine|accept|submit|review|revoke (aca help task)".into()),
+        };
+        let (n, rev) = if args.len() == 1 { (0, 0) } else { (task::number(args[1])?, task::number(args[2])?) };
+        println!("{}", store.reference(cfg, n, rev, action)?);
+        return Ok(0);
+    }
     let num = Tr::new("任务单号", "a task number");
     // Whose command this is: the session it runs in; outside any, yours
     let me = task::me(store);

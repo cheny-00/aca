@@ -754,10 +754,25 @@ The same notebook as e on a group in the interface writes. Notes follow their gr
                     Tr::new("task done [单号] [话…]", "task done [N] [TEXT…]"),
                     Tr::new("task set <单号> [-t 名字] [--criteria 标准] [--note 话] [--watch] [--no-watch]", "task set <N> [-t TITLE] [--criteria TEXT] [--note TEXT] [--watch] [--no-watch]"),
                     Tr::new("task rm <单号>", "task rm <N>"),
+                    Tr::same("task ref publish <N> <REV> <WORKER> <REVIEWER>"),
+                    Tr::same("task ref mine"),
+                    Tr::same("task ref get <N> <REV>"),
+                    Tr::same("task ref accept <N> <REV> <SHA256>"),
+                    Tr::same("task ref revoke <N> <REV> <SHA256>"),
+                    Tr::same("task ref submit <N> <REV> <SHA256>"),
+                    Tr::same("task ref review <N> <REV> <SHA256> <RESULTSHA256> <VERDICT>"),
                 ],
                 more: Tr::new(
                     "  add       新建一张,打印它的单号(#9)。最后的话是交的时候说的(和 --to 一起用)。没交给谁时,这个分组的 router 会收到一句
   ls        没完成的任务单,一张一行:单号、状态(· 待办  ● 在做  ✓ 完成)、名字、分组、做它的会话、多久前
+  ref       本地版本任务输出 JSON。所有参与会话须属于同组并使用组目录。版本任务只能通过 ref 更新。
+  publish   本组 router 从标准输入发布选定正文。使用完整会话 ID,从待办单的版本 1 开始
+  mine      列出自己负责的下一步，含待审、退件修订与撤销后的改派
+  get       读取指定版本、来源、摘要和结果
+  accept    核对正文 SHA256 后接单。仅 first_accept=true 时开始一次执行
+  revoke    来源 router 撤销未提交的执行资格。核对外部操作后再发布下一版本
+  submit    接单后从标准输入提交结果，审查通过才完成，退件由来源发布下一版本
+  review    指定审查者核对正文和结果摘要后给出 pass 或 redo
   show      一张单的全部
   give      交给一个会话:它收到这张单、你说的话、以及做完该运行的命令;原来在做的会话收到一句「不用再做」。
             id 写 - = 取回(变回待办)。交出一张已完成的 = 重新打开
@@ -784,6 +799,14 @@ The same notebook as e on a group in the interface writes. Notes follow their gr
             Handed to nobody, the group's router is told
   ls        the tickets not done, one a line: number, state (· todo  ● doing  ✓ done), title, group, the session
             doing it, how long ago
+  ref       local versioned tickets return JSON. Use the group directory for all participants. Only ref can update them.
+  publish   group router shares selected stdin with full session IDs, starting at revision 1 on a todo ticket
+  mine      list my next actions including reviews, revisions and revoked work
+  get       read this exact revision, its source, hashes and result
+  accept    verify the content SHA256 and claim this revision. Start work only on first_accept=true
+  revoke    source router withdraws unsubmitted work. Check external effects before publishing the next revision
+  submit    send accepted work from stdin for review. Only pass completes it. On redo the source publishes a new revision
+  review    designated reviewer checks both hashes and records pass or redo
   show      all of one ticket
   give      hand it to a session: it gets the ticket, what you said, and the command to run when it's done; the
             session that had it is told to stop. - for the id = take it back (it waits again). Handing over a done

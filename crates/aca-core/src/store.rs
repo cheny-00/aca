@@ -6,6 +6,8 @@
 //! to each session's own file (runtime.rs): hooks run on every event, and a dozen sessions writing one database would wait on
 //! each other's locks.
 
+pub mod references;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -348,6 +350,7 @@ impl Store {
             }
             tx.commit().map_err(e)?;
         }
+        store.upgrade_references()?;
         Ok(store)
     }
 
@@ -952,6 +955,14 @@ impl Store {
     /// Hand a ticket to a session (empty = to nobody: it waits again). `by`: who hands it over (a session's id, empty =
     /// you), `say`: what they said doing so. One that was done is open again
     pub fn task_give(&self, n: i64, session: &str, by: &str, say: &str) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_give(n, session, by, say));
+        }
+        self.ordinary_task(n)?;
+        self.assign_ticket(n, session, by, say)
+    }
+
+    fn assign_ticket(&self, n: i64, session: &str, by: &str, say: &str) -> Res<()> {
         let sql = "update tasks set session = ?2, given_by = ?3, given_at = ?4, say = ?5, done_at = 0, result = '' where n = ?1";
         self.task_change(n, sql, params![n, session, by, paths::now() as i64, say])
     }
@@ -978,6 +989,14 @@ impl Store {
     }
 
     pub fn task_done(&self, n: i64, result: &str) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_done(n, result));
+        }
+        self.ordinary_task(n)?;
+        self.finish_ticket(n, result)
+    }
+
+    fn finish_ticket(&self, n: i64, result: &str) -> Res<()> {
         let sql = "update tasks set done_at = ?2, result = ?3 where n = ?1 and done_at = 0";
         if self.conn.execute(sql, params![n, paths::now() as i64, result]).map_err(e)? == 1 {
             return Ok(());
@@ -988,12 +1007,20 @@ impl Store {
 
     /// Rewrite what's given of a ticket's title, what counts as done, and its line
     pub fn task_set(&self, n: i64, title: Option<&str>, criteria: Option<&str>, note: Option<&str>) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_set(n, title, criteria, note));
+        }
+        self.ordinary_task(n)?;
         let sql = "update tasks set title = coalesce(?2, title), criteria = coalesce(?3, criteria), note = coalesce(?4, note) where n = ?1";
         self.task_change(n, sql, params![n, title, criteria, note])
     }
 
     /// Delete a ticket for good
     pub fn task_remove(&self, n: i64) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_remove(n));
+        }
+        self.ordinary_task(n)?;
         self.task_change(n, "delete from tasks where n = ?1", [n])
     }
 }

@@ -1225,6 +1225,7 @@ fn kill_tmux(s: &Session) {
 pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
     let s = store.get(key)?;
     if on {
+        store.may_detach(&s.id)?;
         // Hiding the registration would orphan a process this backend cannot stop.
         if let Some(kind) = elsewhere(&s.id) {
             return Err(tr!("{} 仍在 {kind} 运行，请先在那边停止", "{} still runs in {kind}, stop it there first", s.id));
@@ -1250,6 +1251,7 @@ pub fn remove(store: &Store, key: &str) -> Res<(String, Option<String>)> {
 }
 
 fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
+    store.may_detach(&s.id)?;
     let title = status::title(&s, &runtime::load(&s.id));
     kill_tmux(&s);
     store.remove(&s.id)?;
@@ -1279,6 +1281,7 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
             if !seen.insert(s.id.clone()) {
                 return Err(tr!("重复的会话 {}", "duplicate session {}", s.id));
             }
+            store.may_detach(&s.id)?;
             Ok(s)
         })
         .collect();
@@ -1299,6 +1302,7 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
 /// tmux session name; empty if not running)
 pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
     let s = store.get(key)?;
+    store.may_detach(&s.id)?;
     let title = status::title(&s, &runtime::load(&s.id));
     let mut name = String::new();
     if let Some(p) = backend::find(&s.id) {

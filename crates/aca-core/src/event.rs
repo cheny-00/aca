@@ -45,6 +45,11 @@ pub const KNOWN: &[&str] = &[
     "task.done",
     "task.changed",
     "task.removed",
+    "task.ref.published",
+    "task.ref.accepted",
+    "task.ref.submitted",
+    "task.ref.reviewed",
+    "task.ref.revoked",
 ];
 
 /// Each event's own fields (not counting the common `ts` `event` `session`). This is part of the plugin interface (the
@@ -79,6 +84,11 @@ pub const FIELDS: &[(&str, &[&str])] = &[
     ("task.done", &["n", "group", "title", "by", "result", "routers"]),
     ("task.changed", &["n", "group", "title", "by"]),
     ("task.removed", &["n", "group", "title", "by"]),
+    ("task.ref.published", REF_FIELDS),
+    ("task.ref.accepted", REF_FIELDS),
+    ("task.ref.submitted", REF_FIELDS),
+    ("task.ref.reviewed", REF_FIELDS),
+    ("task.ref.revoked", REF_FIELDS),
 ];
 
 /// This event's own fields (no such event = empty)
@@ -296,3 +306,5 @@ mod tests {
         assert!(matches("*", "agent.waiting"));
     }
 }
+
+const REF_FIELDS: &[&str] = &["task_id", "revision", "ref", "sha256", "assignee", "reviewer", "result_sha256", "review"];

@@ -174,6 +174,29 @@ or waits for a confirmation, and the parent is woken: who it is, what happened, 
 already waited for a child with `aca wait`, that child's messages are marked delivered so it is not woken
 twice.
 
+## Versioned local work
+
+Use a group router and full session IDs in the same group and group directory.
+From the router, publish selected stdin on a todo ticket with
+`aca task ref publish N 1 WORKER REVIEWER < selection.txt`. Only the short ID goes to the inbox.
+Run `aca task ref mine` on startup and after a wake. It returns the current owner's
+`phase` and `next_action` even if all notifications failed. Read the exact revision
+with `aca task ref get N REV` and verify its SHA-256, including whitespace.
+
+| Phase | Owner | Next command |
+|---|---|---|
+| assigned | Worker | `aca task ref accept N REV SHA`. Start only if `first_accept=true` |
+| accepted | Worker | `aca task ref submit N REV SHA < result.txt` |
+| submitted | Reviewer | `aca task ref review N REV SHA RESULT_SHA pass` or replace `pass` with `redo` |
+| redo or revoked | Source router | Publish REV + 1 with the intended worker and reviewer |
+| approved | None | Ticket is done |
+
+The source router can run `aca task ref revoke N REV SHA` before submission.
+Check for external effects before handing off. Revocation blocks further submissions on that revision
+but cannot stop a running process. An old assignment missing its worker requires explicit revocation.
+If the source has disappeared, the pinned reviewer can see recovery work. For `restore_router`,
+the operator must appoint that session with `aca group router GROUP ID` before it can revoke or republish.
+
 ## More
 
 - [Everyday commands](commands.md): the commands one by one
