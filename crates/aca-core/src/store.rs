@@ -407,6 +407,18 @@ impl Store {
         self.set(id, "title_locked", &(locked as i64))
     }
 
+    pub(crate) fn attach_import(&self, previous: &Session, s: &Session) -> Res<()> {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        if &self.get(&s.id)? != previous {
+            return Err(t!("接管目标已改变", "adoption target changed").into());
+        }
+        self.set_account(&s.id, &s.tool, &s.account)?;
+        self.set_conv(&s.id, &s.conv)?;
+        self.set_args(&s.id, &s.args)?;
+        self.set_archived(&s.id, 0)?;
+        tx.commit().map_err(e)
+    }
+
     pub fn set_conv(&self, id: &str, conv: &str) -> Res<()> {
         self.set(id, "conv", &conv)
     }

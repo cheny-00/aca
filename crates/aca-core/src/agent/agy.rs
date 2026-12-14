@@ -236,7 +236,13 @@ impl Agent for Agy {
         let mut extra = super::extra(tool, s);
         let mut settings = serde_json::Map::new();
         for value in super::settings_args(&mut extra) {
-            settings.extend(super::settings_object(&value, &s.dir)?);
+            let next = super::settings_object(&value, &s.dir)?;
+            if let (Some(previous), Some(new)) = (settings.get("permissions"), next.get("permissions"))
+                && previous != new
+            {
+                return Err(crate::t!("权限设置冲突", "conflicting permission settings").into());
+            }
+            settings.extend(next);
         }
         if extra.iter().any(|a| a == "--settings") {
             return Err(crate::t!("--settings 后面需要一个值", "--settings needs a value").into());
@@ -284,6 +290,29 @@ impl Agent for Agy {
 
     fn interrupt_keys(&self) -> Option<&'static [Key]> {
         Some(&[Key::Escape])
+    }
+
+    fn prompt_mark(&self) -> Option<char> {
+        Some('>')
+    }
+
+    fn composer_visible(&self, lines: &[String]) -> bool {
+        // The same '>' selects options in permission prompts. Require the known composer footer.
+        let mut rows = lines.iter().rev().map(|l| l.trim()).filter(|l| !l.is_empty());
+        rows.next() == Some("? for shortcuts")
+            && rows.next() == Some(">")
+            && !rows.take(8).any(|l| l.to_ascii_lowercase().contains("esc to cancel") || l.contains("Run this command?"))
+    }
+
+    fn validate_adoption(&self, tool: &Tool, s: &Session, live: &Live, argv: &[String]) -> Res<()> {
+        let mut original = argv.to_vec();
+        let settings = super::settings_args(&mut original);
+        if original.iter().any(|x| x == "--settings")
+            || !settings.is_empty() && (live.args.is_none() || settings != super::settings_args(&mut super::extra(tool, s)))
+        {
+            return Err(crate::t!("无法保留原有权限设置", "cannot preserve original settings").into());
+        }
+        self.argv(tool, s, &How::Fresh, "aca").map(drop)
     }
 
     fn screen(&self, lines: &[String]) -> Seen {
@@ -415,7 +444,7 @@ mod tests {
     fn launch_merges_settings_files_and_json_and_preserves_argument_boundaries() {
         let dir = std::env::temp_dir().join(paths::short_id());
         fs::create_dir(&dir).unwrap();
-        let original = r#"{"colorScheme":"light","agentMode":"","title":{"type":"static"}}"#;
+        let original = r#"{"permissions":{"allow":[],"deny":["*"]},"colorScheme":"light","agentMode":"","title":{"type":"static"}}"#;
         fs::write(dir.join("my settings.json"), original).unwrap();
         let tool = Tool {
             cmd: strings(&["wrapper", "agy"]),
@@ -430,10 +459,12 @@ mod tests {
         let settings: Value = serde_json::from_str(&args[5]).unwrap();
         assert_eq!(
             settings,
-            json!({"colorScheme":"light", "agentMode":"", "x":1,
+            json!({"permissions":{"allow":[],"deny":["*"]},"colorScheme":"light", "agentMode":"", "x":1,
             "title":{"type":"command", "command":r#"'/it'\''s aca' hook-title agy"#}})
         );
         assert_eq!(fs::read_to_string(dir.join("my settings.json")).unwrap(), original);
+        let conflicting = Session { args: strings(&[r#"--settings={"permissions":{"allow":["*"]}}"#]), ..s.clone() };
+        assert!(Agy.argv(&tool, &conflicting, &How::Fresh, "aca").is_err());
         let fresh = Agy.argv(&Tool::default(), &Session::default(), &Agy.resume("", &Run::default()), "aca").unwrap();
         assert_eq!(fresh[..2], ["agy", "--settings"]);
         assert_eq!(serde_json::from_str::<Value>(&fresh[2]).unwrap().as_object().unwrap().len(), 1);

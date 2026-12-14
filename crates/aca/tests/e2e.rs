@@ -8302,3 +8302,63 @@ fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
     sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &id]);
     assert!(!lookup(&["session", "show", &id], "").status.success());
 }
+
+#[test]
+fn agy_adopt_imported_shell_preserves_identity_and_process() {
+    let Some(sb) = Sandbox::new("agy-adopt") else { return };
+    let db = sb.home.join(".local/share/agent-deck/profiles/default/state.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let sql = "create table groups(path text, sort_order integer, default_path text); insert into groups values('g',1,'');
+        create table instances(id text,title text,title_locked integer,group_path text,sort_order integer,tool text,account text,
+        project_path text,tool_data text,tmux_session text,archived_at integer,parent_session_id text,created_at integer);
+        insert into instances values('ad-77','testagy',1,'g',2,'shell','','/p','{}','agentdeck_agy',0,'',1790000000);";
+    assert!(Command::new("sqlite3").arg(&db).arg(sql).status().unwrap().success());
+    let aca = |args: &[&str]| at_home(&sb, args);
+    let settings = sb.home.join("permissions.json");
+    let policy = r#"{"permissions":{"allow":[],"deny":["*"]}}"#;
+    write(&settings, policy);
+    aca(&["import", "agent-deck", "--apply"]);
+    sb.tmux(&["new-session", "-d", "-s", "agentdeck_agy", "env AGENTDECK_INSTANCE_ID=ad-77 sleep 100"]);
+    let info = || sb.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]);
+    let original = info();
+    let reject = |args: &[&str]| {
+        let o = sb.cmd().env("HOME", &sb.home).args(args).output().unwrap();
+        assert!(!o.status.success());
+        assert_eq!(info(), original);
+        assert_eq!(sb.tmux(&["list-sessions", "-F", "#{session_name}"]), "agentdeck_agy");
+        assert_eq!(sb.json(&["show", "ad-77", "--json"])["tool"], "shell");
+    };
+    reject(&["adopt", "agentdeck_agy", "--as", "agy", "--", "--settings", "missing.json"]);
+    let set_tool = |tool: &str| {
+        assert!(Command::new("sqlite3").arg(&db).arg(format!("update instances set tool='{tool}'")).status().unwrap().success());
+    };
+    set_tool("codex");
+    reject(&["adopt", "agentdeck_agy", "--as", "agy", "--conv", "test-thread"]);
+    set_tool("shell");
+    let args = ["agentdeck_agy", "--as", "agy", "--conv", "test-thread", "--", "--settings", settings.to_str().unwrap()];
+    for prefix in [vec!["adopt", "-n", "--json"], vec!["adopt", "--json"]] {
+        let out = aca(&[prefix.as_slice(), &args].concat());
+        let plan = serde_json::from_str::<Value>(&out).unwrap();
+        for (key, expected) in [("tool", "agy"), ("id", "ad-77"), ("group", "g"), ("conv", "test-thread")] {
+            assert_eq!(plan[0][key], expected);
+        }
+        assert_eq!(plan[0]["args"], serde_json::json!(["--settings", settings]));
+    }
+    let row = sb.json(&["show", "ad-77", "--json"]);
+    assert_eq!(row["tool"], "agy");
+    assert_eq!(row["group"], "g");
+    assert_eq!(row["conv"], "test-thread");
+    assert_eq!(row["args"], serde_json::json!(["--settings", settings]));
+    assert!(!sb.run(&["adopt", "testagy", "--as", "codex"]).status.success());
+    assert_eq!(sb.json(&["show", "ad-77", "--json"]), row);
+    aca(&["release", "ad-77"]);
+    assert_eq!(info(), original);
+    // A released program still carries its agent-deck ID. Reattaching must not spawn a replacement.
+    let mut again = args;
+    again[0] = "testagy";
+    aca(&[&["adopt"][..], &again].concat());
+    assert_eq!(sb.json(&["show", "ad-77", "--json"])["tool"], "agy");
+    aca(&["release", "ad-77"]);
+    assert_eq!(info(), original);
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), policy);
+}

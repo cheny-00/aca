@@ -43,7 +43,7 @@ pub struct Opts {
     /// When given, used as the title (locked; no longer follows the one the agent sets)
     pub title: String,
     pub group: Option<String>,
-    /// `--as tool[:account]`: register as this without looking at the process (for when it's unrecognized or wrongly recognized)
+    /// `--as tool[:account]`: explicit identity, checked against the process and any import.
     pub spec: String,
     /// `--conv`: conversation id (give it yourself when it can't be recognized)
     pub conv: String,
@@ -57,7 +57,7 @@ pub struct Plan {
     pub s: Session,
     /// The registry already has this id (the row moved over from agent-deck that's still stopped): don't register anew, attach this
     /// tmux session to it
-    pub known: bool,
+    pub previous: Option<Session>,
     /// tmux's session id, the current session name, the agent's pane (Tern: the tab, its name, the block)
     pub sid: String,
     pub tmux: String,
@@ -283,6 +283,9 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
     }
     // Which pane the agent is in: the named one; if none is named, the first one with a recognizable agent; if none, the first pane
     let found = |p: &Pane| if p.dead { None } else { proc::agent_at(&w.kids, p.pid) };
+    if named.is_none() && all.len() > 1 && all.iter().filter(|p| found(p).is_some()).count() != 1 {
+        return Err(t!("有多个窗格,请指定其中一个", "ambiguous target, specify the pane").into());
+    }
     let pane = named
         .or_else(|| all.iter().copied().find(|p| found(p).is_some()))
         .or(all.first().copied())
@@ -316,33 +319,68 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
     let layer = agent::account(cfg, &*agent, &account)?;
     let argv: &[String] = image.as_ref().map_or(&[], |im| &im.argv);
     let mut live = agent.live(pid, home.as_deref(), argv, &crate::plugin::is_agent_dir);
-    let record = import::agent_deck_record(var("AGENTDECK_INSTANCE_ID").as_deref(), &pane.session);
+    let deck_id = var("AGENTDECK_INSTANCE_ID").filter(|x| !x.is_empty());
+    let record = import::agent_deck_record(deck_id.as_deref(), &pane.session);
+    if deck_id.as_ref().is_some_and(|id| record.as_ref().is_none_or(|r| r.s.id != *id)) {
+        return Err(t!("无法核对 agent-deck 身份", "cannot verify agent-deck identity").into());
+    }
     let known_args = [def.args.as_slice(), layer.args.as_slice()];
     let (mut s, more) = draft(pane, &tool, account, &live, &known_args, argv.len() > 1, record.as_ref(), opts);
     notes.extend(more);
+    let rows = store.sessions(true)?;
+    let old = record.as_ref().and_then(|r| rows.iter().find(|o| o.id == r.s.id));
+    let known = old.is_some();
+    let hooked = var("ACA_SESSION_ID").filter(|id| !id.is_empty() && !id.contains('/'));
+    let conflict = || {
+        t!("接管身份冲突,请检查工具、账号、会话和对话 id", "adoption conflict: check tool, account, session and conversation id")
+            .to_string()
+    };
+    if running.is_some_and(|(kind, _)| kind != agent.name())
+        || (!opts.conv.trim().is_empty() && !live.conv.is_empty() && live.conv != s.conv)
+        || record.as_ref().is_some_and(|r| hooked.as_ref().is_some_and(|id| *id != r.s.id))
+    {
+        return Err(conflict());
+    }
+    for prior in record.iter().map(|r| &r.s).chain(old) {
+        if prior.tool != "shell" && agent::of(cfg, prior)?.0.name() != agent.name()
+            || (!prior.account.is_empty() && !s.account.is_empty() && prior.account != s.account)
+            || (!prior.conv.is_empty() && !s.conv.is_empty() && prior.conv != s.conv && (live.conv.is_empty() || !opts.conv.is_empty()))
+        {
+            return Err(conflict());
+        }
+    }
+    if let Some(o) = old {
+        if s.conv.is_empty() {
+            s.conv.clone_from(&o.conv);
+        }
+        if s.account.is_empty() {
+            s.account.clone_from(&o.account);
+        }
+        if opts.args.is_none() && s.args.is_empty() {
+            s.args.clone_from(&o.args);
+        }
+        if opts.spec.is_empty() && o.tool != "shell" {
+            s.tool.clone_from(&o.tool);
+        }
+        s = Session { tool: s.tool, account: s.account, conv: s.conv, args: s.args, archived: 0, ..o.clone() };
+    } else {
+        s.id = hooked.clone().or_else(|| record.as_ref().map(|r| r.s.id.clone())).unwrap_or_else(|| session::fresh_id(store));
+        if rows.iter().any(|o| o.id == s.id) {
+            return Err(conflict());
+        }
+    }
+    if w.panes.iter().any(|p| p.id == s.id) || s.id.is_empty() || s.id.contains('/') || session::elsewhere(&s.id).is_some() {
+        return Err(conflict());
+    }
     // The conversation was given by hand / is the one agent-deck recorded: its record has to be found separately (Claude can't
     // resume without the record)
     if s.conv != live.conv {
         live.transcript =
             import::locate(cfg, agent.name(), &s.conv, &s.account).map(|(_, t)| t.to_string_lossy().into_owned()).unwrap_or_default();
     }
-    // id: one started by agent-deck keeps the id from that side. If the registry already has this row (moved over in bulk, still
-    // stopped): attach to it and leave that row unchanged
-    let old = record.as_ref().and_then(|r| registered(store, &r.s.id));
-    // That registration is already attached to another tmux session (shouldn't happen: the same row adopted twice): give this one a
-    // new id
-    let taken = old.as_ref().is_some_and(|o| w.panes.iter().any(|p| p.id == o.id));
-    let known = old.is_some() && !taken;
-    // This process was started by aca in the first place (released, then adopted again): the hooks it carries still report to the
-    // old id, so keep it, and state doesn't wait for a restart
-    let hooked = var("ACA_SESSION_ID").filter(|id| !id.is_empty() && !id.contains('/') && registered(store, id).is_none());
-    let from_deck = record.as_ref().filter(|_| old.is_none()).map(|r| r.s.id.clone());
-    match old {
-        // That row was moved over from agent-deck's registration, with no idea which arguments it carries: conversation and arguments go
-        // by what's on the process now, the rest is unchanged
-        Some(o) if !taken => s = Session { conv: if s.conv.is_empty() { o.conv.clone() } else { s.conv }, args: s.args, archived: 0, ..o },
-        _ => s.id = hooked.clone().or(from_deck).unwrap_or_else(|| session::fresh_id(store)),
-    }
+    let (_, mut restart) = agent::of(cfg, &s)?;
+    restart.args.extend(agent::account(cfg, &*agent, &s.account)?.args);
+    agent.validate_adoption(&restart, &s, &live, argv)?;
     if !known {
         s.order = store.next_order(&s.group);
         if !s.parent.is_empty() && registered(store, &s.parent).is_none() {
@@ -365,7 +403,7 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
         );
     }
     Ok(Plan {
-        known,
+        previous: old.cloned(),
         sid: sid.to_string(),
         tmux: pane.session.clone(),
         pane: pane.pane.clone(),
@@ -439,20 +477,24 @@ fn by_dir(store: &Store, s: &mut Session) -> Res<()> {
 pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     let mut s = p.s.clone();
     let target = &p.pane;
-    // Mark it on tmux first: if that session has just gone, this step fails and the registry is left alone
-    backend::get().mark(&p.sid, target, &s.id, p.pid).map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
-    backend::get().ensure_keys(&crate::plugin::hotkey_binds);
-    if !p.known
-        && let Err(e) = by_dir(store, &mut s).and_then(|()| store.insert(&s))
+    let world = World::read();
+    let current = world.panes.iter().find(|v| v.sid == p.sid && v.pane == p.pane && !v.dead);
+    if current.is_none_or(|v| proc::agent_at(&world.kids, v.pid).map_or(v.pid, |r| r.1) != p.pid)
+        || world.panes.iter().any(|v| v.id == s.id || v.sid == p.sid && !v.id.is_empty())
+        || store.sessions(true)?.iter().find(|o| o.id == s.id) != p.previous.as_ref()
     {
+        return Err(t!("接管目标已改变", "adoption target changed").into());
+    }
+    backend::get().mark(&p.sid, target, &s.id, p.pid).map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
+    let updated = match &p.previous {
+        Some(previous) => store.attach_import(previous, &s),
+        None => by_dir(store, &mut s).and_then(|()| store.insert(&s)),
+    };
+    if let Err(e) = updated {
         let _ = backend::get().unmark(&p.sid, target, backend::Unmark::Undo);
         return Err(e);
     }
-    if p.known {
-        store.set_conv(&s.id, &s.conv)?;
-        store.set_args(&s.id, &s.args)?;
-        store.set_archived(&s.id, 0)?;
-    }
+    backend::get().ensure_keys(&crate::plugin::hotkey_binds);
     let (_, r) = runtime::update(&s.id, |r| {
         r.locked = s.title_locked;
         r.note_conv(&s.conv);
@@ -626,7 +668,7 @@ mod tests {
                 account: "/h/.claude-x".into(),
                 ..Default::default()
             },
-            known: false,
+            previous: None,
             sid: "$1".into(),
             tmux: "t".into(),
             pane: "%1".into(),

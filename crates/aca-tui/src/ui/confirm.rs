@@ -2264,7 +2264,7 @@ mod tests {
                 args: vec!["--yolo".into()],
                 ..Default::default()
             },
-            known: false,
+            previous: None,
             sid: "$外".into(),
             tmux: "agentdeck_x".into(),
             pane: "%9".into(),

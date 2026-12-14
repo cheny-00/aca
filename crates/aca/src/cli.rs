@@ -1264,6 +1264,10 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
     };
     let mut out = vec![];
     for p in &plans {
+        if dry && json_out {
+            out.push(adopt_json(p, &p.tmux));
+            continue;
+        }
         if dry {
             println!("{}", tr!("将接管  {}", "would adopt  {}", adopt_line(store, p)));
             p.notes.iter().for_each(|n| println!("  · {n}"));
@@ -1285,7 +1289,7 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
         println!("  {group} · {}{args}", short_conv(&s.conv));
         p.notes.iter().for_each(|n| println!("  · {n}"));
     }
-    if json_out && !dry {
+    if json_out {
         println!("{}", serde_json::Value::Array(out));
     }
     if all && plans.is_empty() {
