@@ -2128,7 +2128,7 @@ mod tests {
         };
         app.confirm = Some(Confirm::Remove(r));
         let rows = reader_rows(&mut app, 46, 14);
-        for want in ["很长很长", "同时删除 worktree 目录", "⇄ 在别处打开，将被断开", "y 删除"] {
+        for want in ["很长很长", "保留 worktree 目录", "⇄ 在别处打开，将被断开", "y 删除"] {
             assert!(rows.iter().any(|r| r.contains(want)), "缺「{want}」:{rows:#?}");
         }
         app.confirm = None;

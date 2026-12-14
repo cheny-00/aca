@@ -139,7 +139,7 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
                  不写时:在某个会话里新建的进入它所在的组,否则不分组
   -w 分支        在这个分支的 git worktree 里启动:仓库的 .worktrees/<分支>(已写入 .git/info/exclude,主仓库的
                  git status 里看不到)。分支不存在时从目录当前的 HEAD 创建,存在就直接使用;worktree 的路径写到标准错误。
-                 aca rm 时干净的 worktree 一起删除,分支保留;有改动或未跟踪文件的保留。也可以写 --worktree
+                 aca rm 保留 worktree 和分支。也可以写 --worktree
   --parent id    作为哪个会话的子会话。不写时:在某个会话里运行这条命令就挂在它下面;写 - 表示不挂:
                  它算你的会话(结果通知你,不回到运行命令的那个会话),也不跟着进那个会话的组,要进哪个组用 -g 写
   --notify 哪些  在哪些事件上通知 parent(唤醒它):从 done failed exited waiting 中选(逗号分隔),all = 全部,
@@ -169,8 +169,8 @@ Prints the new session's id (the only line on standard output).
                   Default: run inside a session, the same group as that session; otherwise no group
   -w BRANCH       start in a git worktree on this branch: the repo's .worktrees/<BRANCH> (listed in .git/info/exclude,
                   so the main checkout's git status doesn't show it). A missing branch starts from the directory's
-                  current HEAD, an existing one is used; which worktree goes to standard error. aca rm removes a clean
-                  worktree with the session and keeps the branch; one with changes or untracked files stays.
+                  current HEAD, an existing one is used; which worktree goes to standard error. aca rm keeps the
+                  worktree and the branch.
                   Also --worktree
   --parent id     which session it's a child of. Default: run inside a session, that one; - for none: it is
                   yours (you are told what it does, not the session that ran the command), and it doesn't follow
@@ -924,10 +924,10 @@ paste them to another session and it can find this one. An error for one that is
                 usage: &[Tr::same("rm <id>…")],
                 more: Tr::new(
                     "对话记录归 agent 自己管理,不会删除。只想删除登记、让它继续运行:aca release。
-一次可以删除多个:各自的 agent 同时停下;删除不了的(没有这个会话)不影响其余的,命令最后报错并列出它们。",
+保留 worktree 和分支。批量删除前先解析所有目标。重复、歧义或不存在的目标会报错,其余目标照常处理。",
                     "Conversation records are the agent's own and stay. To only unregister and keep it running: aca release.
-Several at once: their agents are stopped side by side; one that can't be deleted (no such session) doesn't hold up the
-rest, and the command fails at the end naming it.",
+Worktrees and branches stay. All targets are resolved before deletion. Repeated, ambiguous or missing targets
+are reported as errors. The remaining sessions are still removed.",
                 ),
             },
         ],

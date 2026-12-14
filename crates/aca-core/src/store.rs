@@ -361,6 +361,14 @@ impl Store {
         }
     }
 
+    /// All names, including ambiguous and missing ones, are resolved against one SQLite snapshot.
+    pub(crate) fn resolve_batch(&self, keys: &[String]) -> Res<Vec<Res<Session>>> {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        let targets = keys.iter().map(|key| self.get(key)).collect();
+        tx.commit().map_err(e)?;
+        Ok(targets)
+    }
+
     pub fn insert(&self, s: &Session) -> Res<()> {
         self.conn
             .execute(

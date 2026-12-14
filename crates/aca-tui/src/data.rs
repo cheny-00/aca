@@ -112,7 +112,7 @@ pub struct Session {
     pub deck_id: String,
     /// What `B` copies: Path / Session
     pub info: String,
-    /// The session's directory is a git worktree made just for it: `d` deletes the directory too, and the confirmation must say so
+    /// The session is in a worktree. Removing the session keeps that directory.
     /// (no worktrees are made now, always false)
     pub worktree: bool,
     /// Fixed position in the list: (group's rank, sort_order within the group, creation time), all from the registry.

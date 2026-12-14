@@ -188,8 +188,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
             Ok((s, unsaid))
         }
         Err(e) => {
-            // Never started at all (the program isn't on PATH and the like): take back the registration, clean up the just-created
-            // clean worktree too, and leave no row in the list that can't start
+            // Undo the registration on failed launch. Leave any worktree and its contents intact.
             if backend::find(&s.id).is_none() {
                 if let Some((old, watch)) = previous
                     && store.undo_task_start(&old, &s.id, watch)?
@@ -1245,20 +1244,19 @@ pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
     Ok(())
 }
 
-/// Returns the displayed title of the deleted session
-/// Deletes it; returns the displayed title, and what happened to the worktree if it was started in one aca made (a clean
-/// one is deleted too, the branch is kept)
+/// Remove a session, keeping its working directory even if it looks like an ACA worktree.
 pub fn remove(store: &Store, key: &str) -> Res<(String, Option<String>)> {
-    let s = store.get(key)?;
+    remove_resolved(store, store.get(key)?)
+}
+
+fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
     let title = status::title(&s, &runtime::load(&s.id));
     kill_tmux(&s);
     store.remove(&s.id)?;
     runtime::remove(&s.id);
     crate::inbox::remove(&s.id);
     event::emit("session.removed", &s.id, json!({ "title": title }));
-    // Archived ones count as in use too: they'll carry on there once brought back
-    let others: Vec<String> = store.sessions(true).unwrap_or_default().into_iter().map(|o| o.dir).collect();
-    let worktree = crate::worktree::release(Path::new(&s.dir), |root| others.iter().any(|d| Path::new(d).starts_with(root)));
+    let worktree = crate::worktree::note(Path::new(&s.dir)).map(|note| tr!("已保留 {note}", "kept {note}"));
     Ok((title, worktree))
 }
 
@@ -1267,17 +1265,33 @@ pub fn remove(store: &Store, key: &str) -> Res<(String, Option<String>)> {
 /// (Rex ends a palette action after 30 seconds). One that can't be deleted (no such session) gets its error in its place;
 /// the rest go on
 pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<String>)>> {
-    let found: Vec<Session> = keys.iter().filter_map(|k| store.get(k).ok()).collect();
+    // Resolve every key before the first side effect. A name may stop being ambiguous after a deletion,
+    // and a repeated id could then resolve to another session whose title happens to be that id.
+    let mut seen = HashSet::new();
+    let targets = match store.resolve_batch(keys) {
+        Ok(targets) => targets,
+        Err(e) => return vec![Err(e); keys.len()],
+    };
+    let found: Vec<Res<Session>> = targets
+        .into_iter()
+        .map(|target| {
+            let s = target?;
+            if !seen.insert(s.id.clone()) {
+                return Err(tr!("重复的会话 {}", "duplicate session {}", s.id));
+            }
+            Ok(s)
+        })
+        .collect();
     let panes = backend::get().panes();
     std::thread::scope(|sc| {
-        for p in found.iter().filter_map(|s| backend::agent_pane(&panes, &s.id)) {
+        for p in found.iter().flatten().filter_map(|s| backend::agent_pane(&panes, &s.id)) {
             sc.spawn(move || {
                 halt(p);
                 let _ = backend::get().kill_session(&p.sid);
             });
         }
     });
-    keys.iter().map(|k| remove(store, k)).collect()
+    found.into_iter().map(|target| target.and_then(|s| remove_resolved(store, s))).collect()
 }
 
 /// Lets go (the reverse of [`crate::adopt`]): the registration is deleted, the tmux session stays as is with its processes

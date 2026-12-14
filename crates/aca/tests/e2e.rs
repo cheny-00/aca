@@ -2418,20 +2418,20 @@ fn a_worker_in_its_own_worktree_leaves_the_main_checkout_alone_and_rm_keeps_the_
     assert_eq!(sb.json(&["show", &id2, "--json"])["dir"], wt.to_string_lossy().as_ref());
 
     // Another session is still in it: delete one, the worktree stays
-    assert!(sb.aca(&["rm", &id]).contains("仍有其他会话在使用"));
+    assert!(sb.aca(&["rm", &id]).contains("已保留"));
     // Untracked files (probe scripts and the like): kept, no --force
     std::fs::write(wt.join("probe.sh"), "echo\n").unwrap();
     assert!(sb.aca(&["rm", &id2]).contains("已保留"));
     assert!(wt.is_dir());
-    // Clean now: the worktree is deleted, the branch and its commits are all still there
+    // Even a clean worktree stays, including the branch and its commits
     std::fs::remove_file(wt.join("probe.sh")).unwrap();
     std::fs::write(wt.join("b.txt"), "b\n").unwrap();
     git(&wt, &["add", "b.txt"]);
     git(&wt, &["commit", "-q", "-m", "work"]);
     let id3 = sb.aca(&["new", "fake", &repo.to_string_lossy(), "-w", "feat/x"]);
     let said = sb.aca(&["rm", &id3]);
-    assert!(said.contains("分支 feat/x 保留"), "{said}");
-    assert!(!wt.exists());
+    assert!(said.contains("已保留") && said.contains("分支 feat/x"), "{said}");
+    assert!(wt.join("b.txt").is_file());
     assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat/x"]), "work");
 
     // Not a repo, a bad branch name: not created
@@ -8225,4 +8225,46 @@ fn rm_takes_several_ids_and_names_the_ones_it_couldnt_delete() {
     // One id alone: as before, its error is the command's
     let o = sb.run(&["rm", "nope-nope"]);
     assert!(!o.status.success() && !String::from_utf8_lossy(&o.stderr).starts_with("nope-nope:"));
+}
+
+#[test]
+fn rm_freezes_ambiguous_names_before_removing_any_session() {
+    let Some(sb) = Sandbox::new("rm-ambiguous") else { return };
+    let held = || sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "duplicate"]);
+    let a = held();
+    let b = held();
+    let o = sb.run(&["rm", &a, "duplicate"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("duplicate"));
+    assert_eq!(sb.json(&["show", "duplicate", "--json"])["id"], b);
+}
+
+#[test]
+fn rm_freezes_duplicate_ids_even_if_another_title_matches() {
+    let Some(sb) = Sandbox::new("rm-twice") else { return };
+    let a = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "first"]);
+    let b = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &a]);
+    let o = sb.run(&["rm", &a, &a]);
+    assert!(!o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 1);
+    assert_eq!(sb.json(&["show", &b, "--json"])["title"], a);
+}
+
+#[test]
+fn rm_never_removes_a_foreign_worktree_or_ignored_data() {
+    let Some(sb) = Sandbox::new("rm-foreign") else { return };
+    let repo = Path::new(&sb.proj()).canonicalize().unwrap();
+    git(&repo, &["init", "-q"]);
+    write(&repo.join(".gitignore"), "ignored.tmp\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(&repo, &["worktree", "add", "-b", "outside", ".worktrees/outside"]);
+    let wt = repo.join(".worktrees/outside");
+    let external = sb.aca(&["new", "shell", &wt.to_string_lossy(), "--hold"]);
+    let own = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-w", "other"]);
+    let ignored = repo.join(".worktrees/other/ignored.tmp");
+    write(&ignored, "preserve");
+    sb.aca(&["rm", &external, &own]);
+    assert!(wt.join(".git").exists());
+    assert_eq!(std::fs::read_to_string(ignored).unwrap(), "preserve");
 }

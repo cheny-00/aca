@@ -8,9 +8,8 @@
 //! - The branch is named exactly what you gave, with no prefix: if it doesn't exist it starts from this directory's current
 //!   HEAD, if it does it's used as is. A `/` in the branch becomes `-` in the directory name
 //! - Created from a subdirectory of the repository, the session starts in the same subdirectory inside the worktree
-//! - On `aca rm`, if no other session is in it and it's clean (no changes and no untracked files), it's removed too; the branch
-//!   stays, so no commits are lost. One that isn't clean stays, and you're told where it is (no `--force`)
-//!
+//! - Removing a session keeps the worktree and its branch. Its path cannot establish who created it or whether
+//!   it contains ignored files, nested repositories or another user's work.
 //! - A repository mounted into a sandbox (see [`crate::sandbox`]): the worktree goes in the sandbox's workspace instead,
 //!   `worktrees/<repository>/<branch>`, and git runs inside it
 //!
@@ -91,8 +90,8 @@ pub fn make(dir: &Path, branch: &str) -> Res<PathBuf> {
     Ok(if !rel.as_os_str().is_empty() && d.is_dir() { d } else { path })
 }
 
-/// Which worktree opened by aca `dir` is in: (the worktree's root, the main repository's root)
-fn owner(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+/// Recognize the usual layout for display only.
+fn display_root(dir: &Path) -> Option<PathBuf> {
     let (main, _, _) = repo(dir)?;
     let under = match crate::sandbox::holding(&crate::config::load(), &main) {
         Some((_, b)) => b.worktrees().join(main.file_name()?),
@@ -100,32 +99,14 @@ fn owner(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     };
     let under = std::fs::canonicalize(&under).unwrap_or(under);
     let first = dir.strip_prefix(&under).ok()?.components().next()?;
-    Some((under.join(first), main))
+    Some(under.join(first))
 }
 
 /// A line for people: which worktree and which branch this directory is on
 pub fn note(dir: &Path) -> Option<String> {
-    let (root, _) = owner(dir)?;
+    let root = display_root(dir)?;
     let branch = git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     Some(tr!("worktree {}(分支 {branch})", "worktree {} (branch {branch})", root.display()))
-}
-
-/// After a session is deleted: if it started in a worktree aca opened and `used` says no other session is there, remove that
-/// worktree (the branch stays). Returns a line for people; a session not in a worktree returns None
-pub fn release(dir: &Path, used: impl Fn(&Path) -> bool) -> Option<String> {
-    let (root, main) = owner(dir)?;
-    let branch = git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
-    if used(&root) {
-        return Some(tr!("worktree {} 仍有其他会话在使用,已保留", "worktree {} is still used by another session; kept", root.display()));
-    }
-    Some(match git(&main, &["worktree", "remove", &root.to_string_lossy()]) {
-        Ok(_) => tr!("已删除 worktree {},分支 {branch} 保留", "deleted worktree {}; branch {branch} kept", root.display()),
-        Err(_) => tr!(
-            "worktree {} 中有未提交的改动或未跟踪的文件,已保留(分支 {branch})",
-            "worktree {} has uncommitted changes or untracked files; kept (branch {branch})",
-            root.display()
-        ),
-    })
 }
 
 #[cfg(test)]
