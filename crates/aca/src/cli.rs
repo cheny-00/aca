@@ -858,7 +858,7 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
                     None => return Err(tr!("没有分组 {path}", "no group {path}")),
                 },
                 Some(d) if d.is_empty() => store.group_set_dir(&path, "")?,
-                Some(d) => store.group_set_dir(&path, &real_dir(&d)?)?,
+                Some(d) => store.operator_group_dir(&path, &real_dir(&d)?)?,
             }
         }
         "order" => {

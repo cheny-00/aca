@@ -197,6 +197,15 @@ but cannot stop a running process. An old assignment missing its worker requires
 If the source has disappeared, the pinned reviewer can see recovery work. For `restore_router`,
 the operator must appoint that session with `aca group router GROUP ID` before it can revoke or republish.
 
+### Recover a legacy project directory
+
+If an older registry lost or changed a group's default directory, first back up the registry and verify
+the original project independently. Outside an ACA session, run `aca group dir GROUP ORIGINAL_DIRECTORY`.
+This explicit request can only restore an existing directory matching every pinned revision in the group.
+If another group owns it, history disagrees, or integrity checks fail, stop and investigate. Automatic
+group creation cannot repair history. Verify each revision again with `aca task ref get N REV` from an
+authorized session. The project name and immutable manifests stay unchanged.
+
 ## More
 
 - [Everyday commands](commands.md): the commands one by one

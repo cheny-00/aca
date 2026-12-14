@@ -8829,7 +8829,7 @@ fn independent_legacy_receipts_upgrade_without_replaying_history() {
 // Each call starts a fresh process. Check the public work list after every transition.
 fn lifecycle_scenario(case: &str) {
     let sb = Sandbox::new(case).expect("private tmux");
-    let group = if case == "history" { "parent/project" } else { "p" };
+    let group = if case.starts_with("history") { "parent/project" } else { "p" };
     let source = sb.aca(&["new", "fake", &sb.proj(), "-t", "source", "-g", group]);
     let new = |name: &str| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-t", name, "-g", group]);
     let worker = new("worker");
@@ -8927,7 +8927,7 @@ fn lifecycle_scenario(case: &str) {
     if case == "discover" {
         assert_eq!(mine(&reviewer)[0]["ref"], one["ref"]);
         assert_eq!(ok(call(&reviewer, &["get", &n, "1"], ""))["result"], "first");
-    } else if case == "history" {
+    } else if case.starts_with("history") {
         ok(review("redo"));
         ok(publish());
         ok(call(&replacement, &["accept", &n, "2", sha], ""));
@@ -8939,6 +8939,49 @@ fn lifecycle_scenario(case: &str) {
         let before = history();
         assert_eq!(before[0]["review"], "redo");
         assert_eq!(before[1]["review"], "pass");
+        if case == "history-repair" {
+            let db = rusqlite::Connection::open(sb.home.join("data/aca.db")).unwrap();
+            let original_dir = sb.proj();
+            let target = ["group", "dir", group, &original_dir];
+            let wrong = sb.home.join("wrong");
+            std::fs::create_dir(&wrong).unwrap();
+            let wrong = wrong.to_str().unwrap();
+            for previous in ["", wrong] {
+                // Simulate the previous group policy after approval. The second iteration
+                // leaves the C1 view installed, as on an already upgraded registry.
+                db.execute_batch("drop trigger ref_keep_project").unwrap();
+                db.execute("update groups set default_path=?1 where path=?2", [previous, group]).unwrap();
+                if previous.is_empty() {
+                    db.execute_batch("drop trigger ref_keep_group; drop view ref_projects;").unwrap();
+                } else {
+                    db.execute_batch(include_str!("../../aca-core/src/store/ref_keep_project.sql")).unwrap();
+                }
+                let get = call(&reviewer, &["get", &n, "1"], "");
+                assert!(!get.status.success() && get.stdout.is_empty());
+                if previous.is_empty() {
+                    assert!(String::from_utf8_lossy(&get.stderr).contains("task reference directory mismatch"));
+                }
+                assert!(!sb.as_session(&source, &target, "").status.success());
+                assert!(!sb.run(&["group", "dir", group, sb.home.to_str().unwrap()]).status.success());
+                assert!(!sb.run(&["group", "create", group, &original_dir]).status.success());
+                sb.aca(&["group", "create", "occupant", &original_dir]);
+                assert!(!sb.run(&target).status.success());
+                sb.aca(&["group", "rm", "occupant"]);
+                db.execute_batch("update task_refs set content='tampered' where revision=1").unwrap();
+                assert!(!sb.run(&target).status.success());
+                db.execute("update task_refs set content=?1 where revision=1", [before[0]["content"].as_str().unwrap()]).unwrap();
+                db.execute_batch("create trigger fail_repair before update of default_path on groups
+                                  begin select raise(abort,'injected failure'); end;").unwrap();
+                let failed = sb.run(&target);
+                assert!(!failed.status.success() && String::from_utf8_lossy(&failed.stderr).contains("injected failure"));
+                db.execute_batch("drop trigger fail_repair").unwrap();
+                assert_eq!(sb.aca(&["group", "dir", group]), previous);
+                assert!(db.execute("update groups set default_path=?1 where path=?2", [&original_dir, group]).is_err());
+                sb.aca(&target);
+                assert_eq!(history(), before);
+                assert!(!sb.run(&["group", "dir", group, wrong]).status.success());
+            }
+        }
         for path in [group, "parent"] {
             let rename = sb.run(&["group", "rename", path, "renamed"]);
             assert!(!rename.status.success() && String::from_utf8_lossy(&rename.stderr).contains("task reference history"));
@@ -9022,4 +9065,9 @@ fn lifecycle_removed() {
 #[test]
 fn lifecycle_approved_history_pins_the_project_and_ancestors() {
     lifecycle_scenario("history");
+}
+
+#[test]
+fn lifecycle_legacy_directory_recovery_checks_all_versions_and_rolls_back() {
+    lifecycle_scenario("history-repair");
 }

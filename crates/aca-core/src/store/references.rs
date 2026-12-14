@@ -24,6 +24,7 @@ create table if not exists task_refs(
 );
 create index if not exists task_refs_mine on task_refs(assignee,submitted_at);
 ";
+const PROJECT_GUARD: &str = include_str!("ref_keep_project.sql");
 const DENIED: &str = "reference unavailable for this session or project";
 const INVALID: &str = "invalid or inconsistent task reference";
 const STALE: &str = "wrong revision or digest";
@@ -105,6 +106,20 @@ impl Store {
         }
         if !self.has_view("ref_projects")? {
             self.conn.execute_batch(include_str!("ref_history.sql")).map_err(e)?;
+            self.conn.execute_batch(PROJECT_GUARD).map_err(e)?;
+            let mut mismatch = self.conn.prepare(
+                "select distinct g.path,g.default_path,json_extract(r.manifest,'$.root')
+                 from groups g join tasks t on t.group_path=g.path join task_refs r on r.task_id=t.n
+                 where json_extract(r.manifest,'$.project')=g.path",
+            ).map_err(e)?;
+            let mut rows = mismatch.query([]).map_err(e)?;
+            while let Some(row) = rows.next().map_err(e)? {
+                let path: String = row.get(0).map_err(e)?;
+                let dir: String = row.get(1).map_err(e)?;
+                if root(&dir).ok().as_deref() != row.get::<_, Option<String>>(2).map_err(e)?.as_deref() {
+                    eprintln!("task reference directory mismatch for {path:?}; verify the original directory before using aca group dir");
+                }
+            }
         }
         Ok(())
     }
@@ -159,7 +174,87 @@ impl Store {
         Ok(s)
     }
 
+    /// Only an explicit operator request may repair a legacy directory. Never
+    /// guess a root from a session, the working directory or the latest version.
+    pub fn operator_group_dir(&self, group: &str, dir: &str) -> Res<()> {
+        self.edit_tasks(|| {
+            if !self.has_view("ref_projects")? {
+                return self.group_set_dir(group, dir);
+            }
+            let old: String = self.conn.query_row("select default_path from groups where path=?1", [group], |r| r.get(0)).map_err(e)?;
+            if dir == old {
+                return self.group_set_dir(group, dir);
+            }
+            let mut query = self.conn.prepare(
+                "select t.group_path,r.task_id,r.revision from task_refs r left join tasks t on t.n=r.task_id
+                 where t.group_path=?1 or json_extract(r.manifest,'$.project')=?1 order by r.task_id,r.revision",
+            ).map_err(e)?;
+            let mut rows = query.query([group]).map_err(e)?;
+            let mut previous = None;
+            while let Some(row) = rows.next().map_err(e)? {
+                let n: i64 = row.get(1).map_err(e)?;
+                let rev: i64 = row.get(2).map_err(e)?;
+                let expected = match previous {
+                    Some((task, last)) if task == n => last + 1,
+                    _ => 1,
+                };
+                if rev != expected || row.get::<_, String>(0).map_err(e)? != group {
+                    return Err(INVALID.into());
+                }
+                if std::env::var_os("ACA_SESSION_ID").is_some() {
+                    return Err(DENIED.into());
+                }
+                self.verified_snapshot(n, rev, |m| {
+                    if m.project != group || m.root != dir {
+                        return Err("task reference history requires one matching original project directory".into());
+                    }
+                    Ok(())
+                })?;
+                previous = Some((n, rev));
+            }
+            drop(rows);
+            drop(query);
+            if previous.is_none() {
+                return self.group_set_dir(group, dir);
+            }
+            if root(dir)? != dir || root(&old).is_ok_and(|p| p == dir) {
+                return Err(DENIED.into());
+            }
+            self.dir_free(group, dir)?;
+            // SQLite DDL is transactional. The immediate writer lock spans all
+            // verification and the single compare-and-set. Other connections
+            // never see an unguarded schema. Any error rolls back the DDL too.
+            self.conn.execute_batch("drop trigger ref_keep_project").map_err(e)?;
+            let changed = self.conn.execute(
+                "update groups set default_path=?3 where path=?1 and default_path=?2",
+                params![group, old, dir],
+            ).map_err(e)?;
+            self.conn.execute_batch(PROJECT_GUARD).map_err(e)?;
+            let restored = self.conn.query_row(
+                "select exists(select 1 from groups where path=?1 and default_path=?2)",
+                params![group, dir], |r| r.get::<_, bool>(0),
+            ).map_err(e)?;
+            if changed != 1 || !restored || root(dir)? != dir {
+                return Err(INVALID.into());
+            }
+            self.dir_free(group, dir)
+        })
+    }
+
     fn snapshot(&self, n: i64, rev: i64, actor: &Session, dir: &str) -> Res<Snapshot> {
+        self.verified_snapshot(n, rev, |m| {
+            if m.project != actor.group
+                || m.root != dir
+                || ![(&m.source, m.source_created), (&m.assignee, m.assignee_created), (&m.reviewer, m.reviewer_created)]
+                    .contains(&(&actor.id, actor.created))
+            {
+                return Err(DENIED.into());
+            }
+            Ok(())
+        })
+    }
+
+    fn verified_snapshot(&self, n: i64, rev: i64, check_scope: impl FnOnce(&Manifest) -> Res<()>) -> Res<Snapshot> {
         let row=self.conn.query_row("select ref_id,manifest,content,assignee,published_at,wake_message,accepted_at,submitted_at,result,result_sha256,reviewed_at,verdict,revoked_at,revoked_by
         from task_refs where task_id=?1 and revision=?2",params![n,rev],|r|{
             let text=|i|r.get::<_,String>(i);
@@ -170,13 +265,7 @@ impl Store {
         let (key, manifest, content, worker, published, wake, accepted, submitted, result, digest, reviewed, verdict, revoked, revoked_by) =
             row;
         let m: Manifest = serde_json::from_str(&manifest).map_err(|_| INVALID)?;
-        if m.project != actor.group
-            || m.root != dir
-            || ![(&m.source, m.source_created), (&m.assignee, m.assignee_created), (&m.reviewer, m.reviewer_created)]
-                .contains(&(&actor.id, actor.created))
-        {
-            return Err(DENIED.into());
-        }
+        check_scope(&m)?;
         if m.task_id != n
             || m.revision != rev
             || worker != m.assignee
@@ -509,6 +598,37 @@ mod tests {
                 assert_eq!(rows, vec![(2, new.to_owned(), owner.map(str::to_owned), action.map(str::to_owned))], "{old} -> {new}");
             }
         }
+    }
+
+    #[test]
+    fn lifecycle_directory_repair_refuses_conflicting_valid_roots_and_invalid_manifests() {
+        let db = legacy();
+        db.upgrade_references().unwrap();
+        let first = root("/").unwrap();
+        let other = root(std::env::temp_dir().to_str().unwrap()).unwrap();
+        assert_ne!(first, other);
+        for (rev, dir) in [(1, &first), (2, &other)] {
+            let manifest = json!({
+                "task_id":1, "revision":rev, "project":"p", "root":dir,
+                "source":"source", "source_created":1, "source_tool":"fake", "source_conv":"original",
+                "assignee":"worker", "assignee_created":1, "reviewer":"reviewer", "reviewer_created":1,
+                "sha256":hash("body")
+            }).to_string();
+            db.conn.execute(
+                "insert into task_refs(task_id,revision,ref_id,manifest,content,assignee,published_at,
+                 accepted_at,submitted_at,result,result_sha256,reviewed_at,verdict)
+                 values(1,?1,?2,?3,'body','worker',1,2,3,'ok',?4,4,'pass')",
+                params![rev, hash(&manifest), manifest, hash("ok")],
+            ).unwrap();
+            assert!(db.snapshot(1, rev, &db.get("reviewer").unwrap(), dir).is_ok());
+        }
+        for dir in [&first, &other] {
+            assert!(db.operator_group_dir("p", dir).unwrap_err().contains("matching original"));
+        }
+        // Make both apparent roots match without updating the second manifest digest.
+        db.conn.execute("update task_refs set manifest=json_set(manifest,'$.root',?1) where revision=2", [&first]).unwrap();
+        assert_eq!(db.operator_group_dir("p", &first).unwrap_err(), INVALID);
+        assert_eq!(db.groups().unwrap()[0].default_path, "");
     }
 
     #[test]

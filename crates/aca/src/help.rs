@@ -655,6 +655,7 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
             在界面里选中分组按 r 也是它,之后还能修改默认目录
             版本任务固定分组路径和默认目录。即使已核准，也不能改名或删除该组及其上级。
   dir       查看 / 修改默认目录,'' 表示清除。一个目录只能作为一个组的默认目录
+            旧库目录失配时，由操作者在会话外指定所有历史版本共同记录的原目录。
   rm        子分组一并删除;组内的会话不会被停止或删除,而是移到上一级
   order     分组的顺序(一个数,小的在前)
   router    这个分组的 router(替你把这个分组的事分给会话的那个会话,界面左栏上的 @):只写分组 = 打印它的 id,
@@ -681,6 +682,7 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
             also lets you change the default directory
             Versioned tickets pin the group path and directory even after approval. Ancestors cannot be renamed or removed.
   dir       show / change the default directory; '' = forget it. A directory is the default of one group at most
+            To repair a legacy mismatch, run outside a session and name the original root shared by all revisions.
   rm        deletes subgroups too; sessions inside aren't stopped or deleted, they move up a level
   order     group position (a number, smaller first)
   router    the group's router (the session that hands the group's work to sessions for you; the @ on the
