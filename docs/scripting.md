@@ -79,7 +79,9 @@ For programs:
   scratch group (where sessions that belong to no project start, set by `[scratch] dir`) also has
   `"scratch": true`; no other group has the field. Its router is the desk that `aca msg desk` reaches.
 - `aca inbox <id> --json`: its messages as a JSON array, each with its sender, text and `stage` (whether
-  it was delivered).
+  it was delivered). A message marked `unconfirmed` may already be in the terminal. Check the target
+  with `aca screen <id>` before acting. ACA will not replay that message automatically. The inbox
+  keeps the full message body, even if an event or terminal preview is shortened.
 - `aca note ls --json`, `aca note show <NOTE-ID> --json`: a group's notes (one notebook per group; you and
   the sessions in it write there), each with its `text`, who wrote it (`by`: a session id, empty = you)
   and whether it's `pinned`. Run inside a session, the group is that session's; `aca note add 'text'`
@@ -99,10 +101,17 @@ For programs:
 
 ## Messages that wait for a good moment
 
-`aca send` types into the input box right now and needs the session idle. `aca msg` instead leaves the
-message in the session's inbox, and aca delivers it when it suits the agent, without touching the input
-box. Claude picks it up at once, joining the current turn if one is running. Codex queues it: an idle
-Codex starts a turn for it within seconds, a busy one after the current turn.
+Both commands check the destination before typing. A draft, an unrecognized input box, a busy
+session or a confirmation prompt blocks typing. This includes tools without a known prompt.
+For agy the supported empty composer is a bare `>` above `? for shortcuts`.
+
+`aca send` reports a keyboard operation. `aca msg` stores mail first. Pasted mail stays
+`unconfirmed` even after Enter. A connected Claude can also collect mail via its doorbell.
+Codex requires a live pane and thread identified by SessionStart. ACA appends a unique batch
+tag with message IDs to the queued input. Only an exact UserPromptSubmit on the bound thread
+confirms that batch. A failed queue attempt stays unconfirmed without a second attempt or
+paste fallback. Untagged legacy queue entries require manual review. A missing state file
+after creation of the receipt marker blocks collection until the ledger is restored.
 
 ```sh
 aca msg 3f2a 'the API spec changed, see docs/api.md'
@@ -116,7 +125,7 @@ and keeps an ordinary session running until delivery. A Claude router can stop a
 `aca start <id>` and `aca restart <id>` start a fresh conversation for a Claude router. An immediate `aca msg`
 to a stopped one starts it with the pending messages in its handoff. Delivery checks the idle limit even when the
 interface is closed. `aca stop --idle 3h` uses `[router] idle` for Claude routers. A Codex router stays up when
-idle, queues or holds messages while stopped, and resumes its saved conversation when started.
+idle, holds messages while stopped, and resumes its saved conversation when started.
 
 A script that relays what you say somewhere else (a chat bot, mail…) need not know which session to give it
 to: `desk` is the desk (the scratch group's router, see [many sessions](many-sessions.md)), which passes it

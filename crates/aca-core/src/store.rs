@@ -269,6 +269,29 @@ impl Store {
         Store::at(Connection::open(&path).map_err(e)?)
     }
 
+    // Independent committed copy: a well-formed older JSON file is not a valid receipt.
+    pub(crate) fn receipt_head(&self, id: &str) -> Res<Option<String>> {
+        if !self.conn.table_exists(None, "inbox_heads").map_err(e)? {
+            return Ok(None);
+        }
+        self.conn.query_row("select ledger from inbox_heads where session=?1", [id], |row| row.get(0)).optional().map_err(e)
+    }
+
+    pub(crate) fn save_receipt_head(&self, id: &str, body: &str) -> Res<()> {
+        self.conn.execute_batch("create table if not exists inbox_heads(session text primary key, ledger text not null)").map_err(e)?;
+        self.conn
+            .execute("insert into inbox_heads values(?1,?2) on conflict(session) do update set ledger=excluded.ledger", [id, body])
+            .map_err(e)?;
+        Ok(())
+    }
+
+    pub(crate) fn forget_receipts(&self, id: &str) -> Res<()> {
+        if self.conn.table_exists(None, "inbox_heads").map_err(e)? {
+            self.conn.execute("delete from inbox_heads where session=?1", [id]).map_err(e)?;
+        }
+        Ok(())
+    }
+
     pub fn memory() -> Store {
         Store::at(Connection::open_in_memory().unwrap()).unwrap()
     }

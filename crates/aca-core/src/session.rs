@@ -1330,9 +1330,15 @@ pub fn send(store: &Store, cfg: &Config, key: &str, text: &str, wait: Option<Dur
                     s.id
                 ));
             }
-            _ => break row.pane,
+            // A failed turn may be retried explicitly, still subject to the same composer check.
+            (State::Idle | State::Unread | State::Error, _) => break row.pane,
+            (State::Running, None) => return Err(t!("会话正在运行,未发送", "session busy, not sent").into()),
         }
     };
+    let (agent, _) = agent::of(cfg, &s)?;
+    if let Some(reason) = crate::inbox::input_blocked(&s, &*agent, &pane) {
+        return Err(reason.into());
+    }
     type_in(&pane, backend::Paste::Text(text))
 }
 

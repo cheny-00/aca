@@ -1506,7 +1506,8 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
     let Some(key) = key else {
         let mut any = false;
         for s in store.sessions(false)? {
-            let waiting = inbox::pending(&s.id).len();
+            let waiting =
+                inbox::list(&s.id)?.iter().filter(|(_, st)| matches!(st, inbox::Stage::Pending | inbox::Stage::Unconfirmed)).count();
             if waiting > 0 {
                 any = true;
                 println!(
@@ -1521,7 +1522,7 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         return Ok(0);
     };
     let s = store.get(&key)?;
-    let all = inbox::list(&s.id);
+    let all = inbox::list(&s.id)?;
     let tail = &all[all.len().saturating_sub(n)..];
     if json_out {
         let rows: Vec<serde_json::Value> = tail

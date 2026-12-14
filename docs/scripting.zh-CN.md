@@ -75,6 +75,8 @@ aca wait "$id" && aca output "$id"
   (不属于项目的会话在这里开,由 `[scratch] dir` 定)另有 `"scratch": true`,别的分组没有这个字段。它的 router
   就是 `aca msg desk` 送到的总台。
 - `aca inbox <id> --json`:它收到的消息,是一个 JSON 数组,每条带发件人、内容和 `stage`(是否已送达)。
+  标为 `unconfirmed` 的消息可能已进入终端,请先用 `aca screen <id>` 核对。aca 不会自动重发。
+  收件箱保留完整正文,事件和终端预览可能缩短。
 - `aca note ls --json`、`aca note show <笔记 id> --json`:分组的笔记(一个分组一本,你和组里的会话都能往里写),
   每条带全文 `text`、谁写的(`by`:会话 id,空 = 你)、是否置顶 `pinned`。在会话里运行时,就是那个会话的分组;
   `aca note add '…'` 写一条并打印它的 id。
@@ -90,9 +92,14 @@ aca wait "$id" && aca output "$id"
 
 ## 等合适的时机再送达的消息
 
-`aca send` 是立即在输入框里输入,要求会话空闲。`aca msg` 则把话放进会话的收件箱,由 aca 在合适的时候送达,
-不动它的输入框。Claude 会立即取走,正在运行就并入这一轮。Codex 放进它自己的队列:空闲时几秒内开始一轮,
-正在运行就等这一轮结束。
+两个命令都会在输入前检查目标。草稿、无法识别的输入框、忙碌或等待确认都会阻止输入。
+没有已知提示符的工具也会拒绝输入。agy 当前只识别 `? for shortcuts` 上一行单独的 `>`。
+
+`aca send` 成功只表示按键已发出。`aca msg` 先保存消息。粘贴后即使回车成功仍是 `unconfirmed`。
+连上门铃的 Claude 还可以主动取件。Codex 需要由 SessionStart 核实的窗格和对话。
+排队时会附上含消息 ID 的唯一批次标记。只有同一对话的 UserPromptSubmit 完整匹配才确认该批次。
+排队失败时保留未确认状态,不会自动重试或改用粘贴。旧版没有标记的队列记录需要人工核对。
+已有回执标记时丢失状态文件会停止取件,请先恢复状态文件。
 
 ```sh
 aca msg 3f2a 'API 文档改了,看 docs/api.md'
@@ -103,7 +110,7 @@ aca inbox 3f2a                              # 收到了什么,送达了没有
 定时的消息在 `aca inbox` 里显示为 `[定时 12:27]`,在列表里标题后面显示 `◷ 12:27`;送达之前,
 普通会话不会因为空闲被自动停止。Claude router 可以先停,到点由消息唤醒。
 
-`aca start <id>` 和 `aca restart <id>` 对 Claude router 都开新对话。用 `aca msg` 给停着的 Claude router 发话会启动它,待送的话进交接。即使界面没开,投递时也会检查这班是否已经闲满时限。`aca stop --idle 3h` 对 Claude router 用 `[router] idle` 的时限。Codex router 空闲时不停,停着时来话排队或暂存,启动时继续原对话。
+`aca start <id>` 和 `aca restart <id>` 对 Claude router 都开新对话。用 `aca msg` 给停着的 Claude router 发话会启动它,待送的话进交接。即使界面没开,投递时也会检查这班是否已经闲满时限。`aca stop --idle 3h` 对 Claude router 用 `[router] idle` 的时限。Codex router 空闲时不停,停着时来话暂存,启动时继续原对话。
 
 替你把别处的话转进来的脚本(聊天软件的机器人、邮件……)不用知道该交给哪个会话:发给 `desk` 就是交给总台
 (随手问那个分组的 router,见[会话多了以后](many-sessions.zh-CN.md)),由它分发;`--via` 写上是从哪来的,

@@ -134,6 +134,14 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
         false if agent.name() == "codex" => backend::find(&id).map(|p| (p.pid, p.seen.attached > 0, p.title)).unwrap_or_default(),
         false => Default::default(),
     };
+    // Do not let another pane's inherited environment bind this session to its thread.
+    let local_codex = agent.delivery() == Delivery::Queue
+        && !pane.is_empty()
+        && pid != 0
+        && backend::find(&id).is_some_and(|p| !p.dead && p.pane == pane && p.pid == pid);
+    if agent.delivery() == Delivery::Queue && !pane.is_empty() && !local_codex {
+        return None;
+    }
     let mut batch = vec![];
     // Claude hands every hook its own inbox socket (each session its own, never a parent's): kept so other sessions can be
     // told where to send to (`aca show --json`'s `peer`)
@@ -141,6 +149,19 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
     let (before, after) = runtime::update(&id, |r| {
         if !r.current_shift() {
             return;
+        }
+        if agent.delivery() == Delivery::Queue {
+            if std::env::var("ACA_QUEUE_LAUNCH").is_ok_and(|launch| launch != r.queue_launch) {
+                return;
+            }
+            let thread = v["session_id"].as_str().unwrap_or("");
+            if v["hook_event_name"] == "SessionStart" {
+                r.queue_binding = (local_codex && !thread.trim().is_empty()).then(|| (thread.to_owned(), pane.clone(), pid));
+            } else if v["hook_event_name"] == "SessionEnd"
+                || r.queue_binding.as_ref().is_some_and(|(bound, _, _)| !thread.is_empty() && thread != bound)
+            {
+                r.queue_binding = None;
+            }
         }
         batch = match snapshot {
             Some(s) => {
@@ -163,6 +184,13 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
     });
     if !after.current_shift() {
         return None;
+    }
+    if local_codex && after.queue_first_thread.is_empty() && after.queue_binding.is_some() && inbox::verified_pane(&id, &after).is_some() {
+        runtime::update(&id, |r| {
+            if r.queue_first_thread.is_empty() && r.queue_launch == after.queue_launch && r.queue_binding == after.queue_binding {
+                r.queue_first_thread.clone_from(&after.conv);
+            }
+        });
     }
     let (titled, title_events) = retitle(&id, |r| agent.title(r, &pane_title));
     if let Some((_, events)) = batch.last_mut() {
@@ -316,7 +344,8 @@ fn settle(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value, events: 
     // deliver it again
     let ev = v["hook_event_name"].as_str().unwrap_or("");
     if !matches!(ev, "Stop" | "StopFailure") || events.iter().any(|(name, _)| matches!(*name, "turn.done" | "turn.failed")) {
-        inbox::on_hook(id, ev, v["prompt"].as_str().unwrap_or(""), agent.delivery() == Delivery::Bell);
+        let thread = (agent.delivery() == Delivery::Queue).then(|| v["session_id"].as_str()).flatten();
+        inbox::on_hook(id, ev, v["prompt"].as_str().unwrap_or(""), agent.delivery() == Delivery::Bell, thread);
     }
     for (name, mut data) in events {
         if matches!(name, "turn.done" | "turn.failed" | "agent.waiting")

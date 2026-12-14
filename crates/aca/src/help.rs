@@ -823,7 +823,7 @@ To start a session on one: aca new … --task <N>.",
   --wait 秒    它正在运行 / 等待回应时先等它空闲,最多等这么久,到时仍未空闲就不发送(退出码 1);不写时不等待,直接发送
 
 未运行的会话无法发送。不带 --wait 时如果它在等待确认:不输入(回车可能直接选中默认选项),报错;要替它回答请用 aca answer。
-给别的会话传话(不动它的输入框、它不方便时先保存)请用 aca msg。",
+草稿、忙碌、无法识别输入框或 Codex 对话未核实都会拒绝。成功只表示按了回车。需要先保存请用 aca msg。",
                     "  id             default: typed in a window you opened inside a session's tmux, that session
   -m TEXT        default: read standard input (several lines are fine: it's pasted, not sent several times)
   --wait SECS    running / waiting for you: wait until it's idle, up to this long; still busy then: don't send
@@ -831,7 +831,8 @@ To start a session on one: aca new … --task <N>.",
 
 Can't send to one that isn't running. Without --wait, one waiting for a confirmation isn't typed into (Enter might
 pick the default option): it's an error; to answer for it use aca answer.
-To pass a message to another session (without touching its input box, kept until it's convenient) use aca msg.",
+A draft, a busy session, an unknown input box or an unverified Codex thread blocks input.
+Success only means Enter was pressed. Use aca msg to store a message first.",
                 ),
             },
             Cmd {
@@ -959,17 +960,18 @@ are reported as errors. The remaining sessions are still removed.",
 在某个会话里发送的,发件人是那个会话;在外面发送的,发件人是「你」。
 
 发给停着的 Claude router 会启动新对话,交接里带上待送的话;投递时发现已经闲满时限也会先换班。
-停着的 Codex router 暂存或排队,下次手动启动后继续原对话。
+停着的 Codex router 暂存消息,下次手动启动后继续原对话。
 送达方式取决于对方的工具:
   Claude    它空闲、输入框为空且你没有正在输入时,把你的话和 router 附了你原话的消息打进输入框。
             其余情况按门铃:它自己监视一个文件,文件一变就取走消息,作为系统提示交给模型。空闲时立即开始一轮,
             运行中就并入这一轮,等待确认时等确认完再送达
-  Codex     放进它自己的队列(codex queue):空闲时 10 秒内自己开始一轮,运行中就等这一轮结束。
+  Codex     核实窗格与对话后使用 codex queue。未核实则暂存,不改用粘贴。
             你刚按 Esc 中断它时不去催,等你的下一轮结束后再送达
-  输入      以上两种都用不了时(接管来的、没接上门铃的 Claude;还没说过话的 Codex;其他 agent):
+  输入      以上两种都用不了时(没接上门铃的 Claude、能识别空输入框的其他 agent):
             只在它空闲、你没在那一格输入、输入框里没有你未发送的文字时才输入,否则过一会儿再试
 暂时无法送达的先保存,等它这一轮结束或重新启动时再送达。shell 会话不接收消息。
-放进队列或输入进去的话,你发的保持原样,别的会话发的前面多一行「[aca] 来自会话 …」,
+按回车或排队失败时标为未确认,不会自动重发。Codex 排队附带批次标记,需要同一对话的完整回执。
+别的会话发的前面多一行「[aca] 来自会话 …」,
 router 转交你这轮说的话时,aca 会替它给每个收件会话附一次你的原话。
 
 派出会话时要求了通知(aca new --notify done,或 config.toml 的 [inbox] notify)的,被派出的会话在一轮结束、
@@ -989,17 +991,18 @@ router 转交你这轮说的话时,aca 会替它给每个收件会话附一次�
 Sent from inside a session, the sender is that session; from outside it's \"you\".
 
 A message to a stopped Claude router starts a fresh conversation with pending mail in the handoff. Delivery also
-checks for an expired idle shift. A stopped Codex router holds or queues mail until you start it and resume.
+checks for an expired idle shift. A stopped Codex router holds mail until you start it and resume.
 How it gets in depends on the agent:
   Claude    when idle with an empty input box and you aren't typing, receives your words directly in the box.
             This includes router messages quoting you. Otherwise it watches a doorbell file and picks up a system note.
             Idle: a turn starts right away; running: it joins this turn; waiting for a confirmation: after that
-  Codex     goes into its own queue (codex queue): idle, it starts a turn within 10 seconds; running, after this turn.
+  Codex     uses codex queue only for a verified live thread. No paste fallback.
             Right after you press Esc to interrupt it, no nudging: delivered after your next turn finishes
-  typing    when neither works (an adopted Claude without the doorbell; a Codex that hasn't talked yet; other agents):
+  typing    when neither works (Claude without a doorbell or another agent with a recognized composer):
             only typed when it's idle, you're not typing in that pane and its input box has nothing unsent
 What can't be delivered is kept and delivered when this turn ends or it starts again. Shell sessions don't take any.
-Queued or typed messages carry your words as written.
+A paste or failed queue attempt stays unconfirmed without automatic retry.
+Codex queue messages include a batch tag. Receipts require the complete input on the same thread.
 Another session's message gets a line \"[aca] from session …\" in front.
 When a router dispatches during a turn you opened, aca includes your words once per recipient.
 

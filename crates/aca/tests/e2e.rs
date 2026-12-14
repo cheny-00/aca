@@ -1848,8 +1848,9 @@ fn a_message_to_codex_goes_into_its_own_queue_and_waits_while_it_is_busy() {
     // Sent by you: queued as is, without the "forwarded from another session" wrapper (Codex would take that as an injection)
     assert_eq!(args[6], "先看看 README", "{q}");
     assert!(sb.until(|| stage(0) == "queued"), "{}", stage(0));
-    // Codex started a turn for it: UserPromptSubmit carries the original text, recorded as delivered
-    hook(r#"{"hook_event_name":"UserPromptSubmit","session_id":"th-1","prompt":"先看看 README"}"#);
+    // The hook must echo the queue payload including the batch identifier.
+    let wire = q.split_once("--message\n").unwrap().1.strip_suffix("\n----\n").unwrap();
+    hook(&serde_json::json!({"hook_event_name":"UserPromptSubmit","session_id":"th-1","prompt":wire}).to_string());
     assert_eq!(stage(0), "got");
 
     // It's running: another message is held first, and queued as soon as this turn finishes
@@ -1959,11 +1960,11 @@ fn without_a_doorbell_a_message_is_typed_in_only_when_the_input_box_is_empty() {
     // Only a gray placeholder hint: type it in, together with the held one
     sb.set_screen(&id, &pane, "❯ \x1b[2mTry \"fix typecheck errors\"\x1b[0m");
     let said = sb.aca(&["msg", &id, "跑一下 e2e"]);
-    assert!(said.contains("已输入并发送"), "{said}");
+    assert!(said.contains("已按回车,收件未确认"), "{said}");
     let screen = sb.wait_screen(&pane, "跑一下 e2e");
     assert!(screen.contains("补一下测试") && screen.contains("跑一下 e2e") && !screen.contains("[aca]"), "{screen}");
     let inbox = sb.json(&["inbox", &id, "--json"]);
-    assert!(inbox.as_array().unwrap().iter().all(|m| m["stage"] == "got"), "{inbox}");
+    assert!(inbox.as_array().unwrap().iter().all(|m| m["stage"] == "unconfirmed"), "{inbox}");
     // A shell session doesn't take it: typed in, it would become a command
     let sh = sb.aca(&["new", "shell", &sb.proj()]);
     assert!(sb.aca(&["msg", &sh, "ls"]).contains("shell"));
@@ -6798,7 +6799,7 @@ fn delivery_methods(sb: &Sandbox, id: &str) -> Vec<Value> {
 }
 
 #[test]
-fn connected_claude_rings_the_bell_when_pasting_fails() {
+fn connected_claude_does_not_ring_after_ambiguous_paste_failure() {
     use std::os::unix::fs::PermissionsExt;
     let Some(sb) = Sandbox::new("paste-error") else { return };
     let w = bell_worker(&sb);
@@ -6824,9 +6825,10 @@ PATH="$TEST_TMUX_PATH" exec tmux "$@"
     let out = cmd.args(["msg", &w, "可以"]).output().unwrap();
     assert!(sb.home.join("paste-failed").exists());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("已按门铃"));
-    assert!(sb.until(|| std::fs::read_to_string(sb.home.join("bell-submit")).is_ok_and(|s| s.contains("「可以」"))));
-    assert_eq!(delivery_methods(&sb, &w), ["bell"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("未确认"));
+    assert_eq!(sb.json(&["inbox", &w, "--json"])[0]["stage"], "unconfirmed");
+    assert_eq!(sb.as_session(&w, &["inbox", "take"], "{}").status.code(), Some(0));
+    assert!(delivery_methods(&sb, &w).is_empty());
 }
 
 #[test]
@@ -6840,9 +6842,9 @@ fn connected_claude_types_when_idle_and_rings_while_busy_or_with_a_draft() {
     let before = std::fs::read(&bell).unwrap();
     let send = || sb.aca(&["msg", &w, "可以"]);
     let submits = || session_events(&sb, &w, "turn.started");
-    assert!(send().contains("已输入并发送"));
+    assert!(send().contains("已按回车,收件未确认"));
     assert!(sb.until(|| submits().iter().any(|e| e["prompt"] == "可以")));
-    assert_eq!(delivery_methods(&sb, &w), ["type"]);
+    assert!(delivery_methods(&sb, &w).is_empty());
     assert_eq!(std::fs::read(bell).unwrap(), before);
 
     assert!(send().contains("已按门铃"));
@@ -6852,7 +6854,7 @@ fn connected_claude_types_when_idle_and_rings_while_busy_or_with_a_draft() {
     assert!(send().contains("已按门铃"));
     assert!(sb.until(|| submits().len() == 3));
     assert!(submits()[1..].iter().all(|e| e["prompt"].as_str().unwrap().starts_with("<task-notification>")));
-    assert_eq!(delivery_methods(&sb, &w), ["type", "bell", "bell"]);
+    assert_eq!(delivery_methods(&sb, &w), ["bell", "bell"]);
     assert!(sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("❯ 我的草稿"));
     // Submit the draft still in the fake's input buffer, checking its actual contents.
     sb.tmux(&["send-keys", "-t", &pane, "Enter"]);
@@ -6879,16 +6881,16 @@ fn connected_claude_leaves_peer_mail_in_a_mixed_batch_until_stop() {
     assert!(sb.until(|| session_events(&sb, &w, "turn.started").iter().any(|e| e["prompt"] == "可以")));
     let mail = sb.json(&["inbox", &w, "--json"]);
     assert_eq!(mail[0]["stage"], "pending");
-    assert_eq!(mail[1]["stage"], "got");
-    assert_eq!(delivery_methods(&sb, &w), ["type"]);
+    assert_eq!(mail[1]["stage"], "unconfirmed");
+    assert!(delivery_methods(&sb, &w).is_empty());
     assert_eq!(std::fs::read(&bell_path).unwrap(), before);
     sb.hook(&w, "", r#"{"hook_event_name":"Stop","last_assistant_message":"完成"}"#);
     assert!(sb.until(|| sb.home.join("bell-submit").is_file()));
     assert_eq!(session_events(&sb, &w, "turn.started").len(), 2);
     let deliveries = session_events(&sb, &w, "message.delivered");
-    assert_eq!(deliveries.len(), 2);
-    assert_eq!((&deliveries[0]["id"], &deliveries[1]["id"]), (&mail[1]["id"], &mail[0]["id"]));
-    assert_eq!(deliveries[1]["how"], "bell");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["id"], mail[0]["id"]);
+    assert_eq!(deliveries[0]["how"], "bell");
     assert_ne!(std::fs::read(&bell_path).unwrap(), before);
     let bell = std::fs::read_to_string(sb.home.join("bell-submit")).unwrap();
     assert!(bell.contains("同事写的") && !bell.contains("可以"), "{bell}");
@@ -6906,14 +6908,14 @@ fn connected_claude_receives_interface_replies_as_user_mail() {
     ui.pick("worker");
     ui.keys(&["s", "text:可以", "Enter"]);
     assert!(sb.until(|| session_events(&sb, &w, "turn.started").iter().any(|e| e["prompt"] == "可以")));
-    assert_eq!(delivery_methods(&sb, &w), ["type"]);
+    assert!(delivery_methods(&sb, &w).is_empty());
     ui.keys(&["s", "text:再说一句"]);
     sb.tmux(&["select-pane", "-T", "⠋ Working", "-t", &pane]);
     ui.keys(&["Enter"]);
     assert!(sb.until(|| std::fs::read_to_string(sb.home.join("bell-submit")).is_ok_and(|s| s.contains("再说一句"))));
     let mail = sb.json(&["inbox", &w, "--json"]);
     assert!(mail.as_array().unwrap().iter().all(|m| m["from"] == "you" && m["kind"] == "msg" && m["at"] == 0 && m["what"] == ""));
-    assert_eq!(delivery_methods(&sb, &w), ["type", "bell"]);
+    assert_eq!(delivery_methods(&sb, &w), ["bell"]);
 }
 
 #[test]
@@ -6944,8 +6946,8 @@ fn connected_claude_router_types_channel_mail_and_only_its_first_quote_to_a_work
     assert_eq!(mail[0]["quoted"], true);
     assert!(mail[1].get("quoted").is_none());
     assert_eq!(mail[1]["text"], "第二句");
-    assert_eq!(delivery_methods(&sb, &w), ["type", "bell"]);
-    assert_eq!(delivery_methods(&sb, &r), ["type"]);
+    assert_eq!(delivery_methods(&sb, &w), ["bell"]);
+    assert!(delivery_methods(&sb, &r).is_empty());
     assert_eq!(std::fs::read_to_string(sb.home.join(format!("got-{r}"))).unwrap(), format!("{words}\n"));
     sb.hook(&r, "", r#"{"hook_event_name":"Stop","last_assistant_message":"已转交"}"#);
     assert_eq!(session_events(&sb, &r, "turn.done").last().unwrap()["via"], "Discord");
@@ -7596,7 +7598,7 @@ exec "$REAL_TMUX" "$@"
         assert!(result.status.success(), "{result:?}");
         String::from_utf8(result.stdout).unwrap()
     };
-    assert!(send_at_age(600, "warm").contains("已输入并发送"));
+    assert!(send_at_age(600, "warm").contains("已按回车,收件未确认"));
     assert_eq!(show()["conv"], first);
     assert_eq!(sb.as_session(&id, &["inbox", "take"], "").status.code(), Some(0));
     assert!(send_at_age(3601, "cold").contains("新一班"));
@@ -7928,10 +7930,17 @@ fn channel_mail_to_ordinary_agents_preserves_the_input_and_tracks_its_turn() {
         if kind == "codex" {
             assert!(sb.queued().contains(&format!("--message\n{words}\n")));
         } else {
-            assert!(sent.contains("已输入并发送"), "{sent}");
+            assert!(sent.contains("已按回车,收件未确认"), "{sent}");
             assert!(sb.wait_screen(&pane, words).contains(words));
         }
-        let submit = |text| sb.hook_as(kind, &id, &pane, &json!({"hook_event_name":"UserPromptSubmit","prompt":text}).to_string());
+        let submit = |text| {
+            sb.hook_as(
+                kind,
+                &id,
+                &pane,
+                &json!({"hook_event_name":"UserPromptSubmit","session_id":"channel-thread","prompt":text}).to_string(),
+            )
+        };
         let done = || {
             sb.hook_as(kind, &id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"received"}"#);
             sb.aca(&["events", "-n", "50"])
@@ -7940,7 +7949,8 @@ fn channel_mail_to_ordinary_agents_preserves_the_input_and_tracks_its_turn() {
                 .rfind(|e| e["session"] == id && e["event"] == "turn.done")
                 .unwrap()
         };
-        submit(words);
+        let q = sb.queued();
+        submit(if kind == "codex" { q.split_once("--message\n").unwrap().1.strip_suffix("\n----\n").unwrap() } else { words });
         assert_eq!(done()["via"], "Matrix");
         submit("local");
         assert!(done().get("via").is_none());
@@ -8270,6 +8280,68 @@ fn rm_never_removes_a_foreign_worktree_or_ignored_data() {
 }
 
 #[test]
+fn inbox_take_requires_a_persisted_receipt() {
+    let Some(sb) = Sandbox::new("take-error") else { return };
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    sb.aca(&["msg", &id, "private-test-body"]);
+    let dir = sb.home.join("state/inbox");
+    let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+    for ext in ["state", "lock"] {
+        let p = dir.join(format!("{id}.{ext}"));
+        if p.is_file() {
+            std::fs::remove_file(&p).unwrap();
+        }
+        std::fs::create_dir(&p).unwrap();
+        let o = take();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("private-test-body"));
+        std::fs::remove_dir(p).unwrap();
+    }
+    // The ledger is readable but its atomic replacement fails. Hold stdin open until the
+    // temporary path for this child is occupied, then let take_cmd proceed.
+    let child = sb
+        .cmd()
+        .args(["inbox", "take"])
+        .env("ACA_SESSION_ID", &id)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let temp = dir.join(format!(".{id}.state.{}.tmp", child.id()));
+    std::fs::create_dir(&temp).unwrap();
+    let blocked = child.wait_with_output().unwrap();
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&blocked.stderr).contains("private-test-body"));
+    std::fs::remove_dir(temp).unwrap();
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    let o = take();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("private-test-body"));
+    assert_eq!(take().status.code(), Some(0));
+    let state = dir.join(format!("{id}.state"));
+    std::fs::remove_file(&state).unwrap();
+    assert_eq!(take().status.code(), Some(1));
+    assert_eq!(delivery_methods(&sb, &id).len(), 1);
+    write(&state, "{broken");
+    assert_eq!(take().status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(state).unwrap(), "{broken");
+}
+
+#[test]
+fn inbox_preserves_long_messages_and_reports_failed_writes() {
+    let Some(sb) = Sandbox::new("long-mail") else { return };
+    let sender = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "sender"]);
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "recipient"]);
+    let file = sb.home.join(format!("state/inbox/{id}.jsonl"));
+    std::fs::create_dir_all(&file).unwrap();
+    assert!(!sb.run(&["msg", &id, "bad"]).status.success());
+    std::fs::remove_dir(file).unwrap();
+    let text = format!("{}\nENDMARK", "甲".repeat(5000));
+    assert!(sb.as_session(&sender, &["msg", &id, &text], "").status.success());
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["text"], text);
+}
+
+#[test]
 fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
     let Some(sb) = Sandbox::new("compat-lookup") else { return };
     let title = "review desk";
@@ -8301,6 +8373,42 @@ fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
     assert!(!lookup(&["session", "show", title], "").status.success());
     sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &id]);
     assert!(!lookup(&["session", "show", &id], "").status.success());
+}
+
+#[test]
+fn failed_enter_after_paste_does_not_redeliver_through_the_bell() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sb) = Sandbox::new("enter-error") else { return };
+    let w = bell_worker(&sb);
+    sb.aca(&["start", &w]);
+    assert!(sb.wait_screen(&sb.pane(&w), "ready").contains("ready"));
+    let bin = sb.home.join("bin");
+    let shim = bin.join("tmux");
+    write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$3" = send-keys ]; then
+    touch "$ACA_HOME/enter-failed"
+    exit 1
+fi
+PATH="$TEST_TMUX_PATH" exec tmux "$@"
+"#,
+    );
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let out = sb
+        .cmd()
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .env("TEST_TMUX_PATH", path)
+        .args(["msg", &w, "only once"])
+        .output()
+        .unwrap();
+    assert!(sb.home.join("enter-failed").exists());
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("未确认"));
+    assert_eq!(sb.json(&["inbox", &w, "--json"])[0]["stage"], "unconfirmed");
+    assert_eq!(sb.as_session(&w, &["inbox", "take"], "{}").status.code(), Some(0));
+    assert!(delivery_methods(&sb, &w).is_empty());
 }
 
 #[test]
@@ -8361,4 +8469,255 @@ fn agy_adopt_imported_shell_preserves_identity_and_process() {
     aca(&["release", "ad-77"]);
     assert_eq!(info(), original);
     assert_eq!(std::fs::read_to_string(settings).unwrap(), policy);
+}
+
+#[test]
+fn agy_input_requires_a_known_empty_composer_and_enter_is_not_a_receipt() {
+    let Some(sb) = Sandbox::new("agy-safe") else { return };
+    sb.screen_tools();
+    let cfg = sb.home.join("config/config.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    write(&cfg, &format!("{base}\n[tools.mockagy]\nkind = \"agy\"\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("scr.sh").display()));
+    let id = sb.aca(&["new", "mockagy", &sb.proj()]);
+    let pane = sb.pane(&id);
+    use std::os::unix::fs::PermissionsExt;
+    let shim = sb.home.join("bin/tmux");
+    write(
+        &shim,
+        r#"#!/bin/sh
+case "$3" in send-keys|paste-buffer) echo "$3" >> "$ACA_HOME/inputs";; esac
+PATH="$TEST_TMUX_PATH" exec tmux "$@"
+"#,
+    );
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let send = |args: &[&str]| {
+        let path = std::env::var("PATH").unwrap();
+        sb.cmd()
+            .env("PATH", format!("{}:{path}", shim.parent().unwrap().display()))
+            .env("TEST_TMUX_PATH", path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for screen in [
+        "> UNSENTDRAFT\n? for shortcuts",
+        "unknown",
+        "Working esc to cancel\n>\n? for shortcuts",
+        "Requesting permission for:\npwd\nRun this command?\n> 1. Yes, run command\n4. No, cancel\n↑/↓ Navigate",
+    ] {
+        sb.set_screen(&id, &pane, screen);
+        assert!(!send(&["send", &id, "-m", "DIRECTPROBE"]).status.success(), "{screen}");
+        assert!(send(&["msg", &id, "MAILPROBE"]).status.success());
+        assert!(!sb.home.join("inputs").exists());
+        assert!(sb.json(&["inbox", &id, "--json"]).as_array().unwrap().iter().all(|m| m["stage"] == "pending"));
+        assert!(!sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("PROBE"));
+    }
+    sb.set_screen(&id, &pane, "readyone\n> \n? for shortcuts");
+    assert!(send(&["send", &id, "-m", "DIRECTPROBE"]).status.success());
+    assert_eq!(std::fs::read_to_string(sb.home.join("inputs")).unwrap(), "paste-buffer\nsend-keys\n");
+    assert!(sb.wait_screen(&pane, "DIRECTPROBE").contains("DIRECTPROBE"));
+    sb.set_screen(&id, &pane, "readytwo\n> \n? for shortcuts");
+    sb.aca(&["msg", &id, "MAILPROBE"]);
+    assert!(sb.wait_screen(&pane, "MAILPROBE").contains("MAILPROBE"));
+    assert!(sb.json(&["inbox", &id, "--json"]).as_array().unwrap().iter().all(|m| m["stage"] == "unconfirmed"));
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn codex_queue_receipts_require_exact_batch_and_thread() {
+    let Some(sb) = Sandbox::new("queue-proof") else { return };
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let hook = |event: &str, thread: &str, prompt: &str| {
+        sb.hook_as("codex", &id, &pane, &serde_json::json!({"hook_event_name":event,"session_id":thread,"prompt":prompt}).to_string())
+    };
+    hook("SessionStart", "thread-a", "");
+    for text in ["plan 17 completed", "plan 17", "plan 17"] {
+        sb.aca(&["msg", &id, text]);
+    }
+    let stages = || {
+        sb.json(&["inbox", &id, "--json"]).as_array().unwrap().iter().map(|m| m["stage"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(stages(), ["queued", "queued", "queued"]);
+    let log = sb.queued();
+    let inputs: Vec<_> = log.split_terminator("----\n").map(|q| q.split_once("--message\n").unwrap().1.trim_end()).collect();
+    assert_eq!(inputs.len(), 3);
+    assert_ne!(inputs[1], inputs[2]);
+    hook("UserPromptSubmit", "thread-a", "plan 17 completed");
+    assert_eq!(stages(), ["queued", "queued", "queued"]);
+    hook("UserPromptSubmit", "thread-a", &inputs[0].replace("completed", "tampered"));
+    assert_eq!(stages(), ["queued", "queued", "queued"]);
+    hook("UserPromptSubmit", "thread-a", inputs[0]);
+    hook("UserPromptSubmit", "thread-a", inputs[2]);
+    assert_eq!(stages(), ["got", "queued", "got"]);
+    hook("UserPromptSubmit", "thread-a", inputs[0]);
+    hook("UserPromptSubmit", "", inputs[1]);
+    hook("UserPromptSubmit", "thread-b", inputs[1]);
+    assert_eq!(stages(), ["got", "queued", "got"]);
+    assert_eq!(delivery_methods(&sb, &id).len(), 2);
+}
+
+#[test]
+fn codex_unknown_thread_and_failed_queue_never_type_or_retry() {
+    let Some(sb) = Sandbox::new("queue-fail") else { return };
+    sb.screen_tools();
+    let script = sb.home.join("scr.sh");
+    write(&script, &std::fs::read_to_string(&script).unwrap().replace("exit 0", "exit 1"));
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let other = sb.aca(&["new", "fcx", &sb.proj()]);
+    sb.hook_as("codex", &other, &sb.pane(&other), r#"{"hook_event_name":"SessionStart","session_id":"other"}"#);
+    sb.set_screen(&id, &pane, "ready\n› ");
+    sb.hook_as("codex", &id, &sb.pane(&other), r#"{"hook_event_name":"SessionStart","session_id":"other"}"#);
+    sb.aca(&["msg", &id, "NO_BLIND_INPUT"]);
+    for _ in 0..5 {
+        assert!(!sb.run(&["send", &id, "-m", "NO_BLIND_INPUT"]).status.success());
+    }
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    assert!(sb.queued().is_empty());
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"other"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(sb.queued().is_empty());
+    assert!(!sb.run(&["send", &id, "-m", "NO_BLIND_INPUT"]).status.success());
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"mine"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(sb.until(|| sb.json(&["inbox", &id, "--json"])[0]["stage"] == "unconfirmed"));
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"mine","prompt":"busy"}"#);
+    sb.aca(&["msg", &id, "OLD_THREAD_ONLY"]);
+    assert!(!sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("NO_BLIND_INPUT"));
+    sb.aca(&["stop", &id]);
+    sb.aca(&["start", &id]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"new-thread"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert_eq!(sb.queued().matches("NO_BLIND_INPUT").count(), 1);
+    assert!(!sb.queued().contains("OLD_THREAD_ONLY"));
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[1]["stage"], "pending");
+    assert!(!sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("NO_BLIND_INPUT"));
+}
+
+#[test]
+fn independent_ledger_reset() {
+    let sb = Sandbox::new("resetledger").expect("tmux");
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    sb.aca(&["msg", &id, "ONE_DELIVERY"]);
+    let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+    assert_eq!(take().status.code(), Some(2));
+    let file = sb.home.join("state/inbox").join(format!("{id}.state"));
+    std::fs::write(file, "{}").unwrap();
+    let r = take();
+    println!("second rc={:?} repeated={}", r.status.code(), String::from_utf8_lossy(&r.stderr).contains("ONE_DELIVERY"));
+    assert_eq!(r.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("ONE_DELIVERY") && r.stdout.is_empty());
+    assert_eq!(delivery_methods(&sb, &id).len(), 1);
+}
+
+#[test]
+fn independent_thread_change_take() {
+    let sb = Sandbox::new("changedtake").expect("tmux");
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"old"}"#);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"old","prompt":"busy"}"#);
+    sb.aca(&["msg", &id, "ONLY_OLD"]);
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    sb.aca(&["stop", &id]);
+    sb.aca(&["start", &id]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"new"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(!sb.queued().contains("ONLY_OLD"));
+    let r = sb.as_session(&id, &["inbox", "take"], r#"{"session_id":"new"}"#);
+    let stage = sb.json(&["inbox", &id, "--json"])[0]["stage"].clone();
+    let old = String::from_utf8_lossy(&r.stderr).contains("ONLY_OLD");
+    println!("take rc={:?} old_body={} stage={}", r.status.code(), old, stage);
+    assert!(r.status.success() && r.stdout.is_empty());
+    assert!(!old && stage == "pending");
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn independent_unbound_restart() {
+    let sb = Sandbox::new("unboundrestart").expect("tmux");
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    sb.aca(&["msg", &id, "MISSING_THREAD"]);
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    sb.aca(&["stop", &id]);
+    sb.aca(&["start", &id]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"replacement"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(!sb.queued().contains("MISSING_THREAD"));
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn independent_ledger_rollback() {
+    let sb = Sandbox::new("rollbackledger").expect("tmux");
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+    let path = sb.home.join(format!("state/inbox/{id}.state"));
+    sb.aca(&["msg", &id, "first"]);
+    assert_eq!(take().status.code(), Some(2));
+    let prior = std::fs::read(&path).unwrap();
+    sb.aca(&["msg", &id, "SECOND_ONLY_ONCE"]);
+    assert_eq!(take().status.code(), Some(2));
+    let current = std::fs::read(&path).unwrap();
+    std::fs::write(&path, prior).unwrap();
+    let out = take();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SECOND_ONLY_ONCE"));
+    assert_eq!(delivery_methods(&sb, &id).len(), 2);
+    std::fs::write(&path, current).unwrap();
+    assert_eq!(take().status.code(), Some(0));
+}
+
+#[test]
+fn independent_delayed_thread_same_launch_only() {
+    let sb = Sandbox::new("latebinding").expect("tmux");
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    sb.aca(&["msg", &id, "DELAYED_THREAD"]);
+    let take = || sb.as_session(&id, &["inbox", "take"], r#"{"session_id":"same"}"#);
+    assert_eq!(take().status.code(), Some(0));
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"same"}"#);
+    assert_eq!(take().status.code(), Some(0));
+    sb.aca(&["inbox", "deliver", &id]);
+    assert_eq!(sb.queued().matches("DELAYED_THREAD").count(), 1);
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "queued");
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn independent_legacy_receipts_upgrade_without_replaying_history() {
+    let sb = Sandbox::new("legacy-ledger").expect("tmux");
+    for marker in [None, Some("1")] {
+        let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+        let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+        sb.aca(&["msg", &id, "PREVIOUSLY_TAKEN"]);
+        let old = sb.json(&["inbox", &id, "--json"])[0]["id"].clone();
+        let state = sb.home.join(format!("state/inbox/{id}.state"));
+        let flag = state.with_extension("receipts");
+        let legacy = serde_json::json!({"got":[old],"queued":[]}).to_string();
+        write(&state, &legacy);
+        if let Some(value) = marker {
+            write(&flag, value);
+        }
+        sb.aca(&["msg", &id, "FRESH_MAIL"]);
+        let out = take();
+        assert_eq!(out.status.code(), Some(2));
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("FRESH_MAIL") && !text.contains("PREVIOUSLY_TAKEN"));
+        assert_eq!(std::fs::read_to_string(&flag).unwrap(), "2");
+        assert!(take().status.success());
+        write(&state, &legacy);
+        write(&flag, "1");
+        assert_eq!(take().status.code(), Some(1));
+        assert_eq!(delivery_methods(&sb, &id).len(), 1);
+    }
 }
