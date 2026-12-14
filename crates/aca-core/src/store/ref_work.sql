@@ -44,13 +44,6 @@ create trigger ref_keep_scope before update of archived_at,group_path,dir on ses
 when (new.archived_at<>0 or new.group_path<>old.group_path or new.dir<>old.dir)
  and exists(select 1 from ref_required where id=old.id)
 begin select raise(abort,'session required by active task reference'); end;
-create trigger ref_keep_project before update of path,default_path on groups
-when (new.path<>old.path or new.default_path<>old.default_path)
- and exists(select 1 from ref_work where group_path=old.path and owner is not null)
-begin select raise(abort,'project required by active task reference'); end;
-create trigger ref_keep_group before delete on groups
-when exists(select 1 from ref_work where group_path=old.path and owner is not null)
-begin select raise(abort,'project required by active task reference'); end;
 
 -- Older prototypes finished the task on submission. Preserve the result in
 -- task_refs while reopening exactly those current tickets still awaiting work.

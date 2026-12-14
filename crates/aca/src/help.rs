@@ -653,6 +653,7 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
   create    自己起名,上级分组一并创建。默认目录:在界面里往这个组新建会话时预先填入的路径
   rename    重命名,或者移到别的上级下面(fun/aca);子分组和组内的会话随之移动,界面里记着的状态(工作区、折叠)也一并更新。
             在界面里选中分组按 r 也是它,之后还能修改默认目录
+            版本任务固定分组路径和默认目录。即使已核准，也不能改名或删除该组及其上级。
   dir       查看 / 修改默认目录,'' 表示清除。一个目录只能作为一个组的默认目录
   rm        子分组一并删除;组内的会话不会被停止或删除,而是移到上一级
   order     分组的顺序(一个数,小的在前)
@@ -678,6 +679,7 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
   rename    rename, or move under another parent (fun/aca); subgroups and sessions follow, and what the interface
             remembers about it (workspace, folding) follows too. Same as r on a group in the interface, which then
             also lets you change the default directory
+            Versioned tickets pin the group path and directory even after approval. Ancestors cannot be renamed or removed.
   dir       show / change the default directory; '' = forget it. A directory is the default of one group at most
   rm        deletes subgroups too; sessions inside aren't stopped or deleted, they move up a level
   order     group position (a number, smaller first)

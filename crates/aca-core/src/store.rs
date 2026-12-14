@@ -581,20 +581,21 @@ impl Store {
 
     /// Remove a group: its sessions (including those in subgroups) move up one level
     pub fn group_remove(&self, path: &str) -> Res<usize> {
-        let exists: Option<i64> =
-            self.conn.query_row("select 1 from groups where path = ?1", [path], |r| r.get(0)).optional().map_err(e)?;
-        if exists.is_none() {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        if !tx.query_row("select exists(select 1 from groups where path=?1)", [path], |r| r.get::<_, bool>(0)).map_err(e)? {
             return Err(tr!("没有分组 {path}", "no group {path}"));
         }
+        self.may_remove_group(path)?;
         let up = path.rsplit_once('/').map_or("", |x| x.0);
-        let sub = format!("{path}/%");
-        let moved = self
-            .conn
-            .execute("update sessions set group_path = ?3 where group_path = ?1 or group_path like ?2", params![path, sub, up])
+        let moved = tx
+            .execute(
+                "update sessions set group_path=?3 where group_path=?1 or substr(group_path,1,length(?2))=?2",
+                params![path, format!("{path}/"), up],
+            )
             .map_err(e)?;
-        self.conn.execute("delete from groups where path = ?1 or path like ?2", params![path, sub]).map_err(e)?;
-        // Its notes don't move up with the sessions (they were about this group): deleted, each on its own
+        self.group_drop(path)?;
         self.notes_bin_group(path, "")?;
+        tx.commit().map_err(e)?;
         Ok(moved)
     }
 

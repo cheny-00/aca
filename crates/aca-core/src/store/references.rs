@@ -87,14 +87,14 @@ fn root(path: &str) -> Res<String> {
 }
 
 impl Store {
-    fn lifecycle_ready(&self) -> Res<bool> {
-        self.conn.query_row("select exists(select 1 from sqlite_schema where type='view' and name='ref_work')", [], |r| r.get(0)).map_err(e)
+    fn has_view(&self, name: &str) -> Res<bool> {
+        self.conn.query_row("select exists(select 1 from sqlite_schema where type='view' and name=?1)", [name], |r| r.get(0)).map_err(e)
     }
 
     // Called under the same immediate transaction as initial publication, or
     // at registry open for databases written by the preceding prototype.
     pub(super) fn install_lifecycle(&self) -> Res<()> {
-        if !self.lifecycle_ready()? {
+        if !self.has_view("ref_work")? {
             self.conn
                 .execute_batch(
                     "alter table task_refs add column revoked_at integer;
@@ -103,19 +103,36 @@ impl Store {
                 .map_err(e)?;
             self.conn.execute_batch(include_str!("ref_work.sql")).map_err(e)?;
         }
+        if !self.has_view("ref_projects")? {
+            self.conn.execute_batch(include_str!("ref_history.sql")).map_err(e)?;
+        }
         Ok(())
     }
 
     pub(super) fn upgrade_references(&self) -> Res<()> {
-        if self.conn.table_exists(None, "task_refs").map_err(e)? && !self.lifecycle_ready()? {
+        if self.conn.table_exists(None, "task_refs").map_err(e)? && !self.has_view("ref_projects")? {
             self.edit_tasks(|| self.install_lifecycle())?;
+        }
+        Ok(())
+    }
+
+    /// Preflight before archiving sessions in the TUI. The database triggers
+    /// check again on mutation, including changes made through other clients.
+    pub fn may_remove_group(&self, group: &str) -> Res<()> {
+        if self.has_view("ref_projects")?
+            && self.conn.query_row(
+                "select exists(select 1 from ref_projects where path=?1 or substr(path,1,length(?2))=?2)",
+                params![group, format!("{group}/")], |r| r.get::<_, bool>(0),
+            ).map_err(e)?
+        {
+            return Err(format!("{group} contains task reference history"));
         }
         Ok(())
     }
 
     /// Check before touching the backend. SQLite triggers also enforce this at mutation time.
     pub(crate) fn may_detach(&self, id: &str) -> Res<()> {
-        if self.lifecycle_ready()?
+        if self.has_view("ref_work")?
             && self.conn.query_row("select exists(select 1 from ref_required where id=?1)", [id], |r| r.get::<_, bool>(0)).map_err(e)?
         {
             return Err(format!("{id} required by active task reference; review or revoke before removal"));
@@ -260,7 +277,7 @@ impl Store {
             let group = self.groups()?.into_iter().find(|g| g.path == actor.group && !g.path.is_empty()).ok_or(DENIED)?;
             let dir = root(&group.default_path)?;
             let actor = self.participant(&id, &group.path, &dir)?;
-            if !self.lifecycle_ready()? {
+            if !self.has_view("ref_projects")? {
                 self.conn.execute_batch(TABLE).map_err(e)?;
                 self.install_lifecycle()?;
             }
@@ -450,7 +467,7 @@ mod tests {
             "approved" => Some("pass"),
             _ => None,
         };
-        let manifest = json!({"source":"source","source_created":1,"reviewer":"reviewer","assignee_created":1});
+        let manifest = json!({"project":"p","source":"source","source_created":1,"reviewer":"reviewer","assignee_created":1});
         db.conn
             .execute(
                 "insert into task_refs(task_id,revision,ref_id,manifest,content,assignee,published_at,
@@ -492,6 +509,30 @@ mod tests {
                 assert_eq!(rows, vec![(2, new.to_owned(), owner.map(str::to_owned), action.map(str::to_owned))], "{old} -> {new}");
             }
         }
+    }
+
+    #[test]
+    fn lifecycle_upgrades_active_only_guards_and_allows_restoring_the_pinned_path() {
+        let db = legacy();
+        revision(&db, 1, "approved");
+        db.upgrade_references().unwrap();
+        // Reproduce the old schema where already completed projects could move.
+        db.conn.execute_batch(
+            "drop trigger ref_keep_project; drop trigger ref_keep_group; drop view ref_projects;
+             create trigger ref_keep_project before update on groups when 0 begin select 1; end;
+             create trigger ref_keep_group before delete on groups when 0 begin select 1; end;",
+        ).unwrap();
+        db.group_rename("p", "moved").unwrap();
+        let db = Store::at(db.conn).unwrap();
+        db.group_create("p", "").unwrap();
+        assert!(db.group_rename("moved", "p").is_err());
+        db.group_remove("p").unwrap();
+        db.group_rename("moved", "p").unwrap();
+        assert!(db.group_rename("p", "again").is_err());
+        assert!(db.group_drop("p").is_err());
+        assert!(db.group_set_dir("p", "/elsewhere").is_err());
+        assert!(db.group_create("p", "/elsewhere").is_err());
+        assert_eq!(db.task(1).unwrap().group, "p");
     }
 
     #[test]

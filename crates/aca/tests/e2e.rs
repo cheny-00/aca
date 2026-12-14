@@ -8829,14 +8829,15 @@ fn independent_legacy_receipts_upgrade_without_replaying_history() {
 // Each call starts a fresh process. Check the public work list after every transition.
 fn lifecycle_scenario(case: &str) {
     let sb = Sandbox::new(case).expect("private tmux");
-    let source = sb.aca(&["new", "fake", &sb.proj(), "-t", "source", "-g", "p"]);
-    let new = |name: &str| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-t", name, "-g", "p"]);
+    let group = if case == "history" { "parent/project" } else { "p" };
+    let source = sb.aca(&["new", "fake", &sb.proj(), "-t", "source", "-g", group]);
+    let new = |name: &str| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-t", name, "-g", group]);
     let worker = new("worker");
     let reviewer = new("reviewer");
-    sb.aca(&["group", "dir", "p", &sb.proj()]);
-    sb.aca(&["group", "router", "p", &source]);
+    sb.aca(&["group", "dir", group, &sb.proj()]);
+    sb.aca(&["group", "router", group, &source]);
     sb.hook(&source, &sb.pane(&source), r#"{"hook_event_name":"SessionStart","session_id":"conv-one"}"#);
-    let n = sb.aca(&["task", "add", "-g", "p", "-t", "fixture"]);
+    let n = sb.aca(&["task", "add", "-g", group, "-t", "fixture"]);
     let call = |id: &str, args: &[&str], input: &str| sb.as_session(id, &[&["task", "ref"][..], args, &["--json"]].concat(), input);
     let ok = |out: Output| -> Value {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -8926,6 +8927,33 @@ fn lifecycle_scenario(case: &str) {
     if case == "discover" {
         assert_eq!(mine(&reviewer)[0]["ref"], one["ref"]);
         assert_eq!(ok(call(&reviewer, &["get", &n, "1"], ""))["result"], "first");
+    } else if case == "history" {
+        ok(review("redo"));
+        ok(publish());
+        ok(call(&replacement, &["accept", &n, "2", sha], ""));
+        let second = ok(call(&replacement, &["submit", &n, "2", sha], "second"));
+        let result = second["result_sha256"].as_str().unwrap();
+        ok(call(&reviewer, &["review", &n, "2", sha, result, "pass"], ""));
+        check("", "", "approved", 2);
+        let history = || ["1", "2"].map(|v| ok(call(&reviewer, &["get", &n, v], "")));
+        let before = history();
+        assert_eq!(before[0]["review"], "redo");
+        assert_eq!(before[1]["review"], "pass");
+        for path in [group, "parent"] {
+            let rename = sb.run(&["group", "rename", path, "renamed"]);
+            assert!(!rename.status.success() && String::from_utf8_lossy(&rename.stderr).contains("task reference history"));
+            assert!(!sb.run(&["group", "rm", path]).status.success());
+            assert_eq!(history(), before);
+        }
+        assert!(!sb.run(&["group", "dir", group, ""]).status.success());
+        sb.aca(&["group", "create", "parent/other"]);
+        sb.aca(&["group", "rename", "parent/other", "sibling"]);
+        assert!(!sb.run(&["group", "rename", "sibling", group]).status.success());
+        let outsider = sb.aca(&["new", "fake", &sb.proj(), "--hold", "-g", "sibling"]);
+        for v in ["1", "2"] {
+            assert!(!call(&outsider, &["get", &n, v], "").status.success());
+        }
+        assert_eq!(history(), before);
     } else if case == "redo" {
         let redo = ok(review("redo"));
         assert_eq!(ok(review("redo")), redo);
@@ -8989,4 +9017,9 @@ fn lifecycle_replay() {
 #[test]
 fn lifecycle_removed() {
     lifecycle_scenario("removed");
+}
+
+#[test]
+fn lifecycle_approved_history_pins_the_project_and_ancestors() {
+    lifecycle_scenario("history");
 }
