@@ -147,7 +147,8 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         created: paths::now(),
         archived: 0,
     };
-    let _shift = (n.router && agent.name() == "claude").then(|| crate::router::lock_shift(&s.id)).transpose()?;
+    // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
+    let guard = crate::router::lock_shift(&s.id)?;
     store.insert(&s)?;
     if n.router
         && let Err(e) = store.claim_router(&s)
@@ -184,6 +185,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
     }
     match launch_saying(cfg, &s, None, How::Fresh, say.as_deref()) {
         Ok(said) => {
+            drop(guard);
             let unsaid = say.filter(|_| !said).and_then(|text| send_fresh(store, cfg, &s.id, &text, Duration::from_secs(60)).err());
             Ok((s, unsaid))
         }
@@ -299,17 +301,310 @@ fn out_of_sight(s: &Session) -> bool {
     runs && !b.panes().iter().any(|p| p.id == s.id && !p.dead)
 }
 
+fn local_kind() -> Option<backend::Kind> {
+    match backend::get().kind() {
+        "tmux" => Some(backend::Kind::Tmux),
+        "tern" => Some(backend::Kind::Tern),
+        _ => None,
+    }
+}
+
+fn already_elsewhere(id: &str, kind: &str) -> String {
+    tr!(
+        "{id} 已在 {kind} 中运行:先在那边停掉(ACA_BACKEND={kind} aca stop {id})再在这里启动",
+        "{id} already runs in {kind}: stop it there first (ACA_BACKEND={kind} aca stop {id}), then start it here"
+    )
+}
+
+fn location_conflict(id: &str) -> String {
+    tr!(
+        "无法确认 {id} 的唯一运行位置(可能存在重复窗格、失联、socket 不符或状态记录冲突),已拒绝操作",
+        "can't verify a unique location for {id} (duplicate panes, unreachable backend, socket mismatch, or conflicting state); refused"
+    )
+}
+
+/// Verified live location of a session on this host.
+struct LiveLoc {
+    kind: backend::Kind,
+    server: Option<String>,
+    pane: Pane,
+}
+
+/// Verified ownership derived from strict local probes and [`backend::route::locate`].
+enum LocalSlot {
+    /// Uniquely live in `kind` (`Tmux` or `Tern`).
+    Live(LiveLoc),
+    /// Verified stopped across probed backends, with an optional unique dead agent pane in the current backend.
+    Stopped(Option<Pane>),
+}
+
+/// Result of checking whether a recorded PID still belongs to this session's runner or adopted agent.
+enum PidCheck {
+    /// Confirmed alive and matching this session's runner or adopted agent.
+    Matches,
+    /// Confirmed exited or definitively reused by an unrelated process with a readable command line.
+    Stale,
+    /// Still alive, but its command line or process identity cannot be read; never treated as stopped.
+    Uncertain,
+}
+
+fn check_tern_runner(id: &str, pid: u32) -> PidCheck {
+    if !backend::tern::alive(pid) {
+        return PidCheck::Stale;
+    }
+    match proc::image(pid) {
+        Some(im) if im.argv.iter().any(|a| a == "tern-run") && im.argv.iter().any(|a| a == id) => PidCheck::Matches,
+        Some(im) if !im.argv.is_empty() => PidCheck::Stale,
+        _ => PidCheck::Uncertain,
+    }
+}
+
+fn check_adopted_agent(kids: &proc::Kids, pid: u32) -> PidCheck {
+    if !backend::tern::alive(pid) {
+        return PidCheck::Stale;
+    }
+    if proc::agent_at(kids, pid).is_some_and(|a| a.1 == pid) {
+        return PidCheck::Matches;
+    }
+    match proc::image(pid) {
+        Some(im) if !im.argv.is_empty() => PidCheck::Stale,
+        _ => PidCheck::Uncertain,
+    }
+}
+
+fn pid_under(kids: &proc::Kids, root: u32, target: u32) -> bool {
+    let mut todo = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(p) = todo.pop() {
+        if p == target {
+            return true;
+        }
+        if !seen.insert(p) {
+            continue;
+        }
+        for (c, _) in kids.get(&p).into_iter().flatten() {
+            todo.push(*c);
+        }
+    }
+    false
+}
+
+fn tern_blocks(world: &backend::tern::World) -> impl Iterator<Item = &backend::tern::TernBlock> {
+    world.sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.blocks).chain(&world.detached)
+}
+
+/// Verifies a uniquely claimed Tern block against its real runner or adopted agent process (`tern process`).
+fn verify_tern_block(id: &str, block: &backend::tern::TernBlock, m: &runtime::BackendState) -> Res<Option<u32>> {
+    let handle = block.id.to_string();
+    if block.exited.is_some() {
+        let runner_stale = m.runner_pid.is_none_or(|p| matches!(check_tern_runner(id, p), PidCheck::Stale));
+        let agent_stale =
+            m.runner_pid.is_some() || m.agent_pid.is_none_or(|p| matches!(check_adopted_agent(&proc::fg_kids(), p), PidCheck::Stale));
+        return if runner_stale && agent_stale { Ok(None) } else { Err(location_conflict(id)) };
+    }
+    match (m.runner_pid, m.agent_pid) {
+        (Some(rpid), _) => {
+            if !matches!(check_tern_runner(id, rpid), PidCheck::Matches) {
+                return Err(location_conflict(id));
+            }
+            let (child, fg) = backend::tern::block_pids(&handle)?;
+            let in_block = child == Some(rpid) || fg == Some(rpid) || child.is_some_and(|c| pid_under(&proc::fg_kids(), c, rpid));
+            if in_block { Ok(Some(rpid)) } else { Err(location_conflict(id)) }
+        }
+        (None, Some(apid)) => {
+            let kids = proc::fg_kids();
+            match check_adopted_agent(&kids, apid) {
+                // Adopted agent exited while the shell it ran in remains open.
+                PidCheck::Stale => Ok(None),
+                PidCheck::Uncertain => Err(location_conflict(id)),
+                PidCheck::Matches => {
+                    let (child, fg) = backend::tern::block_pids(&handle)?;
+                    let in_block = child == Some(apid) || fg == Some(apid) || child.is_some_and(|c| pid_under(&kids, c, apid));
+                    if in_block { Ok(Some(apid)) } else { Err(location_conflict(id)) }
+                }
+            }
+        }
+        // A live block with neither runner_pid nor agent_pid lacks ownership evidence unless paused for resume.
+        (None, None) => {
+            if backend::tern::again::waiting(id, &handle).is_some() {
+                Ok(None)
+            } else {
+                Err(location_conflict(id))
+            }
+        }
+    }
+}
+
+/// Resolves `id`'s local ownership across tmux and Tern via [`backend::route::locate`].
+///
+/// Pure tmux sessions (`current == Tmux` and no Tern record) never invoke `tern`.
+fn locate_local(id: &str, current: backend::Kind) -> Res<LocalSlot> {
+    let target = backend::route::SessionRef::parse(id).ok_or_else(|| tr!("会话 id 无效:{id}", "invalid session id: {id}"))?;
+    let tmux_panes = backend::tmux::try_panes()?;
+    let run = runtime::try_load(id)?;
+    let probe_tern = current == backend::Kind::Tern || run.backend.as_ref().is_some_and(|b| b.kind == backend::tern::KIND);
+    let tern_snap = if probe_tern {
+        let server = backend::tern::server();
+        let world = backend::tern::try_world()?;
+        let marks = backend::tern::marks();
+        let mut panes = backend::tern::panes_in(&world, &marks, &backend::tern::alive);
+        let my_marks: Vec<&runtime::BackendState> = marks.iter().filter(|(mid, _)| mid == id).map(|(_, m)| m).collect();
+        if my_marks.len() > 1 {
+            return Err(location_conflict(id));
+        }
+        if let Some(m) = my_marks.first().copied() {
+            if marks.iter().filter(|(_, x)| x.pane == m.pane).count() > 1 {
+                return Err(location_conflict(id));
+            }
+            let blocks: Vec<&backend::tern::TernBlock> = tern_blocks(&world).filter(|b| b.id.to_string() == m.pane).collect();
+            match blocks.as_slice() {
+                [] => {}
+                [block] => {
+                    let verified_pid = verify_tern_block(id, block, m)?;
+                    let p = panes.iter_mut().find(|p| p.pane == m.pane && p.id == id).ok_or_else(|| location_conflict(id))?;
+                    p.pid = verified_pid.unwrap_or(0);
+                    p.dead = verified_pid.is_none();
+                }
+                _ => return Err(location_conflict(id)),
+            }
+        }
+        Some((server, panes))
+    } else {
+        None
+    };
+    let has_live_tmux = tmux_panes.iter().any(|p| p.id == id && !p.dead);
+    let recorded = match run.backend.clone() {
+        None => None,
+        Some(b) if b.kind == backend::Kind::Tmux.as_str() => Some(b),
+        Some(b) if b.kind == backend::tern::KIND => {
+            let same_server =
+                tern_snap.as_ref().is_some_and(|(sv, _)| b.server.as_deref().is_none_or(|v| !v.trim().is_empty()) && &b.server == sv);
+            let block_in_world = tern_snap.as_ref().is_some_and(|(_, ps)| ps.iter().any(|p| p.pane == b.pane));
+            if same_server && !block_in_world && !has_live_tmux {
+                let runner = b.runner_pid.map_or(PidCheck::Stale, |p| check_tern_runner(id, p));
+                let agent = if b.runner_pid.is_none() {
+                    b.agent_pid.map_or(PidCheck::Stale, |p| check_adopted_agent(&proc::fg_kids(), p))
+                } else {
+                    PidCheck::Stale
+                };
+                match (runner, agent) {
+                    (PidCheck::Stale, PidCheck::Stale) => Some(runtime::BackendState { runner_pid: None, agent_pid: None, ..b }),
+                    (PidCheck::Matches, _) | (_, PidCheck::Matches) if current != backend::Kind::Tern => {
+                        return Err(already_elsewhere(id, backend::tern::KIND));
+                    }
+                    _ => Some(b),
+                }
+            } else {
+                Some(b)
+            }
+        }
+        Some(b) if b.kind == backend::rex::KIND => {
+            if let Some(kind) = elsewhere(id) {
+                if has_live_tmux {
+                    Some(b)
+                } else {
+                    return Err(already_elsewhere(id, &kind));
+                }
+            } else {
+                let valid = !b.pane.trim().is_empty() && b.server.as_deref().is_none_or(|s| !s.trim().is_empty());
+                if has_live_tmux || !valid { Some(b) } else { None }
+            }
+        }
+        Some(b) => Some(b),
+    };
+    let owner = {
+        let mut probes =
+            vec![backend::route::Probe { host: target.host, kind: backend::Kind::Tmux.as_str(), server: None, panes: Some(&tmux_panes) }];
+        if let Some((server, panes)) = &tern_snap {
+            probes.push(backend::route::Probe {
+                host: target.host,
+                kind: backend::Kind::Tern.as_str(),
+                server: server.as_deref(),
+                panes: Some(panes),
+            });
+        }
+        match backend::route::locate(target, recorded.as_ref(), &probes) {
+            backend::route::Owner::Live(loc) => Some((loc.kind, loc.server.map(str::to_owned), loc.pane.to_owned())),
+            backend::route::Owner::Stopped => None,
+            backend::route::Owner::Unknown => return Err(location_conflict(id)),
+        }
+    };
+    match owner {
+        Some((kind, server, pane_id)) => {
+            let source = match kind {
+                backend::Kind::Tmux => tmux_panes,
+                backend::Kind::Tern => tern_snap.map(|(_, p)| p).unwrap_or_default(),
+                backend::Kind::Rex => return Err(location_conflict(id)),
+            };
+            let pane =
+                source.into_iter().find(|p| p.id == id && p.agent && !p.dead && p.pane == pane_id).ok_or_else(|| location_conflict(id))?;
+            Ok(LocalSlot::Live(LiveLoc { kind, server, pane }))
+        }
+        None => {
+            let source = match current {
+                backend::Kind::Tmux => tmux_panes,
+                backend::Kind::Tern => tern_snap.map(|(_, p)| p).unwrap_or_default(),
+                backend::Kind::Rex => Vec::new(),
+            };
+            let mut dead: Vec<Pane> = source.into_iter().filter(|p| p.id == id && p.agent && p.dead).collect();
+            match dead.len() {
+                0 => Ok(LocalSlot::Stopped(None)),
+                1 => Ok(LocalSlot::Stopped(dead.pop())),
+                _ => Err(location_conflict(id)),
+            }
+        }
+    }
+}
+
+/// Returns `id`'s verified pane in `current` (live or unique dead pane); refuses if live elsewhere or conflicting.
+fn locate_current(id: &str, current: backend::Kind) -> Res<Option<Pane>> {
+    match locate_local(id, current)? {
+        LocalSlot::Live(loc) if loc.kind == current => Ok(Some(loc.pane)),
+        LocalSlot::Live(loc) => Err(already_elsewhere(id, loc.kind.as_str())),
+        LocalSlot::Stopped(dead) => Ok(dead),
+    }
+}
+
+/// Re-verifies exact backend kind, server, pane handle, session id, and pid before pasting and pressing Enter.
+fn type_verified(id: &str, current: backend::Kind, expected: &LiveLoc, source: backend::Paste<'_>) -> Res<()> {
+    let now = match locate_local(id, current)? {
+        LocalSlot::Live(loc) => loc,
+        LocalSlot::Stopped(_) => return Err(t!("会话未运行", "the session isn't running").into()),
+    };
+    let same = now.kind == expected.kind
+        && now.server == expected.server
+        && now.pane.pane == expected.pane.pane
+        && now.pane.id == id
+        && now.pane.agent
+        && !now.pane.dead
+        && now.pane.pid == expected.pane.pid
+        && (now.kind != backend::Kind::Tern || now.pane.pid != 0);
+    if !same {
+        return Err(location_conflict(id));
+    }
+    backend::of(now.kind).paste_and_enter(&now.pane.pane, source)
+}
+
+fn is_router_shift(store: &Store, cfg: &Config, s: &Session) -> Res<bool> {
+    Ok(agent::tool(cfg, &s.tool).is_some_and(|t| t.kind == "claude") && store.router_role(&s.id)?.is_some())
+}
+
+/// Acquires the per-session lifecycle lock on canonical `s.id`, reloads the session inside the lock,
+/// and reports whether it uses Claude router shifts without re-acquiring the lock.
+fn lock_session(store: &Store, cfg: &Config, key: &str) -> Res<(std::fs::File, Session, bool)> {
+    let id = store.get(key)?.id;
+    let guard = crate::router::lock_shift(&id)?;
+    let s = store.get(&id)?;
+    let router_shift = is_router_shift(store, cfg, &s)?;
+    Ok((guard, s, router_shift))
+}
+
 /// [`launch`], with the opening prompt. Returns whether the launch has already sent it.
 fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: Option<&str>) -> Res<bool> {
     // Running under another backend (the registry is shared): not a second agent on the same conversation. Also with a pane
     // of it left here: tmux keeps the pane of one that stopped or exited, and starting in it is starting all the same
     if let Some(kind) = elsewhere(&s.id) {
-        return Err(tr!(
-            "{} 已在 {kind} 中运行:先在那边停掉(ACA_BACKEND={kind} aca stop {})再在这里启动",
-            "{} already runs in {kind}: stop it there first (ACA_BACKEND={kind} aca stop {}), then start it here",
-            s.id,
-            s.id
-        ));
+        return Err(already_elsewhere(&s.id, &kind));
     }
     let l = crate::launch::launch(cfg, s, &how, say)?;
     forget_agy(s);
@@ -374,6 +669,10 @@ fn forget_agy(s: &Session) {
 /// The bookkeeping of a start: the state of this run, messages waiting, the trust question, the event
 fn started(cfg: &Config, s: &Session, how: &How) {
     runtime::update(&s.id, |r| {
+        // tmux tracks sessions via native marks; drop any stale record left by a previous backend.
+        if local_kind() == Some(backend::Kind::Tmux) {
+            r.backend = None;
+        }
         // A fast router may already have connected its bell or reported a question.
         if r.shift == s.conv && !r.shift.is_empty() {
             r.idle_stopped = 0;
@@ -440,6 +739,14 @@ fn new_shift(cfg: &Config, s: &Session, pane: Option<&Pane>) -> Res<()> {
 
 /// A delivery holds the shift lock through the paste and Enter in the new pane.
 pub(crate) fn wake_shift(cfg: &Config, s: &Session, pane: Option<&Pane>) -> Res<bool> {
+    let checked;
+    let pane = match local_kind() {
+        Some(kind) => {
+            checked = locate_current(&s.id, kind)?;
+            checked.as_ref()
+        }
+        None => pane,
+    };
     if let Some(p) = pane.filter(|p| !p.dead) {
         let Some(idle) = expired_shift(cfg, s) else { return Ok(false) };
         halt(p);
@@ -451,13 +758,21 @@ pub(crate) fn wake_shift(cfg: &Config, s: &Session, pane: Option<&Pane>) -> Res<
 
 /// Starts it if not running; returns what was done
 pub fn start(store: &Store, cfg: &Config, key: &str) -> Res<&'static str> {
-    let s = store.get(key)?;
-    let shift = crate::router::shift_lock(store, cfg, &s)?;
-    let pane = backend::find(&s.id);
-    if pane.as_ref().is_some_and(|p| !p.dead) {
-        return Ok(t!("已在运行", "already running"));
-    }
-    if shift.is_some() {
+    let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
+    let pane = if let Some(kind) = local_kind() {
+        match locate_local(&s.id, kind)? {
+            LocalSlot::Live(loc) if loc.kind == kind => return Ok(t!("已在运行", "already running")),
+            LocalSlot::Live(loc) => return Err(already_elsewhere(&s.id, loc.kind.as_str())),
+            LocalSlot::Stopped(dead) => dead,
+        }
+    } else {
+        let pane = backend::find(&s.id);
+        if pane.as_ref().is_some_and(|p| !p.dead) {
+            return Ok(t!("已在运行", "already running"));
+        }
+        pane
+    };
+    if router_shift {
         new_shift(cfg, &s, pane.as_ref())?;
         return Ok(t!("已启动,开始新对话", "started, with a new conversation"));
     }
@@ -523,9 +838,12 @@ fn sync_conv(store: &Store, s: &Session) {
 }
 
 pub fn stop(store: &Store, key: &str) -> Res<()> {
-    let s = store.get(key)?;
-    let _shift = crate::router::shift_lock(store, &crate::config::load(), &s)?;
-    let p = backend::find(&s.id).ok_or(t!("未运行", "not running"))?;
+    let cfg = crate::config::load();
+    let (_guard, s, _) = lock_session(store, &cfg, key)?;
+    let p = match local_kind() {
+        Some(kind) => locate_current(&s.id, kind)?.ok_or(t!("未运行", "not running"))?,
+        None => backend::find(&s.id).ok_or(t!("未运行", "not running"))?,
+    };
     halt(&p);
     sync_conv(store, &s);
     runtime::update(&s.id, |r| {
@@ -574,9 +892,13 @@ fn unsettled(store: &Store, cfg: &Config, s: &Session, p: &Pane) -> Option<Strin
 /// it is left here to be started again by mistake. One that isn't running here has nothing to let go of. Its state says
 /// `ended`, as after [`stop`]
 pub fn hand_over(store: &Store, cfg: &Config, key: &str) -> Res<()> {
-    let s = store.get(key)?;
-    let _shift = crate::router::shift_lock(store, cfg, &s)?;
-    let Some(p) = backend::find(&s.id) else { return Ok(()) };
+    let (_guard, s, _) = lock_session(store, cfg, key)?;
+    let Some(p) = (match local_kind() {
+        Some(kind) => locate_current(&s.id, kind)?,
+        None => backend::find(&s.id),
+    }) else {
+        return Ok(());
+    };
     if !p.dead {
         if let Some(why) = unsettled(store, cfg, &s, &p) {
             return Err(why);
@@ -665,15 +987,25 @@ pub fn stop_idle(store: &Store, cfg: &Config, after: Option<u64>, spare: &dyn Fn
     let mut out = vec![];
     for (row, after) in candidates(&rows, paths::now(), after, &routers, cfg) {
         let Ok(s) = store.get(&row.id) else { continue };
-        let shift = crate::router::shift_lock(store, cfg, &s)?;
-        if shift.is_none() && (spare(&s.id) || how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh) {
+        let _guard = crate::router::lock_shift(&s.id)?;
+        let Ok(s) = store.get(&s.id) else { continue };
+        let router_shift = is_router_shift(store, cfg, &s)?;
+        if !router_shift && (spare(&s.id) || how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh) {
             continue;
         }
-        let Some(idle) = idle_for(cfg, &s, after, shift.is_some()) else { continue };
-        if shift.is_some() && crate::inbox::wants_wake(&s.id) {
+        let Some(idle) = idle_for(cfg, &s, after, router_shift) else { continue };
+        if router_shift && crate::inbox::wants_wake(&s.id) {
             continue;
         }
-        let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else { continue };
+        let Some(p) = (match local_kind() {
+            Some(kind) => match locate_local(&s.id, kind) {
+                Ok(LocalSlot::Live(loc)) if loc.kind == kind => Some(loc.pane),
+                _ => None,
+            },
+            None => backend::find(&s.id).filter(|p| !p.dead),
+        }) else {
+            continue;
+        };
         halt(&p);
         sync_conv(store, &s);
         runtime::update(&s.id, |r| {
@@ -843,16 +1175,18 @@ fn written(r: &Run) -> (u64, u64) {
 
 /// Restarts in place, resuming the old conversation; `fresh` = start a new one
 pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
-    let s = store.get(key)?;
-    let shift = crate::router::shift_lock(store, cfg, &s)?;
-    let pane = backend::find(&s.id);
+    let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
+    let pane = match local_kind() {
+        Some(kind) => locate_current(&s.id, kind)?,
+        None => backend::find(&s.id),
+    };
     // Where the backend can, the pane waits for the agent started next (Rex, Tern: the same block, the runner kept)
     if let Some(p) = &pane
         && !backend::get().pause(&p.pane)?
     {
         halt(p);
     }
-    if shift.is_some() {
+    if router_shift {
         return new_shift(cfg, &s, pane.as_ref());
     }
     let (how, conv) = how_to_resume(cfg, &s, &runtime::load(&s.id));
@@ -899,9 +1233,8 @@ fn rehome_spec(cfg: &Config, s: &Session, to: &str) -> String {
 /// means handing off with `H` in the interface. The turn running now is interrupted (as with a restart); a session never
 /// spoken to is just restarted on the other account
 pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> {
-    let s = store.get(key)?;
+    let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
     let (agent, _) = agent::of(cfg, &s)?;
-    let shift = crate::router::shift_lock(store, cfg, &s)?;
     let p = agent::pick(cfg, &rehome_spec(cfg, &s, to))?;
     if p.agent.name() != agent.name() {
         return Err(tr!(
@@ -926,7 +1259,7 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     }
     let (from, dest) = (agent::home(cfg, &s.tool, &s.account)?, agent::home(cfg, &p.tool, &p.account)?);
     let r = runtime::load(&s.id);
-    let (how, conv) = if shift.is_some() { (How::Fresh, String::new()) } else { how_to_resume(cfg, &s, &r) };
+    let (how, conv) = if router_shift { (How::Fresh, String::new()) } else { how_to_resume(cfg, &s, &r) };
     let carry = match &how {
         How::Resume(c) | How::Fork(c) => c.clone(),
         How::Fresh => String::new(),
@@ -960,7 +1293,10 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     };
     // Stop first (so the record stops changing), then copy; if copying fails, stop here: the registration is still on the
     // old account, and ⏎ starts it as before
-    let pane = backend::find(&s.id);
+    let pane = match local_kind() {
+        Some(kind) => locate_current(&s.id, kind)?,
+        None => backend::find(&s.id),
+    };
     // Where the backend can, the pane waits for the agent on the new account (Rex: the same block, the runner kept)
     if let Some(x) = &pane
         && !backend::get().pause(&x.pane)?
@@ -1003,7 +1339,7 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
         event::emit("conversation.changed", &s.id, json!({ "conv": conv, "from": carry }));
     }
     let moved = Session { tool: p.tool, account: p.account, args, conv, ..s };
-    if shift.is_some() {
+    if router_shift {
         new_shift(cfg, &moved, pane.as_ref())?;
     } else {
         launch(cfg, &moved, pane.as_ref(), how)?;
@@ -1098,6 +1434,8 @@ pub fn fork(store: &Store, cfg: &Config, key: &str, title: &str) -> Res<Session>
         archived: 0,
         ..from
     };
+    // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
+    let _guard = crate::router::lock_shift(&s.id)?;
     store.insert(&s)?;
     // If placing fails it doesn't matter: it stays at the end of the group and starts all the same
     let _ = store.place_after(&s.id, &after.id);
@@ -1321,8 +1659,31 @@ pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
 pub fn send(store: &Store, cfg: &Config, key: &str, text: &str, wait: Option<Duration>) -> Res<()> {
     let s = store.get(key)?;
     let t = Instant::now();
-    let pane = loop {
-        let row = status::one(cfg, &s, true);
+    let Some(kind) = local_kind() else {
+        let pane = loop {
+            let row = status::one(cfg, &s, true);
+            match (row.state, wait) {
+                (State::Stopped | State::Exited, _) => return Err(t!("会话未运行", "the session isn't running").into()),
+                (State::Running | State::Ask, Some(w)) if t.elapsed() < w => std::thread::sleep(Duration::from_millis(500)),
+                (State::Running | State::Ask, Some(_)) => return Err(t!("会话一直未空闲,未发送", "it never went idle; not sent").into()),
+                (State::Ask, None) => {
+                    return Err(tr!(
+                        "会话正在等待确认,未发送(输入后回车可能会直接选中默认选项);如需代为回答:aca answer {}",
+                        "it's waiting for a confirmation; not sent (Enter might pick the default option); to answer for it: aca answer {}",
+                        s.id
+                    ));
+                }
+                _ => break row.pane,
+            }
+        };
+        return backend::get().paste_and_enter(&pane, backend::Paste::Text(text));
+    };
+    let target = loop {
+        let loc = match locate_local(&s.id, kind)? {
+            LocalSlot::Live(loc) => loc,
+            LocalSlot::Stopped(_) => return Err(t!("会话未运行", "the session isn't running").into()),
+        };
+        let row = status::one_in(cfg, &s, backend::of(loc.kind), Some(&loc.pane), true);
         match (row.state, wait) {
             (State::Stopped | State::Exited, _) => return Err(t!("会话未运行", "the session isn't running").into()),
             (State::Running | State::Ask, Some(w)) if t.elapsed() < w => std::thread::sleep(Duration::from_millis(500)),
@@ -1335,15 +1696,15 @@ pub fn send(store: &Store, cfg: &Config, key: &str, text: &str, wait: Option<Dur
                 ));
             }
             // A failed turn may be retried explicitly, still subject to the same composer check.
-            (State::Idle | State::Unread | State::Error, _) => break row.pane,
+            (State::Idle | State::Unread | State::Error, _) => break loc,
             (State::Running, None) => return Err(t!("会话正在运行,未发送", "session busy, not sent").into()),
         }
     };
     let (agent, _) = agent::of(cfg, &s)?;
-    if let Some(reason) = crate::inbox::input_blocked(&s, &*agent, &pane) {
+    if let Some(reason) = crate::inbox::input_blocked(&s, &*agent, backend::of(target.kind), &target.pane.pane) {
         return Err(reason.into());
     }
-    type_in(&pane, backend::Paste::Text(text))
+    type_verified(&s.id, kind, &target, backend::Paste::Text(text))
 }
 
 /// How long after typing the command it has to show it started compacting before [`compact`] says it didn't. Its PreCompact
@@ -1495,7 +1856,7 @@ fn compact_in(
     let (before, since) = (r.compacted, paths::now());
     // From here until its PreCompact, nothing else is typed in ahead of it
     runtime::update(&s.id, |r| r.compact_pending = since);
-    type_in(&pane, backend::Paste::Text(&text))?;
+    type_in(&s.id, &pane, backend::Paste::Text(&text))?;
     let t = Instant::now();
     loop {
         let r = runtime::load(&s.id);
@@ -1637,22 +1998,64 @@ pub enum Unsent {
 pub fn say(store: &Store, cfg: &Config, key: &str, text: &str) -> Result<(), Unsent> {
     let s = store.get(key).map_err(Unsent::Failed)?;
     let shift = crate::router::shift_lock(store, cfg, &s).map_err(Unsent::Failed)?;
-    let row = status::one(cfg, &s, true);
-    let stopped = matches!(row.state, State::Stopped | State::Exited);
+    let Some(kind) = local_kind() else {
+        let row = status::one(cfg, &s, true);
+        let stopped = matches!(row.state, State::Stopped | State::Exited);
+        let bell = !stopped && crate::inbox::connected_bell(cfg, &s);
+        return match row.state {
+            State::Ask if !bell => Err(Unsent::Asking),
+            _ if bell
+                || (shift.is_some() && (stopped || expired_shift(cfg, &s).is_some() || runtime::load(&s.id).opening_mail.is_some())) =>
+            {
+                drop(shift);
+                crate::inbox::send_as(store, cfg, None, &s.id, text, 0, "").map(drop).map_err(Unsent::Failed)
+            }
+            State::Stopped | State::Exited => Err(Unsent::Stopped),
+            _ => backend::get().paste_and_enter(&row.pane, backend::Paste::Text(text)).map_err(Unsent::Failed),
+        };
+    };
+    let live = match locate_local(&s.id, kind).map_err(Unsent::Failed)? {
+        LocalSlot::Live(loc) => Some(loc),
+        LocalSlot::Stopped(_) => None,
+    };
+    let row = match &live {
+        Some(loc) => status::one_in(cfg, &s, backend::of(loc.kind), Some(&loc.pane), true),
+        None => status::one_in(cfg, &s, backend::of(kind), None, false),
+    };
+    let stopped = live.is_none() || matches!(row.state, State::Stopped | State::Exited);
     let bell = !stopped && crate::inbox::connected_bell(cfg, &s);
     match row.state {
-        State::Ask if !bell => Err(Unsent::Asking),
+        State::Ask if !bell && !stopped => Err(Unsent::Asking),
         _ if bell || (shift.is_some() && (stopped || expired_shift(cfg, &s).is_some() || runtime::load(&s.id).opening_mail.is_some())) => {
             drop(shift);
             crate::inbox::send_as(store, cfg, None, &s.id, text, 0, "").map(drop).map_err(Unsent::Failed)
         }
-        State::Stopped | State::Exited => Err(Unsent::Stopped),
-        _ => type_in(&row.pane, backend::Paste::Text(text)).map_err(Unsent::Failed),
+        _ if stopped => Err(Unsent::Stopped),
+        _ => {
+            let loc = live.ok_or(Unsent::Stopped)?;
+            type_verified(&s.id, kind, &loc, backend::Paste::Text(text)).map_err(Unsent::Failed)
+        }
     }
 }
 
 /// Pastes into the input box, then presses Enter ([`backend::Backend::paste_and_enter`])
-fn type_in(pane: &str, source: backend::Paste<'_>) -> Res<()> {
+fn type_in(id: &str, pane: &str, source: backend::Paste<'_>) -> Res<()> {
+    if let Some(kind) = local_kind() {
+        let now = match locate_local(id, kind)? {
+            LocalSlot::Live(loc) => loc,
+            LocalSlot::Stopped(_) => return Err(t!("会话未运行", "the session isn't running").into()),
+        };
+        if now.kind != kind
+            || now.pane.pane != pane
+            || now.pane.id != id
+            || !now.pane.agent
+            || now.pane.dead
+            || (now.kind == backend::Kind::Tern && now.pane.pid == 0)
+        {
+            return Err(location_conflict(id));
+        }
+        return backend::of(now.kind).paste_and_enter(&now.pane.pane, source);
+    }
     backend::get().paste_and_enter(pane, source)
 }
 
@@ -1676,7 +2079,15 @@ fn send_when_ready(cfg: &Config, s: &Session, source: backend::Paste<'_>, wait: 
     let mark = agent::of(cfg, s).ok().and_then(|(a, _)| a.prompt_mark());
     let mut first: Option<Vec<String>> = None;
     let pane = loop {
-        let p = backend::find(&s.id).filter(|p| !p.dead).ok_or(t!("会话未运行", "the session isn't running"))?;
+        let p = if let Some(kind) = local_kind() {
+            match locate_local(&s.id, kind)? {
+                LocalSlot::Live(loc) if loc.kind == kind => loc.pane,
+                LocalSlot::Live(loc) => return Err(already_elsewhere(&s.id, loc.kind.as_str())),
+                LocalSlot::Stopped(_) => return Err(t!("会话未运行", "the session isn't running").into()),
+            }
+        } else {
+            backend::find(&s.id).filter(|p| !p.dead).ok_or(t!("会话未运行", "the session isn't running"))?
+        };
         let now = backend::capture(&p.pane);
         let drawn = !before
             || match mark {
@@ -1701,7 +2112,7 @@ fn send_when_ready(cfg: &Config, s: &Session, source: backend::Paste<'_>, wait: 
         last = now;
         std::thread::sleep(Duration::from_millis(500));
     };
-    type_in(&pane, source)
+    type_in(&s.id, &pane, source)
 }
 
 // Groups the backend holds in sessions of its own (Rex: a Rex session per group, see `backend::rex::group`): which one

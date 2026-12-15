@@ -34,6 +34,10 @@ impl Backend for Tmux {
         panes()
     }
 
+    fn reachable(&self) -> Res<()> {
+        try_panes().map(drop)
+    }
+
     fn server(&self) -> Option<String> {
         let out = run(&["display-message", "-p", "#{pid}:#{start_time}"]).ok()?;
         Some(out.trim().to_string()).filter(|s| !s.is_empty() && s != ":")
@@ -73,7 +77,7 @@ impl Backend for Tmux {
     }
 
     fn create(&self, new: &New) -> Res<String> {
-        let mut taken: Vec<String> = panes().into_iter().map(|p| p.session).collect();
+        let mut taken: Vec<String> = try_panes()?.into_iter().map(|p| p.session).collect();
         taken.dedup();
         let name = unique_name(&safe_name(new.title), &taken);
         let target = format!("={name}:");
@@ -464,36 +468,79 @@ fn arg(a: &str) -> String {
 
 const FMT: &str = "#{@aca_id}\t#{@aca_agent}\t#{session_id}\t#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{session_attached}\t#{session_last_attached}\t#{session_activity}\t#{window_index}\t#{pane_index}\t#{pane_current_path}\t#{window_activity}\t#{window_panes}\t#{window_name}\t#{@aca_pass}\t#{pane_title}";
 
+fn parse_pane_fields(f: &[&str], now: u64) -> Option<Pane> {
+    if f.len() != 19 {
+        return None;
+    }
+    let time = |s: &str| paths::not_future(s.parse().unwrap_or(0), now);
+    let (last_attached, touched) = unpass(time(f[9]), time(f[10]), f[17]);
+    Some(Pane {
+        id: f[0].into(),
+        agent: f[1] == "1",
+        sid: f[2].into(),
+        space: String::new(),
+        session: f[3].into(),
+        pane: f[4].into(),
+        pid: f[5].parse().unwrap_or(0),
+        cmd: f[6].into(),
+        dead: f[7] == "1",
+        window: f[11].parse().unwrap_or(0),
+        index: f[12].parse().unwrap_or(0),
+        path: f[13].into(),
+        win_panes: f[15].parse().unwrap_or(1),
+        win_name: f[16].into(),
+        title: f[18].into(),
+        seen: Attention { attached: f[8].parse().unwrap_or(0), last_attached, touched, output: time(f[14]) },
+    })
+}
+
 fn parse_panes(out: &str) -> Vec<Pane> {
     // tmux keeps whatever its clock said: a time from a clock glitch would read as "just now" for decades
     let now = paths::now();
-    let time = |s: &str| paths::not_future(s.parse().unwrap_or(0), now);
     out.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.splitn(19, '\t').collect();
-            (f.len() == 19).then(|| {
-                let (last_attached, touched) = unpass(time(f[9]), time(f[10]), f[17]);
-                Pane {
-                    id: f[0].into(),
-                    agent: f[1] == "1",
-                    sid: f[2].into(),
-                    space: String::new(),
-                    session: f[3].into(),
-                    pane: f[4].into(),
-                    pid: f[5].parse().unwrap_or(0),
-                    cmd: f[6].into(),
-                    dead: f[7] == "1",
-                    window: f[11].parse().unwrap_or(0),
-                    index: f[12].parse().unwrap_or(0),
-                    path: f[13].into(),
-                    win_panes: f[15].parse().unwrap_or(1),
-                    win_name: f[16].into(),
-                    title: f[18].into(),
-                    seen: Attention { attached: f[8].parse().unwrap_or(0), last_attached, touched, output: time(f[14]) },
-                }
-            })
+            parse_pane_fields(&f, now)
         })
         .collect()
+}
+
+/// Strict parser for `list-panes -a -F FMT`: rejects malformed rows instead of silently dropping them.
+fn parse_panes_strict(out: &str) -> Res<Vec<Pane>> {
+    let now = paths::now();
+    let mut panes = Vec::new();
+    for l in out.lines() {
+        let f: Vec<&str> = l.splitn(19, '\t').collect();
+        let valid = f.len() == 19
+            && !f[2].trim().is_empty()
+            && !f[4].trim().is_empty()
+            && (f[5].is_empty() || f[5].parse::<u32>().is_ok())
+            && matches!(f[7], "0" | "1")
+            && f[8].parse::<u32>().is_ok()
+            && (f[9].is_empty() || f[9].parse::<u64>().is_ok())
+            && (f[10].is_empty() || f[10].parse::<u64>().is_ok())
+            && f[11].parse::<u32>().is_ok()
+            && f[12].parse::<u32>().is_ok()
+            && (f[14].is_empty() || f[14].parse::<u64>().is_ok())
+            && f[15].parse::<u32>().is_ok();
+        if !valid {
+            return Err(tr!("tmux 返回了无效的窗格数据", "tmux returned invalid pane data"));
+        }
+        let Some(pane) = parse_pane_fields(&f, now) else {
+            return Err(tr!("tmux 返回了无效的窗格数据", "tmux returned invalid pane data"));
+        };
+        panes.push(pane);
+    }
+    Ok(panes)
+}
+
+/// Whether a `list-panes` failure simply means no tmux server is running yet (first start or cold recovery).
+fn is_no_server(err: &str) -> bool {
+    let msg = err.trim().to_ascii_lowercase();
+    !msg.contains('\n')
+        && (msg.starts_with("no server running")
+            || ((msg.starts_with("error connecting to ") || msg.starts_with("failed to connect to server"))
+                && msg.contains("no such file or directory")))
 }
 
 /// Attach to `to` from outside, passing through `via` first (the one this terminal just left): that's how tmux remembers
@@ -526,6 +573,16 @@ fn unpass(last_attached: u64, activity: u64, pass: &str) -> (u64, u64) {
 /// All panes; tmux server not running = empty
 fn panes() -> Vec<Pane> {
     run(&["list-panes", "-a", "-F", FMT]).map(|o| parse_panes(&o)).unwrap_or_default()
+}
+
+/// Strict `list-panes`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
+pub fn try_panes() -> Res<Vec<Pane>> {
+    match run(&["list-panes", "-a", "-F", FMT]) {
+        Ok(out) => parse_panes_strict(&out),
+        Err(err) if is_no_server(&err) => Ok(Vec::new()),
+        Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 窗格", "can't read tmux panes")),
+        Err(err) => Err(tr!("无法读取 tmux 窗格:{err}", "can't read tmux panes: {err}")),
+    }
 }
 
 /// Title → tmux session name: `.` and `:` mean something in tmux targets (`session:window.pane`), so replace them;

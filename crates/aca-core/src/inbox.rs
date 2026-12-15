@@ -667,8 +667,11 @@ fn bound(r: &Run, pane: &backend::Pane) -> bool {
 
 /// A thread claimed by two live sessions cannot identify the intended recipient.
 pub(crate) fn verified_pane(id: &str, r: &Run) -> Option<String> {
-    let panes = backend::get().panes();
-    let pane = backend::agent_pane(&panes, id)?;
+    verified_in(&backend::get().panes(), id, r)
+}
+
+fn verified_in(panes: &[backend::Pane], id: &str, r: &Run) -> Option<String> {
+    let pane = backend::agent_pane(panes, id)?;
     if !r.current_shift() || !bound(r, pane) {
         return None;
     }
@@ -1260,16 +1263,23 @@ fn enqueue(cfg: &Config, s: &Session, agent: &dyn Agent, conv: &str, text: &str)
 }
 
 /// Shared final screen check for explicit send and inbox paste.
-pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, pane: &str) -> Option<&'static str> {
+pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, owner: &dyn backend::Backend, pane: &str) -> Option<&'static str> {
     let unknown = t!("屏幕上找不到它的输入框", "cannot verify an empty input box");
-    let Some(current) = backend::find(&s.id).filter(|p| !p.dead && p.pane == pane) else { return Some(unknown) };
-    if agent.delivery() == Delivery::Queue && !queue_target(s, &runtime::load(&s.id), &current.pane) {
-        return Some(t!("无法确认目标对话", "cannot verify target thread"));
+    let panes = owner.panes();
+    if !backend::agent_pane(&panes, &s.id).is_some_and(|p| !p.dead && p.pane == pane) {
+        return Some(unknown);
     }
-    if backend::typing(pane, TYPING_SECS) {
+    if agent.delivery() == Delivery::Queue {
+        let r = runtime::load(&s.id);
+        if (!s.conv.is_empty() && s.conv != r.conv) || verified_in(&panes, &s.id, &r).as_deref() != Some(pane) {
+            return Some(t!("无法确认目标对话", "cannot verify target thread"));
+        }
+    }
+    if owner.typing(pane, TYPING_SECS) {
         return Some(t!("你正在该窗格中输入", "you're typing in that pane"));
     }
-    let lines = backend::capture_ansi(pane);
+    let screen = owner.capture(pane, backend::Shot { ansi: true, ..Default::default() });
+    let lines: Vec<String> = screen.lines().map(String::from).collect();
     let plain_lines: Vec<_> = lines.iter().map(|l| plain(l)).collect();
     if !agent.composer_visible(&plain_lines) {
         return Some(unknown);
@@ -1293,7 +1303,7 @@ fn type_in_locked(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::
                 t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
             );
         }
-        State::Idle | State::Unread => input_blocked(s, agent, &pane.pane),
+        State::Idle | State::Unread => input_blocked(s, agent, backend::get(), &pane.pane),
         _ => Some(t!("无法确认输入状态", "cannot verify input state")),
     };
     if let Some(why) = why {

@@ -362,10 +362,26 @@ pub fn load(id: &str) -> Run {
     load_from(&paths::run_file(id))
 }
 
-fn load_from(path: &std::path::Path) -> Run {
-    let mut r: Run = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+/// Strict read of a session's runtime state: missing file yields default (legacy tmux sessions), while I/O or JSON
+/// parse errors fail without touching the file.
+pub(crate) fn try_load(id: &str) -> paths::Res<Run> {
+    try_load_from(&paths::run_file(id))
+}
+
+fn try_load_from(path: &std::path::Path) -> paths::Res<Run> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Run::default()),
+        Err(e) => return Err(crate::tr!("无法读取运行状态 {}:{e}", "can't read runtime state {}: {e}", path.display())),
+    };
+    let mut r: Run = serde_json::from_str(&text)
+        .map_err(|e| crate::tr!("运行状态 {} 已损坏:{e}", "runtime state {} is corrupted: {e}", path.display()))?;
     r.forget_future(paths::now());
-    r
+    Ok(r)
+}
+
+fn load_from(path: &std::path::Path) -> Run {
+    try_load_from(path).unwrap_or_default()
 }
 
 impl Run {

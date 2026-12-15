@@ -402,12 +402,25 @@ pub fn one(cfg: &Config, s: &Session, read_screen: bool) -> Row {
     row(s, pane.as_ref(), &r, seen.as_ref(), paths::now())
 }
 
+/// A session observed on an explicit backend and verified pane without consulting [`backend::get`].
+pub(crate) fn one_in(cfg: &Config, s: &Session, back: &dyn backend::Backend, pane: Option<&Pane>, read_screen: bool) -> Row {
+    let (r, seen) = observe_in(cfg, s, back, pane, read_screen);
+    row(s, pane, &r, seen.as_ref(), paths::now())
+}
+
 pub(crate) fn observe(cfg: &Config, s: &Session, read_screen: bool) -> (Option<Pane>, Run, Option<Seen>) {
     let pane = backend::find(&s.id);
-    let agent = agent_of(cfg, s);
-    let seen = pane.as_ref().filter(|p| read_screen && !p.dead).and_then(|p| Some(look(&s.id, agent.as_deref()?, &backend::capture(&p.pane))));
-    let r = settled(cfg, s, pane.as_ref(), agent.as_deref(), seen.as_ref());
+    let (r, seen) = observe_in(cfg, s, backend::get(), pane.as_ref(), read_screen);
     (pane, r, seen)
+}
+
+fn observe_in(cfg: &Config, s: &Session, back: &dyn backend::Backend, pane: Option<&Pane>, read_screen: bool) -> (Run, Option<Seen>) {
+    let agent = agent_of(cfg, s);
+    let seen = pane
+        .filter(|p| read_screen && !p.dead)
+        .and_then(|p| Some(look(&s.id, agent.as_deref()?, &backend::plain_lines(&back.capture(&p.pane, Shot::default())))));
+    let r = settled(cfg, s, pane, agent.as_deref(), seen.as_ref());
+    (r, seen)
 }
 
 /// The runtime state, after first filling in a turn end it didn't report: if the hook says running but the screen has

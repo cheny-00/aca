@@ -8237,6 +8237,146 @@ fn rm_takes_several_ids_and_names_the_ones_it_couldnt_delete() {
     assert!(!o.status.success() && !String::from_utf8_lossy(&o.stderr).starts_with("nope-nope:"));
 }
 
+fn v03_probe(name: &str) {
+    let Some(sb) = Sandbox::new(name) else { return };
+    // A second server supplies two real PTYs and renders their screens on headless CI.
+    let outer = Sandbox::new(&format!("{name}-pty")).unwrap();
+    let output = Command::new("python3")
+        .env_clear()
+        .env("PATH", sb.path())
+        .env("TMUX_TMPDIR", std::env::var_os("TMUX_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+        .env("HOME", &sb.home)
+        .env("ACA_HOME", &sb.home)
+        .env("ACA_TMUX_SOCKET", &sb.socket)
+        .env("ACA_LANG", "en")
+        .env("LANG", "en_US.UTF-8")
+        .env("SHELL", "/bin/sh")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&sb.home)
+        .args(["-I", "-u", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/v03_v1.py"), env!("CARGO_BIN_EXE_aca"), &outer.socket, name])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{name}: {}\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn v03_v1_two_clients() {
+    v03_probe("v1-two");
+}
+
+#[test]
+fn v03_v1_detach_keeps_pid() {
+    v03_probe("v1-detach");
+}
+
+// D0 keeps identities scoped even when two independent nodes reuse every local handle.
+#[test]
+fn v03_d0_same_id_two_hosts() {
+    use aca_core::backend::route::{Location, Owner, Probe, SessionRef, Viewport, locate};
+    use aca_core::backend::{Kind, Pane};
+
+    let local = SessionRef::parse("a1b2c3d4").unwrap();
+    let de = SessionRef::parse("a1b2c3d4@de").unwrap();
+    assert_eq!(local, SessionRef::parse("a1b2c3d4@local").unwrap());
+    assert_eq!((de.host, de.id), ("de", "a1b2c3d4"));
+    assert_ne!(local, de);
+    for invalid in ["", "@de", "a1b2c3d4@", "a1b2c3d4@de@us", "a1b2c3d4@  "] {
+        assert!(SessionRef::parse(invalid).is_none(), "{invalid:?}");
+    }
+    let old: aca_core::runtime::Run = serde_json::from_str(r#"{"status":"running"}"#).unwrap();
+    assert!(old.backend.is_none());
+    let panes = [Pane { id: local.id.into(), pane: "%1".into(), agent: true, ..Default::default() }];
+    let here = Probe { host: "local", kind: "tmux", server: Some("desk"), panes: Some(&panes) };
+    let there = Probe { host: "de", ..here };
+    let a = Location { session: local, kind: Kind::Tmux, server: Some("desk"), pane: "%1" };
+    let b = Location { session: de, ..a };
+    assert_eq!(locate(local, old.backend.as_ref(), &[there, here]), Owner::Live(a));
+    assert_eq!(locate(de, None, &[here, there]), Owner::Live(b));
+    assert_eq!(locate(de, None, &[here]), Owner::Unknown);
+    let unreachable = Probe { panes: None, ..there };
+    assert_eq!(locate(local, None, &[unreachable, here]), Owner::Live(a));
+
+    let mut left = Viewport::new("tty-a");
+    let mut right = Viewport::new("tty-b");
+    let first = left.request(a);
+    let other = right.request(a);
+    assert_eq!(left.current(), None);
+    assert!(!left.confirm(&other, a));
+    assert!(!left.confirm(&first, b));
+    assert!(!left.confirm(&first, Location { server: Some("other"), ..a }));
+    assert!(!left.confirm(&first, Location { pane: "%2", ..a }));
+    assert_eq!(left.current(), None);
+    assert!(left.confirm(&first, a));
+    assert!(!left.confirm(&first, a));
+    let stale = left.request(b);
+    let latest = left.request(b);
+    assert!(!left.confirm(&stale, b));
+    left.cancel(&stale);
+    assert_eq!(left.current(), Some(a));
+    assert!(left.confirm(&latest, b));
+    assert!(right.confirm(&other, a));
+    assert_eq!((left.current(), right.current()), (Some(b), Some(a)));
+    let cancelled = left.request(a);
+    left.cancel(&cancelled);
+    assert!(!left.confirm(&cancelled, a));
+    assert_eq!(left.current(), Some(b));
+
+    // A dead agent on one server cannot explain a surviving split on another.
+    let dead = [Pane { dead: true, ..panes[0].clone() }];
+    let split = [Pane { agent: false, ..panes[0].clone() }];
+    let stopped = Probe { panes: Some(&dead), ..here };
+    let orphan = Probe { server: Some("other"), panes: Some(&split), ..here };
+    assert_eq!(locate(local, None, &[stopped, orphan]), Owner::Unknown);
+    let attached = [panes[0].clone(), Pane { pane: "%2".into(), ..split[0].clone() }];
+    assert_eq!(locate(local, None, &[Probe { panes: Some(&attached), ..here }]), Owner::Live(a));
+}
+
+#[test]
+fn v03_d0_unknown_owner() {
+    use aca_core::backend::route::{Location, Owner, Probe, SessionRef, locate};
+    use aca_core::backend::{Kind, Pane};
+    use aca_core::runtime::BackendState;
+
+    let target = SessionRef::parse("a1b2c3d4").unwrap();
+    let panes = [Pane { id: target.id.into(), pane: "3".into(), agent: true, ..Default::default() }];
+    let a = Probe { host: "local", kind: "tern", server: Some("alpha"), panes: Some(&panes) };
+    let b = Probe { server: Some("beta"), ..a };
+    let record = BackendState { kind: "tern".into(), server: Some("alpha".into()), pane: "3".into(), ..Default::default() };
+    let expected = Location { session: target, kind: Kind::Tern, server: Some("alpha"), pane: "3" };
+    assert_eq!(locate(target, Some(&record), &[a]), Owner::Live(expected));
+    let moved = BackendState { pane: "4".into(), ..record.clone() };
+    assert_eq!(locate(target, Some(&moved), &[a]), Owner::Unknown);
+    let stale = BackendState { kind: "future".into(), ..record.clone() };
+    assert_eq!(locate(target, Some(&stale), &[a]), Owner::Unknown);
+    assert_eq!(locate(target, Some(&record), &[b]), Owner::Unknown);
+    assert_eq!(locate(target, Some(&record), &[a, b]), Owner::Unknown);
+    let offline = Probe { panes: None, ..a };
+    assert_eq!(locate(target, Some(&record), &[offline]), Owner::Unknown);
+    assert_eq!(locate(target, None, &[]), Owner::Unknown);
+    assert_eq!(locate(target, None, &[Probe { kind: "future", ..a }]), Owner::Unknown);
+    let reused = [Pane { id: "ffffffff".into(), ..panes[0].clone() }];
+    assert_eq!(locate(target, Some(&record), &[Probe { panes: Some(&reused), ..a }]), Owner::Unknown);
+    let conflicting = [panes[0].clone(), reused[0].clone()];
+    let ambiguous = Probe { panes: Some(&conflicting), ..a };
+    assert_eq!(locate(target, Some(&record), &[ambiguous]), Owner::Unknown);
+    assert_eq!(locate(target, None, &[ambiguous]), Owner::Unknown);
+    let reversed = [reused[0].clone(), panes[0].clone()];
+    assert_eq!(locate(target, Some(&record), &[Probe { panes: Some(&reversed), ..a }]), Owner::Unknown);
+    assert_eq!(locate(target, Some(&record), &[a, Probe { panes: Some(&reused), ..b }]), Owner::Live(expected));
+    let tmux = Probe { kind: "tmux", server: None, panes: Some(&[]), ..a };
+    assert_eq!(locate(target, None, &[tmux, offline]), Owner::Unknown);
+    assert_eq!(locate(target, None, &[tmux]), Owner::Stopped);
+    let duplicates = [panes[0].clone(), Pane { pane: "4".into(), ..panes[0].clone() }];
+    assert_eq!(locate(target, None, &[Probe { panes: Some(&duplicates), ..tmux }]), Owner::Unknown);
+}
+
 #[test]
 fn v03_h1_codex_parity() {
     use aca_core::agent::{How, builtin};
@@ -8356,6 +8496,159 @@ fn v03_h1_declared_unchanged() {
     tool.ask = vec!["[".into()];
     let err = Declared::new("sample", &tool).err().unwrap();
     assert!(err.contains("sample") && err.contains("ask"), "{err}");
+}
+
+fn b1_fixture(name: &str) -> Option<Sandbox> {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new(name)?;
+    write(
+        &sb.home.join("agent.sh"),
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+echo $$ >> "$dir/starts-$ACA_SESSION_ID"
+echo '❯ '
+echo ready
+exec cat >> "$dir/input-$ACA_SESSION_ID"
+"#,
+    );
+    // Observe the production tmux command, pausing only the first respawn in the race.
+    let wrapper = sb.home.join("b1/tmux");
+    write(
+        &wrapper,
+        r#"#!/bin/sh
+PATH=$B1_PATH
+export PATH
+for arg do
+    case "$arg" in
+        list-panes)
+            if [ "$B1_MODE" = deny ]; then
+                echo 'permission denied' >&2
+                exit 1
+            fi ;;
+        new-session|respawn-pane)
+            echo "$B1_MODE" >> "$B1_DIR/attempts"
+            if [ "$B1_MODE" = first ]; then
+                i=0
+                while [ ! -e "$B1_DIR/release" ]; do
+                    [ "$i" -lt 200 ] || exit 99
+                    sleep 0.05
+                    i=$((i+1))
+                done
+            fi
+            break ;;
+    esac
+done
+exec tmux "$@"
+"#,
+    );
+    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Some(sb)
+}
+
+fn b1_cmd(sb: &Sandbox, mode: &str) -> Command {
+    let mut cmd = sb.cmd();
+    cmd.env("PATH", format!("{}/b1:{}", sb.home.display(), sb.path()))
+        .env("B1_PATH", sb.path())
+        .env("B1_DIR", &sb.home)
+        .env("B1_MODE", mode);
+    cmd
+}
+
+#[test]
+fn v03_b1_legacy_tmux() {
+    let Some(sb) = b1_fixture("b1legacy") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "owner"]);
+    let pane = sb.pane(&id);
+    let info = |p: &str| sb.tmux(&["display-message", "-p", "-t", p, "#{@aca_id}:#{@aca_agent}:#{pane_pid}:#{pane_dead}"]);
+    let original = info(&pane);
+    assert!(original.starts_with(&format!("{id}:1:")) && original.ends_with(":0"), "{original}");
+    assert!(sb.wait_screen(&pane, "ready").contains("ready"));
+    sb.hook(&id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"b1"}"#);
+    let state = std::fs::read(sb.home.join(format!("state/run/{id}.json"))).unwrap();
+    assert!(serde_json::from_slice::<Value>(&state).unwrap()["backend"].is_null());
+    sb.aca(&["start", &id]);
+    assert_eq!(info(&pane), original);
+    let other = sb.aca(&["new", "fake", &sb.proj(), "-t", "other"]);
+    let peer = sb.pane(&other);
+    assert!(sb.wait_screen(&peer, "ready").contains("ready"));
+    let peer_info = info(&peer);
+    let input = |i: &str| std::fs::read_to_string(sb.home.join(format!("input-{i}"))).unwrap();
+    sb.aca(&["send", &id, "-m", "first"]);
+    assert!(sb.until(|| input(&id).contains("first")));
+    sb.tmux(&["set-option", "-t", &peer, "@aca_id", &id]);
+    assert!(info(&peer).starts_with(&format!("{id}:1:")));
+    let send = sb.run(&["send", &id, "-m", "wrong"]);
+    let start = sb.run(&["start", &id]);
+    let denied = b1_cmd(&sb, "deny").args(["start", &id]).output().unwrap();
+    assert!(!send.status.success() && !start.status.success(), "ambiguous owner: send={}, start={}", send.status, start.status);
+    assert!(!denied.status.success() && !sb.home.join("attempts").exists(), "failed probe must never launch");
+    assert!(!sb.run(&["stop", &id]).status.success());
+    assert!(!sb.run(&["restart", &id]).status.success());
+    sb.tmux(&["set-option", "-t", &peer, "@aca_id", &other]);
+    let file = sb.home.join(format!("state/run/{id}.json"));
+    let mut unknown: Value = serde_json::from_slice(&state).unwrap();
+    unknown["backend"] = serde_json::json!({"kind":"future","pane":pane});
+    std::fs::write(&file, unknown.to_string()).unwrap();
+    assert!(!sb.run(&["send", &id, "-m", "wrong-backend"]).status.success());
+    assert!(!sb.run(&["start", &id]).status.success());
+    std::fs::write(file, state).unwrap();
+    sb.aca(&["send", &id, "-m", "again"]);
+    assert!(sb.until(|| input(&id).contains("again")));
+    assert_eq!(input(&id).lines().collect::<Vec<_>>(), ["first", "again"]);
+    assert!(input(&other).is_empty());
+    assert_eq!(info(&peer), peer_info);
+    assert_eq!(info(&pane), original);
+    sb.aca(&["stop", &id]);
+    sb.aca(&["start", &id]);
+    assert_eq!(sb.pane(&id), pane);
+    assert_ne!(info(&pane), original);
+    assert!(sb.wait_screen(&pane, "ready").contains("ready"));
+}
+
+#[test]
+fn v03_b1_concurrent_start() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let Some(sb) = b1_fixture("b1race") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "race-target"]);
+    let pane = sb.pane(&id);
+    assert!(sb.wait_screen(&pane, "ready").contains("ready"));
+    sb.aca(&["stop", &id]);
+    let starts = sb.home.join(format!("starts-{id}"));
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    let attempts = sb.home.join("attempts");
+    let spawn = |mode, key: &str| b1_cmd(&sb, mode).args(["start", key]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut first = spawn("first", &id);
+    if !sb.until(|| attempts.exists()) {
+        let _ = first.kill();
+        panic!("first start did not reach tmux: {:?}", first.wait_with_output());
+    }
+    // Alias resolution must happen before locking. A second launch must not reach respawn while the first is paused.
+    let mut second = spawn("second", "race-target");
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline && second.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    write(&sb.home.join("release"), "");
+    let done = (0..80).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        first.try_wait().unwrap().is_some() && second.try_wait().unwrap().is_some()
+    });
+    if !done {
+        let _ = first.kill();
+        let _ = second.kill();
+    }
+    let a = first.wait_with_output().unwrap();
+    let b = second.wait_with_output().unwrap();
+    assert!(done && a.status.success() && b.status.success(), "first={a:?}, second={b:?}");
+    assert_eq!(std::fs::read_to_string(attempts).unwrap(), "first\n");
+    assert!(sb.wait_screen(&pane, "ready").contains("ready"));
+    let pids = std::fs::read_to_string(starts).unwrap();
+    let pids: Vec<_> = pids.lines().collect();
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_ne!(pids[0], pids[1]);
+    assert!(alive(pids[1]));
+    assert_eq!(sb.tmux(&["list-panes", "-a", "-F", "#{@aca_id}:#{@aca_agent}:#{pane_id}:#{pane_dead}"]), format!("{id}:1:{pane}:0"));
 }
 
 #[test]
