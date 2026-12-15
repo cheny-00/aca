@@ -675,19 +675,12 @@ fn parse_live_clients_strict(out: &str) -> Res<Vec<LiveClient>> {
         let f: Vec<&str> = l.split('\t').collect();
         match f.as_slice() {
             &[pid, name, session, pane, control] if matches!(control, "0" | "1") && !name.trim().is_empty() => {
-                let pid: u32 = pid
-                    .parse()
-                    .map_err(|_| tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"))?;
+                let pid: u32 = pid.parse().map_err(|_| tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"))?;
                 if control == "0" {
                     if pid == 0 || session.trim().is_empty() || pane.trim().is_empty() {
                         return Err(tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"));
                     }
-                    clients.push(LiveClient {
-                        pid,
-                        name: name.to_string(),
-                        session: session.to_string(),
-                        pane: pane.to_string(),
-                    });
+                    clients.push(LiveClient { pid, name: name.to_string(), session: session.to_string(), pane: pane.to_string() });
                 }
             }
             _ => return Err(tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data")),

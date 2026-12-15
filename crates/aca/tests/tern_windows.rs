@@ -55,7 +55,10 @@ fn isolated_root() -> PathBuf {
 }
 
 fn sandbox_profile(h: &str, uid: u32, tmux_sock: &str) -> String {
-    assert!(h.starts_with("/private/tmp/") && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_')), "bad h: {h}");
+    assert!(
+        h.starts_with("/private/tmp/") && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_')),
+        "bad h: {h}"
+    );
     assert!(
         !tmux_sock.is_empty() && tmux_sock.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
         "bad tmux socket: {tmux_sock}"
@@ -148,8 +151,11 @@ impl Lab {
         let script = h.join("mock.sh");
         fs::write(&script, "#!/bin/sh\necho $$ >> \"$ACA_HOME/pids-$ACA_SESSION_ID\"\necho \"Live $ACA_SESSION_ID\"\nexec cat\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(h.join("aca/config/config.toml"), format!("[tools.mock]\nkind = \"claude\"\ncmd = [\"/bin/sh\", \"{}\"]\n", script.display()))
-            .unwrap();
+        fs::write(
+            h.join("aca/config/config.toml"),
+            format!("[tools.mock]\nkind = \"claude\"\ncmd = [\"/bin/sh\", \"{}\"]\n", script.display()),
+        )
+        .unwrap();
 
         let work = h.join("work");
         let lab = Self { h, work, tern, tmux, tmux_sock, profile, daemon: None, win1: None, win2: None, win3: None };
@@ -258,12 +264,7 @@ impl Lab {
             .stdin(Stdio::null())
             .output()
             .expect("run aca");
-        assert!(
-            o.status.success(),
-            "aca {args:?} failed: {}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        );
+        assert!(o.status.success(), "aca {args:?} failed: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 

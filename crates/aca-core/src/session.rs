@@ -662,12 +662,7 @@ fn verify_tern_tmux_arrival_in(
 ///
 /// Returns `Ok(Some(..))` on verified arrival, `Ok(None)` when the block is live and in front with `expected` intact
 /// but no interactive tmux client has attached inside `block` yet, and `Err` on any mismatch or focus failure.
-pub fn verify_tern_tmux_arrival(
-    id: &str,
-    block: &str,
-    client_name: Option<&str>,
-    expected: &TmuxTarget,
-) -> Res<Option<(TmuxTarget, Run)>> {
+pub fn verify_tern_tmux_arrival(id: &str, block: &str, client_name: Option<&str>, expected: &TmuxTarget) -> Res<Option<(TmuxTarget, Run)>> {
     let world = backend::tern::try_world()?;
     check_front_tern_block(&world, block)?;
     let run = runtime::try_load(id)?;
@@ -2740,7 +2735,10 @@ mod tests {
         let on_other_sess = [LiveClient { pid: 700, name: "/dev/ttys001".into(), session: "$2".into(), pane: "%3".into() }];
 
         // Viewer block not in front fails immediately.
-        assert!(verify_tern_tmux_arrival_in("tmux0001", "20", None, &expected, &world, "99:1700", &panes, &run, &on_agent, |p| p == 700).is_err());
+        assert!(
+            verify_tern_tmux_arrival_in("tmux0001", "20", None, &expected, &world, "99:1700", &panes, &run, &on_agent, |p| p == 700)
+                .is_err()
+        );
         assert!(verify_tern_tmux_block_in("20", &world, "99:1700", &panes, &on_agent, |p| p == 700, |_| Ok(run.clone())).is_err());
 
         // Bring viewer block to front: missing client waits (`Ok(None)`), wrong pane/session fails, exact target arrives.
@@ -2759,9 +2757,20 @@ mod tests {
                 .is_err()
         );
         assert!(
-            verify_tern_tmux_arrival_in("tmux0001", "20", Some("/dev/ttys001"), &expected, &world, "99:1700", &panes, &run, &on_agent, |p| p == 700)
-                .unwrap()
-                .is_some()
+            verify_tern_tmux_arrival_in(
+                "tmux0001",
+                "20",
+                Some("/dev/ttys001"),
+                &expected,
+                &world,
+                "99:1700",
+                &panes,
+                &run,
+                &on_agent,
+                |p| p == 700
+            )
+            .unwrap()
+            .is_some()
         );
 
         // Passive `--visit` block verification accepts only the live agent pane, rejecting non-agent windows of the same session.

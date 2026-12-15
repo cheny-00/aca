@@ -686,14 +686,7 @@ const TMUX_ATTACH_WITHIN: std::time::Duration = std::time::Duration::from_secs(5
 
 /// Live non-exited blocks in this Tern window's tabs.
 fn live_blocks(world: &tern::World) -> Vec<String> {
-    world
-        .sessions
-        .iter()
-        .flat_map(|s| &s.tabs)
-        .flat_map(|t| &t.blocks)
-        .filter(|b| b.exited.is_none())
-        .map(|b| b.id.to_string())
-        .collect()
+    world.sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.blocks).filter(|b| b.exited.is_none()).map(|b| b.id.to_string()).collect()
 }
 
 /// Live interactive tmux clients verified to run inside live blocks of this Tern window on this daemon.
@@ -733,17 +726,11 @@ fn show_tmux(id: &str, from: &str) -> Res<Value> {
     let (block, client_name, wait_attach) = if let Some(v) = viewer(&all, &blocks, from, server_tern.as_deref()) {
         let to = backend::Target { session: &expected.sid, pane: Some(&expected.pane) };
         tmux::Tmux.go(&to, &backend::Viewer { client: Some(&v.tty), ..Default::default() })?;
-        tern::try_focus(&v.block)
-            .map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", v.block, e))?;
+        tern::try_focus(&v.block).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", v.block, e))?;
         (v.block.clone(), Some(v.tty.clone()), false)
     } else {
-        let block = tern::open_tab(
-            &world,
-            Some(from).filter(|f| !f.is_empty()),
-            &tern::shell_line(&tmux::attach_words(&expected.pane)),
-        )?;
-        tern::try_focus(&block)
-            .map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", block, e))?;
+        let block = tern::open_tab(&world, Some(from).filter(|f| !f.is_empty()), &tern::shell_line(&tmux::attach_words(&expected.pane)))?;
+        tern::try_focus(&block).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", block, e))?;
         (block, None, true)
     };
     let started = std::time::Instant::now();

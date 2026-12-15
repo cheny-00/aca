@@ -1365,14 +1365,7 @@ fn v03_b3t_visit_guard() {
     let state = |id: &str| lab.run_state_typed(id);
     let old_reads = || std::fs::read(lab.home.join("state/ui/read")).ok();
     let row_state = |page: &Value, id: &str| -> String {
-        page["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == id)
-            .and_then(|r| r["state"].as_str())
-            .unwrap_or_default()
-            .to_string()
+        page["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).and_then(|r| r["state"].as_str()).unwrap_or_default().to_string()
     };
 
     // Migrated session with both an unseen Stop event and an explicit manual unread mark.
@@ -1547,11 +1540,7 @@ exec "$REAL_TERN" "$@"
 
     let _ = std::fs::remove_file(&log_file);
     let go_default = lab.aca_with(
-        &[
-            ("TERN_EXE", shim.to_str().unwrap()),
-            ("REAL_TERN", lab.tern.to_str().unwrap()),
-            ("LOG_FILE", log_file.to_str().unwrap()),
-        ],
+        &[("TERN_EXE", shim.to_str().unwrap()), ("REAL_TERN", lab.tern.to_str().unwrap()), ("LOG_FILE", log_file.to_str().unwrap())],
         &["tern", "go", &target_id],
     );
     assert!(go_default.status.success(), "{}", String::from_utf8_lossy(&go_default.stderr));
@@ -1655,8 +1644,7 @@ fn v03_b3t_tmux_arrival() {
         let ls = lab.aca_with(&tmux, &["ls", "--json"]);
         assert!(ls.status.success(), "{}", said(&ls));
         let rows: Value = serde_json::from_slice(&ls.stdout).unwrap();
-        let pane =
-            rows.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).and_then(|r| r["pane"].as_str()).unwrap().to_string();
+        let pane = rows.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).and_then(|r| r["pane"].as_str()).unwrap().to_string();
         let info = tmux_out(&["display-message", "-p", "-t", &pane, "#{session_id} #{pane_pid}"]);
         let (sid, pane_pid) = info.split_once(' ').unwrap();
         let pane_pid: u64 = pane_pid.parse().unwrap();
@@ -1735,9 +1723,7 @@ exec "$REAL_TERN" "$@"
         })
         .expect("background viewer block opened by refused cold attach");
     assert!(lab.tern(&["close", &bg_viewer]).status.success());
-    wait_for("background viewer block and its tmux client to close", || {
-        lab.block(&bg_viewer).is_none() && live_tmux_clients().is_empty()
-    });
+    wait_for("background viewer block and its tmux client to close", || lab.block(&bg_viewer).is_none() && live_tmux_clients().is_empty());
     assert_eq!(state(&ta), ta_before);
 
     // Cold attach positive control with explicit `TERN_WINDOW_KEY=""`: bounded wait confirms live attachment before returning.
@@ -1812,10 +1798,7 @@ exec "$REAL_TERN" "$@"
         .expect("viewer block client must display tb session and pane");
     let tb_after = state(&tb);
     assert!(
-        !tb_after.manual_unread
-            && tb_after.seen_seq == tb_marked.event_seq
-            && tb_after.seen > 0
-            && tb_after.mark_rev == tb_marked.mark_rev,
+        !tb_after.manual_unread && tb_after.seen_seq == tb_marked.event_seq && tb_after.seen > 0 && tb_after.mark_rev == tb_marked.mark_rev,
         "{tb_after:?}"
     );
     assert_eq!(old_reads(), reads_before);
@@ -1872,10 +1855,9 @@ exec "$REAL_TERN" "$@"
 
     // Neither tmux session nor native home session was restarted or disturbed.
     lab.assert_pid_session_intact(&home_id, &home_block, home_runner, home_pid);
-    for (id, sid, pane, pane_pid, agent_pid) in [
-        (&ta, &ta_sid, &ta_pane, ta_pane_pid, ta_agent_pid),
-        (&tb, &tb_sid, &tb_pane, tb_pane_pid, tb_agent_pid),
-    ] {
+    for (id, sid, pane, pane_pid, agent_pid) in
+        [(&ta, &ta_sid, &ta_pane, ta_pane_pid, ta_agent_pid), (&tb, &tb_sid, &tb_pane, tb_pane_pid, tb_agent_pid)]
+    {
         let info = tmux_out(&["display-message", "-p", "-t", pane.as_str(), "#{session_id} #{pane_pid}"]);
         assert_eq!(info, format!("{sid} {pane_pid}"));
         assert!(alive(pane_pid) && alive(agent_pid));
