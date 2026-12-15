@@ -9529,8 +9529,11 @@ fn v03_u1_failed_rehome() {
     }
     let (_, tty) = v03_outer_pty(&sb, &outer, &["attach", &id]);
     assert!(sb.until(|| v03_client_at(&sb, &tty, &pane)));
-    // The source account has a conversation id but its transcript was removed before the transfer.
-    sb.hook(&id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"lost-record"}"#);
+    // The live session still knows its transcript, but the source account directory no longer owns it.
+    let transcript = sb.home.join("moved/lost-record.jsonl");
+    write(&transcript, "{\"type\":\"user\"}\n");
+    let start = serde_json::json!({"hook_event_name":"SessionStart","session_id":"lost-record","transcript_path":transcript});
+    sb.hook(&id, &pane, &start.to_string());
     sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"check"}"#);
     sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"still here"}"#);
     let run = sb.home.join(format!("state/run/{id}.json"));
