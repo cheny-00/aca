@@ -178,16 +178,37 @@ fn text(v: &str) -> Option<String> {
 /// Records one report of the root record for this session. Records of the agent's own sub-tasks (`id`, e.g. Claude's subagents)
 /// aren't used yet. `clear` with no id removes every record: the state is then unknown, and the list goes back to screen + hooks
 pub fn record(id: &str, pid: u32, r: &Report) {
-    if id.is_empty() || !r.id.is_empty() {
+    record_gen(id, pid, runtime::SourceGen::from_env_for(id), r);
+}
+
+fn record_gen(id: &str, pid: u32, source_gen: runtime::SourceGen, r: &Report) {
+    if id.is_empty() || !r.id.is_empty() || source_gen == runtime::SourceGen::Invalid {
         return;
     }
     let state = if r.state == "clear" { "" } else { r.state.as_str() };
-    if runtime::load(id).ps.is_some_and(|p| p.pid == pid && p.state == state && p.kind == r.kind && p.msg == r.msg) {
+    let Ok(cur) = runtime::try_load(id) else {
+        return;
+    };
+    if !source_gen.matches(cur.run_gen) || cur.ps.is_some_and(|p| p.pid == pid && p.state == state && p.kind == r.kind && p.msg == r.msg) {
         return;
     }
     let ps =
         runtime::Program { pid, state: state.into(), kind: r.kind.clone(), msg: r.msg.clone(), at: paths::now(), ..Default::default() };
-    crate::hook::record(id, ps);
+    crate::hook::record_gen(id, source_gen, ps);
+}
+
+/// Extracts `ACA_RUN_GEN` configured on `cmd` (used by reused Tern/Rex runners), falling back to our own environment for `id`.
+fn cmd_run_gen(cmd: &Command, id: &str) -> runtime::SourceGen {
+    let mut explicit = None;
+    for (k, v) in cmd.get_envs() {
+        if k == "ACA_RUN_GEN" {
+            explicit = Some(match v {
+                Some(val) => runtime::SourceGen::parse(Some(&val.to_string_lossy())),
+                None => runtime::SourceGen::Legacy,
+            });
+        }
+    }
+    explicit.unwrap_or_else(|| runtime::SourceGen::from_env_for(id))
 }
 
 /// What the relay does with the program status sequences in the agent's output
@@ -510,6 +531,7 @@ impl Term {
     /// Runs one agent behind the relay until it exits. Its reports are recorded for session `id`. `stop`: once raised, the
     /// agent is hung up as if its terminal closed (it's then up to the caller what comes next)
     pub fn run(&self, mut cmd: Command, id: &str, stop: Option<&AtomicBool>) -> Ran {
+        let source_gen = cmd_run_gen(&cmd, id);
         let (master, slave) = match open_pty(self.saved.as_ref()) {
             Ok(p) => p,
             // No pty to be had: run it directly, without status reports. Nothing of ours is set up for it (a terminal an
@@ -566,7 +588,7 @@ impl Term {
             let (id, pid) = (id.to_string(), std::process::id());
             std::thread::spawn(move || {
                 for r in rx {
-                    record(&id, pid, &r);
+                    record_gen(&id, pid, source_gen, &r);
                 }
             })
         };
@@ -666,7 +688,7 @@ pub fn run(argv: &[String]) -> i32 {
     };
     // Ended by itself (/exit): a session inside a sandbox has no hook to say so
     if let Ok(id) = std::env::var("ACA_SESSION_ID") {
-        crate::hook::reported(&id, "exited", "", "");
+        crate::hook::reported_gen(&id, runtime::SourceGen::from_env_for(&id), "exited", "", "");
     }
     status
 }

@@ -8527,6 +8527,7 @@ for arg do
             fi ;;
         new-session|respawn-pane)
             echo "$B1_MODE" >> "$B1_DIR/attempts"
+            if [ "$B1_MODE" = fail ]; then exit 1; fi
             if [ "$B1_MODE" = first ]; then
                 i=0
                 while [ ! -e "$B1_DIR/release" ]; do
@@ -8651,6 +8652,529 @@ fn v03_b1_concurrent_start() {
     assert_ne!(pids[0], pids[1]);
     assert!(alive(pids[1]));
     assert_eq!(sb.tmux(&["list-panes", "-a", "-F", "#{@aca_id}:#{@aca_agent}:#{pane_id}:#{pane_dead}"]), format!("{id}:1:{pane}:0"));
+}
+
+#[test]
+fn v03_c1_seen_failure() {
+    let Some(sb) = Sandbox::new("c1seen") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let run = sb.home.join(format!("state/run/{id}.json"));
+    let lock = run.with_extension("lock");
+    let old = std::fs::read(&run).unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let denied = sb.run(&["seen", &id]);
+    assert!(!denied.status.success(), "seen reported success without a lock");
+    assert_eq!(std::fs::read(&run).unwrap(), old);
+    std::fs::remove_dir(&lock).unwrap();
+    sb.aca(&["seen", &id]);
+    let marked: Value = serde_json::from_slice(&std::fs::read(&run).unwrap()).unwrap();
+    assert!(marked["seen"].as_u64().unwrap() > 0 && marked["mark_rev"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn v03_c1_events_once() {
+    let Some(sb) = Sandbox::new("c1events") else { return };
+    let parent = sb.aca(&["new", "fake", &sb.proj()]);
+    let id = sb.aca(&["new", "fake", &sb.proj(), "--parent", &parent, "--notify", "all"]);
+    let pane = sb.pane(&id);
+    let run = sb.home.join(format!("state/run/{id}.json"));
+    let state = || serde_json::from_slice::<Value>(&std::fs::read(&run).unwrap()).unwrap();
+    let submit = r#"{"hook_event_name":"UserPromptSubmit","prompt":"same"}"#;
+    let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"ok"}"#;
+    let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"fixture"}}"#;
+    let fail = r#"{"hook_event_name":"StopFailure","error":"failed"}"#;
+    let hook = |text| sb.hook(&id, &pane, text);
+    for text in [submit, stop, stop] {
+        hook(text);
+    }
+    let count = |event| session_events(&sb, &id, event).len();
+    assert_eq!(count("turn.done"), 1, "one turn ended twice");
+    assert_eq!(state()["event_seq"], 1);
+    hook(submit);
+    hook(ask);
+    let q = state()["ask_seq"].as_u64().unwrap();
+    assert!(q > 0);
+    hook(ask);
+    hook(r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"same dialog"}"#);
+    assert_eq!(count("agent.waiting"), 1);
+    assert_eq!(state()["ask_seq"], q);
+    assert_eq!(state()["event_seq"], 2);
+    hook(r#"{"hook_event_name":"PostToolUse"}"#);
+    hook(ask);
+    assert!(state()["ask_seq"].as_u64().unwrap() > q);
+    assert_eq!(count("agent.waiting"), 2);
+    hook(fail);
+    hook(fail);
+    assert_eq!(count("turn.failed"), 1);
+    assert_eq!(state()["event_seq"], 4);
+    hook(submit);
+    hook(stop);
+    assert_eq!(count("turn.done"), 2);
+    assert_eq!(state()["event_seq"], 5);
+    let notices = sb.json(&["inbox", &parent, "--json"]);
+    for (event, n) in [("turn.done", 2), ("turn.failed", 1), ("agent.waiting", 2)] {
+        assert_eq!(notices.as_array().unwrap().iter().filter(|m| m["from"] == id && m["what"] == event).count(), n, "{notices}");
+    }
+}
+
+// The two direct API tests share a process-global path, unlike the CLI fixtures.
+struct C1Home(std::sync::MutexGuard<'static, std::path::PathBuf>);
+
+impl Drop for C1Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&*self.0);
+    }
+}
+
+fn c1_isolated() -> C1Home {
+    use std::sync::{Mutex, OnceLock};
+    static HOME: OnceLock<Mutex<std::path::PathBuf>> = OnceLock::new();
+    let home = HOME.get_or_init(|| {
+        let path = std::env::temp_dir().join(format!("aca-c1-{}-{}", std::process::id(), aca_core::paths::now()));
+        aca_core::paths::keep_in(path.clone());
+        Mutex::new(path)
+    });
+    let path = home.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(aca_core::paths::state_dir(), path.join("state"));
+    std::fs::create_dir(&*path).unwrap();
+    C1Home(path)
+}
+
+#[test]
+fn v03_c1_migrate_twice() {
+    use aca_core::{backend::Pane, marks, paths, runtime, status};
+    use std::fs;
+    let _home = c1_isolated();
+    let file = marks::Reads::default_path().unwrap();
+    let text = "a0000003\t-\na0000004\t51\na0000005\t49\nunregistered\t-\n";
+    write(&file, text);
+    let snapshot = |p: &Path| (fs::read(p).unwrap(), fs::metadata(p).unwrap().modified().unwrap());
+    let ui = snapshot(&file);
+    for (n, done, seen, attached, unread) in [
+        (1, 50, 49, 0, true),
+        (2, 50, 51, 0, false),
+        (3, 0, 0, 0, true),
+        (4, 50, 0, 0, false),
+        (5, 50, 0, 0, true),
+        (6, 50, 0, 51, false),
+        (7, 50, 0, 49, true),
+    ] {
+        let id = format!("a{n:07}");
+        let path = paths::run_file(&id);
+        let payload = serde_json::json!({"status":if done==0 {"idle"} else {"done"},"done":done,"seen":seen,"last":"kept"});
+        write(&path, &payload.to_string());
+        let mut p = Pane { id: id.clone(), agent: true, pane: "%1".into(), ..Default::default() };
+        p.seen.last_attached = attached;
+        let before = snapshot(&path);
+        let legacy = runtime::load(&id);
+        let _ = status::merge(Some(&p), &legacy, None, 100);
+        assert_eq!(snapshot(&path), before);
+        assert!(!path.with_extension("lock").exists());
+        let first = marks::migrate(&id, Some(&p)).unwrap();
+        assert_eq!(first.last, "kept");
+        assert_eq!(first.manual_unread, n == 3);
+        assert_eq!(first.manual_unread || first.event_seq > first.seen_seq, unread, "{id}");
+        assert!(first.seen_seq <= first.event_seq);
+        assert_eq!(status::merge(Some(&p), &first, None, 100).0 == status::State::Unread, unread, "{id}");
+        let saved = snapshot(&path);
+        assert_ne!(saved.0, before.0);
+        p.seen.last_attached = 99;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(marks::migrate(&id, Some(&p)).unwrap(), first);
+        assert_eq!(runtime::load(&id), first);
+        assert_eq!(snapshot(&path), saved);
+        assert_eq!(snapshot(&file), ui);
+    }
+    let id = "a0000008";
+    let path = paths::run_file(id);
+    write(&path, "{");
+    assert!(marks::migrate(id, None).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    write(&path, "{}");
+    let tmp = path.with_file_name(format!(".{id}.json.{}.tmp", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    assert!(marks::migrate(id, None).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    fs::remove_dir(&tmp).unwrap();
+    marks::migrate(id, None).unwrap();
+    assert_eq!(snapshot(&file), ui);
+    assert!(!paths::events_log().exists());
+}
+
+#[test]
+fn v03_c1_late_seen() {
+    use aca_core::backend::{
+        Kind,
+        route::{Location, SessionRef, Viewport},
+    };
+    use aca_core::{
+        marks::{self, Mark},
+        paths, runtime,
+    };
+    let _home = c1_isolated();
+    let id = "a0000010";
+    let read = || runtime::load(id);
+    let raw = || std::fs::read(paths::run_file(id)).unwrap();
+    marks::migrate(id, None).unwrap();
+    runtime::update(id, |r| {
+        r.run_gen = 4;
+        r.event_seq = 7;
+        r.seen_seq = 3;
+    });
+    let a = Location { session: SessionRef::parse(id).unwrap(), kind: Kind::Tmux, server: Some("dev"), pane: "%1" };
+    let mut left = Viewport::new("left");
+    let mut right = Viewport::new("right");
+    let view = |v: &mut Viewport| marks::request(v, a).unwrap();
+    let old = view(&mut left);
+    let shown = view(&mut left);
+    runtime::update(id, |r| r.event_seq = 8);
+    let before = raw();
+    assert!(!marks::confirm(&mut left, &old, a).unwrap());
+    assert!(!marks::confirm(&mut right, &shown, a).unwrap());
+    assert!(!marks::confirm(&mut left, &shown, Location { pane: "%2", ..a }).unwrap());
+    assert_eq!(raw(), before);
+    assert!(marks::confirm(&mut left, &shown, a).unwrap());
+    assert_eq!((read().seen_seq, read().event_seq), (7, 8));
+    assert!(!marks::confirm(&mut left, &shown, a).unwrap());
+    let late = view(&mut left);
+    let rev = read().mark_rev;
+    marks::manual(id, Some(Mark::Unread)).unwrap();
+    assert!(read().mark_rev > rev && read().manual_unread);
+    let manual = raw();
+    assert!(!marks::confirm(&mut left, &late, a).unwrap());
+    assert_eq!(raw(), manual);
+    let fresh = view(&mut left);
+    assert!(marks::confirm(&mut left, &fresh, a).unwrap());
+    assert!(!read().manual_unread && read().seen_seq == 8);
+    runtime::update(id, |r| r.event_seq += 1);
+    let stale = view(&mut left);
+    runtime::update(id, |r| r.run_gen += 1);
+    assert!(!marks::confirm(&mut left, &stale, a).unwrap());
+    assert_eq!(read().seen_seq, 8);
+    let cancelled = view(&mut left);
+    assert!(left.cancel(&cancelled.ticket));
+    assert!(!marks::confirm(&mut left, &cancelled, a).unwrap());
+    assert_eq!(read().seen_seq, 8);
+    let stale = view(&mut right);
+    marks::manual(id, Some(Mark::Read(100))).unwrap();
+    assert_eq!(read().seen_seq, 9);
+    assert!(!marks::confirm(&mut right, &stale, a).unwrap());
+    let old = view(&mut right);
+    let rev = read().mark_rev;
+    marks::manual(id, None).unwrap();
+    assert!(read().mark_rev > rev);
+    assert!(!marks::confirm(&mut right, &old, a).unwrap());
+    let other = Location { session: SessionRef::parse("a0000010@remote").unwrap(), ..a };
+    assert!(marks::request(&mut right, other).is_err());
+    assert!(!paths::events_log().exists());
+}
+
+#[test]
+fn queue_binding_rolls_back_with_generation_on_failed_respawn() {
+    let Some(sb) = b1_fixture("queuefail") else { return };
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    sb.hook_as("codex", &id, &sb.pane(&id), r#"{"hook_event_name":"SessionStart","session_id":"original"}"#);
+    sb.aca(&["stop", &id]);
+    let file = sb.home.join(format!("state/run/{id}.json"));
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let before = read();
+    assert_eq!(before["queue_first_thread"], "original");
+    assert!(before["queue_launch"].as_str().is_some_and(|v| !v.is_empty()));
+    let fail = b1_cmd(&sb, "fail").args(["start", &id]).output().unwrap();
+    assert!(!fail.status.success(), "{fail:?}");
+    assert_eq!(std::fs::read_to_string(sb.home.join("attempts")).unwrap().trim(), "fail");
+    let after = read();
+    for key in ["run_gen", "queue_launch", "queue_first_thread", "queue_binding"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+}
+
+#[test]
+fn v03_c1_generation() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let Some(sb) = Sandbox::new("c1gen") else { return };
+    write(&sb.home.join("agent.sh"), "#!/bin/sh\necho generation=$ACA_RUN_GEN\nexec sleep 600\n");
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let file = sb.home.join(format!("state/run/{id}.json"));
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let gen_of = || read()["run_gen"].as_u64().unwrap();
+    let first = gen_of();
+    assert!(first > 0);
+    let pane = sb.pane(&id);
+    let launched = |generation| {
+        let marker = format!("generation={generation}");
+        assert!(sb.wait_screen(&pane, &marker).contains(&marker));
+    };
+    launched(first);
+    sb.aca(&["start", &id]);
+    assert_eq!(gen_of(), first);
+    let fire = |generation: u64, input: &str| {
+        let mut child = sb
+            .cmd()
+            .args(["hook", "claude"])
+            .env("ACA_SESSION_ID", &id)
+            .env("TMUX_PANE", &pane)
+            .env("ACA_RUN_GEN", generation.to_string())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait().unwrap()
+    };
+    let submit = r#"{"hook_event_name":"UserPromptSubmit","prompt":"first"}"#;
+    let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"answer"}"#;
+    assert!(fire(first, submit).success());
+    let lock = file.with_extension("lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let before = read();
+    let _ = fire(first, stop);
+    assert_eq!(read(), before);
+    assert!(session_events(&sb, &id, "turn.done").is_empty());
+    std::fs::remove_dir(&lock).unwrap();
+    assert!(fire(first, stop).success());
+    assert_eq!(read()["event_seq"], 1);
+    assert_eq!(serde_json::from_value::<aca_core::runtime::Run>(read()).unwrap().seen_seq, 0);
+    sb.aca(&["restart", &id]);
+    let next = gen_of();
+    assert!(next > first);
+    launched(next);
+    assert_eq!(read()["event_seq"], 1);
+    assert_eq!(serde_json::from_value::<aca_core::runtime::Run>(read()).unwrap().seen_seq, 0);
+    assert!(fire(next, submit).success());
+    let before = read();
+    let _ = fire(first, stop);
+    assert_eq!(read(), before);
+    assert_eq!(session_events(&sb, &id, "turn.done").len(), 1);
+    assert!(fire(next, stop).success());
+    assert_eq!(read()["event_seq"], 2);
+    assert_eq!(session_events(&sb, &id, "turn.done").len(), 2);
+}
+
+#[test]
+fn v03_c1_newer_than_ui_mark() {
+    let Some(sb) = Sandbox::new("c1overlay") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let mark = sb.home.join("state/ui/read");
+    let turn = || {
+        sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"work"}"#);
+        sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    };
+    turn();
+    sb.aca(&["seen", &id]);
+    assert_eq!(sb.aca(&["tmux-status"]), "");
+    write(&mark, &format!("{id}\t{}\n", aca_core::paths::now()));
+    turn();
+    assert_eq!(sb.json(&["ls", "--json", "--no-screen"])[0]["state"], "unread");
+    assert!(sb.aca(&["tmux-status"]).contains("◐ 1"), "legacy UI time hid newer output");
+}
+
+#[test]
+fn v03_c1_snapshot() {
+    use aca_core::{backend::Pane, config, paths, runtime, screen::Seen, status, store::Session};
+    let _home = c1_isolated();
+    let id = "a0000030";
+    let s = Session { id: id.into(), tool: "codex".into(), ..Default::default() };
+    let p = Pane { id: id.into(), agent: true, pane: "%1".into(), pid: 123, ..Default::default() };
+    let dir = paths::state_dir();
+    let now = paths::now();
+    let transcript = dir.join("test.jsonl");
+    let start = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"fixture"}}"#;
+    let end = serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"fixture","completed_at":now,"last_agent_message":"done","error":null}});
+    write(&transcript, &format!("{start}\n{end}\n"));
+    let file = paths::run_file(id);
+    let payload = serde_json::json!({"status":"running","turn":now-1,"prompt_id":"fixture","transcript":transcript});
+    write(&file, &payload.to_string());
+    let state =
+        || (std::fs::read(&file).unwrap(), std::fs::metadata(&file).unwrap().modified().unwrap(), std::fs::read_dir(&dir).unwrap().count());
+    let initial = state();
+    for _ in 0..2 {
+        let _ = status::snapshot(&s, Some(&p), Some(&Seen::Quiet));
+    }
+    assert_eq!(state(), initial);
+    assert!(!paths::events_log().exists() && !file.with_extension("lock").exists());
+    let cfg = config::load();
+    for _ in 0..2 {
+        status::settle(&cfg, std::slice::from_ref(&s), std::slice::from_ref(&p), &|_| vec!["› ".into()]);
+    }
+    let r = runtime::load(id);
+    assert_eq!((r.status.as_str(), r.event_seq), ("done", 1));
+    let events = std::fs::read_to_string(paths::events_log()).unwrap();
+    assert_eq!(events.lines().filter(|line| line.contains(r#""event":"turn.done""#)).count(), 1);
+}
+
+#[test]
+fn v03_c1_ui_undo() {
+    let Some(sb) = Sandbox::new("c1undo") else { return };
+    let outer = Sandbox::new("c1undopty").unwrap();
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "testUndo"]);
+    let pane = sb.pane(&id);
+    let run = sb.home.join(format!("state/run/{id}.json"));
+    let state = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&run).unwrap()).unwrap();
+    let turn = || {
+        sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"new"}"#);
+        sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    };
+    turn();
+    let unread = state();
+    assert!(unread.has_unread());
+    sb.aca(&["attach", &id, "--json"]);
+    assert!(state().has_unread(), "mere focus cleared unread");
+    assert!(!sb.run(&["attach", &id, "--client", "/dev/does-not-exist"]).status.success());
+    assert!(state().has_unread());
+    let desk = outer.tmux(&[
+        "-f",
+        "/dev/null",
+        "new-session",
+        "-d",
+        "-x",
+        "168",
+        "-y",
+        "40",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "/usr/bin/env",
+        "-i",
+        &format!("HOME={}", sb.home.display()),
+        &format!("ACA_HOME={}", sb.home.display()),
+        &format!("ACA_TMUX_SOCKET={}", sb.socket),
+        &format!("PATH={}", sb.path()),
+        "TERM=xterm-256color",
+        "LANG=en_US.UTF-8",
+        "SHELL=/bin/sh",
+        "ACA_LANG=en",
+        env!("CARGO_BIN_EXE_aca"),
+        "ui",
+    ]);
+    assert!(desk.starts_with('%'), "no PTY: {desk}");
+    let screen = || outer.tmux(&["capture-pane", "-p", "-t", &desk]);
+    assert!(sb.until(|| screen().contains("testUndo")), "{}", screen());
+    // The UI ignores startup keystrokes during its first 800 ms.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let press = |key| {
+        outer.tmux(&["send-keys", "-t", &desk, key]);
+    };
+    press("u");
+    assert!(sb.until(|| !state().has_unread()), "{}", screen());
+    let marked = state();
+    assert!(marked.mark_rev > unread.mark_rev && marked.seen_seq == unread.event_seq);
+    press("C-z");
+    assert!(sb.until(|| state().mark_rev > marked.mark_rev), "{}", screen());
+    assert_eq!(state().seen_seq, unread.seen_seq);
+    assert!(state().has_unread());
+    press("u");
+    assert!(sb.until(|| !state().has_unread()), "{}", screen());
+    press("u");
+    assert!(sb.until(|| state().manual_unread), "{}", screen());
+    let rev = state().mark_rev;
+    turn();
+    press("C-z");
+    assert!(sb.until(|| state().mark_rev > rev), "{}", screen());
+    assert!(!state().manual_unread && state().event_seq > state().seen_seq);
+}
+
+#[test]
+fn v03_c1_receipt_commit() {
+    use aca_core::backend::{
+        Kind,
+        route::{Location, SessionRef, Viewport},
+    };
+    use aca_core::{marks, paths, runtime};
+    let _home = c1_isolated();
+    let id = "a0000011";
+    marks::migrate(id, None).unwrap();
+    runtime::try_update(id, |r| r.event_seq = 1).unwrap();
+    let mut view = Viewport::new("left");
+    let target = Location { session: SessionRef::parse(id).unwrap(), kind: Kind::Tmux, server: Some("dev"), pane: "%2" };
+    let old = marks::request(&mut view, target).unwrap();
+    runtime::try_update(id, |r| r.run_gen += 1).unwrap();
+    assert!(!marks::confirm(&mut view, &old, target).unwrap());
+    assert_eq!(view.current(), None, "restart moved the client to a stale location");
+    let pending = marks::request(&mut view, target).unwrap();
+    let lock = paths::run_file(id).with_extension("lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(marks::confirm(&mut view, &pending, target).is_err());
+    assert_eq!(view.current(), None, "failed commit consumed the pending request");
+    assert_eq!(runtime::load(id).seen_seq, 0);
+    std::fs::remove_dir(&lock).unwrap();
+    assert!(marks::confirm(&mut view, &pending, target).unwrap());
+    assert_eq!(view.current(), Some(target));
+    assert_eq!(runtime::load(id).seen_seq, 1);
+}
+
+#[test]
+fn v03_c1_next_json() {
+    let Some(sb) = Sandbox::new("c1next") else { return };
+    let here = sb.aca(&["new", "fake", &sb.proj()]);
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let pane = sb.pane(&id);
+    sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"work"}"#);
+    sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    let mark = sb.home.join("state/ui/read");
+    let saved = std::fs::read(&mark).ok();
+    assert_eq!(sb.json(&["next", "--json", "--session", &here])["id"], id);
+    assert_eq!(sb.json(&["show", &id, "--json"])["state"], "unread", "selection is not display");
+    assert_eq!(std::fs::read(&mark).ok(), saved);
+}
+
+#[test]
+fn v03_c1_next_foreground() {
+    let Some(sb) = Sandbox::new("c1fg") else { return };
+    let outer = Sandbox::new("c1fgpty").unwrap();
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let sid = sb.tmux(&["display-message", "-p", "-t", &pane, "#{session_id}"]);
+    let run = sb.home.join(format!("state/run/{id}.json"));
+    let state = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&run).unwrap()).unwrap();
+    let turn = || {
+        sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"hello"}"#);
+        sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    };
+    let visit = |visible: &str, newer: bool| {
+        let tty = outer.tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "/usr/bin/env",
+            "-i",
+            &format!("HOME={}", sb.home.display()),
+            &format!("ACA_HOME={}", sb.home.display()),
+            &format!("ACA_TMUX_SOCKET={}", sb.socket),
+            &format!("PATH={}", sb.path()),
+            "TERM=xterm-256color",
+            "LANG=en_US.UTF-8",
+            "SHELL=/bin/sh",
+            env!("CARGO_BIN_EXE_aca"),
+            "next",
+        ]);
+        assert!(tty.starts_with('%'), "no PTY: {tty}");
+        assert!(sb.until(|| sb.tmux(&["list-clients", "-F", "#{pane_id}"]) == visible));
+        if newer {
+            turn();
+        }
+        sb.tmux(&["detach-client", "-s", &sid]);
+        assert!(sb.until(|| outer.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]).is_empty()));
+    };
+    turn();
+    let before = state();
+    let other = sb.tmux(&["new-window", "-t", &sid, "-P", "-F", "#{pane_id}", "sleep", "90"]);
+    assert!(other.starts_with('%') && other != pane);
+    visit(&other, false);
+    assert_eq!(state().seen_seq, before.seen_seq, "another window hid the agent pane");
+    sb.tmux(&["select-window", "-t", &pane]);
+    visit(&pane, true);
+    assert_eq!(state().seen_seq, before.event_seq);
+    assert!(state().has_unread());
 }
 
 #[test]

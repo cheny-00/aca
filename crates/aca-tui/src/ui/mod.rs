@@ -64,7 +64,7 @@ use crate::theme;
 use crate::tools::Tool;
 use crate::trash::Trash;
 use crate::undo::{self, Undo};
-use crate::view::{External, Preview, SEEN_SLACK, Scope, Split, TermReq, WEEK};
+use crate::view::{External, Preview, Scope, Split, TermReq, WEEK};
 
 mod bill;
 mod confirm;
@@ -304,12 +304,7 @@ fn read_state(s: &Session, reads: &Reads) -> State {
     if s.sub.is_some() {
         return s.state;
     }
-    let key = notes::key(s);
-    match s.state {
-        State::Unread if reads.read_at(&key).is_some_and(|t| s.active_at <= t + SEEN_SLACK) => State::Idle,
-        State::Idle if reads.unread(&key) => State::Unread,
-        st => st,
-    }
+    crate::reads::ui_state(s.state, &s.deck_id, &notes::key(s), reads, s.active_at)
 }
 
 /// Waiting for you: wants your approval / choice (`!`), or finished and waiting for your next message (`●`). Errors don't count
@@ -1235,6 +1230,28 @@ impl App {
         listed.or_else(|| aca_core::backend::find(key).map(|p| p.sid)).unwrap_or_default()
     }
 
+    /// Canonical registered session id for `name` (handles newly created sessions not yet refreshed into `self.all`).
+    pub(super) fn registered_id(&self, name: &str) -> Option<String> {
+        if name.is_empty() || name.starts_with('$') {
+            return None;
+        }
+        if let Some(s) = self.all.iter().find(|s| s.sub.is_none() && s.name == name) {
+            return (s.profile == crate::data::REGISTERED && !s.deck_id.is_empty()).then(|| s.deck_id.clone());
+        }
+        aca_core::store::Store::open().ok()?.get(name).ok().filter(|s| s.id == name).map(|s| s.id)
+    }
+
+    /// Refreshes the in-memory read cache and row state after a foreground receipt confirms read state.
+    pub(super) fn note_confirmed(&mut self, id: &str) {
+        let Ok(run) = aca_core::runtime::try_load(id) else { return };
+        self.reads.note_migrated(id, &run);
+        if !run.has_unread()
+            && let Some(s) = self.all.iter_mut().find(|s| s.sub.is_none() && s.deck_id == id && s.state == State::Unread)
+        {
+            s.state = State::Idle;
+        }
+    }
+
     /// Went into / just back from this session: counts as seen
     pub fn mark_seen(&mut self, name: &str) {
         let Some(s) = self.all.iter().find(|s| s.sub.is_none() && (s.name == name || s.tmux == name)) else { return };
@@ -1309,8 +1326,22 @@ impl App {
     /// list's state follows; returns the undo step. Other states = None
     fn mark_one(&mut self, i: usize) -> Option<Result<Undo, String>> {
         let s = &self.all[i];
-        let (key, title, name, state) = (notes::key(s), s.title.clone(), s.name.clone(), s.state);
-        let registered = s.profile == crate::data::REGISTERED;
+        let (key, title, name, deck_id, state) = (notes::key(s), s.title.clone(), s.name.clone(), s.deck_id.clone(), s.state);
+        if s.profile == crate::data::REGISTERED && !deck_id.is_empty() && self.reads.live() {
+            let (req, what) = match state {
+                State::Unread => (crate::reads::Mark::Read(epoch()), t!("已读", "read")),
+                State::Idle => (crate::reads::Mark::Unread, t!("未读", "unread")),
+                _ => return None,
+            };
+            return Some(match aca_core::marks::manual_undo(&deck_id, Some(req)) {
+                Ok((prev, after)) => {
+                    self.reads.note_migrated(&deck_id, &after);
+                    self.all[i].state = if after.has_unread() { State::Unread } else { State::Idle };
+                    Ok(Undo::Read { key, name, deck_id, title, what: what.into(), mark: None, state, core: Some(prev) })
+                }
+                Err(e) => Err(e),
+            });
+        }
         let keep = self.keep_marks();
         let mark = self.reads.mark(&key);
         let r = match state {
@@ -1321,11 +1352,7 @@ impl App {
         Some(match r {
             Ok((st, what)) => {
                 self.all[i].state = st;
-                // A registered session's "seen" goes into the core's copy (same as `aca seen`): the read file's time is compared with the
-                // window's last output time, so the session turns unread again as soon as the screen redraws
-                let seen = (st == State::Idle && registered && self.reads.live())
-                    .then(|| aca_core::runtime::update(&name, |r| r.seen = epoch()).0.seen);
-                Ok(Undo::Read { key, name, title, what: what.into(), mark, state, seen })
+                Ok(Undo::Read { key, name, deck_id: String::new(), title, what: what.into(), mark, state, core: None })
             }
             Err(e) => Err(e.to_string()),
         })

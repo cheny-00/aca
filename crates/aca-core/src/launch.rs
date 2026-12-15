@@ -81,7 +81,8 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
     env.extend(more);
     if let Some(text) = opening.as_deref() {
         store.set_conv(&s.id, &s.conv)?;
-        crate::runtime::update(&s.id, |r| {
+        crate::runtime::try_update_with(&s.id, |r| {
+            crate::marks::migrate_run(&s.id, r, None)?;
             r.user_words = None;
             r.turn_via.clear();
             r.bell_via = None;
@@ -104,7 +105,8 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
             r.done = 0;
             r.peer.clear();
             r.started = paths::now();
-        });
+            Ok(())
+        })?;
         env.push(("ACA_ROUTER_SHIFT".into(), s.conv.clone()));
     } else if !crate::runtime::load(&s.id).shift.is_empty() {
         // A former router now uses the ordinary launch and delivery paths.
@@ -130,16 +132,7 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
         }
     }
     if agent.delivery() == crate::agent::Delivery::Queue {
-        let generation = paths::uuid4();
-        crate::runtime::update(&s.id, |r| {
-            r.queue_binding = None;
-            r.queue_first_thread.clear();
-            r.queue_launch.clone_from(&generation);
-        });
-        if crate::runtime::load(&s.id).queue_launch != generation {
-            return Err("cannot persist queue launch identity".into());
-        }
-        env.push(("ACA_QUEUE_LAUNCH".into(), generation));
+        env.push(("ACA_QUEUE_LAUNCH".into(), paths::uuid4()));
     }
     let argv = without(&[FOREIGN], &env, cmd);
     Ok(Launch { argv: relayed(agent.name(), &tool, &aca, argv), env, said, handoff: opening })

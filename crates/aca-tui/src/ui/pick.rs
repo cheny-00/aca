@@ -11,7 +11,7 @@ impl App {
         let pick = (0..self.view.len())
             .filter(|&p| {
                 let s = &self.all[self.view[p]];
-                waiting(s) && self.reads.read_at(&notes::key(s)).is_none_or(|t| s.active_at > t + SEEN_SLACK)
+                waiting(s) && crate::reads::is_fresh(&s.deck_id, &notes::key(s), s.state == State::Unread, &self.reads, s.active_at)
             })
             .min_by_key(|&p| {
                 let s = &self.all[self.view[p]];

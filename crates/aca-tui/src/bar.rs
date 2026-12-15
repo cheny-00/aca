@@ -27,7 +27,6 @@ use aca_core::{t, tr};
 use unicode_width::UnicodeWidthChar;
 
 use crate::reads::Reads;
-use crate::view::SEEN_SLACK;
 
 /// How many names of failing plugins to list; the rest as +N
 const NAMES: usize = 2;
@@ -74,12 +73,8 @@ fn alerts(problems: &[Problem]) -> String {
 /// to confirm / choose (delegated workers count too), `●` finished and not seen yet (only ones you started yourself: a finished
 /// worker is collected by the one that delegated it). The one you're looking at doesn't count
 fn waiting<'a>(rows: &'a [Row], reads: &Reads, here: &str) -> Vec<(u8, &'a Row)> {
-    // Layer on the seen / unread marks the interface keeps, so it matches what the list shows (see reads.rs)
-    let state = |r: &Row| match r.state {
-        State::Unread if reads.read_at(&r.id).is_some_and(|t| r.active <= t + SEEN_SLACK) => State::Idle,
-        State::Idle if reads.unread(&r.id) => State::Unread,
-        st => st,
-    };
+    // Layer on legacy interface marks for unmigrated sessions; migrated sessions use their authoritative core state.
+    let state = |r: &Row| crate::reads::core_state(r.state, &r.id, reads, r.active);
     let mut waiting: Vec<(u8, &Row)> = rows
         .iter()
         .filter(|r| r.id != here)
@@ -115,8 +110,11 @@ fn text(rows: &[Row], reads: &Reads, here: &str) -> String {
 /// Seen = gone into, with no new activity since (same as `i` in the interface). Ones not running can't be gone into, so don't count
 fn pick<'a>(rows: &'a [Row], reads: &Reads, here: &str) -> Option<&'a Row> {
     let w: Vec<(u8, &Row)> = waiting(rows, reads, here).into_iter().filter(|(_, r)| !r.pane.is_empty()).collect();
-    let fresh = |r: &Row| reads.read_at(&r.id).is_none_or(|t| r.active > t + SEEN_SLACK);
-    w.iter().find(|(_, r)| fresh(r)).or_else(|| w.iter().min_by_key(|(_, r)| reads.read_at(&r.id))).map(|(_, r)| *r)
+    let fresh = |kind: u8, r: &Row| crate::reads::is_fresh(&r.id, &r.id, kind == DONE, reads, r.active);
+    w.iter()
+        .find(|(kind, r)| fresh(*kind, r))
+        .or_else(|| w.iter().min_by_key(|(_, r)| crate::reads::visited_at(&r.id, &r.id, reads)))
+        .map(|(_, r)| *r)
 }
 
 /// `aca next [--session <the one you're in>] [--client <tmux client>]`: go into the next one that needs you. It's what the key runs
@@ -149,7 +147,7 @@ pub fn next(args: &[String]) -> i32 {
         .unwrap_or_default();
     let mut reads = Reads::open(Reads::default_path());
     let now = aca_core::paths::now();
-    if !here.is_empty() {
+    if !here.is_empty() && aca_core::runtime::try_load(&here).is_ok_and(|run| !run.is_migrated()) {
         let _ = reads.mark_read(&here, now, &|_| true);
     }
     let Some(r) = pick(&rows, &reads, &here) else {
@@ -158,26 +156,107 @@ pub fn next(args: &[String]) -> i32 {
     };
     // The Ctrl+Q and hotkey bindings are gone after a server restart: redo them before going into a session (as `aca attach` does)
     b.ensure_keys(&aca_core::plugin::hotkey_binds);
+    let is_tmux = b.kind() == "tmux";
+    let sid = if !in_tmux { backend::find(&r.id).map(|p| p.sid).unwrap_or_default() } else { String::new() };
+    let foreground_matches = || {
+        !sid.is_empty()
+            && b.pane(&b.session_pane(&sid)).is_ok_and(|p| !p.dead && p.agent && p.id == r.id && p.sid == sid && p.pane == r.pane)
+    };
+    let server = if is_tmux { b.server() } else { None };
+    let mut view = backend::route::Viewport::new(client.as_deref().unwrap_or("tmux"));
+    let receipt = if is_tmux && (in_tmux || foreground_matches()) {
+        let loc = backend::route::Location {
+            session: backend::route::SessionRef { host: "local", id: &r.id },
+            kind: backend::Kind::Tmux,
+            server: server.as_deref(),
+            pane: &r.pane,
+        };
+        Some(aca_core::marks::request(&mut view, loc))
+    } else {
+        None
+    };
     let went = if in_tmux {
         let to = Target { session: &r.tmux, pane: Some(&r.pane) };
-        b.go(&to, &Viewer { client: client.as_deref(), ..Viewer::default() }).map(drop)
+        b.go(&to, &Viewer { client: client.as_deref(), ..Viewer::default() }).map(|_| None)
     } else {
-        // Not in tmux: attach, and come back only on detach
-        let sid = backend::find(&r.id).map(|p| p.sid).unwrap_or_default();
-        match b.go(&Target { session: &sid, pane: None }, &Viewer::default()) {
+        // Not in tmux: attach, and come back only on detach (`trail: true` on tmux reports the detached sid)
+        let viewer = Viewer { trail: is_tmux, ..Viewer::default() };
+        match b.go(&Target { session: &sid, pane: None }, &viewer) {
             Ok(Going::Foreground(v)) => match v.run() {
-                Ok(_) => Ok(()),
+                Ok(left) => Ok(Some(left)),
                 Err(Unvisited::Refused) => Err(tr!("无法进入「{}」", "couldn't go into “{}”", r.title)),
                 Err(Unvisited::Failed(e)) => Err(tr!("无法启动 tmux:{e}", "couldn't run tmux: {e}")),
             },
-            Ok(Going::Shown) => Ok(()),
+            Ok(Going::Shown) => Ok(None),
             Err(e) => Err(e),
         }
     };
     match went {
-        Ok(()) => {
-            let _ = reads.mark_read(&r.id, now, &|_| true);
-            let _ = aca_core::session::seen(&store, &r.id);
+        Ok(left) => {
+            if is_tmux {
+                let shown = if in_tmux {
+                    let live_pane = match client.as_deref() {
+                        Some(c) => b.clients().into_iter().find(|x| !x.control && x.name == c).map(|x| x.pane),
+                        None => b.client(None).map(|x| x.pane),
+                    };
+                    live_pane.as_deref() == Some(r.pane.as_str()) && b.pane(&r.pane).is_ok_and(|p| p.id == r.id)
+                } else {
+                    left.as_deref() == Some(sid.as_str()) && foreground_matches()
+                };
+                if shown {
+                    let Some(receipt) = receipt else { return 0 };
+                    let confirm_tmux = |view: &mut backend::route::Viewport,
+                                        rc: aca_core::paths::Res<aca_core::marks::Receipt>|
+                     -> aca_core::paths::Res<()> {
+                        let rc = rc?;
+                        let observed_server = b.server();
+                        let observed = backend::route::Location {
+                            session: backend::route::SessionRef { host: "local", id: &r.id },
+                            kind: backend::Kind::Tmux,
+                            server: observed_server.as_deref(),
+                            pane: &r.pane,
+                        };
+                        aca_core::marks::confirm(view, &rc, observed).map(drop)
+                    };
+                    let target_run = match aca_core::runtime::try_load(&r.id) {
+                        Ok(run) => run,
+                        Err(e) => {
+                            say(&e);
+                            return 1;
+                        }
+                    };
+                    if target_run.is_migrated() {
+                        if let Err(e) = confirm_tmux(&mut view, receipt) {
+                            say(&e);
+                            return 1;
+                        }
+                    } else {
+                        let after = match aca_core::runtime::try_update(&r.id, |run| {
+                            if !run.is_migrated() {
+                                run.seen = run.seen.max(now);
+                            }
+                        }) {
+                            Ok((_, after)) => after,
+                            Err(e) => {
+                                say(&e);
+                                return 1;
+                            }
+                        };
+                        if after.is_migrated() {
+                            if let Err(e) = confirm_tmux(&mut view, receipt) {
+                                say(&e);
+                                return 1;
+                            }
+                        } else if let Err(e) = reads.mark_read(&r.id, now, &|_| true) {
+                            say(&e.to_string());
+                            return 1;
+                        }
+                    }
+                }
+            } else {
+                let _ = reads.mark_read(&r.id, now, &|_| true);
+                let _ = aca_core::session::seen(&store, &r.id);
+            }
             0
         }
         Err(e) => {

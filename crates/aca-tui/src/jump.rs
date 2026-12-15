@@ -12,7 +12,6 @@ use aca_core::status::{Row, State};
 use serde_json::{Value, json};
 
 use crate::reads::Reads;
-use crate::view::SEEN_SLACK;
 
 /// How much a session wants you, most first
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,13 +37,9 @@ impl Attention {
     }
 }
 
-/// The state with the interface's marks on: seen after it last did anything → not unread; marked unread → unread
+/// The state with legacy interface marks layered on; migrated sessions use their authoritative core state directly.
 fn state(r: &Row, reads: &Reads) -> State {
-    match r.state {
-        State::Unread if reads.read_at(&r.id).is_some_and(|t| r.active <= t + SEEN_SLACK) => State::Idle,
-        State::Idle if reads.unread(&r.id) => State::Unread,
-        st => st,
-    }
+    crate::reads::core_state(r.state, &r.id, reads, r.active)
 }
 
 pub fn attention(r: &Row, reads: &Reads) -> Attention {
@@ -77,8 +72,8 @@ pub fn next<'a>(rows: &'a [Row], reads: &Reads, here: &str) -> Option<&'a Row> {
         })
         .collect();
     waiting.sort_by_key(|r| (attention(r, reads), std::cmp::Reverse(r.active)));
-    let fresh = |r: &Row| reads.read_at(&r.id).is_none_or(|t| r.active > t + SEEN_SLACK);
-    waiting.iter().find(|r| fresh(r)).or_else(|| waiting.iter().min_by_key(|r| reads.read_at(&r.id))).copied()
+    let fresh = |r: &Row| crate::reads::is_fresh(&r.id, &r.id, state(r, reads) == State::Unread, reads, r.active);
+    waiting.iter().find(|r| fresh(r)).or_else(|| waiting.iter().min_by_key(|r| crate::reads::visited_at(&r.id, &r.id, reads))).copied()
 }
 
 /// How long the `last` line gets, in characters
@@ -121,12 +116,14 @@ pub fn reads() -> Reads {
 }
 
 /// `aca attach <id> --json`: brings it up in its backend ([`aca_core::backend::Backend::focus`]: tmux selects its window and pane,
-/// Rex focuses its block, which makes its tab the one its Rex session shows), counts it as seen, and gives it [`listed`]; no
-/// terminal or app is switched
+/// Rex focuses its block). Only Rex counts this as seen. Returns [`listed`] without switching the caller's terminal.
 pub fn attach_json(store: &aca_core::store::Store, cfg: &aca_core::config::Config, s: &aca_core::store::Session, p: &Pane) -> Value {
     let b = backend::get();
     b.focus(&p.pane);
-    seen(store, &s.id);
+    // Keep Rex's immediate-seen behavior; tmux only focuses here without marking the session read.
+    if b.kind() == aca_core::backend::rex::KIND {
+        seen(store, &s.id);
+    }
     let row = aca_core::status::one(cfg, s, false);
     listed(&row, Some(p), &reads(), b.kind(), &runtime::load(&s.id).last)
 }
@@ -139,9 +136,8 @@ pub fn seen(store: &aca_core::store::Store, id: &str) {
 }
 
 /// `aca next --json [--session <id>]`: the next one that needs you ([`next`]), not counting the one you're in (`--session`; in a
-/// Rex terminal, the session in it), brought up in its backend ([`aca_core::backend::Backend::focus`]) and counted as seen with the
-/// one left; printed as [`listed`], or `null` when none is waiting. Switching the terminal / app to it is the caller's: Rex's
-/// actions do it for the app that pressed the key
+/// Rex terminal, the session in it). Only Rex counts focus as seen. The caller switches the terminal after receiving
+/// [`listed`] or `null` when none is waiting.
 pub fn next_json(args: &[String]) -> i32 {
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).filter(|v| !v.is_empty()).cloned();
     let b = backend::get();
@@ -156,7 +152,8 @@ pub fn next_json(args: &[String]) -> i32 {
     };
     let here = opt("--session").or_else(|| b.self_pane().and_then(|p| b.pane(&p).ok()).map(|p| p.id)).unwrap_or_default();
     let mut reads = Reads::open(Reads::default_path());
-    if !here.is_empty() {
+    let rex = b.kind() == aca_core::backend::rex::KIND;
+    if rex && !here.is_empty() {
         let _ = reads.mark_read(&here, aca_core::paths::now(), &|_| true);
     }
     let Some(r) = next(&rows, &reads, &here) else {
@@ -167,7 +164,9 @@ pub fn next_json(args: &[String]) -> i32 {
     if let Some(p) = pane {
         b.focus(&p.pane);
     }
-    seen(&store, &r.id);
+    if rex {
+        seen(&store, &r.id);
+    }
     println!("{}", listed(r, pane, &reads, b.kind(), &runtime::load(&r.id).last));
     0
 }

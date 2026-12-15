@@ -273,6 +273,7 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
                 return;
             }
             r.status = "idle".into();
+            r.event = "Interrupt".into();
             r.clear_ask();
         });
         if before.agy.is_none() || matches!(before.status.as_str(), "running" | "waiting") {

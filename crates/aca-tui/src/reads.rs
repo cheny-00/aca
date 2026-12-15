@@ -1,6 +1,45 @@
 //! Seen / unread (`u`): kept in aca-core (`aca_core::marks`). Stored in ~/.local/state/aca/ui/read.
 
-pub use aca_core::marks::{Mark, Reads};
+pub use aca_core::marks::{ManualUndo, Mark, Reads};
+
+use aca_core::status::State as CoreState;
+
+use crate::data::State as UiState;
+use crate::view::SEEN_SLACK;
+
+/// Layers legacy `ui/read` marks onto a core row state, skipping migrated sessions whose `Run` state is authoritative.
+pub(crate) fn core_state(state: CoreState, id: &str, reads: &Reads, active: u64) -> CoreState {
+    if reads.is_migrated(id) {
+        return state;
+    }
+    match state {
+        CoreState::Unread if reads.read_at(id).is_some_and(|t| active <= t + SEEN_SLACK) => CoreState::Idle,
+        CoreState::Idle if reads.unread(id) => CoreState::Unread,
+        st => st,
+    }
+}
+
+/// Layers legacy `ui/read` marks onto a TUI session state, skipping migrated registered sessions.
+pub(crate) fn ui_state(state: UiState, deck_id: &str, key: &str, reads: &Reads, active: u64) -> UiState {
+    if reads.is_migrated(deck_id) {
+        return state;
+    }
+    match state {
+        UiState::Unread if reads.read_at(key).is_some_and(|t| active <= t + SEEN_SLACK) => UiState::Idle,
+        UiState::Idle if reads.unread(key) => UiState::Unread,
+        st => st,
+    }
+}
+
+/// Whether a waiting session still has an unseen event (used by `aca next`, `jump::next`, and TUI `i`).
+pub(crate) fn is_fresh(id: &str, key: &str, unread: bool, reads: &Reads, active: u64) -> bool {
+    reads.is_fresh(id, key, unread, active, SEEN_SLACK)
+}
+
+/// Last visit timestamp for navigation tie-breaking only (never overrides authoritative migrated unread state).
+pub(crate) fn visited_at(id: &str, key: &str, reads: &Reads) -> Option<u64> {
+    reads.visited_at(id, key)
+}
 
 #[cfg(test)]
 mod tests {

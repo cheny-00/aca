@@ -268,13 +268,17 @@ impl Viewport {
         self.current.as_ref().map(OwnedLocation::as_location)
     }
 
+    /// Side-effect-free check of whether `ticket` is this client's latest pending request and `observed` matches exactly.
+    pub(crate) fn accepts(&self, ticket: &Ticket, observed: Location<'_>) -> bool {
+        ticket.viewport == self.id
+            && self.pending.as_ref().is_some_and(|pending| pending.seq == ticket.seq && pending.location.as_location() == observed)
+    }
+
     /// Advances `current` once if `ticket` is this client's latest pending request and `observed` matches exactly.
     ///
     /// Rejects duplicate, late, cross-client, superseded, or mismatched receipts without consuming a valid pending request.
     pub fn confirm(&mut self, ticket: &Ticket, observed: Location<'_>) -> bool {
-        let matches = ticket.viewport == self.id
-            && self.pending.as_ref().is_some_and(|pending| pending.seq == ticket.seq && pending.location.as_location() == observed);
-        if !matches {
+        if !self.accepts(ticket, observed) {
             return false;
         }
         self.current = self.pending.take().map(|pending| pending.location);

@@ -7,7 +7,7 @@
 
 use crate::data::State;
 use crate::ops::Target;
-use crate::reads::Mark;
+use crate::reads::{ManualUndo, Mark};
 use crate::spaces::Group;
 
 /// At most this many steps are kept
@@ -32,9 +32,18 @@ pub enum Undo {
     Mcp { t: Target, dir: String, on: Vec<String>, off: Vec<String> },
     /// p: the position it was pinned at (None = it wasn't pinned). On undo the current row is found by key (`notes::key`)
     Pin { key: String, name: String, title: String, rank: Option<usize> },
-    /// u: what the seen file recorded before, and the state before; what: what it was marked as then (seen / unread); seen: when
-    /// a registered session was marked seen, the "seen" time the core's copy recorded before
-    Read { key: String, name: String, title: String, what: String, mark: Option<Mark>, state: State, seen: Option<u64> },
+    /// u: what the seen file recorded before, and the state before; what: what it was marked as then (seen / unread);
+    /// deck_id + core: for a live registered session, the authoritative cursor captured inside `run/<id>.lock` before the change
+    Read {
+        key: String,
+        name: String,
+        deck_id: String,
+        title: String,
+        what: String,
+        mark: Option<Mark>,
+        state: State,
+        core: Option<ManualUndo>,
+    },
     /// Q: what the workspace file recorded before for these sessions / groups
     Space { what: String, sessions: Vec<(String, Option<char>)>, groups: Vec<(Group, Option<char>)> },
     /// e / ^G: the note before (empty = there was none)

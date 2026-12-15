@@ -599,6 +599,47 @@ fn lock_session(store: &Store, cfg: &Config, key: &str) -> Res<(std::fs::File, S
     Ok((guard, s, router_shift))
 }
 
+/// Migrates legacy read state (preserving unread deltas), allocates the next `run_gen`, and clears stale per-process
+/// state under a short runtime lock released before spawning any backend or runner process.
+fn prepare_start(id: &str, pane: Option<&Pane>, env: &[(String, String)]) -> Res<(Run, Run)> {
+    let (before, after, ()) = runtime::try_update_with(id, |r| {
+        crate::marks::migrate_run(id, r, pane)?;
+        r.run_gen = r.run_gen.saturating_add(1);
+        r.queue_launch = env.iter().rev().find(|(k, _)| k == "ACA_QUEUE_LAUNCH").map(|(_, v)| v.clone()).unwrap_or_default();
+        r.queue_first_thread.clear();
+        r.queue_binding = None;
+        r.ps = None;
+        r.codex_submit_pid = None;
+        r.clear_error();
+        r.clear_ask();
+        r.bell = false;
+        r.idle_stopped = 0;
+        if r.status == "ended" {
+            r.status = "idle".into();
+        }
+        // A previous agy process may have exited mid-turn; its final redraw is not part of this launch.
+        if r.agy.is_some() {
+            r.agy = None;
+            r.agy_quota = None;
+            if matches!(r.status.as_str(), "running" | "waiting") {
+                r.status = "idle".into();
+                r.clear_ask();
+            }
+        }
+        Ok(())
+    })?;
+    Ok((before, after))
+}
+
+/// Reverts a failed spawn's `run_gen` and cleared fields if nothing else mutated the state since [`prepare_start`].
+fn rollback_start(id: &str, before: &Run, prepared: &Run) {
+    let _ = runtime::try_update(id, |r| {
+        if r == prepared {
+            *r = before.clone();
+        }
+    });
+}
+
 /// [`launch`], with the opening prompt. Returns whether the launch has already sent it.
 fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: Option<&str>) -> Res<bool> {
     // Running under another backend (the registry is shared): not a second agent on the same conversation. Also with a pane
@@ -606,14 +647,8 @@ fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: 
     if let Some(kind) = elsewhere(&s.id) {
         return Err(already_elsewhere(&s.id, &kind));
     }
-    let l = crate::launch::launch(cfg, s, &how, say)?;
-    forget_agy(s);
-    let run = backend::Spawn { dir: &s.dir, env: &l.env, argv: &l.argv };
-    match pane {
-        Some(p) => {
-            let title = status::title(s, &runtime::load(&s.id));
-            backend::get().respawn_as(&p.pane, &backend::New { title: &title, id: &s.id, group: &s.group, run })?
-        }
+    let held = match pane {
+        Some(_) => None,
         None => {
             if out_of_sight(s) {
                 return Err(tr!(
@@ -622,17 +657,35 @@ fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: 
                     s.id
                 ));
             }
-            let r = runtime::load(&s.id);
             // Where the backend holds groups (Rex), in the one holding this session's group
-            let held = match backend::get().holds_groups() {
+            match backend::get().holds_groups() {
                 true => held_for(&Store::open()?, &s.group)?,
                 false => None,
-            };
-            backend::get().create_in(&backend::New { title: &status::title(s, &r), id: &s.id, group: &s.group, run }, held.as_deref())?;
-            backend::get().ensure_keys(&crate::plugin::hotkey_binds);
+            }
         }
+    };
+    let mut l = crate::launch::launch(cfg, s, &how, say)?;
+    // Migrate and bump run_gen after the command is prepared and before spawning so early hooks match the new generation.
+    // The runtime file lock is released before calling into the backend or waiting on a runner child process.
+    let (before, prepared) = prepare_start(&s.id, pane, &l.env)?;
+    l.env.push(("ACA_RUN_GEN".to_string(), prepared.run_gen.to_string()));
+    let title = status::title(s, &prepared);
+    let run = backend::Spawn { dir: &s.dir, env: &l.env, argv: &l.argv };
+    let spawned = match pane {
+        Some(p) => backend::get().respawn_as(&p.pane, &backend::New { title: &title, id: &s.id, group: &s.group, run }),
+        None => {
+            let res = backend::get().create_in(&backend::New { title: &title, id: &s.id, group: &s.group, run }, held.as_deref());
+            if res.is_ok() {
+                backend::get().ensure_keys(&crate::plugin::hotkey_binds);
+            }
+            res.map(drop)
+        }
+    };
+    if let Err(e) = spawned {
+        rollback_start(&s.id, &before, &prepared);
+        return Err(e);
     }
-    started(cfg, s, &how);
+    started(cfg, s, &how)?;
     if let Some(text) = l.handoff {
         submit_handoff(cfg, s, &text)?;
         return Ok(true);
@@ -644,31 +697,18 @@ fn launch_saying(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: 
 /// when Rex brought it back after a restart, or someone ran it by hand. Worked out as [`start`] would (resume the
 /// conversation), with the same bookkeeping; the caller starts it. Returns the session as started (its current conversation)
 pub(crate) fn relaunch(cfg: &Config, s: &Session) -> Res<(Session, crate::agent::Launch)> {
-    let (how, conv) = how_to_resume(cfg, s, &runtime::load(&s.id));
+    let (how, conv) = how_to_resume(cfg, s, &runtime::try_load(&s.id)?);
     let s = Session { conv, ..s.clone() };
-    let l = crate::launch::launch(cfg, &s, &how, None)?;
-    forget_agy(&s);
-    started(cfg, &s, &how);
+    let mut l = crate::launch::launch(cfg, &s, &how, None)?;
+    let (_, prepared) = prepare_start(&s.id, None, &l.env)?;
+    l.env.push(("ACA_RUN_GEN".to_string(), prepared.run_gen.to_string()));
+    started(cfg, &s, &how)?;
     Ok((s, l))
 }
 
-/// A previous agy process may have exited mid-turn; its final redraw is not part of this launch.
-fn forget_agy(s: &Session) {
-    if runtime::load(&s.id).agy.is_some() {
-        runtime::update(&s.id, |r| {
-            r.agy = None;
-            r.agy_quota = None;
-            if matches!(r.status.as_str(), "running" | "waiting") {
-                r.status = "idle".into();
-                r.clear_ask();
-            }
-        });
-    }
-}
-
 /// The bookkeeping of a start: the state of this run, messages waiting, the trust question, the event
-fn started(cfg: &Config, s: &Session, how: &How) {
-    runtime::update(&s.id, |r| {
+fn started(cfg: &Config, s: &Session, how: &How) -> Res<()> {
+    runtime::try_update(&s.id, |r| {
         // tmux tracks sessions via native marks; drop any stale record left by a previous backend.
         if local_kind() == Some(backend::Kind::Tmux) {
             r.backend = None;
@@ -678,19 +718,13 @@ fn started(cfg: &Config, s: &Session, how: &How) {
             r.idle_stopped = 0;
             return;
         }
-        r.clear_error();
-        r.clear_ask();
-        // The doorbell waits for the agent started this time to connect it itself (Claude's SessionStart)
-        r.bell = false;
+        // Stale ask/error/bell were already cleared in prepare_start before spawn so early hooks from this run are kept.
         r.started = paths::now();
         // Record how long the record is now: anything scheduled this time only gets written after it (see schedule::due)
         r.started_file = r.transcript.clone();
         r.started_len = std::fs::metadata(&r.transcript).map_or(0, |m| m.len());
         r.idle_stopped = 0;
-        if r.status == "ended" {
-            r.status = "idle".into();
-        }
-    });
+    })?;
     crate::inbox::launched(cfg, s);
     // The first time in a directory it asks whether to trust it first: if the setting is on, answer for you
     crate::trust::spawn(cfg, &s.id);
@@ -700,6 +734,7 @@ fn started(cfg: &Config, s: &Session, how: &How) {
         How::Fork(_) => "fork",
     };
     event::emit("session.started", &s.id, json!({ "how": how }));
+    Ok(())
 }
 
 /// The caller owns the shift lock until Enter. The MCP writer takes only the runtime lock.
@@ -2180,7 +2215,7 @@ pub fn groups_renamed(store: &Store, to: &str) -> Res<()> {
 /// Marks it as read
 pub fn seen(store: &Store, key: &str) -> Res<()> {
     let s = store.get(key)?;
-    runtime::update(&s.id, |r| r.seen = paths::now());
+    crate::marks::manual(&s.id, Some(crate::marks::Mark::Read(paths::now())))?;
     Ok(())
 }
 

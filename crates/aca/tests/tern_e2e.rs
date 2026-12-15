@@ -1244,3 +1244,29 @@ fn v03_b1_unverifiable_run() {
     assert_eq!(lab.at(&id), (block, runner));
     assert_eq!(lab.lines(&format!("starts-{id}")).len(), 1);
 }
+
+#[test]
+fn v03_c1_tern_marks() {
+    let Some(lab) = Lab::new("c1marks") else { return };
+    lab.install_pid_agent();
+    let (id, block, runner, _) = lab.spawn_pid_session("read", "markers");
+    let op = |name: &str| lab.aca(&["tern", "op", name, "--id", &id]);
+    let rev = || lab.run_state(&id)["mark_rev"].as_u64().unwrap_or(0);
+    let prior = rev();
+    op("unread");
+    let marked = rev();
+    assert!(marked > prior && lab.run_state(&id)["manual_unread"] == true);
+    assert_eq!(lab.row(&id)["state"], "unread");
+    op("read");
+    assert!(rev() > marked && !serde_json::from_value::<aca_core::runtime::Run>(lab.run_state(&id)).unwrap().manual_unread);
+    assert_eq!(lab.row(&id)["state"], "idle");
+    let file = lab.home.join(format!("state/run/{id}.lock"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let state = lab.run_state(&id);
+    let denied = lab.aca_with(&[], &["tern", "op", "unread", "--id", &id]);
+    assert!(!denied.status.success());
+    assert_eq!(lab.run_state(&id), state);
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(lab.at(&id), (block, runner));
+}

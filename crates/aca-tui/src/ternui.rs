@@ -967,12 +967,8 @@ fn op(args: &[String]) -> Res<Value> {
     let job = match verb {
         "read" | "unread" => {
             let t = target()?;
-            let mut reads = jump::reads();
-            if verb == "read" {
-                reads.mark_read(&t.id, paths::now(), &|_| true).map_err(|e| e.to_string())?;
-            } else {
-                reads.mark_unread(&t.id, &|_| true).map_err(|e| e.to_string())?;
-            }
+            let mark = if verb == "read" { aca_core::marks::Mark::Read(paths::now()) } else { aca_core::marks::Mark::Unread };
+            aca_core::marks::manual(&t.id, Some(mark))?;
             let msg = if verb == "read" { t!("已标为已读", "Marked read") } else { t!("已标为未读", "Marked unread") };
             return Ok(json!({ "msg": msg }));
         }

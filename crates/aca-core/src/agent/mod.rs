@@ -579,9 +579,9 @@ pub const FOREIGN: &[&str] = &[
     "CODEX_THREAD_ID",
 ];
 
-/// What [`crate::launch::direct`] removes on top: when run inside an aca session, these two would make its forwarder report to
+/// What [`crate::launch::direct`] removes on top: when run inside an aca session, these would make its forwarder report to
 /// that session
-pub(crate) const OURS: &[&str] = &["ACA_SESSION_ID", "ACA_TOOL"];
+pub(crate) const OURS: &[&str] = &["ACA_SESSION_ID", "ACA_RUN_GEN", "ACA_TOOL"];
 
 /// Prefix an env that removes these variables (except ones the tool / account sets itself: you meant those). env execs the
 /// command, same process

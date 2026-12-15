@@ -378,6 +378,72 @@ fn installed_at() -> Option<String> {
     Some(local_when(t.max(0) as u64, now.max(0) as u64))
 }
 
+/// Local tmux foreground attach receipt captured before `go_in` and confirmed only on matching return.
+struct FgReceipt {
+    view: aca_core::backend::route::Viewport,
+    receipt: aca_core::marks::Receipt,
+    id: String,
+    sid: String,
+    pane: String,
+}
+
+/// Captures a read-only tmux foreground receipt before `go_in` for a registered session whose foreground pane is verified.
+fn begin_fg_receipt(app: &App, name: &str, target: &str, focus: Option<&str>) -> Option<Result<FgReceipt, String>> {
+    let b = aca_core::backend::get();
+    if b.kind() != "tmux" || target.is_empty() {
+        return None;
+    }
+    let id = app.registered_id(name)?;
+    let pane = b.pane(&b.session_pane(target)).ok()?;
+    if pane.dead || !pane.agent || pane.id != id || pane.sid != target || focus.is_some_and(|fp| pane.pane != fp) {
+        return None;
+    }
+    let server = b.server();
+    let mut view = aca_core::backend::route::Viewport::new("ui");
+    let loc = aca_core::backend::route::Location {
+        session: aca_core::backend::route::SessionRef { host: "local", id: &id },
+        kind: aca_core::backend::Kind::Tmux,
+        server: server.as_deref(),
+        pane: &pane.pane,
+    };
+    Some(aca_core::marks::request(&mut view, loc).map(|receipt| FgReceipt { view, receipt, id, sid: target.to_owned(), pane: pane.pane }))
+}
+
+/// Confirms a foreground receipt after `go_in` returns on the same tmux session and verified foreground pane.
+fn finish_fg_receipt(app: &mut App, pending: Option<Result<FgReceipt, String>>, target: &str, left: Option<&str>) -> Option<String> {
+    let pending = pending?;
+    let left_sid = left?;
+    if left_sid != target {
+        return None;
+    }
+    let mut fg = match pending {
+        Ok(fg) => fg,
+        Err(e) => return Some(e),
+    };
+    let b = aca_core::backend::get();
+    let Ok(pane) = b.pane(&b.session_pane(&fg.sid)) else {
+        return None;
+    };
+    if pane.id != fg.id || pane.sid != fg.sid || pane.pane != fg.pane || !pane.agent {
+        return None;
+    }
+    let observed_server = b.server();
+    let observed = aca_core::backend::route::Location {
+        session: aca_core::backend::route::SessionRef { host: "local", id: &fg.id },
+        kind: aca_core::backend::Kind::Tmux,
+        server: observed_server.as_deref(),
+        pane: &pane.pane,
+    };
+    match aca_core::marks::confirm(&mut fg.view, &fg.receipt, observed) {
+        Ok(true) => {
+            app.note_confirmed(&fg.id);
+            None
+        }
+        Ok(false) => None,
+        Err(e) => Some(e),
+    }
+}
+
 /// Stop idle sessions on the timer from config.toml's `[idle] stop_after` (see `session::stop_idle`), sending the stopped ones back to the
 /// interface. The config is read fresh each time, so changes need no reopen; missing or invalid (listed in the settings page) = no
 /// stopping. Ones marked unread with u are kept: core's "seen" doesn't know about that
@@ -391,7 +457,7 @@ fn idle_watch(tx: mpsc::Sender<IdleTick>) {
         let after = cfg.idle.stop_after().ok().flatten();
         let stopped = if after.is_some() || cfg.router.idle().is_some() {
             let reads = Reads::open(Reads::default_path());
-            aca_core::session::stop_idle(&store, &cfg, after, &|id| reads.unread(id)).unwrap_or_default()
+            aca_core::session::stop_idle(&store, &cfg, after, &|id| !reads.is_migrated(id) && reads.unread(id)).unwrap_or_default()
         } else {
             vec![]
         };
@@ -1050,10 +1116,11 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     crate::data::focus_pane(p);
                 }
                 // E: paste the note into its input box first (no Enter), so you see it on entering
-                if let Some((key, text)) = app.fill.take()
-                    && crate::data::paste_into(&focus.unwrap_or_else(|| format!("{target}:")), &text).is_ok()
-                {
-                    app.note_filled(&key);
+                if let Some((key, text)) = app.fill.take() {
+                    let dst = focus.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{target}:"));
+                    if crate::data::paste_into(&dst, &text).is_ok() {
+                        app.note_filled(&key);
+                    }
                 }
                 if aca_core::backend::get().here() != aca_core::backend::Here::Outside {
                     // Already in tmux (in tmux on desktop, a popup on a phone): switch over directly, no nesting. Switching away exits the
@@ -1067,12 +1134,16 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 // Prepare before handing over the terminal (the interface is still on screen), so tmux comes up showing it
                 let entry = crate::data::prepare(&target);
+                let fg_receipt = begin_fg_receipt(&app, &name, &target, focus.as_deref());
                 paused.store(true, Ordering::Relaxed);
                 suspend()?;
                 let left = crate::data::go_in(&entry);
+                let confirm_err = finish_fg_receipt(&mut app, fg_receipt, &target, left.as_deref());
                 app.came_back(&name, left.as_deref().unwrap_or_default());
                 if left.is_none() {
                     app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
+                } else if let Some(e) = confirm_err {
+                    app.flash(&tr!("已读状态保存失败:{e}", "failed to save read state: {e}"));
                 }
                 // Draw the first frame back with the list from before going in;
                 // the new one is read in the background (tens of ms) and swapped in

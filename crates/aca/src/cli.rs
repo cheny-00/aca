@@ -1973,7 +1973,6 @@ fn run(mut a: Args) -> Res<i32> {
             }
             let s = store.get(&a.next(ID)?)?;
             let p = backend::find(&s.id).ok_or_else(|| tr!("会话未运行(aca start)", "the session isn't running (aca start)"))?;
-            runtime::update(&s.id, |r| r.seen = paths::now());
             if json_out {
                 // For a program that shows the place itself (Rex's actions switch the app that pressed the key)
                 println!("{}", aca_tui::jump::attach_json(&store, &cfg, &s, &p));

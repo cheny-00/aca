@@ -473,7 +473,9 @@ fn parse_pane_fields(f: &[&str], now: u64) -> Option<Pane> {
         return None;
     }
     let time = |s: &str| paths::not_future(s.parse().unwrap_or(0), now);
-    let (last_attached, touched) = unpass(time(f[9]), time(f[10]), f[17]);
+    let raw_attached = time(f[9]);
+    let (last_attached, touched) = unpass(raw_attached, time(f[10]), f[17]);
+    let revisited = revisited_after_pass(raw_attached, f[17]);
     Some(Pane {
         id: f[0].into(),
         agent: f[1] == "1",
@@ -490,7 +492,7 @@ fn parse_pane_fields(f: &[&str], now: u64) -> Option<Pane> {
         win_panes: f[15].parse().unwrap_or(1),
         win_name: f[16].into(),
         title: f[18].into(),
-        seen: Attention { attached: f[8].parse().unwrap_or(0), last_attached, touched, output: time(f[14]) },
+        seen: Attention { attached: f[8].parse().unwrap_or(0), last_attached, touched, output: time(f[14]), revisited },
     })
 }
 
@@ -567,6 +569,16 @@ fn unpass(last_attached: u64, activity: u64, pass: &str) -> (u64, u64) {
     match f[..] {
         [attached, active, at] if at > 0 && at == last_attached && activity <= at => (attached, active),
         _ => (last_attached, activity),
+    }
+}
+
+/// Returns `last_attached` only when `@aca_pass` recorded a pass-through (`at > 0`) and tmux later observed a strictly
+/// newer attach (`last_attached > at`).
+fn revisited_after_pass(last_attached: u64, pass: &str) -> u64 {
+    let f: Vec<u64> = pass.split('/').map(|x| x.parse().unwrap_or(0)).collect();
+    match f[..] {
+        [_, _, at] if at > 0 && last_attached > at => last_attached,
+        _ => 0,
     }
 }
 

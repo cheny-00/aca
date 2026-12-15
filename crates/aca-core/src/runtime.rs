@@ -205,7 +205,31 @@ pub struct Run {
     /// Where a backend other than tmux runs it ([`crate::backend`]): tmux marks its sessions itself, so None there
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendState>,
+    /// Read/sequence state schema version (`0` = pre-migration legacy state, `>= STATE_VERSION` = migrated).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub state_version: u64,
+    /// Process run generation; incremented on start/restart to invalidate stale viewport receipts.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub run_gen: u64,
+    /// Monotonic sequence number for unread-relevant events.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub event_seq: u64,
+    /// Highest `event_seq` confirmed seen by a viewer or explicit read action.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub seen_seq: u64,
+    /// Revision bumped on every manual mark change (including clearing a mark).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mark_rev: u64,
+    /// Monotonic sequence number for waiting/ask prompts.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ask_seq: u64,
+    /// Explicitly marked unread; keeps the session unread until cleared or confirmed seen.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_unread: bool,
 }
+
+/// Current migrated schema version for sequence-based read/unread fields on [`Run`].
+pub const STATE_VERSION: u64 = 1;
 
 /// Where the session runs, for a backend that can't mark its panes itself (Rex): written by the backend when it opens the
 /// pane and by the runner in it when that starts (`aca rex-run`); always through [`update`], so a hook writing the state at the
@@ -318,12 +342,13 @@ impl Run {
         self.tokens.iter().filter(|(_, t)| t.until == 0 || t.until > now).map(|(k, t)| (k.clone(), t.value.clone())).collect()
     }
 
-    /// No longer needs you: clear the question and the options together
+    /// No longer needs you: clear the question, options, and active ask sequence together
     pub fn clear_ask(&mut self) {
         self.ask.clear();
         self.ask_kind.clear();
         self.ask_opts.clear();
         self.ask_multi = false;
+        self.ask_seq = 0;
     }
 
     /// No longer an error: clear the text and the kind together
@@ -356,6 +381,76 @@ impl Run {
         }
         self.conv = conv.to_string();
     }
+
+    /// Whether this runtime state has been migrated to sequence-based read/unread tracking.
+    pub fn is_migrated(&self) -> bool {
+        self.state_version >= STATE_VERSION
+    }
+
+    /// Unread predicate for migrated runtime state.
+    pub fn has_unread(&self) -> bool {
+        self.manual_unread || self.event_seq > self.seen_seq
+    }
+}
+
+/// Generation carried by a hook or relay process (`ACA_RUN_GEN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceGen {
+    /// Legacy or adopted process without `ACA_RUN_GEN`.
+    Legacy,
+    /// Process launched with a specific positive `ACA_RUN_GEN`.
+    Gen(u64),
+    /// Malformed or zero `ACA_RUN_GEN`; never matches any live run.
+    Invalid,
+}
+
+impl SourceGen {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            None | Some("") => Self::Legacy,
+            Some(s) => match s.parse::<u64>() {
+                Ok(n) if n > 0 => Self::Gen(n),
+                _ => Self::Invalid,
+            },
+        }
+    }
+
+    pub(crate) fn from_env_for(id: &str) -> Self {
+        if std::env::var("ACA_SESSION_ID").ok().as_deref() != Some(id) {
+            return Self::Legacy;
+        }
+        Self::parse(std::env::var("ACA_RUN_GEN").ok().as_deref())
+    }
+
+    pub(crate) fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<Self> {
+        let mut found = None;
+        for (k, v) in pairs {
+            if k == "ACA_RUN_GEN" {
+                found = Some(Self::parse(Some(v)));
+            }
+        }
+        found
+    }
+
+    pub(crate) fn matches(self, run_gen: u64) -> bool {
+        match self {
+            Self::Legacy => true,
+            Self::Gen(g) => run_gen == g,
+            Self::Invalid => false,
+        }
+    }
+}
+
+/// Validates that a local session id is safe as a single filename stem under `run/` and a key in `ui/read`.
+pub(crate) fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && !id.chars().any(|c| matches!(c, '/' | '\\' | '@' | '\0') || c.is_whitespace() || c.is_control())
+}
+
+pub(crate) fn check_id(id: &str) -> paths::Res<()> {
+    if safe_id(id) { Ok(()) } else { Err(crate::tr!("会话 id 无效:{id}", "invalid session id: {id}")) }
 }
 
 pub fn load(id: &str) -> Run {
@@ -364,11 +459,12 @@ pub fn load(id: &str) -> Run {
 
 /// Strict read of a session's runtime state: missing file yields default (legacy tmux sessions), while I/O or JSON
 /// parse errors fail without touching the file.
-pub(crate) fn try_load(id: &str) -> paths::Res<Run> {
+pub fn try_load(id: &str) -> paths::Res<Run> {
+    check_id(id)?;
     try_load_from(&paths::run_file(id))
 }
 
-fn try_load_from(path: &std::path::Path) -> paths::Res<Run> {
+pub(crate) fn try_load_from(path: &std::path::Path) -> paths::Res<Run> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Run::default()),
@@ -411,25 +507,59 @@ impl Run {
     }
 }
 
+/// Take the lock, strictly read, change, and write back atomically if changed; returns `(before, after)`.
+pub fn try_update(id: &str, f: impl FnOnce(&mut Run)) -> paths::Res<(Run, Run)> {
+    try_update_with(id, |r| {
+        f(r);
+        Ok(())
+    })
+    .map(|(before, after, ())| (before, after))
+}
+
+/// Like [`try_update`], allowing the callback to fail before writing and return a value.
+pub(crate) fn try_update_with<T>(id: &str, f: impl FnOnce(&mut Run) -> paths::Res<T>) -> paths::Res<(Run, Run, T)> {
+    check_id(id)?;
+    try_update_at(&paths::run_file(id), f)
+}
+
 /// Take the lock, read, change, write back; returns (before the change, after the change)
 pub fn update(id: &str, f: impl FnOnce(&mut Run)) -> (Run, Run) {
     update_at(&paths::run_file(id), f)
 }
 
 fn update_at(path: &std::path::Path, f: impl FnOnce(&mut Run)) -> (Run, Run) {
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    try_update_at(path, |r| {
+        f(r);
+        Ok(())
+    })
+    .map(|(before, after, ())| (before, after))
+    .unwrap_or_default()
+}
+
+fn try_update_at<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::Res<T>) -> paths::Res<(Run, Run, T)> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| crate::tr!("无法创建运行状态目录 {}:{e}", "can't create runtime state directory {}: {e}", parent.display()))?;
+    }
     // Lock a separate file that stays put: the state file itself is replaced by a new one every time
-    let lock = std::fs::OpenOptions::new().create(true).append(true).open(path.with_extension("lock"));
-    if let Ok(l) = &lock {
-        let _ = l.lock();
-    }
-    let before = load_from(path);
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .map_err(|e| crate::tr!("无法打开运行状态锁 {}:{e}", "can't open runtime state lock {}: {e}", lock_path.display()))?;
+    lock.lock().map_err(|e| crate::tr!("无法锁定运行状态 {}:{e}", "can't lock runtime state {}: {e}", lock_path.display()))?;
+    let before = try_load_from(path)?;
     let mut after = before.clone();
-    f(&mut after);
+    let out = f(&mut after)?;
     if after != before {
-        let _ = paths::write_atomic(path, &serde_json::to_string(&after).unwrap_or_default());
+        let json = serde_json::to_string(&after)
+            .map_err(|e| crate::tr!("无法序列化运行状态 {}:{e}", "can't serialize runtime state {}: {e}", path.display()))?;
+        paths::write_atomic(path, &json)
+            .map_err(|e| crate::tr!("无法写入运行状态 {}:{e}", "can't write runtime state {}: {e}", path.display()))?;
     }
-    (before, after)
+    drop(lock);
+    Ok((before, after, out))
 }
 
 /// Deletes the session's state file. Its account switches are kept first (see [`kept_moves`])

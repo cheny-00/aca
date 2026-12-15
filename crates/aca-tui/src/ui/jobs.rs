@@ -427,6 +427,40 @@ impl App {
         self.all.iter().find(|s| s.sub.is_none() && notes::key(s) == key).map_or(name, |s| s.name.clone())
     }
 
+    /// Restores one `Undo::Read` step, leaving UI state untouched on failure.
+    fn undo_read(&mut self, item: &Undo, keep: &dyn Fn(&str) -> bool) -> Result<String, String> {
+        let Undo::Read { key, name, deck_id, mark, state, core, .. } = item else {
+            return Ok(String::new());
+        };
+        if let Some(prev) = *core {
+            let after = aca_core::marks::restore_manual(deck_id, prev)?;
+            self.reads.note_migrated(deck_id, &after);
+            let next = if after.has_unread() { State::Unread } else { State::Idle };
+            let fallback = self.name_now(key, name.clone());
+            let idx = self
+                .all
+                .iter()
+                .position(|s| s.sub.is_none() && s.deck_id == *deck_id)
+                .or_else(|| self.all.iter().position(|s| s.sub.is_none() && s.name == fallback));
+            if let Some(i) = idx {
+                let s = &mut self.all[i];
+                if matches!(s.state, State::Idle | State::Unread) {
+                    s.state = next;
+                }
+                return Ok(s.name.clone());
+            }
+            return Ok(fallback);
+        }
+        let name = self.name_now(key, name.clone());
+        self.reads.put(key, *mark, keep).map_err(|e| e.to_string())?;
+        // The list's state has the read records laid over it, recomputing would lose the original: put it back directly,
+        // the next refresh computes from the new records
+        if let Some(s) = self.all.iter_mut().find(|s| s.name == name) {
+            s.state = *state;
+        }
+        Ok(name)
+    }
+
     /// ^Z: undo the last step (see undo.rs)
     pub(super) fn undo_last(&mut self) {
         if let Some(b) = self.doing() {
@@ -453,21 +487,17 @@ impl App {
                 self.apply_pins();
                 self.rebuild();
             }
-            Undo::Read { key, name, title, what, mark, state, seen } => {
-                let name = self.name_now(&key, name);
-                if let Some(t) = seen {
-                    aca_core::runtime::update(&name, |r| r.seen = t);
-                }
-                let m = match self.reads.put(&key, mark, &keep) {
-                    Ok(()) => tr!("已撤销标为{what}「{}」", "undid marking “{}” {what}", short(&title)),
-                    Err(e) => tr!("保存失败:{e}", "not saved: {e}"),
+            Undo::Read { title, what, .. } => {
+                let m = match self.undo_read(&u, &keep) {
+                    Ok(name) => {
+                        self.selected = Some(name);
+                        tr!("已撤销标为{what}「{}」", "undid marking “{}” {what}", short(&title))
+                    }
+                    Err(e) => {
+                        self.undo.push(u);
+                        tr!("保存失败:{e}", "not saved: {e}")
+                    }
                 };
-                // The list's state has the read records laid over it, recomputing would lose the original: put it back directly,
-                // the next refresh computes from the new records
-                if let Some(s) = self.all.iter_mut().find(|s| s.name == name) {
-                    s.state = state;
-                }
-                self.selected = Some(name);
                 self.flash(&m);
                 self.rebuild();
             }
@@ -555,7 +585,7 @@ impl App {
     /// together in the background (ones gone or already back are skipped)
     fn undo_many(&mut self, us: &[Undo], u: Undo) {
         let keep = self.keep_marks();
-        let (mut put, mut jobs, mut err) = (0, vec![], None);
+        let (mut put, mut jobs, mut failed, mut err) = (0, vec![], vec![], None);
         // Put back in reverse: pin order as before
         for x in us.iter().rev().cloned() {
             match x {
@@ -566,19 +596,13 @@ impl App {
                         Err(e) => err = Some(e.to_string()),
                     }
                 }
-                Undo::Read { key, name, mark, state, seen, .. } => {
-                    let name = self.name_now(&key, name);
-                    if let Some(t) = seen {
-                        aca_core::runtime::update(&name, |r| r.seen = t);
+                Undo::Read { .. } => match self.undo_read(&x, &keep) {
+                    Ok(_) => put += 1,
+                    Err(e) => {
+                        err = Some(e);
+                        failed.push(x);
                     }
-                    match self.reads.put(&key, mark, &keep) {
-                        Ok(()) => put += 1,
-                        Err(e) => err = Some(e.to_string()),
-                    }
-                    if let Some(s) = self.all.iter_mut().find(|s| s.name == name) {
-                        s.state = state;
-                    }
-                }
+                },
                 Undo::Stop { t } => {
                     if let Some((t, s)) = self.here(&t)
                         && (s.state.gone() || s.state == State::Dead)
@@ -610,6 +634,11 @@ impl App {
         };
         if !jobs.is_empty() {
             return self.revert(Job::Many(jobs), u, Some(m));
+        }
+        if !failed.is_empty() {
+            failed.reverse();
+            let rest = if failed.len() == 1 { failed.remove(0) } else { Undo::Many(failed) };
+            self.undo.push(rest);
         }
         let m = match err {
             Some(e) => tr!("保存失败:{e}", "not saved: {e}"),

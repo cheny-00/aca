@@ -63,6 +63,8 @@ pub struct Attention {
     pub touched: u64,
     /// When this pane's window last had output (`touched` is when someone last touched the session, not output)
     pub output: u64,
+    /// Confirmed revisit timestamp after a tmux `@aca_pass` pass-through was superseded by a strictly later attach (`0` = none)
+    pub revisited: u64,
 }
 
 /// How to capture a pane's screen
