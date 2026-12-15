@@ -71,6 +71,7 @@ impl Sandbox {
         let home = std::env::temp_dir().join(format!("aca-e2e-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::create_dir_all(home.join("user-home")).unwrap();
         std::fs::create_dir_all(home.join("proj")).unwrap();
         // The fake agent: started the Claude way (with --session-id, --settings), and does nothing itself
         std::fs::write(home.join("router.py"), include_str!("fake_router.py")).unwrap();
@@ -89,9 +90,17 @@ impl Sandbox {
         format!("{}:{}", self.home.join(NO_DISCORD).display(), std::env::var("PATH").unwrap_or_default())
     }
 
+    // A private socket still loads the user's tmux config and plugins on every server startup.
+    // Keep HOME separate from ACA_HOME so the CLI preserves absolute paths to its files.
+    fn command(&self, bin: &str) -> Command {
+        let mut c = Command::new(bin);
+        scrub(&mut c).env("HOME", self.home.join("user-home")).env_remove("XDG_CONFIG_HOME").env("PATH", self.path());
+        c
+    }
+
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
-        scrub(&mut c).env("ACA_HOME", &self.home).env("ACA_TMUX_SOCKET", &self.socket).env("PATH", self.path());
+        let mut c = self.command(env!("CARGO_BIN_EXE_aca"));
+        c.env("ACA_HOME", &self.home).env("ACA_TMUX_SOCKET", &self.socket);
         c
     }
 
@@ -130,8 +139,7 @@ impl Sandbox {
     }
 
     fn tmux(&self, args: &[&str]) -> String {
-        let mut c = Command::new("tmux");
-        let o = scrub(&mut c).env("PATH", self.path()).args(["-u", "-L", &self.socket]).args(args).output().unwrap();
+        let o = self.command("tmux").args(["-u", "-L", &self.socket]).args(args).output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
