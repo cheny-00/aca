@@ -6135,12 +6135,20 @@ impl<'a> Ui<'a> {
 
     /// One key at a time, as typed by hand (`-l`: as text, not key names)
     fn keys(&self, keys: &[&str]) {
-        for k in keys {
+        self.send(keys);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    /// Callers that wait for a specific result can start watching immediately after the last key.
+    fn send(&self, keys: &[&str]) {
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             match k.strip_prefix("text:") {
                 Some(t) => self.sb.tmux(&["send-keys", "-t", "ui", "-l", t]),
                 None => self.sb.tmux(&["send-keys", "-t", "ui", k]),
             };
-            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
 
@@ -6414,45 +6422,47 @@ fn a_groups_notes_are_the_same_ones_on_the_command_line_and_in_the_interface() {
     }
     assert!(sb.until(|| ui.screen().contains("★ 旧便签")), "{}", ui.screen());
     // Tab: the group's notes page in the middle column; Enter goes in, the cursor on the first note, the right column showing it
-    ui.keys(&["Tab"]);
+    ui.send(&["Tab"]);
     assert!(sb.until(|| ui.screen().contains("笔记 2") && ui.screen().contains("发布前")), "{}", ui.screen());
-    ui.keys(&["Enter"]);
+    ui.send(&["Enter"]);
     assert!(sb.until(|| ui.screen().contains(&caps("e 编辑")) && ui.screen().contains("第二行")), "{}", ui.screen());
     // e rewrites the one under the cursor; n writes a new one (its first line is its name); d and y delete one; ^Z brings it back
-    ui.keys(&["e", "text:!", "Escape"]);
+    ui.send(&["e", "text:!", "Escape"]);
     assert!(sb.until(|| sb.aca(&["note", "show", &old]) == "旧便签\n第二行!"), "{}", sb.aca(&["note", "show", &old]));
-    ui.keys(&["n", "text:third one", "Escape"]);
+    ui.send(&["n", "text:third one", "Escape"]);
     let count = || sb.json(&["note", "ls", "-g", "甲组", "--json"]).as_array().map(Vec::len);
     assert!(sb.until(|| count() == Some(3) && ui.screen().contains("笔记 3")), "{}", ui.screen());
-    ui.keys(&["d", "y"]);
+    ui.send(&["d", "y"]);
     assert!(sb.until(|| count() == Some(2)), "{}", ui.screen());
-    ui.keys(&["C-z"]);
+    ui.send(&["C-z"]);
     assert!(sb.until(|| count() == Some(3)), "{}", ui.screen());
-    ui.keys(&["d", "y"]);
+    ui.send(&["d", "y"]);
     assert!(sb.until(|| count() == Some(2)), "{}", ui.screen());
     // A deleted note is in the trash (b), like a deleted session: Enter there brings it back, d and y there delete it for good
-    ui.keys(&["b"]);
+    ui.send(&["b"]);
     assert!(sb.until(|| ui.screen().contains("回收站") && ui.screen().contains("✎ third one")), "{}", ui.screen());
-    ui.keys(&["Enter"]);
+    ui.send(&["Enter"]);
     assert!(ui.said_while("已恢复笔记「third one」", || count() == Some(3)), "{}", ui.screen());
-    ui.keys(&["d", "y"]);
+    ui.send(&["d", "y"]);
     assert!(sb.until(|| count() == Some(2)), "{}", ui.screen());
-    ui.keys(&["b"]);
+    ui.send(&["b"]);
     assert!(sb.until(|| ui.screen().contains("✎ third one")), "{}", ui.screen());
-    ui.keys(&["d", "y"]);
+    ui.send(&["d", "y"]);
     assert!(sb.until(|| ui.screen().contains("回收站为空")), "{}", ui.screen());
-    ui.keys(&["b"]);
+    ui.send(&["b"]);
     assert!(sb.until(|| !ui.screen().contains("回收站为空")), "{}", ui.screen());
     // Tab on to its tasks and round to its sessions; h out onto the group's rail row. The group deleted there: its notes are
     // gone with it, and ^Z brings them back with it
-    ui.keys(&["Tab", "Tab"]);
+    ui.send(&["Tab", "Tab"]);
     assert!(sb.until(|| ui.screen().contains(&caps("⏎ 打开"))), "{}", ui.screen());
-    ui.keys(&["h"]);
+    ui.send(&["h"]);
     assert!(sb.until(|| ui.screen().contains("在组里新建")), "{}", ui.screen());
-    ui.keys(&["d", "y"]);
+    ui.send(&["d", "y"]);
     assert!(sb.until(|| !sb.run(&["note", "show", &old]).status.success()), "{}", ui.screen());
     assert!(sb.until(|| !sb.aca(&["group", "ls"]).contains("甲组")), "{}", sb.aca(&["group", "ls"]));
-    ui.keys(&["C-z"]);
+    // The CLI sees the deletion before the UI registers the undo action.
+    assert!(sb.until(|| ui.screen().contains("已删除分组 甲组")), "{}", ui.screen());
+    ui.send(&["C-z"]);
     assert!(sb.until(|| sb.run(&["note", "show", &new]).status.success()), "{}", ui.screen());
     assert_eq!(sb.json(&["note", "ls", "-g", "甲组", "--json"]).as_array().map(Vec::len), Some(2));
     // Renamed: the notes are the new name's
@@ -6470,10 +6480,10 @@ fn a_groups_notes_are_the_same_ones_on_the_command_line_and_in_the_interface() {
     // Both ways of deleting leave the notes in the interface's trash. Selected together and brought back: each is in its
     // notebook again, and the one whose group is gone brings its group back with it
     assert!(sb.until(|| ui.screen().contains("丙组")), "{}", ui.screen());
-    ui.keys(&["b"]);
+    ui.send(&["b"]);
     let both = |s: &str| s.contains("✎ 发布前  丙组/甲") && s.contains("✎ 乙组的 笔记  乙组");
     assert!(sb.until(|| both(&ui.screen())), "{}", ui.screen());
-    ui.keys(&["v", "j", "Enter"]);
+    ui.send(&["v", "j", "Enter"]);
     let back = || sb.run(&["note", "show", &other]).status.success() && sb.run(&["note", "show", &new]).status.success();
     assert!(ui.said_while("已恢复 2 条", back), "{}", ui.screen());
     assert!(sb.aca(&["group", "ls"]).contains("乙组"), "{}", sb.aca(&["group", "ls"]));
@@ -6529,12 +6539,12 @@ fn o_on_a_groups_row_makes_its_router_and_s_there_replies_to_it() {
     assert!(sb.until(|| on_row(&ui.screen()) && ui.screen().contains(&caps("o 新建 router"))), "{}", ui.screen());
     assert!(!rail(&ui.screen(), "@"), "{}", ui.screen());
     // Nobody to reply to yet
-    ui.keys(&["s"]);
+    ui.send(&["s"]);
     assert!(sb.until(|| ui.screen().contains("还没有 router · o 新建")), "{}", ui.screen());
     // o: the new-session box, for a router; ⏎ makes it and goes into it
-    ui.keys(&["o"]);
+    ui.send(&["o"]);
     assert!(sb.until(|| ui.screen().contains("新建 router") && ui.screen().contains("⏎ 新建")), "{}", ui.screen());
-    ui.keys(&["Enter"]);
+    ui.send(&["Enter"]);
     let named = || sb.run(&["group", "router", "甲组"]);
     assert!(sb.until(|| named().status.success()), "{}", ui.screen());
     let r = String::from_utf8_lossy(&named().stdout).trim().to_string();
@@ -6559,9 +6569,9 @@ fn o_on_a_groups_row_makes_its_router_and_s_there_replies_to_it() {
     assert!(sb.as_session(&r, &["move", "--tree", &b, "甲组"], "").status.success());
     assert!(sb.until(|| ui.screen().contains("@ → 甲一") && ui.screen().contains("@ ← 乙组")), "{}", ui.screen());
     // s: written on the line under the thread; ⏎ types it into the router, and you stay on the row
-    ui.keys(&["s", "text:先看登录"]);
+    ui.send(&["s", "text:先看登录"]);
     assert!(sb.until(|| ui.screen().contains("❯ 先看登录") && ui.screen().contains(&caps("⏎ 发送"))), "{}", ui.screen());
-    ui.keys(&["Enter"]);
+    ui.send(&["Enter"]);
     let got = || std::fs::read_to_string(sb.home.join(format!("got-{r}"))).unwrap_or_default();
     assert!(ui.said_while("已发给「甲组 router」", || got() == "先看登录\n"), "收到的:{:?}\n{}", got(), ui.screen());
     // Its agent starts a turn with it: the thread has it as what you said
@@ -6584,12 +6594,12 @@ fn o_on_a_groups_row_makes_its_router_and_s_there_replies_to_it() {
     // A message starts the next shift; o then goes into it.
     sb.aca(&["stop", &r]);
     assert!(sb.until(|| ui.screen().contains(&caps("o 启动 router"))), "{}", ui.screen());
-    ui.keys(&["s"]);
+    ui.send(&["s"]);
     assert!(sb.until(|| ui.screen().contains(&caps("⏎ 发送"))), "{}", ui.screen());
-    ui.keys(&["text:换班查一下", "Enter"]);
+    ui.send(&["text:换班查一下", "Enter"]);
     assert!(sb.until(|| opening().contains("叫醒你的") && opening().contains("换班查一下")), "{}", opening());
     assert!(sb.until(|| ui.screen().contains(&caps("s 回话"))), "{}", ui.screen());
-    ui.keys(&["o"]);
+    ui.send(&["o"]);
     assert!(sb.until(|| !ui.screen().contains("快捷键") && ui.screen().contains("ready")), "{}", ui.screen());
     assert_ne!(sb.json(&["show", &r, "--json"])["state"], "stopped");
     sb.tmux(&["detach-client", "-s", "=甲组 router"]);
@@ -6611,19 +6621,19 @@ fn o_on_the_row_for_all_groups_makes_the_desk_and_s_there_replies_to_it() {
     // What the rail (left of the first │) says on some row
     let rail = |s: &str, want: &str| s.lines().any(|l| l.split('│').next().is_some_and(|cell| cell.contains(want)));
     // Onto the row for all groups: no desk yet, and nobody to reply to — from the command line either
-    ui.keys(&["h"]);
+    ui.send(&["h"]);
     assert!(sb.until(|| ui.screen().contains(&caps("⏎ 进入 • o 新建总台"))), "{}", ui.screen());
     assert!(!rail(&ui.screen(), "@"), "{}", ui.screen());
     let nobody = sb.run(&["msg", "desk", "你好"]);
     assert_eq!(nobody.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&nobody.stderr).contains("还没有总台"), "{nobody:?}");
-    ui.keys(&["s"]);
+    ui.send(&["s"]);
     assert!(sb.until(|| ui.screen().contains("还没有总台 · o 新建")), "{}", ui.screen());
     // o: there is no scratch directory for a desk to be in, so that is asked for first
-    ui.keys(&["o"]);
+    ui.send(&["o"]);
     assert!(sb.until(|| ui.screen().contains("随手问目录")), "{}", ui.screen());
     let dir = sb.home.join("asks");
-    ui.keys(&[&format!("text:{}", dir.display()), "Enter"]);
+    ui.send(&[&format!("text:{}", dir.display()), "Enter"]);
     // Given: written down, its group made, and on to the desk's box — in that group and directory, with the tool of the
     // row the list is on
     assert!(sb.until(|| ui.screen().contains("新建总台") && ui.screen().contains("⏎ 新建")), "{}", ui.screen());
@@ -6632,7 +6642,7 @@ fn o_on_the_row_for_all_groups_makes_the_desk_and_s_there_replies_to_it() {
     let cfg = std::fs::read_to_string(sb.home.join("config/config.toml")).unwrap();
     assert!(cfg.contains("[scratch]") && cfg.contains(&format!("dir = \"{}\"", dir.display())), "{cfg}");
     assert!(dir.is_dir());
-    ui.keys(&["Enter"]);
+    ui.send(&["Enter"]);
     let named = || sb.run(&["group", "router", "随手问"]);
     assert!(sb.until(|| named().status.success()), "{}", ui.screen());
     let r = String::from_utf8_lossy(&named().stdout).trim().to_string();
@@ -6664,7 +6674,7 @@ fn o_on_the_row_for_all_groups_makes_the_desk_and_s_there_replies_to_it() {
     assert_eq!((created["by"].as_str(), created["parent"].as_str()), (Some(r.as_str()), Some("")));
     assert!(sb.until(|| ui.screen().lines().any(|l| l.contains("@ → 查登录") && l.contains("新会话"))), "{}", ui.screen());
     // The scratch group's own row shows the same exchange, with the same keys
-    ui.keys(&["j"]);
+    ui.send(&["j"]);
     assert!(sb.until(|| ui.screen().contains("@ → 甲一") && ui.screen().contains(&caps("o 打开总台 • Tab 换页"))), "{}", ui.screen());
     ui.keys(&["k"]);
     // What comes in from outside goes to `desk`, whichever session that is, and says which channel it came through: kept
@@ -6684,21 +6694,21 @@ fn o_on_the_row_for_all_groups_makes_the_desk_and_s_there_replies_to_it() {
         assert!(!sb.run(&["msg", "desk", "--via", bad, "x"]).status.success(), "{bad}");
     }
     // s: written on the line under the thread; ⏎ types it into the desk, and you stay on the row
-    ui.keys(&["s", "text:电压的事给谁"]);
+    ui.send(&["s", "text:电压的事给谁"]);
     assert!(sb.until(|| ui.screen().contains("❯ 电压的事给谁") && ui.screen().contains(&caps("⏎ 发送"))), "{}", ui.screen());
-    ui.keys(&["Enter"]);
+    ui.send(&["Enter"]);
     let got = || std::fs::read_to_string(sb.home.join(format!("got-{r}"))).unwrap_or_default();
     // (what was relayed above may have been typed in before it, or still be waiting in its inbox)
     assert!(ui.said_while("已发给「总台」", || got().lines().last() == Some("电压的事给谁")), "收到的:{:?}\n{}", got(), ui.screen());
     // A message starts the next shift; o then goes into it.
     sb.aca(&["stop", &r]);
     assert!(sb.until(|| ui.screen().contains(&caps("o 启动总台"))), "{}", ui.screen());
-    ui.keys(&["s"]);
+    ui.send(&["s"]);
     assert!(sb.until(|| ui.screen().contains(&caps("⏎ 发送"))), "{}", ui.screen());
-    ui.keys(&["text:换班查一下", "Enter"]);
+    ui.send(&["text:换班查一下", "Enter"]);
     assert!(sb.until(|| opening().contains("叫醒你的") && opening().contains("换班查一下")), "{}", opening());
     assert!(sb.until(|| ui.screen().contains(&caps("s 回话"))), "{}", ui.screen());
-    ui.keys(&["o"]);
+    ui.send(&["o"]);
     assert!(sb.until(|| !ui.screen().contains("快捷键") && ui.screen().contains("ready")), "{}", ui.screen());
     assert_ne!(sb.json(&["show", &r, "--json"])["state"], "stopped");
     sb.tmux(&["detach-client", "-s", "=总台"]);
@@ -9305,8 +9315,9 @@ fn v03_c2_changed_prompt() {
     let file = sb.home.join(format!("state/run/{id}.json"));
     let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
     for key in ["ask_seq", "run_gen", "ask_opts"] {
-        ui.keys(&["s"]);
-        assert!(sb.until(|| ui.screen().contains("2 B") && ui.screen().contains("Choose one")), "{}", ui.screen());
+        ui.send(&["s"]);
+        let open = |s: &str| s.contains("2 B") && s.contains("Choose one");
+        assert!(sb.until(|| open(&ui.screen())), "{}", ui.screen());
         let mut r = read();
         if key == "ask_opts" {
             r[key][1] = serde_json::json!("C");
@@ -9316,13 +9327,13 @@ fn v03_c2_changed_prompt() {
         let tmp = file.with_extension("replacement");
         write(&tmp, &r.to_string());
         std::fs::rename(tmp, &file).unwrap();
-        ui.keys(&["2"]);
-        assert!(sb.until(|| ui.screen().contains("问题变了")), "stale {key} accepted: {}", ui.screen());
+        ui.send(&["2"]);
+        // The answer job installs the refreshed list before reporting the rejection.
+        let rejected = |s: &str| !open(s) && s.contains("问题变了");
+        assert!(sb.until(|| rejected(&ui.screen())), "stale {key} accepted: {}", ui.screen());
         assert_eq!(read()["status"], "waiting");
         assert!(!sb.aca(&["events", "-n", "100"]).contains("ask.answered"));
         assert!(sb.tmux(&["capture-pane", "-p", "-t", &pane]).ends_with("Esc to cancel"));
-        // Refresh the list before taking the next snapshot.
-        std::thread::sleep(std::time::Duration::from_millis(2200));
     }
 }
 
