@@ -17,8 +17,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::backend::Pane;
 use crate::backend::route::{Location, Ticket, Viewport};
-use crate::backend::{Kind, Pane};
 use crate::paths::{self, Res};
 use crate::runtime::{self, Run};
 
@@ -393,7 +393,7 @@ pub fn request(view: &mut Viewport, loc: Location<'_>) -> Res<Receipt> {
 
 /// Confirms a previously requested local viewport transition and commits `seen_seq` under the session lock.
 ///
-/// For local Tern confirmations, also advances `seen` within the same locked write for recent-visit navigation.
+/// Also advances `seen` within the same locked write for recent-visit navigation.
 /// Returns `Ok(false)` without writing to disk for cross-client, wrong-target, canceled, superseded, duplicate,
 /// restarted (`run_gen` mismatch), or stale manual-mark (`mark_rev` mismatch) receipts. Rejects non-local or unsafe
 /// session ids and surfaces lock, corrupt-state, or write failures as `Err`.
@@ -410,9 +410,7 @@ pub fn confirm(view: &mut Viewport, receipt: &Receipt, observed: Location<'_>) -
         let shown = receipt.shown_seq.min(r.event_seq);
         r.seen_seq = r.seen_seq.max(shown);
         r.manual_unread = false;
-        if observed.kind == Kind::Tern {
-            r.seen = r.seen.max(paths::now());
-        }
+        r.seen = r.seen.max(paths::now());
         Ok(true)
     })?;
     if !committed {

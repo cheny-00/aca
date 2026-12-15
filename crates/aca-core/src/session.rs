@@ -527,12 +527,201 @@ fn verify_tern_in(
 
 /// Verifies `id`'s live native Tern block and returns both the verified target and the exact [`Run`] snapshot read.
 pub fn verify_tern(id: &str, require_front: bool) -> Res<(TernTarget, Run)> {
+    let run = runtime::try_load(id)?;
     let server = backend::tern::server();
     let world = backend::tern::try_world()?;
-    let run = runtime::try_load(id)?;
     let marks = backend::tern::marks();
     let target = verify_tern_in(id, server.as_deref(), &world, &marks, &run, require_front, |block, m| verify_tern_block(id, block, m))?;
     Ok((target, run))
+}
+
+/// Verified live tmux target identity (tmux server instance, session id, agent pane handle, and pid).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TmuxTarget {
+    pub server: String,
+    pub sid: String,
+    pub pane: String,
+    pid: u32,
+}
+
+impl TmuxTarget {
+    pub fn location<'a>(&'a self, id: &'a str) -> Res<backend::route::Location<'a>> {
+        let session = backend::route::SessionRef::parse(id)
+            .filter(|s| s.host == "local")
+            .ok_or_else(|| tr!("会话 id 无效:{id}", "invalid session id: {id}"))?;
+        Ok(backend::route::Location { session, kind: backend::Kind::Tmux, server: Some(&self.server), pane: &self.pane })
+    }
+}
+
+/// Verifies that `id` maps uniquely to a live tmux agent pane on `server` with no conflicting persisted owner.
+fn verify_tmux_in(id: &str, server: &str, panes: &[Pane], run: &Run) -> Res<TmuxTarget> {
+    let session = backend::route::SessionRef::parse(id)
+        .filter(|s| s.host == "local")
+        .ok_or_else(|| tr!("会话 id 无效:{id}", "invalid session id: {id}"))?;
+    if server.trim().is_empty() {
+        return Err(location_conflict(id));
+    }
+    let probe_server = match run.backend.as_ref() {
+        Some(b) if b.kind == backend::Kind::Tmux.as_str() && b.server.is_none() => None,
+        _ => Some(server),
+    };
+    let probe = backend::route::Probe { host: session.host, kind: backend::Kind::Tmux.as_str(), server: probe_server, panes: Some(panes) };
+    let pane_id = match backend::route::locate(session, run.backend.as_ref(), &[probe]) {
+        backend::route::Owner::Live(loc) if loc.kind == backend::Kind::Tmux => loc.pane,
+        _ => return Err(location_conflict(id)),
+    };
+    let matches: Vec<&Pane> = panes.iter().filter(|p| p.id == id && p.agent && !p.dead && p.pane == pane_id).collect();
+    let &[pane] = matches.as_slice() else {
+        return Err(location_conflict(id));
+    };
+    if pane.sid.trim().is_empty() {
+        return Err(location_conflict(id));
+    }
+    Ok(TmuxTarget { server: server.to_owned(), sid: pane.sid.clone(), pane: pane.pane.clone(), pid: pane.pid })
+}
+
+/// Verifies `id`'s live tmux agent pane and returns both the verified target and the exact [`Run`] snapshot read.
+pub fn verify_tmux(id: &str) -> Res<(TmuxTarget, Run)> {
+    let run = runtime::try_load(id)?;
+    let server = backend::tmux::try_server()?;
+    let panes = backend::tmux::try_panes()?;
+    let target = verify_tmux_in(id, &server, &panes, &run)?;
+    Ok((target, run))
+}
+
+fn check_front_tern_block(world: &backend::tern::World, block: &str) -> Res<()> {
+    let blocks: Vec<&backend::tern::TernBlock> = tern_blocks(world).filter(|b| b.id.to_string() == block).collect();
+    let &[found] = blocks.as_slice() else {
+        return Err(tr!("Tern 格子 {block} 不存在或不唯一", "Tern block {block} is missing or ambiguous"));
+    };
+    if found.exited.is_some() {
+        return Err(tr!("Tern 格子 {block} 中的进程已退出", "the process in Tern block {block} has exited"));
+    }
+    if !backend::tern::in_front(world, block) {
+        return Err(tr!("Tern 未将焦点切到格子 {block}", "Tern did not bring block {block} to the front"));
+    }
+    Ok(())
+}
+
+fn client_in_block(block_pids: (Option<u32>, Option<u32>), client_pid: u32, kids: &mut Option<proc::Kids>) -> bool {
+    if client_pid == 0 {
+        return false;
+    }
+    let (child, fg) = block_pids;
+    if child == Some(client_pid) || fg == Some(client_pid) {
+        return true;
+    }
+    let Some(root) = child else { return false };
+    let table = kids.get_or_insert_with(proc::fg_kids);
+    pid_under(table, root, client_pid)
+}
+
+/// Checks whether `client_pid` runs inside Tern `block`'s process tree on the current daemon.
+pub fn tern_block_has_pid(block: &str, client_pid: u32) -> bool {
+    let Ok(pids) = backend::tern::block_pids(block) else { return false };
+    let mut kids = None;
+    client_in_block(pids, client_pid, &mut kids)
+}
+
+fn verify_tern_tmux_arrival_in(
+    id: &str,
+    block: &str,
+    client_name: Option<&str>,
+    expected: &TmuxTarget,
+    world: &backend::tern::World,
+    tmux_server: &str,
+    panes: &[Pane],
+    run: &Run,
+    clients: &[backend::tmux::LiveClient],
+    mut in_block: impl FnMut(u32) -> bool,
+) -> Res<Option<(TmuxTarget, Run)>> {
+    check_front_tern_block(world, block)?;
+    let observed = verify_tmux_in(id, tmux_server, panes, run)?;
+    if observed != *expected {
+        return Err(tr!("切换过程中 {id} 的 tmux 归属发生变化", "tmux ownership for {id} changed during switch"));
+    }
+    let mine: Vec<&backend::tmux::LiveClient> =
+        clients.iter().filter(|c| in_block(c.pid) && client_name.is_none_or(|name| c.name == name)).collect();
+    match mine.as_slice() {
+        [] => Ok(None),
+        [client] if client.session == expected.sid && client.pane == expected.pane => Ok(Some((observed, run.clone()))),
+        [client] => Err(tr!(
+            "Tern 格子 {block} 中的 tmux 客户端 {} 显示的是 {} {},而非目标 {} {}",
+            "tmux client {} in Tern block {block} shows {} {}, not target {} {}",
+            client.name,
+            client.session,
+            client.pane,
+            expected.sid,
+            expected.pane
+        )),
+        _ => Err(tr!("Tern 格子 {block} 中存在多个活跃 tmux 客户端", "multiple live tmux clients in Tern block {block}")),
+    }
+}
+
+/// Verifies that Tern `block` is live and in front in this window and its live tmux client displays `expected`.
+///
+/// Returns `Ok(Some(..))` on verified arrival, `Ok(None)` when the block is live and in front with `expected` intact
+/// but no interactive tmux client has attached inside `block` yet, and `Err` on any mismatch or focus failure.
+pub fn verify_tern_tmux_arrival(
+    id: &str,
+    block: &str,
+    client_name: Option<&str>,
+    expected: &TmuxTarget,
+) -> Res<Option<(TmuxTarget, Run)>> {
+    let world = backend::tern::try_world()?;
+    check_front_tern_block(&world, block)?;
+    let run = runtime::try_load(id)?;
+    let tmux_server = backend::tmux::try_server()?;
+    let panes = backend::tmux::try_panes()?;
+    let clients = backend::tmux::try_live_clients()?;
+    let pids = backend::tern::block_pids(block)?;
+    let mut kids = None;
+    verify_tern_tmux_arrival_in(id, block, client_name, expected, &world, &tmux_server, &panes, &run, &clients, |pid| {
+        client_in_block(pids, pid, &mut kids)
+    })
+}
+
+fn verify_tern_tmux_block_in(
+    block: &str,
+    world: &backend::tern::World,
+    tmux_server: &str,
+    panes: &[Pane],
+    clients: &[backend::tmux::LiveClient],
+    mut in_block: impl FnMut(u32) -> bool,
+    load_run: impl FnOnce(&str) -> Res<Run>,
+) -> Res<(String, TmuxTarget, Run)> {
+    check_front_tern_block(world, block)?;
+    let mine: Vec<&backend::tmux::LiveClient> = clients.iter().filter(|c| in_block(c.pid)).collect();
+    let &[client] = mine.as_slice() else {
+        return Err(tr!("Tern 格子 {block} 中没有唯一的活跃 tmux 客户端", "Tern block {block} has no unique live tmux client"));
+    };
+    let matched: Vec<&Pane> =
+        panes.iter().filter(|p| p.sid == client.session && p.pane == client.pane && p.agent && !p.dead && !p.id.is_empty()).collect();
+    let &[pane] = matched.as_slice() else {
+        return Err(tr!(
+            "Tern 格子 {block} 中的 tmux 客户端 {} 未显示活跃的 aca 会话窗格",
+            "tmux client {} in Tern block {block} is not showing a live aca agent pane",
+            client.name
+        ));
+    };
+    let run = load_run(&pane.id)?;
+    let target = verify_tmux_in(&pane.id, tmux_server, panes, &run)?;
+    if target.sid != client.session || target.pane != client.pane {
+        return Err(location_conflict(&pane.id));
+    }
+    Ok((pane.id.clone(), target, run))
+}
+
+/// Verifies that Tern `block` is live and in front in this window and its live tmux client displays a live aca tmux pane.
+pub fn verify_tern_tmux_block(block: &str) -> Res<(String, TmuxTarget, Run)> {
+    let world = backend::tern::try_world()?;
+    check_front_tern_block(&world, block)?;
+    let pids = backend::tern::block_pids(block)?;
+    let tmux_server = backend::tmux::try_server()?;
+    let clients = backend::tmux::try_live_clients()?;
+    let panes = backend::tmux::try_panes()?;
+    let mut kids = None;
+    verify_tern_tmux_block_in(block, &world, &tmux_server, &panes, &clients, |pid| client_in_block(pids, pid, &mut kids), runtime::try_load)
 }
 
 /// Resolves `id`'s local ownership across tmux and Tern via [`backend::route::locate`].
@@ -2501,6 +2690,85 @@ mod tests {
         let mut lost = world;
         lost.sessions[0].tabs[1].blocks.clear();
         assert!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &lost, &marks, &run, true, ok_proc).is_err());
+    }
+
+    #[test]
+    fn tern_tmux_verification_requires_front_block_live_client_and_exact_agent_pane() {
+        use crate::backend::{tern, tmux::LiveClient};
+        let mut world = tern::World {
+            sessions: vec![tern::TernSession {
+                id: 1,
+                name: Some("mix".into()),
+                shown: true,
+                tabs: vec![
+                    tern::TernTab {
+                        id: 2,
+                        number: 1,
+                        shown: true,
+                        blocks: vec![tern::TernBlock { id: 10, focused: true, ..Default::default() }],
+                        ..Default::default()
+                    },
+                    tern::TernTab {
+                        id: 3,
+                        number: 2,
+                        shown: false,
+                        blocks: vec![tern::TernBlock { id: 20, focused: true, ..Default::default() }],
+                        ..Default::default()
+                    },
+                ],
+            }],
+            detached: vec![],
+        };
+        let panes = vec![
+            Pane { id: "tmux0001".into(), agent: true, sid: "$1".into(), pane: "%1".into(), pid: 500, ..Default::default() },
+            Pane { id: "tmux0001".into(), agent: false, sid: "$1".into(), pane: "%2".into(), pid: 501, ..Default::default() },
+            Pane { id: "tmux0002".into(), agent: true, sid: "$2".into(), pane: "%3".into(), pid: 502, ..Default::default() },
+        ];
+        let run = runtime::Run::default();
+        let expected = verify_tmux_in("tmux0001", "99:1700", &panes, &run).unwrap();
+        assert_eq!((expected.sid.as_str(), expected.pane.as_str()), ("$1", "%1"));
+
+        // Conflicting Tern backend record rejects tmux ownership.
+        let conflict = runtime::Run {
+            backend: Some(runtime::BackendState { kind: tern::KIND.into(), pane: "10".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(verify_tmux_in("tmux0001", "99:1700", &panes, &conflict).is_err());
+
+        let on_agent = [LiveClient { pid: 700, name: "/dev/ttys001".into(), session: "$1".into(), pane: "%1".into() }];
+        let on_other_pane = [LiveClient { pid: 700, name: "/dev/ttys001".into(), session: "$1".into(), pane: "%2".into() }];
+        let on_other_sess = [LiveClient { pid: 700, name: "/dev/ttys001".into(), session: "$2".into(), pane: "%3".into() }];
+
+        // Viewer block not in front fails immediately.
+        assert!(verify_tern_tmux_arrival_in("tmux0001", "20", None, &expected, &world, "99:1700", &panes, &run, &on_agent, |p| p == 700).is_err());
+        assert!(verify_tern_tmux_block_in("20", &world, "99:1700", &panes, &on_agent, |p| p == 700, |_| Ok(run.clone())).is_err());
+
+        // Bring viewer block to front: missing client waits (`Ok(None)`), wrong pane/session fails, exact target arrives.
+        world.sessions[0].tabs[0].shown = false;
+        world.sessions[0].tabs[1].shown = true;
+        assert_eq!(
+            verify_tern_tmux_arrival_in("tmux0001", "20", None, &expected, &world, "99:1700", &panes, &run, &[], |p| p == 700),
+            Ok(None)
+        );
+        assert!(
+            verify_tern_tmux_arrival_in("tmux0001", "20", None, &expected, &world, "99:1700", &panes, &run, &on_other_pane, |p| p == 700)
+                .is_err()
+        );
+        assert!(
+            verify_tern_tmux_arrival_in("tmux0001", "20", None, &expected, &world, "99:1700", &panes, &run, &on_other_sess, |p| p == 700)
+                .is_err()
+        );
+        assert!(
+            verify_tern_tmux_arrival_in("tmux0001", "20", Some("/dev/ttys001"), &expected, &world, "99:1700", &panes, &run, &on_agent, |p| p == 700)
+                .unwrap()
+                .is_some()
+        );
+
+        // Passive `--visit` block verification accepts only the live agent pane, rejecting non-agent windows of the same session.
+        assert!(verify_tern_tmux_block_in("20", &world, "99:1700", &panes, &on_other_pane, |p| p == 700, |_| Ok(run.clone())).is_err());
+        let (found_id, found_target, _) =
+            verify_tern_tmux_block_in("20", &world, "99:1700", &panes, &on_agent, |p| p == 700, |_| Ok(run.clone())).unwrap();
+        assert_eq!((found_id.as_str(), found_target), ("tmux0001", expected));
     }
 
     /// Messages wait while it compacts and while a compaction is on its way, each with the moment the hold runs out even if no

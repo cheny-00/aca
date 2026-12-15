@@ -642,6 +642,45 @@ pub fn try_panes() -> Res<Vec<Pane>> {
     }
 }
 
+/// A live interactive (non-control) tmux client with its PID and currently displayed session and pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveClient {
+    pub pid: u32,
+    pub name: String,
+    pub session: String,
+    pub pane: String,
+}
+
+const LIVE_CLIENT_FMT: &str = "#{client_pid}\t#{client_name}\t#{session_id}\t#{pane_id}\t#{client_control_mode}";
+
+/// Strict parser for `list-clients -F LIVE_CLIENT_FMT`: skips control clients and rejects malformed rows.
+fn parse_live_clients_strict(out: &str) -> Res<Vec<LiveClient>> {
+    let mut clients = Vec::new();
+    for l in out.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        match f.as_slice() {
+            &[pid, name, session, pane, control] if matches!(control, "0" | "1") && !name.trim().is_empty() => {
+                let pid: u32 = pid
+                    .parse()
+                    .map_err(|_| tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"))?;
+                if control == "0" {
+                    if pid == 0 || session.trim().is_empty() || pane.trim().is_empty() {
+                        return Err(tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"));
+                    }
+                    clients.push(LiveClient {
+                        pid,
+                        name: name.to_string(),
+                        session: session.to_string(),
+                        pane: pane.to_string(),
+                    });
+                }
+            }
+            _ => return Err(tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data")),
+        }
+    }
+    Ok(clients)
+}
+
 /// Strict `list-clients`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
 pub(super) fn try_clients() -> Res<Vec<Client>> {
     match run(&["list-clients", "-F", CLIENT_FMT]) {
@@ -652,8 +691,18 @@ pub(super) fn try_clients() -> Res<Vec<Client>> {
     }
 }
 
+/// Strict `list-clients` returning live interactive clients with PID, client name, session, and pane.
+pub fn try_live_clients() -> Res<Vec<LiveClient>> {
+    match run(&["list-clients", "-F", LIVE_CLIENT_FMT]) {
+        Ok(out) => parse_live_clients_strict(&out),
+        Err(err) if is_no_server(&err) => Ok(Vec::new()),
+        Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 客户端", "can't read tmux clients")),
+        Err(err) => Err(tr!("无法读取 tmux 客户端:{err}", "can't read tmux clients: {err}")),
+    }
+}
+
 /// Strict tmux server identity (`#{pid}:#{start_time}`).
-pub(super) fn try_server() -> Res<String> {
+pub fn try_server() -> Res<String> {
     let out = run(&["display-message", "-p", "#{pid}:#{start_time}"]).map_err(|err| {
         if err.is_empty() {
             tr!("无法确认 tmux 服务", "can't verify tmux server")
@@ -964,5 +1013,18 @@ mod tests {
         assert_eq!(parse_server_strict("1234:1700000000\n").unwrap(), "1234:1700000000");
         assert!(parse_server_strict(":").is_err());
         assert!(parse_server_strict("abc:1700000000").is_err());
+    }
+
+    #[test]
+    fn strict_live_client_parser_skips_control_and_rejects_malformed_rows() {
+        let valid = "4242\t/dev/ttys003\t$1\t%2\t0\n5555\t/dev/ttys004\t\t\t1\n";
+        let live = parse_live_clients_strict(valid).unwrap();
+        assert_eq!(live, [LiveClient { pid: 4242, name: "/dev/ttys003".into(), session: "$1".into(), pane: "%2".into() }]);
+        assert!(parse_live_clients_strict("").unwrap().is_empty());
+        assert!(parse_live_clients_strict("0\t/dev/ttys003\t$1\t%2\t0\n").is_err());
+        assert!(parse_live_clients_strict("4242\t/dev/ttys003\t\t%2\t0\n").is_err());
+        assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t\t0\n").is_err());
+        assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t%2\t2\n").is_err());
+        assert!(parse_live_clients_strict("broken\n").is_err());
     }
 }
