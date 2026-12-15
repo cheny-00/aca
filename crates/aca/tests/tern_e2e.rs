@@ -177,6 +177,15 @@ impl Lab {
         (id, block, runner, pid)
     }
 
+    /// Verifies that a pid-tracked session still owns its original block, runner, and agent process with one start.
+    fn assert_pid_session_intact(&self, id: &str, block: &str, runner: u64, pid: u64) {
+        assert_eq!(self.at(id), (block.to_string(), runner), "{}", self.run_state(id));
+        assert!(alive(runner) && alive(pid), "session {id} runner={runner} pid={pid}");
+        assert!(self.process_pids(block).contains(&runner), "block {block} lost runner {runner}");
+        assert_eq!(self.lines(&format!("starts-{id}")).len(), 1);
+        assert_eq!(self.lines(&format!("pids-{id}")), [pid.to_string()]);
+    }
+
     /// Every block the daemon has, as (Tern session name, tab name, block)
     fn blocks(&self) -> Vec<(String, String, Value)> {
         let o = self.tern(&["inspect", "--json"]);
@@ -212,6 +221,10 @@ impl Lab {
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
+    fn aca_json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.aca(args)).unwrap()
+    }
+
     /// The same, with these variables too, whatever it ends with
     fn aca_with(&self, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
@@ -238,13 +251,17 @@ impl Lab {
     }
 
     fn row(&self, id: &str) -> Value {
-        let rows: Value = serde_json::from_str(&self.aca(&["ls", "--json"])).unwrap();
+        let rows = self.aca_json(&["ls", "--json"]);
         rows.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or(Value::Null)
     }
 
     fn run_state(&self, id: &str) -> Value {
         let text = std::fs::read_to_string(self.home.join("state/run").join(format!("{id}.json"))).unwrap_or_default();
         serde_json::from_str(&text).unwrap_or(Value::Null)
+    }
+
+    fn run_state_typed(&self, id: &str) -> aca_core::runtime::Run {
+        serde_json::from_value(self.run_state(id)).unwrap()
     }
 
     /// Where session `id` runs: its block and its runner's pid
@@ -619,7 +636,7 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
 
     // `tern go` shows the tmux session in place: returns at=tmux, opens a live Tern viewer block attached to tmux, and
     // leaves original PIDs, start count and tmux ownership unchanged
-    let went: Value = serde_json::from_str(&lab.aca(&["tern", "go", &busy])).unwrap();
+    let went = lab.aca_json(&["tern", "go", &busy]);
     assert_eq!((went["id"].as_str(), went["at"].as_str()), (Some(busy.as_str()), Some("tmux")), "{went}");
     let viewer_block = went["pane"].as_str().unwrap_or_default().to_string();
     assert!(!viewer_block.is_empty(), "{went}");
@@ -633,12 +650,10 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
         "{viewer_cmd}"
     );
     wait_for("the Tern viewer block to attach to the tmux session", || {
-        let po = lab.tern(&["process", viewer_block.as_str(), "--json"]);
-        if !po.status.success() {
+        let block_pids = lab.process_pids(&viewer_block);
+        if block_pids.is_empty() {
             return false;
         }
-        let pv: Value = serde_json::from_slice(&po.stdout).unwrap_or(Value::Null);
-        let block_pids = [pv["child"]["pid"].as_u64(), pv["foreground"]["pid"].as_u64()];
         let mut c = Command::new("tmux");
         scrub(&mut c).args([
             "-u",
@@ -658,11 +673,7 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
                 return false;
             };
             let Ok(pid) = pid.parse::<u64>() else { return false };
-            pid > 0
-                && ctrl == "0"
-                && sid == busy_tmux_sid.as_str()
-                && pane == busy_tmux_pane.as_str()
-                && block_pids.contains(&Some(pid))
+            pid > 0 && ctrl == "0" && sid == busy_tmux_sid.as_str() && pane == busy_tmux_pane.as_str() && block_pids.contains(&pid)
         })
     });
     assert!(lab.block(&viewer_block).is_some_and(|(_, _, b)| b["exited"].is_null()), "the tmux viewer block should stay alive");
@@ -679,7 +690,7 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
 
     // Explicit `tern hop` brings it over to Tern: returns to=tern, starts a runner in a new block, resumes the conversation,
     // and leaves nothing in tmux
-    let hopped: Value = serde_json::from_str(&lab.aca(&["tern", "hop", &busy])).unwrap();
+    let hopped = lab.aca_json(&["tern", "hop", &busy]);
     assert_eq!((hopped["id"].as_str(), hopped["to"].as_str()), (Some(busy.as_str()), Some("tern")), "{hopped}");
     let (block, runner) = lab.at(&busy);
     assert!(
@@ -1033,12 +1044,12 @@ fn v03_v2_window_layout() {
     ];
     for _ in 0..10 {
         for &(id, block, _, _) in &trio {
-            let went: Value = serde_json::from_str(&lab.aca(&["tern", "go", id])).unwrap();
+            let went = lab.aca_json(&["tern", "go", id]);
             assert_eq!((went["id"].as_str(), went["pane"].as_str()), (Some(id), Some(block)), "{went}");
             check_front(&lab.inspect(), "v2grp", 3, block).unwrap();
         }
     }
-    let returned: Value = serde_json::from_str(&lab.aca(&["tern", "go", id_a.as_str()])).unwrap();
+    let returned = lab.aca_json(&["tern", "go", id_a.as_str()]);
     assert_eq!((returned["id"].as_str(), returned["pane"].as_str()), (Some(id_a.as_str()), Some(block_a.as_str())), "{returned}");
     let after_switch = lab.inspect();
     check_front(&after_switch, "v2grp", 3, &block_a).unwrap();
@@ -1054,11 +1065,7 @@ fn v03_v2_window_layout() {
         .collect();
     assert_eq!(tab_names, ["proc-a", "proc-b", "proc-c"], "{after_switch}");
     for &(id, block, runner, pid) in &trio {
-        assert_eq!(lab.at(id), (block.to_string(), runner), "{}", lab.run_state(id));
-        assert!(alive(runner) && alive(pid), "session {id} runner={runner} pid={pid}");
-        assert!(lab.process_pids(block).contains(&runner), "block {block} lost runner {runner}");
-        assert_eq!(lab.lines(&format!("starts-{id}")).len(), 1);
-        assert_eq!(lab.lines(&format!("pids-{id}")), [pid.to_string()]);
+        lab.assert_pid_session_intact(id, block, runner, pid);
     }
 
     // Daemon disconnect and reconnect: Tern restores all three tabs in the same block ids with fresh live runners
@@ -1070,7 +1077,7 @@ fn v03_v2_window_layout() {
         });
         wait_for("the agent to start a second time after daemon restart", || lab.lines(&format!("starts-{id}")).len() == 2);
     }
-    let back: Value = serde_json::from_str(&lab.aca(&["tern", "go", id_b.as_str()])).unwrap();
+    let back = lab.aca_json(&["tern", "go", id_b.as_str()]);
     assert_eq!((back["id"].as_str(), back["pane"].as_str()), (Some(id_b.as_str()), Some(block_b.as_str())), "{back}");
     check_front(&lab.inspect(), "v2grp", 3, &block_b).unwrap();
 }
@@ -1088,7 +1095,7 @@ fn v03_v2_lost_window() {
     let (other_b, block_b, runner_b, pid_b) = lab.spawn_pid_session("other-b", "other");
 
     // Focus the soon-to-be-closed victim tab in "keep"
-    let went_v: Value = serde_json::from_str(&lab.aca(&["tern", "go", victim.as_str()])).unwrap();
+    let went_v = lab.aca_json(&["tern", "go", victim.as_str()]);
     assert_eq!(went_v["pane"].as_str(), Some(block_v.as_str()), "{went_v}");
     check_front(&lab.inspect(), "keep", 2, &block_v).unwrap();
 
@@ -1119,11 +1126,7 @@ fn v03_v2_lost_window() {
         (keep_a.as_str(), block_a.as_str(), runner_a, pid_a),
         (other_b.as_str(), block_b.as_str(), runner_b, pid_b),
     ] {
-        assert_eq!(lab.at(id), (block.to_string(), runner), "{}", lab.run_state(id));
-        assert!(alive(runner) && alive(pid), "session {id} should stay alive");
-        assert!(lab.process_pids(block).contains(&runner), "block {block} should keep runner {runner}");
-        assert_eq!(lab.lines(&format!("starts-{id}")).len(), 1);
-        assert_eq!(lab.lines(&format!("pids-{id}")), [pid.to_string()]);
+        lab.assert_pid_session_intact(id, block, runner, pid);
         assert!(!matches!(lab.row(id)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(id));
     }
     assert!(lab.tern(&["focus", &block_b]).status.success());
@@ -1131,10 +1134,10 @@ fn v03_v2_lost_window() {
     wait_for("keep_a to receive input after victim closed", || {
         lab.lines(&format!("typed-{keep_a}")).iter().any(|l| l.contains("surviving keep-a"))
     });
-    let to_other: Value = serde_json::from_str(&lab.aca(&["tern", "go", other_b.as_str()])).unwrap();
+    let to_other = lab.aca_json(&["tern", "go", other_b.as_str()]);
     assert_eq!(to_other["pane"].as_str(), Some(block_b.as_str()), "{to_other}");
     check_front(&lab.inspect(), "other", 1, &block_b).unwrap();
-    let back_keep: Value = serde_json::from_str(&lab.aca(&["tern", "go", keep_a.as_str()])).unwrap();
+    let back_keep = lab.aca_json(&["tern", "go", keep_a.as_str()]);
     assert_eq!(back_keep["pane"].as_str(), Some(block_a.as_str()), "{back_keep}");
     check_front(&lab.inspect(), "keep", 1, &block_a).unwrap();
 
@@ -1150,9 +1153,7 @@ fn v03_v2_lost_window() {
     check_front(&after_kill, "keep", 1, &block_a).unwrap();
     assert!(check_front(&after_kill, "other", 1, &block_b).is_err(), "killed session must fail check_front");
     assert!(!after_kill["sessions"].as_array().unwrap().iter().any(|s| s["name"] == "other"), "{after_kill}");
-    assert_eq!(lab.at(&keep_a), (block_a.clone(), runner_a));
-    assert!(alive(runner_a) && alive(pid_a) && lab.process_pids(&block_a).contains(&runner_a));
-    assert_eq!(lab.lines(&format!("starts-{keep_a}")).len(), 1);
+    lab.assert_pid_session_intact(&keep_a, &block_a, runner_a, pid_a);
     lab.focus_observer();
     lab.aca(&["send", keep_a.as_str(), "-m", "after kill other"]);
     wait_for("keep_a to receive input after other session killed", || {
@@ -1160,7 +1161,7 @@ fn v03_v2_lost_window() {
     });
 
     // Recovery: `aca tern go` on the lost victim starts it in a new block of "keep" without disturbing keep_a
-    let recovered: Value = serde_json::from_str(&lab.aca(&["tern", "go", victim.as_str()])).unwrap();
+    let recovered = lab.aca_json(&["tern", "go", victim.as_str()]);
     let (new_v_block, new_v_runner) = lab.at(&victim);
     assert!(
         alive(new_v_runner) && new_v_block != block_v && recovered["pane"].as_str() == Some(new_v_block.as_str()),
@@ -1169,8 +1170,7 @@ fn v03_v2_lost_window() {
     );
     wait_for("the recovered victim agent to start again", || lab.lines(&format!("starts-{victim}")).len() == 2);
     check_front(&lab.inspect(), "keep", 2, &new_v_block).unwrap();
-    assert_eq!(lab.at(&keep_a), (block_a.clone(), runner_a));
-    assert!(alive(runner_a) && alive(pid_a) && lab.lines(&format!("starts-{keep_a}")).len() == 1);
+    lab.assert_pid_session_intact(&keep_a, &block_a, runner_a, pid_a);
 }
 
 // Direct sends follow the verified owner. Starting in another backend still requires explicit handover.
@@ -1258,7 +1258,7 @@ fn v03_c1_tern_marks() {
     assert!(marked > prior && lab.run_state(&id)["manual_unread"] == true);
     assert_eq!(lab.row(&id)["state"], "unread");
     op("read");
-    assert!(rev() > marked && !serde_json::from_value::<aca_core::runtime::Run>(lab.run_state(&id)).unwrap().manual_unread);
+    assert!(rev() > marked && !lab.run_state_typed(&id).manual_unread);
     assert_eq!(lab.row(&id)["state"], "idle");
     let file = lab.home.join(format!("state/run/{id}.lock"));
     std::fs::remove_file(&file).unwrap();
@@ -1280,7 +1280,7 @@ fn v03_b3t_no_false_seen() {
     let (_, home, _, home_pid) = lab.spawn_pid_session("home", "focus");
     let (id, target, runner, pid) = lab.spawn_pid_session("target", "focus");
     let mark = || lab.aca(&["tern", "op", "unread", "--id", &id]);
-    let state = || serde_json::from_value::<aca_core::runtime::Run>(lab.run_state(&id)).unwrap();
+    let state = || lab.run_state_typed(&id);
     mark();
     let before = state();
     assert!(before.manual_unread);
@@ -1334,7 +1334,7 @@ exec "$REAL_TERN" "$@"
     assert!(state().manual_unread && state().mark_rev > before.mark_rev);
     assert_eq!(old_reads(), prior);
     assert!(lab.tern(&["focus", &home]).status.success());
-    let arrived: Value = serde_json::from_str(&lab.aca(&["tern", "go", &id])).unwrap();
+    let arrived = lab.aca_json(&["tern", "go", &id]);
     assert_eq!(arrived["pane"], target);
     check_front(&lab.inspect(), "focus", 2, &target).unwrap();
     assert!(!state().manual_unread);

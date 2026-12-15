@@ -218,6 +218,23 @@ impl Sandbox {
         self.json(&["show", id, "--json"])["pane"].as_str().unwrap().to_string()
     }
 
+    fn run_path(&self, id: &str) -> PathBuf {
+        self.home.join(format!("state/run/{id}.json"))
+    }
+
+    fn run_json(&self, id: &str) -> Value {
+        serde_json::from_slice(&std::fs::read(self.run_path(id)).unwrap()).unwrap()
+    }
+
+    fn run_state(&self, id: &str) -> aca_core::runtime::Run {
+        serde_json::from_slice(&std::fs::read(self.run_path(id)).unwrap()).unwrap()
+    }
+
+    fn finish_turn(&self, id: &str, pane: &str, prompt: &str, reply: &str) {
+        self.hook(id, pane, &serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt}).to_string());
+        self.hook(id, pane, &serde_json::json!({"hook_event_name": "Stop", "last_assistant_message": reply}).to_string());
+    }
+
     /// Run as a session (called from inside that session), with some text on stdin
     fn as_session(&self, me: &str, args: &[&str], input: &str) -> Output {
         use std::io::Write;
@@ -8620,7 +8637,8 @@ fn v03_b1_legacy_tmux() {
     assert!(original.starts_with(&format!("{id}:1:")) && original.ends_with(":0"), "{original}");
     assert!(sb.wait_screen(&pane, "ready").contains("ready"));
     sb.hook(&id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"b1"}"#);
-    let state = std::fs::read(sb.home.join(format!("state/run/{id}.json"))).unwrap();
+    let file = sb.run_path(&id);
+    let state = std::fs::read(&file).unwrap();
     assert!(serde_json::from_slice::<Value>(&state).unwrap()["backend"].is_null());
     sb.aca(&["start", &id]);
     assert_eq!(info(&pane), original);
@@ -8643,7 +8661,6 @@ fn v03_b1_legacy_tmux() {
     assert!(!sb.run(&["rm", &id]).status.success());
     sb.tmux(&["set-option", "-t", &peer, "@aca_id", &other]);
     assert!(!b1_cmd(&sb, "deny").args(["rm", &id]).status().unwrap().success());
-    let file = sb.home.join(format!("state/run/{id}.json"));
     let mut unknown: Value = serde_json::from_slice(&state).unwrap();
     unknown["backend"] = serde_json::json!({"kind":"future","pane":pane});
     std::fs::write(&file, unknown.to_string()).unwrap();
@@ -8709,21 +8726,28 @@ fn v03_b1_concurrent_start() {
     assert_eq!(sb.tmux(&["list-panes", "-a", "-F", "#{@aca_id}:#{@aca_agent}:#{pane_id}:#{pane_dead}"]), format!("{id}:1:{pane}:0"));
 }
 
+// Replace a session's lock file with a directory to inject lock acquisition failures.
+fn with_blocked_lock(run_file: &Path, body: impl FnOnce()) {
+    let lock = run_file.with_extension("lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    body();
+    std::fs::remove_dir(&lock).unwrap();
+}
+
 #[test]
 fn v03_c1_seen_failure() {
     let Some(sb) = Sandbox::new("c1seen") else { return };
     let id = sb.aca(&["new", "fake", &sb.proj()]);
-    let run = sb.home.join(format!("state/run/{id}.json"));
-    let lock = run.with_extension("lock");
+    let run = sb.run_path(&id);
     let old = std::fs::read(&run).unwrap();
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::create_dir(&lock).unwrap();
-    let denied = sb.run(&["seen", &id]);
-    assert!(!denied.status.success(), "seen reported success without a lock");
-    assert_eq!(std::fs::read(&run).unwrap(), old);
-    std::fs::remove_dir(&lock).unwrap();
+    with_blocked_lock(&run, || {
+        let denied = sb.run(&["seen", &id]);
+        assert!(!denied.status.success(), "seen reported success without a lock");
+        assert_eq!(std::fs::read(&run).unwrap(), old);
+    });
     sb.aca(&["seen", &id]);
-    let marked: Value = serde_json::from_slice(&std::fs::read(&run).unwrap()).unwrap();
+    let marked = sb.run_json(&id);
     assert!(marked["seen"].as_u64().unwrap() > 0 && marked["mark_rev"].as_u64().unwrap() > 0);
 }
 
@@ -8733,8 +8757,7 @@ fn v03_c1_events_once() {
     let parent = sb.aca(&["new", "fake", &sb.proj()]);
     let id = sb.aca(&["new", "fake", &sb.proj(), "--parent", &parent, "--notify", "all"]);
     let pane = sb.pane(&id);
-    let run = sb.home.join(format!("state/run/{id}.json"));
-    let state = || serde_json::from_slice::<Value>(&std::fs::read(&run).unwrap()).unwrap();
+    let state = || sb.run_json(&id);
     let submit = r#"{"hook_event_name":"UserPromptSubmit","prompt":"same"}"#;
     let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"ok"}"#;
     let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"fixture"}}"#;
@@ -8932,15 +8955,13 @@ fn queue_binding_rolls_back_with_generation_on_failed_respawn() {
     let id = sb.aca(&["new", "fcx", &sb.proj()]);
     sb.hook_as("codex", &id, &sb.pane(&id), r#"{"hook_event_name":"SessionStart","session_id":"original"}"#);
     sb.aca(&["stop", &id]);
-    let file = sb.home.join(format!("state/run/{id}.json"));
-    let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
-    let before = read();
+    let before = sb.run_json(&id);
     assert_eq!(before["queue_first_thread"], "original");
     assert!(before["queue_launch"].as_str().is_some_and(|v| !v.is_empty()));
     let fail = b1_cmd(&sb, "fail").args(["start", &id]).output().unwrap();
     assert!(!fail.status.success(), "{fail:?}");
     assert_eq!(std::fs::read_to_string(sb.home.join("attempts")).unwrap().trim(), "fail");
-    let after = read();
+    let after = sb.run_json(&id);
     for key in ["run_gen", "queue_launch", "queue_first_thread", "queue_binding"] {
         assert_eq!(before[key], after[key], "{key}");
     }
@@ -8953,8 +8974,8 @@ fn v03_c1_generation() {
     let Some(sb) = Sandbox::new("c1gen") else { return };
     write(&sb.home.join("agent.sh"), "#!/bin/sh\necho generation=$ACA_RUN_GEN\nexec sleep 600\n");
     let id = sb.aca(&["new", "fake", &sb.proj()]);
-    let file = sb.home.join(format!("state/run/{id}.json"));
-    let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let file = sb.run_path(&id);
+    let read = || sb.run_json(&id);
     let gen_of = || read()["run_gen"].as_u64().unwrap();
     let first = gen_of();
     assert!(first > 0);
@@ -8982,23 +9003,21 @@ fn v03_c1_generation() {
     let submit = r#"{"hook_event_name":"UserPromptSubmit","prompt":"first"}"#;
     let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"answer"}"#;
     assert!(fire(first, submit).success());
-    let lock = file.with_extension("lock");
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::create_dir(&lock).unwrap();
-    let before = read();
-    let _ = fire(first, stop);
-    assert_eq!(read(), before);
-    assert!(session_events(&sb, &id, "turn.done").is_empty());
-    std::fs::remove_dir(&lock).unwrap();
+    with_blocked_lock(&file, || {
+        let before = read();
+        let _ = fire(first, stop);
+        assert_eq!(read(), before);
+        assert!(session_events(&sb, &id, "turn.done").is_empty());
+    });
     assert!(fire(first, stop).success());
     assert_eq!(read()["event_seq"], 1);
-    assert_eq!(serde_json::from_value::<aca_core::runtime::Run>(read()).unwrap().seen_seq, 0);
+    assert_eq!(sb.run_state(&id).seen_seq, 0);
     sb.aca(&["restart", &id]);
     let next = gen_of();
     assert!(next > first);
     launched(next);
     assert_eq!(read()["event_seq"], 1);
-    assert_eq!(serde_json::from_value::<aca_core::runtime::Run>(read()).unwrap().seen_seq, 0);
+    assert_eq!(sb.run_state(&id).seen_seq, 0);
     assert!(fire(next, submit).success());
     let before = read();
     let _ = fire(first, stop);
@@ -9015,15 +9034,11 @@ fn v03_c1_newer_than_ui_mark() {
     let id = sb.aca(&["new", "fake", &sb.proj()]);
     let pane = sb.pane(&id);
     let mark = sb.home.join("state/ui/read");
-    let turn = || {
-        sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"work"}"#);
-        sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
-    };
-    turn();
+    sb.finish_turn(&id, &pane, "work", "done");
     sb.aca(&["seen", &id]);
     assert_eq!(sb.aca(&["tmux-status"]), "");
     write(&mark, &format!("{id}\t{}\n", aca_core::paths::now()));
-    turn();
+    sb.finish_turn(&id, &pane, "work", "done");
     assert_eq!(sb.json(&["ls", "--json", "--no-screen"])[0]["state"], "unread");
     assert!(sb.aca(&["tmux-status"]).contains("◐ 1"), "legacy UI time hid newer output");
 }
@@ -9068,12 +9083,8 @@ fn v03_c1_ui_undo() {
     let outer = Sandbox::new("c1undopty").unwrap();
     let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "testUndo"]);
     let pane = sb.pane(&id);
-    let run = sb.home.join(format!("state/run/{id}.json"));
-    let state = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&run).unwrap()).unwrap();
-    let turn = || {
-        sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"new"}"#);
-        sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
-    };
+    let state = || sb.run_state(&id);
+    let turn = || sb.finish_turn(&id, &pane, "new", "done");
     turn();
     let unread = state();
     assert!(unread.has_unread());
@@ -9081,32 +9092,7 @@ fn v03_c1_ui_undo() {
     assert!(state().has_unread(), "mere focus cleared unread");
     assert!(!sb.run(&["attach", &id, "--client", "/dev/does-not-exist"]).status.success());
     assert!(state().has_unread());
-    let desk = outer.tmux(&[
-        "-f",
-        "/dev/null",
-        "new-session",
-        "-d",
-        "-x",
-        "168",
-        "-y",
-        "40",
-        "-P",
-        "-F",
-        "#{pane_id}",
-        "/usr/bin/env",
-        "-i",
-        &format!("HOME={}", sb.home.display()),
-        &format!("ACA_HOME={}", sb.home.display()),
-        &format!("ACA_TMUX_SOCKET={}", sb.socket),
-        &format!("PATH={}", sb.path()),
-        "TERM=xterm-256color",
-        "LANG=en_US.UTF-8",
-        "SHELL=/bin/sh",
-        "ACA_LANG=en",
-        env!("CARGO_BIN_EXE_aca"),
-        "ui",
-    ]);
-    assert!(desk.starts_with('%'), "no PTY: {desk}");
+    let desk = v03_outer_pane(&sb, &outer, Some(("168", "40")), Some("en"), &["ui"]);
     let screen = || outer.tmux(&["capture-pane", "-p", "-t", &desk]);
     assert!(sb.until(|| screen().contains("testUndo")), "{}", screen());
     // The UI ignores startup keystrokes during its first 800 ms.
@@ -9151,13 +9137,11 @@ fn v03_c1_receipt_commit() {
     assert!(!marks::confirm(&mut view, &old, target).unwrap());
     assert_eq!(view.current(), None, "restart moved the client to a stale location");
     let pending = marks::request(&mut view, target).unwrap();
-    let lock = paths::run_file(id).with_extension("lock");
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::create_dir(&lock).unwrap();
-    assert!(marks::confirm(&mut view, &pending, target).is_err());
-    assert_eq!(view.current(), None, "failed commit consumed the pending request");
-    assert_eq!(runtime::load(id).seen_seq, 0);
-    std::fs::remove_dir(&lock).unwrap();
+    with_blocked_lock(&paths::run_file(id), || {
+        assert!(marks::confirm(&mut view, &pending, target).is_err());
+        assert_eq!(view.current(), None, "failed commit consumed the pending request");
+        assert_eq!(runtime::load(id).seen_seq, 0);
+    });
     assert!(marks::confirm(&mut view, &pending, target).unwrap());
     assert_eq!(view.current(), Some(target));
     assert_eq!(runtime::load(id).seen_seq, 1);
@@ -9169,8 +9153,7 @@ fn v03_c1_next_json() {
     let here = sb.aca(&["new", "fake", &sb.proj()]);
     let id = sb.aca(&["new", "fake", &sb.proj()]);
     let pane = sb.pane(&id);
-    sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"work"}"#);
-    sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    sb.finish_turn(&id, &pane, "work", "done");
     let mark = sb.home.join("state/ui/read");
     let saved = std::fs::read(&mark).ok();
     assert_eq!(sb.json(&["next", "--json", "--session", &here])["id"], id);
@@ -9185,34 +9168,10 @@ fn v03_c1_next_foreground() {
     let id = sb.aca(&["new", "fake", &sb.proj()]);
     let pane = sb.pane(&id);
     let sid = sb.tmux(&["display-message", "-p", "-t", &pane, "#{session_id}"]);
-    let run = sb.home.join(format!("state/run/{id}.json"));
-    let state = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&run).unwrap()).unwrap();
-    let turn = || {
-        sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"hello"}"#);
-        sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
-    };
+    let state = || sb.run_state(&id);
+    let turn = || sb.finish_turn(&id, &pane, "hello", "done");
     let visit = |visible: &str, newer: bool| {
-        let tty = outer.tmux(&[
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-P",
-            "-F",
-            "#{pane_id}",
-            "/usr/bin/env",
-            "-i",
-            &format!("HOME={}", sb.home.display()),
-            &format!("ACA_HOME={}", sb.home.display()),
-            &format!("ACA_TMUX_SOCKET={}", sb.socket),
-            &format!("PATH={}", sb.path()),
-            "TERM=xterm-256color",
-            "LANG=en_US.UTF-8",
-            "SHELL=/bin/sh",
-            env!("CARGO_BIN_EXE_aca"),
-            "next",
-        ]);
-        assert!(tty.starts_with('%'), "no PTY: {tty}");
+        let _tty = v03_outer_pane(&sb, &outer, None, None, &["next"]);
         assert!(sb.until(|| sb.tmux(&["list-clients", "-F", "#{pane_id}"]) == visible));
         if newer {
             turn();
@@ -9312,8 +9271,8 @@ fn v03_c2_changed_prompt() {
     let pane = sb.pane(&id);
     v03_choice(&sb, &id, &pane);
     let ui = Ui::open(&sb, "");
-    let file = sb.home.join(format!("state/run/{id}.json"));
-    let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let file = sb.run_path(&id);
+    let read = || sb.run_json(&id);
     for key in ["ask_seq", "run_gen", "ask_opts"] {
         ui.send(&["s"]);
         let open = |s: &str| s.contains("2 B") && s.contains("Choose one");
@@ -9337,20 +9296,18 @@ fn v03_c2_changed_prompt() {
     }
 }
 
-fn v03_outer_pty(sb: &Sandbox, outer: &Sandbox, args: &[&str]) -> (String, String) {
+// Launch an isolated aca command inside a detached PTY on `outer` and return its pane id.
+fn v03_outer_pane(sb: &Sandbox, outer: &Sandbox, size: Option<(&str, &str)>, lang: Option<&str>, args: &[&str]) -> String {
     let home = format!("HOME={}", sb.home.display());
     let root = format!("ACA_HOME={}", sb.home.display());
     let socket = format!("ACA_TMUX_SOCKET={}", sb.socket);
     let path = format!("PATH={}", sb.path());
-    let mut cmd = vec![
-        "-f",
-        "/dev/null",
-        "new-session",
-        "-d",
-        "-x",
-        "160",
-        "-y",
-        "40",
+    let lang_env = lang.map(|l| format!("ACA_LANG={l}"));
+    let mut cmd = vec!["-f", "/dev/null", "new-session", "-d"];
+    if let Some((w, h)) = size {
+        cmd.extend(["-x", w, "-y", h]);
+    }
+    cmd.extend([
         "-P",
         "-F",
         "#{pane_id}",
@@ -9363,12 +9320,19 @@ fn v03_outer_pty(sb: &Sandbox, outer: &Sandbox, args: &[&str]) -> (String, Strin
         "TERM=xterm-256color",
         "LANG=en_US.UTF-8",
         "SHELL=/bin/sh",
-        "ACA_LANG=zh",
-        env!("CARGO_BIN_EXE_aca"),
-    ];
+    ]);
+    if let Some(ref lang_env) = lang_env {
+        cmd.push(lang_env);
+    }
+    cmd.push(env!("CARGO_BIN_EXE_aca"));
     cmd.extend_from_slice(args);
     let term = outer.tmux(&cmd);
     assert!(term.starts_with('%'), "no PTY: {term}");
+    term
+}
+
+fn v03_outer_pty(sb: &Sandbox, outer: &Sandbox, args: &[&str]) -> (String, String) {
+    let term = v03_outer_pane(sb, outer, Some(("160", "40")), Some("zh"), args);
     let tty = outer.tmux(&["display-message", "-p", "-t", &term, "#{pane_tty}"]);
     assert!(tty.starts_with("/dev/"));
     (term, tty)
@@ -9429,8 +9393,7 @@ while IFS= read -r msg; do echo "$msg" >> "$ACA_HOME/$ACA_SESSION_ID.input"; don
         sb.aca(&["attach", id, "--client", &first]);
         assert!(at(pane), "wrong client or pane after switch to {id}");
     }
-    sb.hook(&c, &pc, r#"{"hook_event_name":"UserPromptSubmit","prompt":"later"}"#);
-    sb.hook(&c, &pc, r#"{"hook_event_name":"Stop","last_assistant_message":"new"}"#);
+    sb.finish_turn(&c, &pc, "later", "new");
     sb.tmux(&["detach-client", "-t", &first]);
     assert!(sb.until(selected), "lost filter or selection: {}", screen());
     assert!(v03_client_at(&sb, &second, &pb));
@@ -9455,10 +9418,8 @@ fn v03_b2_failed_switch() {
     let (_, two) = v03_outer_pty(&sb, &outer, &["attach", &c]);
     let home = || v03_client_at(&sb, &one, &pa) && v03_client_at(&sb, &two, &pc);
     assert!(sb.until(home));
-    sb.hook(&b, &pb, r#"{"hook_event_name":"UserPromptSubmit","prompt":"first"}"#);
-    sb.hook(&b, &pb, r#"{"hook_event_name":"Stop","last_assistant_message":"ready"}"#);
-    let path = sb.home.join(format!("state/run/{b}.json"));
-    let read = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&path).unwrap()).unwrap();
+    sb.finish_turn(&b, &pb, "first", "ready");
+    let read = || sb.run_state(&b);
     let before = read();
     assert!(before.has_unread());
     let mut cmd = v03_tmux_command(
@@ -9494,10 +9455,9 @@ fn v03_u1_navigation_parity() {
     let start = |title| sb.aca(&["new", "fake", &sb.proj(), "-t", title]);
     let (a, b) = (start("ZuluDesk"), start("AlphaDesk"));
     let pane = sb.pane(&b);
-    sb.hook(&b, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"ready"}"#);
-    sb.hook(&b, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    sb.finish_turn(&b, &pane, "ready", "done");
     write(&sb.home.join("state/ui/pinned"), &format!("{a}\n"));
-    let run = sb.home.join(format!("state/run/{b}.json"));
+    let run = sb.run_path(&b);
     let marks = sb.home.join("state/ui/read");
     let saved = || (std::fs::read(&run).unwrap(), std::fs::read(&marks).ok(), sb.event_names());
     let before = saved();
@@ -9565,10 +9525,8 @@ fn v03_u1_failed_rehome() {
     write(&transcript, "{\"type\":\"user\"}\n");
     let start = serde_json::json!({"hook_event_name":"SessionStart","session_id":"lost-record","transcript_path":transcript});
     sb.hook(&id, &pane, &start.to_string());
-    sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"check"}"#);
-    sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"still here"}"#);
-    let run = sb.home.join(format!("state/run/{id}.json"));
-    let read = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&run).unwrap()).unwrap();
+    sb.finish_turn(&id, &pane, "check", "still here");
+    let read = || sb.run_state(&id);
     let before = read();
     assert!(before.has_unread());
     let state = || {
@@ -9601,8 +9559,7 @@ fn v03_b2_late_switch() {
     let (pa, pb, pc) = (sb.pane(&a), sb.pane(&b), sb.pane(&c));
     let (_, tty) = v03_outer_pty(&sb, &outer, &["attach", &a]);
     assert!(sb.until(|| v03_client_at(&sb, &tty, &pa)));
-    sb.hook(&b, &pb, r#"{"hook_event_name":"UserPromptSubmit","prompt":"late"}"#);
-    sb.hook(&b, &pb, r#"{"hook_event_name":"Stop","last_assistant_message":"later"}"#);
+    sb.finish_turn(&b, &pb, "late", "later");
     // The user changes to C before B's switch command returns. The late verification must not switch back to A.
     let out = v03_tmux_command(
         &sb,
