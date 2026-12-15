@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Opt-in lookup adapter for testing Agent Deck callers against ACA.
+"""Opt-in read-only lookup adapter for legacy Agent Deck callers against ACA.
 
-Use only on a per-process PATH. Never install over Agent Deck. This adapter
-does not forward sends, invoke a second backend or claim delivery.
+Use only via `aca plugin run example.agent-deck.list` or on an explicit
+per-process PATH. Never install globally or alias over Agent Deck. This adapter
+does not forward sends, invoke a second backend, or claim delivery.
 """
 
 import json
@@ -11,13 +12,20 @@ import subprocess
 import sys
 
 
+def aca_bin():
+    # Prefer ACA_BIN inside the plugin runtime; otherwise fall back to "aca" on PATH.
+    return os.environ.get("ACA_BIN") or "aca"
+
+
 def run_aca(*args):
-    return subprocess.check_output(["aca", *args], encoding="utf-8")
+    # Invoke ACA directly with an argument list (never via shell interpolation).
+    return subprocess.check_output([aca_bin(), *args], encoding="utf-8")
 
 
 def registry():
-    for row in json.loads(run_aca("ls", "--json")):
-        # Only expose the lookup fields. In particular, never expose launch args.
+    # Use --no-screen to query registry state without scraping terminal screens.
+    for row in json.loads(run_aca("ls", "--json", "--no-screen")):
+        # Only expose the whitelisted lookup fields. In particular, never expose launch args.
         yield {
             "id": row["id"],
             "title": row["title"],
@@ -58,9 +66,9 @@ def main(args):
     if as_json:
         print(json.dumps(row, ensure_ascii=False))
     else:
-        for label, field in (("ID", "id"), ("Tool", "tool")):
+        for field in ("id", "tool"):
             value = row[field]
-            if not value or not value.isprintable() or any(c.isspace() for c in value):
+            if not isinstance(value, str) or not value or not value.isprintable() or any(c.isspace() for c in value):
                 sys.exit("ACA lookup adapter: invalid identity field")
         print("ID:", row["id"])
         print("Tool:", row["tool"])

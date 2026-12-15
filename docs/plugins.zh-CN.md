@@ -689,6 +689,19 @@ aca plugin disable / enable / unlink <id>
 例子在 [`plugins/examples/`](../plugins/examples):`git-glance`(事件 + 动作 + 窗格 + 会话行上的文字)。第一方插件也是现成的例子,
 `aca.tailnet`、`aca.remote` 最完整(只用插件接口,不依赖 aca 内部的代码;remote 还用了定时任务)。
 
+**让旧的 Agent Deck 脚本查询 ACA。** 可选的 [Agent Deck 示例插件](../plugins/examples/agent-deck) 需要 Python 3。
+在仓库根目录执行以下命令，即可按 Agent Deck 的 JSON 格式列出会话。
+
+```sh
+aca plugin link ./plugins/examples/agent-deck
+aca plugin run example.agent-deck.list
+```
+
+如果脚本直接调用 `agent-deck`，仅为该进程设置 `PATH`，例如 `PATH="$PWD/plugins/examples/agent-deck:$PATH" ./my-script`。
+支持 `version`、`list -json`、`session current` 和 `session show <完整 ID 或标题>`。JSON 参数可写成 `-json` 或 `--json`。
+查询使用 `aca ls --json --no-screen`，不返回启动参数。标题有歧义、仅给出 ID 前缀，或调用 `send` 等其他命令时会报错。
+迁移已有会话仍用 `aca import agent-deck` 或 `aca adopt`。本例改编自 [rapirent 的提交](https://github.com/cheny-00/aca/pull/1/commits/f33c9cac50e2645992baf93488a08ea6eddefb61)。
+
 aca 会把启动 agent 时插件提供的内容记在会话的运行时状态里(`mounts`);之后安装、删除、开启或关闭插件,或者修改 `agents`,
 `aca plugin ls` 和插件页会列出哪些正在运行的会话启动时带入的内容和现在不同:重启它们才能带上。
 
