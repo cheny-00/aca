@@ -1755,10 +1755,10 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
     loop {
         let now = paths::now();
         for ((key, s), d) in keys.iter().zip(sessions.iter()).zip(done.iter_mut()) {
+            if !store.is_owner() && !store.can_see_session_live(&s.id)? {
+                return Err(tr!("没有会话 {key}", "no session {key}"));
+            }
             if d.is_none() {
-                if !store.is_owner() && store.get(&s.id).is_err() {
-                    return Err(tr!("没有会话 {key}", "no session {key}"));
-                }
                 *d = outcome(store, cfg, s, since, now);
             }
         }
@@ -1778,6 +1778,12 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
     if let Some((before, me)) = caller {
         // Give the worker hook time to post, then check eligibility and acknowledge under the same lock.
         std::thread::sleep(Duration::from_millis(600));
+        let Some(me) = store.raw_get_exact(&me.id)? else {
+            if !store.is_owner() {
+                return Err(t!("无法确认调用者身份", "can't verify the caller").into());
+            }
+            return Ok(out);
+        };
         let _mail = lock(&me.id)?;
         let mail = if agent::of(cfg, &me)?.0.delivery() == Delivery::Queue {
             let r = runtime::load(&me.id);

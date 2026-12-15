@@ -70,16 +70,40 @@ impl Book {
         self.store.clone()
     }
 
+    fn live_store(&self) -> Res<Rc<Store>> {
+        if self.store.is_owner() {
+            return Ok(self.store.clone());
+        }
+        if self.store.is_disk() {
+            return Ok(Rc::new(self.store.reopen_live()?));
+        }
+        self.store.live_actor()?;
+        Ok(self.store.clone())
+    }
+
     /// Reads the notes deleted on their own, as they are when called (most recently deleted first)
     pub fn gone(&self) -> impl Fn() -> Vec<Note> + 'static {
         let store = self.store.clone();
-        move || store.notes_gone().unwrap_or_default()
+        move || {
+            if !store.is_owner() && store.is_disk() {
+                store.reopen_live().and_then(|s| s.notes_gone()).unwrap_or_default()
+            } else {
+                store.notes_gone().unwrap_or_default()
+            }
+        }
     }
 
     pub fn reload(&mut self) {
-        // Not readable right now: keep showing what was read last
-        if let Ok(v) = self.store.notes() {
-            self.rows = v;
+        if self.store.is_owner() {
+            // Not readable right now: keep showing what was read last
+            if let Ok(v) = self.store.notes() {
+                self.rows = v;
+            }
+            return;
+        }
+        match self.live_store().and_then(|s| s.notes()) {
+            Ok(v) => self.rows = v,
+            Err(_) => self.rows.clear(),
         }
     }
 
@@ -90,14 +114,14 @@ impl Book {
 
     /// Pin a note, or unpin it
     pub fn pin(&mut self, id: &str, on: bool) -> Res<()> {
-        self.store.note_pin(id, on)?;
+        self.live_store()?.note_pin(id, on)?;
         self.reload();
         Ok(())
     }
 
     /// Delete a note: out of its notebook, kept a while (writing it again under its key brings it back)
     pub fn bin(&mut self, id: &str) -> Res<()> {
-        self.store.note_bin(id)?;
+        self.live_store()?.note_bin(id)?;
         self.reload();
         Ok(())
     }
@@ -154,14 +178,15 @@ impl Book {
         if self.text(key) == Some(text) {
             return Ok(());
         }
+        let st = self.live_store()?;
         let started = self.fresh.as_ref().filter(|(k, _)| k == key).map(|(_, id)| id.clone());
         match (note_of(key), group_of(key), started) {
             // A deleted one written again is back
-            (Some(id), ..) => self.store.note_set(id, text)?,
-            (None, _, Some(id)) => self.store.note_set(&id, text)?,
+            (Some(id), ..) => st.note_set(id, text)?,
+            (None, _, Some(id)) => st.note_set(&id, text)?,
             (None, Some(g), None) => {
-                let by = self.store.caller_id().unwrap_or("");
-                self.fresh = Some((key.to_string(), self.store.note_add(g, text, by)?.id));
+                let by = st.caller_id().unwrap_or("");
+                self.fresh = Some((key.to_string(), st.note_add(g, text, by)?.id));
             }
             (None, None, None) => {}
         }
@@ -176,14 +201,18 @@ impl Book {
         let fresh = self.fresh.take_if(|f| f.0 == key).map(|(_, id)| id);
         let id = match (note_of(key), fresh) {
             (Some(id), _) => {
-                if blank {
-                    let _ = self.store.note_bin(id);
+                if blank
+                    && let Ok(st) = self.live_store()
+                {
+                    let _ = st.note_bin(id);
                 }
                 id.to_string()
             }
             (None, Some(id)) => {
-                if blank {
-                    let _ = self.store.note_remove(&id);
+                if blank
+                    && let Ok(st) = self.live_store()
+                {
+                    let _ = st.note_remove(&id);
                 }
                 id
             }

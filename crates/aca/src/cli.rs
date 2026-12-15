@@ -751,12 +751,12 @@ fn events_filter_state(store: &Store) -> Res<(aca_core::acl::GroupPolicy, std::c
 }
 
 fn events(mut a: Args) -> Res<i32> {
-    let store = Store::open_scoped()?;
+    let mut store = Store::open_scoped()?;
     let follow = a.flag("-f");
     let n: usize = a.opt("-n")?.and_then(|n| n.parse().ok()).unwrap_or(if follow { 0 } else { 20 });
     let path = paths::events_log();
     if follow {
-        return follow_events(&store, &path, n);
+        return follow_events(&mut store, &path, n);
     }
     let (policy, visible_ids) = events_filter_state(&store)?;
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -771,7 +771,7 @@ fn events(mut a: Args) -> Res<i32> {
 /// `events.jsonl` is another file, what's left of the one being read (now `events.jsonl.1`) is read to its end first,
 /// then the new one from its start. Nothing more can land in the old one by then: appends and the rename take turns on
 /// `events.lock`. Only whole lines are printed; one still being written waits for the next look
-fn follow_events(store: &Store, path: &Path, n: usize) -> Res<i32> {
+fn follow_events(store: &mut Store, path: &Path, n: usize) -> Res<i32> {
     use std::os::unix::fs::MetadataExt;
     let same = |a: &std::fs::Metadata, b: &std::fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
     let mut cur = std::fs::File::open(path).ok();
@@ -780,6 +780,9 @@ fn follow_events(store: &Store, path: &Path, n: usize) -> Res<i32> {
         let mut buf = vec![];
         f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
         at = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if !store.is_owner() {
+            store.refresh_viewer()?;
+        }
         let (policy, visible_ids) = events_filter_state(store)?;
         let text = String::from_utf8_lossy(&buf[..at]);
         let lines: Vec<&str> = text.lines().filter(|l| event_visible(store, &policy, &visible_ids, l)).collect();
@@ -787,6 +790,9 @@ fn follow_events(store: &Store, path: &Path, n: usize) -> Res<i32> {
     }
     let mut at = at as u64;
     loop {
+        if !store.is_owner() {
+            store.refresh_viewer()?;
+        }
         let live = std::fs::metadata(path).ok();
         let open = cur.as_ref().map(|f| f.metadata());
         match (&open, &live) {
@@ -801,7 +807,7 @@ fn follow_events(store: &Store, path: &Path, n: usize) -> Res<i32> {
             }
             _ => {
                 if let Some(old) = &mut cur
-                    && !whole_lines(store, old, &mut at)
+                    && !whole_lines(store, old, &mut at)?
                 {
                     return Ok(0);
                 }
@@ -810,7 +816,7 @@ fn follow_events(store: &Store, path: &Path, n: usize) -> Res<i32> {
             }
         }
         if let Some(f) = &mut cur
-            && !whole_lines(store, f, &mut at)
+            && !whole_lines(store, f, &mut at)?
         {
             return Ok(0);
         }
@@ -818,32 +824,36 @@ fn follow_events(store: &Store, path: &Path, n: usize) -> Res<i32> {
     }
 }
 
-/// Prints the whole lines of `f` from `at` on and moves `at` past them. false = stdout is gone (whoever read it quit)
-fn whole_lines(store: &Store, f: &mut std::fs::File, at: &mut u64) -> bool {
+/// Prints the whole lines of `f` from `at` on and moves `at` past them.
+/// Returns `Ok(false)` when stdout is gone (whoever read it quit), or `Err` when a restricted
+/// caller's live identity or visibility policy can no longer be verified.
+fn whole_lines(store: &mut Store, f: &mut std::fs::File, at: &mut u64) -> Res<bool> {
     use std::io::Write;
     let mut buf = vec![];
     if f.seek(SeekFrom::Start(*at)).is_err() || f.read_to_end(&mut buf).is_err() {
-        return true;
+        return Ok(true);
     }
-    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return true };
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return Ok(true) };
     let mut out = std::io::stdout().lock();
     if store.is_owner() {
         if out.write_all(&buf[..=end]).and_then(|()| out.flush()).is_err() {
-            return false;
+            return Ok(false);
         }
-    } else if let Ok((policy, visible_ids)) = events_filter_state(store) {
+    } else {
+        store.refresh_viewer()?;
+        let (policy, visible_ids) = events_filter_state(store)?;
         let text = String::from_utf8_lossy(&buf[..=end]);
         for line in text.lines().filter(|l| event_visible(store, &policy, &visible_ids, l)) {
             if writeln!(out, "{line}").is_err() {
-                return false;
+                return Ok(false);
             }
         }
         if out.flush().is_err() {
-            return false;
+            return Ok(false);
         }
     }
     *at += end as u64 + 1;
-    true
+    Ok(true)
 }
 
 /// A directory given on the command line: expand ~, resolve to a real path, and it must be an existing directory

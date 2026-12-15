@@ -138,6 +138,7 @@ impl Task {
 pub struct Store {
     conn: Connection,
     viewer: Actor,
+    disk: bool,
 }
 
 const SCHEMA: &str = "
@@ -281,7 +282,9 @@ impl Store {
     pub fn open() -> Res<Store> {
         let path = paths::db();
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", path.display()))?;
-        Store::at(Connection::open(&path).map_err(e)?)
+        let mut store = Store::at(Connection::open(&path).map_err(e)?)?;
+        store.disk = true;
+        Ok(store)
     }
 
     /// Opens the registry scoped to the verified caller from the process environment.
@@ -325,6 +328,56 @@ impl Store {
 
     pub fn caller_session(&self) -> Option<Session> {
         self.viewer.session_id().and_then(|id| self.raw_get_exact(id).ok().flatten())
+    }
+
+    pub fn is_disk(&self) -> bool {
+        self.disk
+    }
+
+    /// Re-resolves the caller's live group membership by its exact session id.
+    /// Owners stay `Actor::Owner`; a vanished session fails closed and never falls back to owner.
+    pub fn live_actor(&self) -> Res<Actor> {
+        match &self.viewer {
+            Actor::Owner => Ok(Actor::Owner),
+            Actor::Session { id, .. } => {
+                let Some(s) = self.raw_get_exact(id)? else {
+                    return Err(t!("无法确认调用者身份", "can't verify the caller").into());
+                };
+                Ok(Actor::session(s.id, s.group))
+            }
+        }
+    }
+
+    /// Refreshes this store's caller group membership from the registry by its exact session id.
+    /// Fails closed when the session disappears or the policy is unreadable; never falls back to owner.
+    pub fn refresh_viewer(&mut self) -> Res<()> {
+        let actor = self.live_actor()?;
+        let _ = self.visibility_policy()?;
+        self.viewer = actor;
+        Ok(())
+    }
+
+    /// Opens a fresh on-disk handle scoped to this store's exact caller session id.
+    /// Owners keep full visibility; vanished sessions fail closed and never fall back to owner.
+    pub fn reopen_live(&self) -> Res<Store> {
+        match &self.viewer {
+            Actor::Owner => Store::open(),
+            Actor::Session { id, .. } => Store::open()?.scoped_to_session(id),
+        }
+    }
+
+    /// Checks whether `id` is still visible to this store's live caller by re-reading both the
+    /// caller's current group membership and the visibility policy.
+    pub fn can_see_session_live(&self, id: &str) -> Res<bool> {
+        let actor = self.live_actor()?;
+        if actor.is_owner() {
+            return Ok(true);
+        }
+        let policy = self.visibility_policy()?;
+        let Some(target) = self.raw_get_exact(id)? else {
+            return Ok(false);
+        };
+        Ok(policy.can_see_session(&actor, &target.group))
     }
 
     /// Resolves caller identity strictly from environment variables against exact session ids.
@@ -732,7 +785,7 @@ impl Store {
                 Err(err) => return Err(e(err)),
             }
         }
-        let store = Store { conn, viewer: Actor::Owner };
+        let store = Store { conn, viewer: Actor::Owner, disk: false };
         if v < 2 {
             // Forks used to be recorded in parent, indistinguishable from delegated workers; the recognizable ones are those whose runtime
             // records which conversation they forked from (`Run::fork_from`, written at fork time and kept)
@@ -2765,5 +2818,36 @@ mod tests {
         assert_eq!(a_plain.sessions(false).unwrap(), a_priv.sessions(false).unwrap());
         assert_eq!(a_plain.notes_in("A").unwrap()[0].by, "");
         assert_eq!(a_priv.notes_in("A").unwrap()[0].by, "");
+    }
+
+    #[test]
+    fn v03_a1_refresh_viewer_tracks_moves_and_fails_closed_when_removed() {
+        let st = Store::memory();
+        st.group_create("A", "").unwrap();
+        st.group_create("B", "").unwrap();
+        st.group_set_visibility("B", Visibility::Private).unwrap();
+        st.insert(&s("a1", "a1", "A")).unwrap();
+        st.insert(&s("b1", "b1", "B")).unwrap();
+        st.insert(&s("h1", "h1", "B")).unwrap();
+
+        let mut st_b = st.with_actor(Actor::session("b1", "B"));
+        assert!(st_b.can_see_session_live("h1").unwrap());
+        assert!(st_b.get("h1").is_ok());
+
+        // Owner moves b1 from private B into shared A.
+        st_b.conn.execute("update sessions set group_path = 'A' where id = 'b1'", []).unwrap();
+        assert!(!st_b.can_see_session_live("h1").unwrap());
+        assert!(st_b.can_see_session_live("a1").unwrap());
+        st_b.refresh_viewer().unwrap();
+        assert_eq!(st_b.actor(), &Actor::session("b1", "A"));
+        assert!(st_b.get("h1").is_err());
+        assert!(st_b.get("a1").is_ok());
+
+        // Deleting b1 closes restricted reads and never falls back to Owner.
+        st_b.conn.execute("delete from sessions where id = 'b1'", []).unwrap();
+        assert!(st_b.live_actor().is_err());
+        assert!(st_b.refresh_viewer().is_err());
+        assert!(st_b.can_see_session_live("a1").is_err());
+        assert!(!st_b.is_owner());
     }
 }

@@ -27,9 +27,21 @@ impl Tickets {
     }
 
     pub fn reload(&mut self) {
-        // Not readable right now: keep showing what was read last
-        if let Ok(v) = self.store.tasks() {
-            self.rows = v;
+        if self.store.is_owner() {
+            // Not readable right now: keep showing what was read last
+            if let Ok(v) = self.store.tasks() {
+                self.rows = v;
+            }
+            return;
+        }
+        let res = if self.store.is_disk() {
+            self.store.reopen_live().and_then(|s| s.tasks())
+        } else {
+            self.store.live_actor().and_then(|_| self.store.tasks())
+        };
+        match res {
+            Ok(v) => self.rows = v,
+            Err(_) => self.rows.clear(),
         }
     }
 
