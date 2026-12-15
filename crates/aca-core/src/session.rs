@@ -435,6 +435,94 @@ fn verify_tern_block(id: &str, block: &backend::tern::TernBlock, m: &runtime::Ba
     }
 }
 
+/// Verified live native Tern target identity (daemon instance, block handle, and owning process).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TernTarget {
+    pub server: Option<String>,
+    pub pane: String,
+    pub pid: u32,
+    pub adopted: bool,
+}
+
+impl TernTarget {
+    pub fn location<'a>(&'a self, id: &'a str) -> Res<backend::route::Location<'a>> {
+        let session = backend::route::SessionRef::parse(id)
+            .filter(|s| s.host == "local")
+            .ok_or_else(|| tr!("会话 id 无效:{id}", "invalid session id: {id}"))?;
+        Ok(backend::route::Location { session, kind: backend::Kind::Tern, server: self.server.as_deref(), pane: &self.pane })
+    }
+}
+
+/// Verifies that `id` maps uniquely to a live Tern block on `server` and, when requested, is currently in front.
+pub fn verify_tern_in(
+    id: &str,
+    server: Option<&str>,
+    world: &backend::tern::World,
+    marks: &[(String, runtime::BackendState)],
+    run: &Run,
+    require_front: bool,
+    verify_proc: impl FnOnce(&backend::tern::TernBlock, &runtime::BackendState) -> Res<Option<u32>>,
+) -> Res<TernTarget> {
+    let session = backend::route::SessionRef::parse(id)
+        .filter(|s| s.host == "local")
+        .ok_or_else(|| tr!("会话 id 无效:{id}", "invalid session id: {id}"))?;
+    let Some(state) = run.backend.as_ref() else {
+        return Err(tr!("{id} 没有运行中的 Tern 格子", "{id} has no running Tern block"));
+    };
+    if state.kind != backend::tern::KIND
+        || state.pane.trim().is_empty()
+        || server.is_some_and(|s| s.trim().is_empty())
+        || state.server.as_deref().is_some_and(|s| s.trim().is_empty())
+        || state.server.as_deref() != server
+    {
+        return Err(location_conflict(id));
+    }
+    let my_marks: Vec<&runtime::BackendState> = marks.iter().filter(|(mid, _)| mid == id).map(|(_, m)| m).collect();
+    if my_marks.len() != 1 || my_marks[0] != state || marks.iter().filter(|(_, m)| m.pane == state.pane).count() != 1 {
+        return Err(location_conflict(id));
+    }
+    let blocks: Vec<&backend::tern::TernBlock> = tern_blocks(world).filter(|b| b.id.to_string() == state.pane).collect();
+    let [block] = blocks.as_slice() else {
+        return Err(tr!("Tern 格子 {} 不存在或不唯一", "Tern block {} is missing or ambiguous", state.pane));
+    };
+    if block.exited.is_some() {
+        return Err(tr!("Tern 格子 {} 中的进程已退出", "the process in Tern block {} has exited", state.pane));
+    }
+    if require_front && !backend::tern::in_front(world, &state.pane) {
+        return Err(tr!("Tern 未将焦点切到格子 {}", "Tern did not bring block {} to the front", state.pane));
+    }
+    let Some(pid) = verify_proc(*block, state)?.filter(|&p| p > 0) else {
+        return Err(location_conflict(id));
+    };
+    let panes = backend::tern::panes_in(world, marks, &|p| p == pid);
+    let probe = backend::route::Probe { host: session.host, kind: backend::tern::KIND, server, panes: Some(&panes) };
+    match backend::route::locate(session, Some(state), &[probe]) {
+        backend::route::Owner::Live(loc)
+            if loc.kind == backend::Kind::Tern && loc.server == server && loc.pane == state.pane.as_str() =>
+        {
+            Ok(TernTarget {
+                server: server.map(str::to_owned),
+                pane: state.pane.clone(),
+                pid,
+                adopted: state.runner_pid.is_none() && state.agent_pid == Some(pid),
+            })
+        }
+        _ => Err(location_conflict(id)),
+    }
+}
+
+/// Verifies `id`'s live native Tern block and returns both the verified target and the exact [`Run`] snapshot read.
+pub fn verify_tern(id: &str, require_front: bool) -> Res<(TernTarget, Run)> {
+    let server = backend::tern::server();
+    let world = backend::tern::try_world()?;
+    let run = runtime::try_load(id)?;
+    let marks = backend::tern::marks();
+    let target = verify_tern_in(id, server.as_deref(), &world, &marks, &run, require_front, |block, m| {
+        verify_tern_block(id, block, m)
+    })?;
+    Ok((target, run))
+}
+
 /// Resolves `id`'s local ownership across tmux and Tern via [`backend::route::locate`].
 ///
 /// Pure tmux sessions (`current == Tmux` and no Tern record) never invoke `tern`.

@@ -554,152 +554,6 @@ fn go(id: &str, from: &str) -> Res<Value> {
     show_here(&s.id)
 }
 
-/// Verified live native Tern target identity (daemon instance, block handle, and owning process).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TernTarget {
-    server: Option<String>,
-    pane: String,
-    pid: u32,
-    adopted: bool,
-}
-
-impl TernTarget {
-    fn location<'a>(&'a self, id: &'a str) -> Res<backend::route::Location<'a>> {
-        let session = backend::route::SessionRef::parse(id)
-            .filter(|s| s.host == "local")
-            .ok_or_else(|| tr!("会话 id 无效:{id}", "invalid session id: {id}"))?;
-        Ok(backend::route::Location { session, kind: backend::Kind::Tern, server: self.server.as_deref(), pane: &self.pane })
-    }
-}
-
-fn tern_ownership_err(id: &str) -> String {
-    tr!(
-        "无法确认 {id} 的 Tern 归属（实例、格子或进程不匹配）",
-        "couldn't verify Tern ownership for {id} (instance, block, or process mismatch)"
-    )
-}
-
-fn pid_under(kids: &aca_core::proc::Kids, root: u32, target: u32) -> bool {
-    let mut todo = vec![root];
-    let mut seen = HashSet::new();
-    while let Some(p) = todo.pop() {
-        if p == target {
-            return true;
-        }
-        if !seen.insert(p) {
-            continue;
-        }
-        for (c, _) in kids.get(&p).into_iter().flatten() {
-            todo.push(*c);
-        }
-    }
-    false
-}
-
-/// Verifies that `block` currently hosts the recorded runner or adopted agent process for `id`.
-fn verify_tern_owner(id: &str, block: &str, state: &aca_core::runtime::BackendState) -> Res<(u32, bool)> {
-    match (state.runner_pid, state.agent_pid) {
-        (Some(rpid), _) => {
-            let matches_runner = tern::alive(rpid)
-                && aca_core::proc::image(rpid).is_some_and(|im| im.argv.windows(2).any(|w| w[0] == "tern-run" && w[1] == id));
-            if !matches_runner {
-                return Err(tern_ownership_err(id));
-            }
-            let (child, fg) = tern::block_pids(block)?;
-            let in_block = child == Some(rpid) || fg == Some(rpid) || child.is_some_and(|c| pid_under(&aca_core::proc::fg_kids(), c, rpid));
-            if in_block { Ok((rpid, false)) } else { Err(tern_ownership_err(id)) }
-        }
-        (None, Some(apid)) => {
-            if !tern::alive(apid) {
-                return Err(tern_ownership_err(id));
-            }
-            let kids = aca_core::proc::fg_kids();
-            if aca_core::proc::agent_at(&kids, apid).is_none_or(|a| a.1 != apid) {
-                return Err(tern_ownership_err(id));
-            }
-            let (child, fg) = tern::block_pids(block)?;
-            let in_block = child == Some(apid) || fg == Some(apid) || child.is_some_and(|c| pid_under(&kids, c, apid));
-            if in_block { Ok((apid, true)) } else { Err(tern_ownership_err(id)) }
-        }
-        (None, None) => Err(tern_ownership_err(id)),
-    }
-}
-
-/// Verifies that `id` maps uniquely to a live Tern block on `server` and, when requested, is currently in front.
-fn verify_tern_in(
-    id: &str,
-    server: Option<&str>,
-    world: &tern::World,
-    marks: &[(String, aca_core::runtime::BackendState)],
-    run: &aca_core::runtime::Run,
-    require_front: bool,
-    verify_proc: impl FnOnce(&str, &aca_core::runtime::BackendState) -> Res<(u32, bool)>,
-) -> Res<TernTarget> {
-    let session = backend::route::SessionRef::parse(id)
-        .filter(|s| s.host == "local")
-        .ok_or_else(|| tr!("会话 id 无效:{id}", "invalid session id: {id}"))?;
-    let Some(state) = run.backend.as_ref() else {
-        return Err(tr!("{id} 没有运行中的 Tern 格子", "{id} has no running Tern block"));
-    };
-    if state.kind != tern::KIND
-        || state.pane.trim().is_empty()
-        || server.is_some_and(|s| s.trim().is_empty())
-        || state.server.as_deref().is_some_and(|s| s.trim().is_empty())
-        || state.server.as_deref() != server
-    {
-        return Err(tern_ownership_err(id));
-    }
-    let my_marks: Vec<&aca_core::runtime::BackendState> = marks.iter().filter(|(mid, _)| mid == id).map(|(_, m)| m).collect();
-    if my_marks.len() != 1 || my_marks[0] != state || marks.iter().filter(|(_, m)| m.pane == state.pane).count() != 1 {
-        return Err(tern_ownership_err(id));
-    }
-    let blocks: Vec<&tern::TernBlock> = world
-        .sessions
-        .iter()
-        .flat_map(|s| &s.tabs)
-        .flat_map(|t| &t.blocks)
-        .chain(&world.detached)
-        .filter(|b| b.id.to_string() == state.pane)
-        .collect();
-    let [block] = blocks.as_slice() else {
-        return Err(tr!("Tern 格子 {} 不存在或不唯一", "Tern block {} is missing or ambiguous", state.pane));
-    };
-    if block.exited.is_some() {
-        return Err(tr!("Tern 格子 {} 中的进程已退出", "the process in Tern block {} has exited", state.pane));
-    }
-    if require_front && !tern::in_front(world, &state.pane) {
-        return Err(tr!("Tern 未将焦点切到格子 {}", "Tern did not bring block {} to the front", state.pane));
-    }
-    let (pid, adopted) = verify_proc(&state.pane, state)?;
-    if pid == 0 {
-        return Err(tern_ownership_err(id));
-    }
-    let mut panes = tern::panes_in(world, marks, &|p| p == pid || tern::alive(p));
-    let Some(pane) = panes.iter_mut().find(|p| p.pane == state.pane && p.id == id) else {
-        return Err(tern_ownership_err(id));
-    };
-    pane.pid = pid;
-    pane.dead = false;
-    let probe = backend::route::Probe { host: session.host, kind: tern::KIND, server, panes: Some(&panes) };
-    match backend::route::locate(session, Some(state), &[probe]) {
-        backend::route::Owner::Live(loc) if loc.kind == backend::Kind::Tern && loc.server == server && loc.pane == state.pane.as_str() => {
-            Ok(TernTarget { server: server.map(str::to_owned), pane: state.pane.clone(), pid, adopted })
-        }
-        _ => Err(tern_ownership_err(id)),
-    }
-}
-
-fn probe_tern(id: &str, require_front: bool) -> Res<(TernTarget, aca_core::runtime::Run)> {
-    let server = tern::server();
-    let world = tern::try_world()?;
-    let run = aca_core::runtime::try_load(id)?;
-    let marks = tern::marks();
-    let target = verify_tern_in(id, server.as_deref(), &world, &marks, &run, require_front, |block, state| {
-        verify_tern_owner(id, block, state)
-    })?;
-    Ok((target, run))
-}
-
 /// Commits a verified local Tern visit without clearing newer events or overriding a newer manual mark or restart.
 fn confirm_tern_visit(
     id: &str,
@@ -709,59 +563,28 @@ fn confirm_tern_visit(
     before: &aca_core::runtime::Run,
     after_probe: &aca_core::runtime::Run,
 ) -> Res<()> {
-    let now = paths::now();
-    let note_migrated_seen = || -> Res<()> {
-        aca_core::runtime::try_update(id, |r| {
-            if r.is_migrated() && r.run_gen == before.run_gen && r.mark_rev == before.mark_rev {
-                r.seen = r.seen.max(now);
-            }
-        })
-        .map(drop)
-    };
-    let confirm_migrated = |view: &mut backend::route::Viewport| -> Res<()> {
-        match aca_core::marks::confirm(view, receipt, observed) {
-            Ok(true) => note_migrated_seen(),
-            Ok(false) => {
-                view.cancel(&receipt.ticket);
-                Ok(())
-            }
-            Err(e) => {
-                view.cancel(&receipt.ticket);
-                Err(e)
-            }
-        }
-    };
     if after_probe.is_migrated() {
-        return confirm_migrated(view);
+        aca_core::marks::confirm(view, receipt, observed)?;
+        return Ok(());
     }
     // Legacy unmigrated runtime state (`state_version == 0`): update `run.seen` and `ui/read` only if still
     // unmigrated and neither restarted, manually marked, nor updated with a newer event during focus.
+    let now = paths::now();
     let unchanged = |r: &aca_core::runtime::Run| {
         r.run_gen == before.run_gen && r.mark_rev == before.mark_rev && r.event_seq == before.event_seq && r.done == before.done
     };
-    let (_, updated) = match aca_core::runtime::try_update(id, |r| {
+    let (_, updated) = aca_core::runtime::try_update(id, |r| {
         if !r.is_migrated() && unchanged(r) {
             r.seen = r.seen.max(now);
         }
-    }) {
-        Ok(v) => v,
-        Err(e) => {
-            view.cancel(&receipt.ticket);
-            return Err(e);
-        }
-    };
+    })?;
     if updated.is_migrated() {
-        return confirm_migrated(view);
-    }
-    if !unchanged(&updated) {
-        view.cancel(&receipt.ticket);
+        aca_core::marks::confirm(view, receipt, observed)?;
         return Ok(());
     }
-    if view.confirm(&receipt.ticket, observed) {
+    if unchanged(&updated) && view.confirm(&receipt.ticket, observed) {
         let mut reads = Reads::open(Reads::default_path());
         reads.mark_read(id, now, &|_| true).map_err(|e| tr!("无法保存已读记录:{e}", "failed to save read marks: {e}"))?;
-    } else {
-        view.cancel(&receipt.ticket);
     }
     Ok(())
 }
@@ -771,34 +594,15 @@ fn show_here(id: &str) -> Res<Value> {
     if backend::get().kind() != tern::KIND {
         return Err(t!("当前后端不是 Tern", "the current backend is not Tern").into());
     }
-    let (expected, _) = probe_tern(id, false)?;
-    let expected_loc = expected.location(id)?;
-    let before_run = aca_core::runtime::try_load(id)?;
+    let (expected, before_run) = session::verify_tern(id, false)?;
     let mut view = backend::route::Viewport::new(expected.server.as_deref().unwrap_or(tern::KIND));
-    let receipt = aca_core::marks::request(&mut view, expected_loc)?;
-    if let Err(e) = tern::try_focus(&expected.pane) {
-        view.cancel(&receipt.ticket);
-        return Err(tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", expected.pane, e));
-    }
-    let (observed, after_run) = match probe_tern(id, true) {
-        Ok(got) => got,
-        Err(e) => {
-            view.cancel(&receipt.ticket);
-            return Err(e);
-        }
-    };
+    let receipt = aca_core::marks::request_from(&mut view, expected.location(id)?, &before_run)?;
+    tern::try_focus(&expected.pane).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", expected.pane, e))?;
+    let (observed, after_run) = session::verify_tern(id, true)?;
     if observed != expected {
-        view.cancel(&receipt.ticket);
         return Err(tr!("切换过程中 {id} 的 Tern 归属发生变化", "Tern ownership for {id} changed during focus"));
     }
-    let observed_loc = match observed.location(id) {
-        Ok(loc) => loc,
-        Err(e) => {
-            view.cancel(&receipt.ticket);
-            return Err(e);
-        }
-    };
-    confirm_tern_visit(id, &mut view, &receipt, observed_loc, &before_run, &after_run)?;
+    confirm_tern_visit(id, &mut view, &receipt, observed.location(id)?, &before_run, &after_run)?;
     Ok(json!({ "id": id, "pane": observed.pane }))
 }
 
@@ -1624,6 +1428,7 @@ mod tests {
 
     #[test]
     fn tern_focus_verification_checks_front_instance_block_and_ownership() {
+        use aca_core::session::{TernTarget, verify_tern_in};
         let state = aca_core::runtime::BackendState {
             kind: tern::KIND.into(),
             pane: "20".into(),
@@ -1657,7 +1462,7 @@ mod tests {
             }],
             detached: vec![],
         };
-        let ok_proc = |_: &str, _: &aca_core::runtime::BackendState| Ok((4242, false));
+        let ok_proc = |_: &tern::TernBlock, _: &aca_core::runtime::BackendState| Ok(Some(4242));
 
         // Pre-focus accepts a live non-front block on the matching instance; post-focus rejects it until in front.
         let want = TernTarget { server: Some("/tmp/lab.sock".into()), pane: "20".into(), pid: 4242, adopted: false };
