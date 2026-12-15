@@ -23,6 +23,9 @@ A session id can be shortened to its first few characters, or replaced by the se
 | `aca msg <id> <text>` | Leave a message in its inbox, delivered when it is convenient (see [below](#messages-that-wait-for-a-good-moment)) |
 | `aca ls [-g GROUP]` | List sessions. With `-g`, list only sessions directly in that group. Text rows include open ticket numbers and mark its router. Add `--json` for the filtered array |
 | `aca show <id>` | Everything about one session |
+| `aca rm <id>…` | Remove sessions and keep their Git worktrees, files and branches. All targets are resolved before the first removal. Ambiguous, duplicate or missing targets cause a nonzero exit, but other valid targets are still removed |
+
+For example, if two sessions have the title `review`, `aca rm <first-id> review` removes only the first session and reports the ambiguous title. The second session keeps its original ID. Check `git worktree list` before cleaning up retained directories, including any ignored files.
 
 `aca send` refuses a session that is waiting for a confirmation, since `Enter` might pick the default
 option. Use `aca answer` there.

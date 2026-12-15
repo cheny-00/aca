@@ -7,7 +7,7 @@
 //! If the whole thing is gone from tmux (the computer restarted), that's fine too: the registration remains, and `start`
 //! recreates it and picks up the conversation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -174,7 +174,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         match crate::task::start_with(store, cfg, me.as_ref(), n, &s.id, &words, watch) {
             Ok(old) => previous = Some((old, watch)),
             Err(e) => {
-                remove(store, &s.id)?;
+                remove_resolved(store, s)?;
                 return Err(e);
             }
         }
@@ -201,7 +201,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
                         json!({ "n": old.n, "group": old.group, "title": old.title, "by": by.as_str().unwrap_or_default() }),
                     );
                 }
-                let _ = remove(store, &s.id);
+                let _ = remove_resolved(store, s);
             }
             Err(e)
         }
@@ -1585,13 +1585,13 @@ pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
 
 /// Remove a session, keeping its working directory even if it looks like an ACA worktree.
 pub fn remove(store: &Store, key: &str) -> Res<(String, Option<String>)> {
-    remove_resolved(store, store.get(key)?)
+    remove_all(store, &[key.to_owned()]).pop().expect("one result per key")
 }
 
+/// The caller holds the lifecycle lock and has already stopped the pane, or never started one.
 fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
     store.may_detach(&s.id)?;
     let title = status::title(&s, &runtime::load(&s.id));
-    kill_tmux(&s);
     store.remove(&s.id)?;
     runtime::remove(&s.id);
     crate::inbox::remove(&s.id);
@@ -1607,32 +1607,39 @@ fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
 pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<String>)>> {
     // Resolve every key before the first side effect. A name may stop being ambiguous after a deletion,
     // and a repeated id could then resolve to another session whose title happens to be that id.
-    let mut seen = HashSet::new();
     let targets = match store.resolve_batch(keys) {
         Ok(targets) => targets,
         Err(e) => return vec![Err(e); keys.len()],
     };
-    let found: Vec<Res<Session>> = targets
+    // Lock in canonical order even when two clients request overlapping batches in opposite orders.
+    let ids: BTreeSet<_> = targets.iter().flatten().map(|s| s.id.clone()).collect();
+    let mut locks: HashMap<_, _> = ids.into_iter().map(|id| (id.clone(), crate::router::lock_shift(&id))).collect();
+    let found: Vec<Res<_>> = targets
         .into_iter()
         .map(|target| {
-            let s = target?;
-            if !seen.insert(s.id.clone()) {
-                return Err(tr!("重复的会话 {}", "duplicate session {}", s.id));
+            let old = target?;
+            let guard = locks.remove(&old.id).ok_or_else(|| tr!("重复的会话 {}", "duplicate session {}", old.id))??;
+            let s = store.get(&old.id)?;
+            if s.id != old.id || s.created != old.created {
+                return Err(location_conflict(&old.id));
             }
             store.may_detach(&s.id)?;
-            Ok(s)
+            let pane = match local_kind() {
+                Some(kind) => locate_current(&s.id, kind)?,
+                None => backend::find(&s.id),
+            };
+            Ok((guard, s, pane))
         })
         .collect();
-    let panes = backend::get().panes();
     std::thread::scope(|sc| {
-        for p in found.iter().flatten().filter_map(|s| backend::agent_pane(&panes, &s.id)) {
+        for p in found.iter().flatten().filter_map(|(_, _, pane)| pane.as_ref()) {
             sc.spawn(move || {
                 halt(p);
                 let _ = backend::get().kill_session(&p.sid);
             });
         }
     });
-    found.into_iter().map(|target| target.and_then(|s| remove_resolved(store, s))).collect()
+    found.into_iter().map(|target| target.and_then(|(_guard, s, _)| remove_resolved(store, s))).collect()
 }
 
 /// Lets go (the reverse of [`crate::adopt`]): the registration is deleted, the tmux session stays as is with its processes

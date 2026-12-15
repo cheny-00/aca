@@ -8584,7 +8584,9 @@ fn v03_b1_legacy_tmux() {
     assert!(!denied.status.success() && !sb.home.join("attempts").exists(), "failed probe must never launch");
     assert!(!sb.run(&["stop", &id]).status.success());
     assert!(!sb.run(&["restart", &id]).status.success());
+    assert!(!sb.run(&["rm", &id]).status.success());
     sb.tmux(&["set-option", "-t", &peer, "@aca_id", &other]);
+    assert!(!b1_cmd(&sb, "deny").args(["rm", &id]).status().unwrap().success());
     let file = sb.home.join(format!("state/run/{id}.json"));
     let mut unknown: Value = serde_json::from_slice(&state).unwrap();
     unknown["backend"] = serde_json::json!({"kind":"future","pane":pane});
