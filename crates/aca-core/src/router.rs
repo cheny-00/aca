@@ -404,7 +404,10 @@ mod tests {
                 store.note_add("app", &format!("note-{i}"), "").unwrap();
             }
             let got = handoff(&store, RouterRole::Project, &router, 100000, None, &[]).unwrap().1;
-            assert!(got.contains("d29") && !got.contains("d30"));
+            let expected_dirs = (0..30).map(|i| format!("d{i:02}")).collect::<Vec<_>>().join(", ");
+            let expected_line = format!("Directories  {expected_dirs}");
+            let dir_lines: Vec<_> = got.lines().filter(|l| l.starts_with("Directories")).collect();
+            assert_eq!(dir_lines, [expected_line.as_str()]);
             assert_eq!(got.matches("  done  ").count(), 5);
             assert!(got.contains("#9 Fix") && !got.contains("#4 Fix"));
             assert_eq!(got.split("Project notes\n").nth(1).unwrap().split("\nSessions").next().unwrap().lines().count(), 10);
