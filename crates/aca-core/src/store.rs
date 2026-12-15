@@ -6,6 +6,8 @@
 //! to each session's own file (runtime.rs): hooks run on every event, and a dozen sessions writing one database would wait on
 //! each other's locks.
 
+pub mod references;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -269,6 +271,29 @@ impl Store {
         Store::at(Connection::open(&path).map_err(e)?)
     }
 
+    // Independent committed copy: a well-formed older JSON file is not a valid receipt.
+    pub(crate) fn receipt_head(&self, id: &str) -> Res<Option<String>> {
+        if !self.conn.table_exists(None, "inbox_heads").map_err(e)? {
+            return Ok(None);
+        }
+        self.conn.query_row("select ledger from inbox_heads where session=?1", [id], |row| row.get(0)).optional().map_err(e)
+    }
+
+    pub(crate) fn save_receipt_head(&self, id: &str, body: &str) -> Res<()> {
+        self.conn.execute_batch("create table if not exists inbox_heads(session text primary key, ledger text not null)").map_err(e)?;
+        self.conn
+            .execute("insert into inbox_heads values(?1,?2) on conflict(session) do update set ledger=excluded.ledger", [id, body])
+            .map_err(e)?;
+        Ok(())
+    }
+
+    pub(crate) fn forget_receipts(&self, id: &str) -> Res<()> {
+        if self.conn.table_exists(None, "inbox_heads").map_err(e)? {
+            self.conn.execute("delete from inbox_heads where session=?1", [id]).map_err(e)?;
+        }
+        Ok(())
+    }
+
     pub fn memory() -> Store {
         Store::at(Connection::open_in_memory().unwrap()).unwrap()
     }
@@ -325,6 +350,7 @@ impl Store {
             }
             tx.commit().map_err(e)?;
         }
+        store.upgrade_references()?;
         Ok(store)
     }
 
@@ -359,6 +385,14 @@ impl Store {
             1 => Ok(hit.remove(0)),
             n => Err(tr!("{key} 匹配到 {n} 个会话,请写得更完整", "{key} matches {n} sessions; type more of it")),
         }
+    }
+
+    /// All names, including ambiguous and missing ones, are resolved against one SQLite snapshot.
+    pub(crate) fn resolve_batch(&self, keys: &[String]) -> Res<Vec<Res<Session>>> {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        let targets = keys.iter().map(|key| self.get(key)).collect();
+        tx.commit().map_err(e)?;
+        Ok(targets)
     }
 
     pub fn insert(&self, s: &Session) -> Res<()> {
@@ -397,6 +431,18 @@ impl Store {
     pub fn set_title(&self, id: &str, title: &str, locked: bool) -> Res<()> {
         self.set(id, "title", &title)?;
         self.set(id, "title_locked", &(locked as i64))
+    }
+
+    pub(crate) fn attach_import(&self, previous: &Session, s: &Session) -> Res<()> {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        if &self.get(&s.id)? != previous {
+            return Err(t!("接管目标已改变", "adoption target changed").into());
+        }
+        self.set_account(&s.id, &s.tool, &s.account)?;
+        self.set_conv(&s.id, &s.conv)?;
+        self.set_args(&s.id, &s.args)?;
+        self.set_archived(&s.id, 0)?;
+        tx.commit().map_err(e)
     }
 
     pub fn set_conv(&self, id: &str, conv: &str) -> Res<()> {
@@ -535,20 +581,21 @@ impl Store {
 
     /// Remove a group: its sessions (including those in subgroups) move up one level
     pub fn group_remove(&self, path: &str) -> Res<usize> {
-        let exists: Option<i64> =
-            self.conn.query_row("select 1 from groups where path = ?1", [path], |r| r.get(0)).optional().map_err(e)?;
-        if exists.is_none() {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        if !tx.query_row("select exists(select 1 from groups where path=?1)", [path], |r| r.get::<_, bool>(0)).map_err(e)? {
             return Err(tr!("没有分组 {path}", "no group {path}"));
         }
+        self.may_remove_group(path)?;
         let up = path.rsplit_once('/').map_or("", |x| x.0);
-        let sub = format!("{path}/%");
-        let moved = self
-            .conn
-            .execute("update sessions set group_path = ?3 where group_path = ?1 or group_path like ?2", params![path, sub, up])
+        let moved = tx
+            .execute(
+                "update sessions set group_path=?3 where group_path=?1 or substr(group_path,1,length(?2))=?2",
+                params![path, format!("{path}/"), up],
+            )
             .map_err(e)?;
-        self.conn.execute("delete from groups where path = ?1 or path like ?2", params![path, sub]).map_err(e)?;
-        // Its notes don't move up with the sessions (they were about this group): deleted, each on its own
+        self.group_drop(path)?;
         self.notes_bin_group(path, "")?;
+        tx.commit().map_err(e)?;
         Ok(moved)
     }
 
@@ -909,6 +956,14 @@ impl Store {
     /// Hand a ticket to a session (empty = to nobody: it waits again). `by`: who hands it over (a session's id, empty =
     /// you), `say`: what they said doing so. One that was done is open again
     pub fn task_give(&self, n: i64, session: &str, by: &str, say: &str) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_give(n, session, by, say));
+        }
+        self.ordinary_task(n)?;
+        self.assign_ticket(n, session, by, say)
+    }
+
+    fn assign_ticket(&self, n: i64, session: &str, by: &str, say: &str) -> Res<()> {
         let sql = "update tasks set session = ?2, given_by = ?3, given_at = ?4, say = ?5, done_at = 0, result = '' where n = ?1";
         self.task_change(n, sql, params![n, session, by, paths::now() as i64, say])
     }
@@ -935,6 +990,14 @@ impl Store {
     }
 
     pub fn task_done(&self, n: i64, result: &str) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_done(n, result));
+        }
+        self.ordinary_task(n)?;
+        self.finish_ticket(n, result)
+    }
+
+    fn finish_ticket(&self, n: i64, result: &str) -> Res<()> {
         let sql = "update tasks set done_at = ?2, result = ?3 where n = ?1 and done_at = 0";
         if self.conn.execute(sql, params![n, paths::now() as i64, result]).map_err(e)? == 1 {
             return Ok(());
@@ -945,12 +1008,20 @@ impl Store {
 
     /// Rewrite what's given of a ticket's title, what counts as done, and its line
     pub fn task_set(&self, n: i64, title: Option<&str>, criteria: Option<&str>, note: Option<&str>) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_set(n, title, criteria, note));
+        }
+        self.ordinary_task(n)?;
         let sql = "update tasks set title = coalesce(?2, title), criteria = coalesce(?3, criteria), note = coalesce(?4, note) where n = ?1";
         self.task_change(n, sql, params![n, title, criteria, note])
     }
 
     /// Delete a ticket for good
     pub fn task_remove(&self, n: i64) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit_tasks(|| self.task_remove(n));
+        }
+        self.ordinary_task(n)?;
         self.task_change(n, "delete from tasks where n = ?1", [n])
     }
 }

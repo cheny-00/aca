@@ -139,7 +139,7 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
                  不写时:在某个会话里新建的进入它所在的组,否则不分组
   -w 分支        在这个分支的 git worktree 里启动:仓库的 .worktrees/<分支>(已写入 .git/info/exclude,主仓库的
                  git status 里看不到)。分支不存在时从目录当前的 HEAD 创建,存在就直接使用;worktree 的路径写到标准错误。
-                 aca rm 时干净的 worktree 一起删除,分支保留;有改动或未跟踪文件的保留。也可以写 --worktree
+                 aca rm 保留 worktree 和分支。也可以写 --worktree
   --parent id    作为哪个会话的子会话。不写时:在某个会话里运行这条命令就挂在它下面;写 - 表示不挂:
                  它算你的会话(结果通知你,不回到运行命令的那个会话),也不跟着进那个会话的组,要进哪个组用 -g 写
   --notify 哪些  在哪些事件上通知 parent(唤醒它):从 done failed exited waiting 中选(逗号分隔),all = 全部,
@@ -169,8 +169,8 @@ Prints the new session's id (the only line on standard output).
                   Default: run inside a session, the same group as that session; otherwise no group
   -w BRANCH       start in a git worktree on this branch: the repo's .worktrees/<BRANCH> (listed in .git/info/exclude,
                   so the main checkout's git status doesn't show it). A missing branch starts from the directory's
-                  current HEAD, an existing one is used; which worktree goes to standard error. aca rm removes a clean
-                  worktree with the session and keeps the branch; one with changes or untracked files stays.
+                  current HEAD, an existing one is used; which worktree goes to standard error. aca rm keeps the
+                  worktree and the branch.
                   Also --worktree
   --parent id     which session it's a child of. Default: run inside a session, that one; - for none: it is
                   yours (you are told what it does, not the session that ran the command), and it doesn't follow
@@ -653,7 +653,9 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
   create    自己起名,上级分组一并创建。默认目录:在界面里往这个组新建会话时预先填入的路径
   rename    重命名,或者移到别的上级下面(fun/aca);子分组和组内的会话随之移动,界面里记着的状态(工作区、折叠)也一并更新。
             在界面里选中分组按 r 也是它,之后还能修改默认目录
+            版本任务固定分组路径和默认目录。即使已核准，也不能改名或删除该组及其上级。
   dir       查看 / 修改默认目录,'' 表示清除。一个目录只能作为一个组的默认目录
+            旧库目录失配时，由操作者在会话外指定所有历史版本共同记录的原目录。
   rm        子分组一并删除;组内的会话不会被停止或删除,而是移到上一级
   order     分组的顺序(一个数,小的在前)
   router    这个分组的 router(替你把这个分组的事分给会话的那个会话,界面左栏上的 @):只写分组 = 打印它的 id,
@@ -678,7 +680,9 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
   rename    rename, or move under another parent (fun/aca); subgroups and sessions follow, and what the interface
             remembers about it (workspace, folding) follows too. Same as r on a group in the interface, which then
             also lets you change the default directory
+            Versioned tickets pin the group path and directory even after approval. Ancestors cannot be renamed or removed.
   dir       show / change the default directory; '' = forget it. A directory is the default of one group at most
+            To repair a legacy mismatch, run outside a session and name the original root shared by all revisions.
   rm        deletes subgroups too; sessions inside aren't stopped or deleted, they move up a level
   order     group position (a number, smaller first)
   router    the group's router (the session that hands the group's work to sessions for you; the @ on the
@@ -754,10 +758,25 @@ The same notebook as e on a group in the interface writes. Notes follow their gr
                     Tr::new("task done [单号] [话…]", "task done [N] [TEXT…]"),
                     Tr::new("task set <单号> [-t 名字] [--criteria 标准] [--note 话] [--watch] [--no-watch]", "task set <N> [-t TITLE] [--criteria TEXT] [--note TEXT] [--watch] [--no-watch]"),
                     Tr::new("task rm <单号>", "task rm <N>"),
+                    Tr::same("task ref publish <N> <REV> <WORKER> <REVIEWER>"),
+                    Tr::same("task ref mine"),
+                    Tr::same("task ref get <N> <REV>"),
+                    Tr::same("task ref accept <N> <REV> <SHA256>"),
+                    Tr::same("task ref revoke <N> <REV> <SHA256>"),
+                    Tr::same("task ref submit <N> <REV> <SHA256>"),
+                    Tr::same("task ref review <N> <REV> <SHA256> <RESULTSHA256> <VERDICT>"),
                 ],
                 more: Tr::new(
                     "  add       新建一张,打印它的单号(#9)。最后的话是交的时候说的(和 --to 一起用)。没交给谁时,这个分组的 router 会收到一句
   ls        没完成的任务单,一张一行:单号、状态(· 待办  ● 在做  ✓ 完成)、名字、分组、做它的会话、多久前
+  ref       本地版本任务输出 JSON。所有参与会话须属于同组并使用组目录。版本任务只能通过 ref 更新。
+  publish   本组 router 从标准输入发布选定正文。使用完整会话 ID,从待办单的版本 1 开始
+  mine      列出自己负责的下一步，含待审、退件修订与撤销后的改派
+  get       读取指定版本、来源、摘要和结果
+  accept    核对正文 SHA256 后接单。仅 first_accept=true 时开始一次执行
+  revoke    来源 router 撤销未提交的执行资格。核对外部操作后再发布下一版本
+  submit    接单后从标准输入提交结果，审查通过才完成，退件由来源发布下一版本
+  review    指定审查者核对正文和结果摘要后给出 pass 或 redo
   show      一张单的全部
   give      交给一个会话:它收到这张单、你说的话、以及做完该运行的命令;原来在做的会话收到一句「不用再做」。
             id 写 - = 取回(变回待办)。交出一张已完成的 = 重新打开
@@ -784,6 +803,14 @@ The same notebook as e on a group in the interface writes. Notes follow their gr
             Handed to nobody, the group's router is told
   ls        the tickets not done, one a line: number, state (· todo  ● doing  ✓ done), title, group, the session
             doing it, how long ago
+  ref       local versioned tickets return JSON. Use the group directory for all participants. Only ref can update them.
+  publish   group router shares selected stdin with full session IDs, starting at revision 1 on a todo ticket
+  mine      list my next actions including reviews, revisions and revoked work
+  get       read this exact revision, its source, hashes and result
+  accept    verify the content SHA256 and claim this revision. Start work only on first_accept=true
+  revoke    source router withdraws unsubmitted work. Check external effects before publishing the next revision
+  submit    send accepted work from stdin for review. Only pass completes it. On redo the source publishes a new revision
+  review    designated reviewer checks both hashes and records pass or redo
   show      all of one ticket
   give      hand it to a session: it gets the ticket, what you said, and the command to run when it's done; the
             session that had it is told to stop. - for the id = take it back (it waits again). Handing over a done
@@ -823,7 +850,7 @@ To start a session on one: aca new … --task <N>.",
   --wait 秒    它正在运行 / 等待回应时先等它空闲,最多等这么久,到时仍未空闲就不发送(退出码 1);不写时不等待,直接发送
 
 未运行的会话无法发送。不带 --wait 时如果它在等待确认:不输入(回车可能直接选中默认选项),报错;要替它回答请用 aca answer。
-给别的会话传话(不动它的输入框、它不方便时先保存)请用 aca msg。",
+草稿、忙碌、无法识别输入框或 Codex 对话未核实都会拒绝。成功只表示按了回车。需要先保存请用 aca msg。",
                     "  id             default: typed in a window you opened inside a session's tmux, that session
   -m TEXT        default: read standard input (several lines are fine: it's pasted, not sent several times)
   --wait SECS    running / waiting for you: wait until it's idle, up to this long; still busy then: don't send
@@ -831,7 +858,8 @@ To start a session on one: aca new … --task <N>.",
 
 Can't send to one that isn't running. Without --wait, one waiting for a confirmation isn't typed into (Enter might
 pick the default option): it's an error; to answer for it use aca answer.
-To pass a message to another session (without touching its input box, kept until it's convenient) use aca msg.",
+A draft, a busy session, an unknown input box or an unverified Codex thread blocks input.
+Success only means Enter was pressed. Use aca msg to store a message first.",
                 ),
             },
             Cmd {
@@ -924,10 +952,10 @@ paste them to another session and it can find this one. An error for one that is
                 usage: &[Tr::same("rm <id>…")],
                 more: Tr::new(
                     "对话记录归 agent 自己管理,不会删除。只想删除登记、让它继续运行:aca release。
-一次可以删除多个:各自的 agent 同时停下;删除不了的(没有这个会话)不影响其余的,命令最后报错并列出它们。",
+保留 worktree 和分支。批量删除前先解析所有目标。重复、歧义或不存在的目标会报错,其余目标照常处理。",
                     "Conversation records are the agent's own and stay. To only unregister and keep it running: aca release.
-Several at once: their agents are stopped side by side; one that can't be deleted (no such session) doesn't hold up the
-rest, and the command fails at the end naming it.",
+Worktrees and branches stay. All targets are resolved before deletion. Repeated, ambiguous or missing targets
+are reported as errors. The remaining sessions are still removed.",
                 ),
             },
         ],
@@ -959,17 +987,18 @@ rest, and the command fails at the end naming it.",
 在某个会话里发送的,发件人是那个会话;在外面发送的,发件人是「你」。
 
 发给停着的 Claude router 会启动新对话,交接里带上待送的话;投递时发现已经闲满时限也会先换班。
-停着的 Codex router 暂存或排队,下次手动启动后继续原对话。
+停着的 Codex router 暂存消息,下次手动启动后继续原对话。
 送达方式取决于对方的工具:
   Claude    它空闲、输入框为空且你没有正在输入时,把你的话和 router 附了你原话的消息打进输入框。
             其余情况按门铃:它自己监视一个文件,文件一变就取走消息,作为系统提示交给模型。空闲时立即开始一轮,
             运行中就并入这一轮,等待确认时等确认完再送达
-  Codex     放进它自己的队列(codex queue):空闲时 10 秒内自己开始一轮,运行中就等这一轮结束。
+  Codex     核实窗格与对话后使用 codex queue。未核实则暂存,不改用粘贴。
             你刚按 Esc 中断它时不去催,等你的下一轮结束后再送达
-  输入      以上两种都用不了时(接管来的、没接上门铃的 Claude;还没说过话的 Codex;其他 agent):
+  输入      以上两种都用不了时(没接上门铃的 Claude、能识别空输入框的其他 agent):
             只在它空闲、你没在那一格输入、输入框里没有你未发送的文字时才输入,否则过一会儿再试
 暂时无法送达的先保存,等它这一轮结束或重新启动时再送达。shell 会话不接收消息。
-放进队列或输入进去的话,你发的保持原样,别的会话发的前面多一行「[aca] 来自会话 …」,
+按回车或排队失败时标为未确认,不会自动重发。Codex 排队附带批次标记,需要同一对话的完整回执。
+别的会话发的前面多一行「[aca] 来自会话 …」,
 router 转交你这轮说的话时,aca 会替它给每个收件会话附一次你的原话。
 
 派出会话时要求了通知(aca new --notify done,或 config.toml 的 [inbox] notify)的,被派出的会话在一轮结束、
@@ -989,17 +1018,18 @@ router 转交你这轮说的话时,aca 会替它给每个收件会话附一次�
 Sent from inside a session, the sender is that session; from outside it's \"you\".
 
 A message to a stopped Claude router starts a fresh conversation with pending mail in the handoff. Delivery also
-checks for an expired idle shift. A stopped Codex router holds or queues mail until you start it and resume.
+checks for an expired idle shift. A stopped Codex router holds mail until you start it and resume.
 How it gets in depends on the agent:
   Claude    when idle with an empty input box and you aren't typing, receives your words directly in the box.
             This includes router messages quoting you. Otherwise it watches a doorbell file and picks up a system note.
             Idle: a turn starts right away; running: it joins this turn; waiting for a confirmation: after that
-  Codex     goes into its own queue (codex queue): idle, it starts a turn within 10 seconds; running, after this turn.
+  Codex     uses codex queue only for a verified live thread. No paste fallback.
             Right after you press Esc to interrupt it, no nudging: delivered after your next turn finishes
-  typing    when neither works (an adopted Claude without the doorbell; a Codex that hasn't talked yet; other agents):
+  typing    when neither works (Claude without a doorbell or another agent with a recognized composer):
             only typed when it's idle, you're not typing in that pane and its input box has nothing unsent
 What can't be delivered is kept and delivered when this turn ends or it starts again. Shell sessions don't take any.
-Queued or typed messages carry your words as written.
+A paste or failed queue attempt stays unconfirmed without automatic retry.
+Codex queue messages include a batch tag. Receipts require the complete input on the same thread.
 Another session's message gets a line \"[aca] from session …\" in front.
 When a router dispatches during a turn you opened, aca includes your words once per recipient.
 

@@ -51,6 +51,12 @@ pub struct Run {
     /// assign usage to the session)
     pub conv: String,
     pub convs: Vec<String>,
+    /// Last Codex SessionStart observed in this session's own pane (thread, pane, PID).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_binding: Option<(String, String, u32)>,
+    /// Fresh for each local Queue launch. Only its first verified thread may inherit unbound mail.
+    pub queue_launch: String,
+    pub queue_first_thread: String,
     pub transcript: String,
     pub cwd: String,
     /// The question it asks when it needs you

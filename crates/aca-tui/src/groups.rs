@@ -179,6 +179,9 @@ fn delete(profile: &str, group: &str) -> Outcome {
     if groups.is_empty() {
         return Outcome::Done(tr!("分组 {group} 已不存在", "group {group} was already gone"));
     }
+    if let Err(e) = store.may_remove_group(group) {
+        return failed(e);
+    }
     let sessions = match store.sessions(true) {
         Ok(v) => v.into_iter().filter(|s| within(&s.group, group)).collect::<Vec<_>>(),
         Err(e) => return failed(e),

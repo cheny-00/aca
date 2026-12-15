@@ -79,7 +79,9 @@ For programs:
   scratch group (where sessions that belong to no project start, set by `[scratch] dir`) also has
   `"scratch": true`; no other group has the field. Its router is the desk that `aca msg desk` reaches.
 - `aca inbox <id> --json`: its messages as a JSON array, each with its sender, text and `stage` (whether
-  it was delivered).
+  it was delivered). A message marked `unconfirmed` may already be in the terminal. Check the target
+  with `aca screen <id>` before acting. ACA will not replay that message automatically. The inbox
+  keeps the full message body, even if an event or terminal preview is shortened.
 - `aca note ls --json`, `aca note show <NOTE-ID> --json`: a group's notes (one notebook per group; you and
   the sessions in it write there), each with its `text`, who wrote it (`by`: a session id, empty = you)
   and whether it's `pinned`. Run inside a session, the group is that session's; `aca note add 'text'`
@@ -99,10 +101,17 @@ For programs:
 
 ## Messages that wait for a good moment
 
-`aca send` types into the input box right now and needs the session idle. `aca msg` instead leaves the
-message in the session's inbox, and aca delivers it when it suits the agent, without touching the input
-box. Claude picks it up at once, joining the current turn if one is running. Codex queues it: an idle
-Codex starts a turn for it within seconds, a busy one after the current turn.
+Both commands check the destination before typing. A draft, an unrecognized input box, a busy
+session or a confirmation prompt blocks typing. This includes tools without a known prompt.
+For agy the supported empty composer is a bare `>` above `? for shortcuts`.
+
+`aca send` reports a keyboard operation. `aca msg` stores mail first. Pasted mail stays
+`unconfirmed` even after Enter. A connected Claude can also collect mail via its doorbell.
+Codex requires a live pane and thread identified by SessionStart. ACA appends a unique batch
+tag with message IDs to the queued input. Only an exact UserPromptSubmit on the bound thread
+confirms that batch. A failed queue attempt stays unconfirmed without a second attempt or
+paste fallback. Untagged legacy queue entries require manual review. A missing state file
+after creation of the receipt marker blocks collection until the ledger is restored.
 
 ```sh
 aca msg 3f2a 'the API spec changed, see docs/api.md'
@@ -116,7 +125,7 @@ and keeps an ordinary session running until delivery. A Claude router can stop a
 `aca start <id>` and `aca restart <id>` start a fresh conversation for a Claude router. An immediate `aca msg`
 to a stopped one starts it with the pending messages in its handoff. Delivery checks the idle limit even when the
 interface is closed. `aca stop --idle 3h` uses `[router] idle` for Claude routers. A Codex router stays up when
-idle, queues or holds messages while stopped, and resumes its saved conversation when started.
+idle, holds messages while stopped, and resumes its saved conversation when started.
 
 A script that relays what you say somewhere else (a chat bot, mail…) need not know which session to give it
 to: `desk` is the desk (the scratch group's router, see [many sessions](many-sessions.md)), which passes it
@@ -164,6 +173,38 @@ or waits for a confirmation, and the parent is woken: who it is, what happened, 
 `aca output <id>` for the rest. Watched tickets notify their dispatcher independently of these parent settings. When the parent has
 already waited for a child with `aca wait`, that child's messages are marked delivered so it is not woken
 twice.
+
+## Versioned local work
+
+Use a group router and full session IDs in the same group and group directory.
+From the router, publish selected stdin on a todo ticket with
+`aca task ref publish N 1 WORKER REVIEWER < selection.txt`. Only the short ID goes to the inbox.
+Run `aca task ref mine` on startup and after a wake. It returns the current owner's
+`phase` and `next_action` even if all notifications failed. Read the exact revision
+with `aca task ref get N REV` and verify its SHA-256, including whitespace.
+
+| Phase | Owner | Next command |
+|---|---|---|
+| assigned | Worker | `aca task ref accept N REV SHA`. Start only if `first_accept=true` |
+| accepted | Worker | `aca task ref submit N REV SHA < result.txt` |
+| submitted | Reviewer | `aca task ref review N REV SHA RESULT_SHA pass` or replace `pass` with `redo` |
+| redo or revoked | Source router | Publish REV + 1 with the intended worker and reviewer |
+| approved | None | Ticket is done |
+
+The source router can run `aca task ref revoke N REV SHA` before submission.
+Check for external effects before handing off. Revocation blocks further submissions on that revision
+but cannot stop a running process. An old assignment missing its worker requires explicit revocation.
+If the source has disappeared, the pinned reviewer can see recovery work. For `restore_router`,
+the operator must appoint that session with `aca group router GROUP ID` before it can revoke or republish.
+
+### Recover a legacy project directory
+
+If an older registry lost or changed a group's default directory, first back up the registry and verify
+the original project independently. Outside an ACA session, run `aca group dir GROUP ORIGINAL_DIRECTORY`.
+This explicit request can only restore an existing directory matching every pinned revision in the group.
+If another group owns it, history disagrees, or integrity checks fail, stop and investigate. Automatic
+group creation cannot repair history. Verify each revision again with `aca task ref get N REV` from an
+authorized session. The project name and immutable manifests stay unchanged.
 
 ## More
 

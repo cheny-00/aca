@@ -129,6 +129,18 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
             env.push((k.to_string(), v));
         }
     }
+    if agent.delivery() == crate::agent::Delivery::Queue {
+        let generation = paths::uuid4();
+        crate::runtime::update(&s.id, |r| {
+            r.queue_binding = None;
+            r.queue_first_thread.clear();
+            r.queue_launch.clone_from(&generation);
+        });
+        if crate::runtime::load(&s.id).queue_launch != generation {
+            return Err("cannot persist queue launch identity".into());
+        }
+        env.push(("ACA_QUEUE_LAUNCH".into(), generation));
+    }
     let argv = without(&[FOREIGN], &env, cmd);
     Ok(Launch { argv: relayed(agent.name(), &tool, &aca, argv), env, said, handoff: opening })
 }

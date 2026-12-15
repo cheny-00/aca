@@ -1848,8 +1848,9 @@ fn a_message_to_codex_goes_into_its_own_queue_and_waits_while_it_is_busy() {
     // Sent by you: queued as is, without the "forwarded from another session" wrapper (Codex would take that as an injection)
     assert_eq!(args[6], "先看看 README", "{q}");
     assert!(sb.until(|| stage(0) == "queued"), "{}", stage(0));
-    // Codex started a turn for it: UserPromptSubmit carries the original text, recorded as delivered
-    hook(r#"{"hook_event_name":"UserPromptSubmit","session_id":"th-1","prompt":"先看看 README"}"#);
+    // The hook must echo the queue payload including the batch identifier.
+    let wire = q.split_once("--message\n").unwrap().1.strip_suffix("\n----\n").unwrap();
+    hook(&serde_json::json!({"hook_event_name":"UserPromptSubmit","session_id":"th-1","prompt":wire}).to_string());
     assert_eq!(stage(0), "got");
 
     // It's running: another message is held first, and queued as soon as this turn finishes
@@ -1959,11 +1960,11 @@ fn without_a_doorbell_a_message_is_typed_in_only_when_the_input_box_is_empty() {
     // Only a gray placeholder hint: type it in, together with the held one
     sb.set_screen(&id, &pane, "❯ \x1b[2mTry \"fix typecheck errors\"\x1b[0m");
     let said = sb.aca(&["msg", &id, "跑一下 e2e"]);
-    assert!(said.contains("已输入并发送"), "{said}");
+    assert!(said.contains("已按回车,收件未确认"), "{said}");
     let screen = sb.wait_screen(&pane, "跑一下 e2e");
     assert!(screen.contains("补一下测试") && screen.contains("跑一下 e2e") && !screen.contains("[aca]"), "{screen}");
     let inbox = sb.json(&["inbox", &id, "--json"]);
-    assert!(inbox.as_array().unwrap().iter().all(|m| m["stage"] == "got"), "{inbox}");
+    assert!(inbox.as_array().unwrap().iter().all(|m| m["stage"] == "unconfirmed"), "{inbox}");
     // A shell session doesn't take it: typed in, it would become a command
     let sh = sb.aca(&["new", "shell", &sb.proj()]);
     assert!(sb.aca(&["msg", &sh, "ls"]).contains("shell"));
@@ -2418,20 +2419,20 @@ fn a_worker_in_its_own_worktree_leaves_the_main_checkout_alone_and_rm_keeps_the_
     assert_eq!(sb.json(&["show", &id2, "--json"])["dir"], wt.to_string_lossy().as_ref());
 
     // Another session is still in it: delete one, the worktree stays
-    assert!(sb.aca(&["rm", &id]).contains("仍有其他会话在使用"));
+    assert!(sb.aca(&["rm", &id]).contains("已保留"));
     // Untracked files (probe scripts and the like): kept, no --force
     std::fs::write(wt.join("probe.sh"), "echo\n").unwrap();
     assert!(sb.aca(&["rm", &id2]).contains("已保留"));
     assert!(wt.is_dir());
-    // Clean now: the worktree is deleted, the branch and its commits are all still there
+    // Even a clean worktree stays, including the branch and its commits
     std::fs::remove_file(wt.join("probe.sh")).unwrap();
     std::fs::write(wt.join("b.txt"), "b\n").unwrap();
     git(&wt, &["add", "b.txt"]);
     git(&wt, &["commit", "-q", "-m", "work"]);
     let id3 = sb.aca(&["new", "fake", &repo.to_string_lossy(), "-w", "feat/x"]);
     let said = sb.aca(&["rm", &id3]);
-    assert!(said.contains("分支 feat/x 保留"), "{said}");
-    assert!(!wt.exists());
+    assert!(said.contains("已保留") && said.contains("分支 feat/x"), "{said}");
+    assert!(wt.join("b.txt").is_file());
     assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat/x"]), "work");
 
     // Not a repo, a bad branch name: not created
@@ -6798,7 +6799,7 @@ fn delivery_methods(sb: &Sandbox, id: &str) -> Vec<Value> {
 }
 
 #[test]
-fn connected_claude_rings_the_bell_when_pasting_fails() {
+fn connected_claude_does_not_ring_after_ambiguous_paste_failure() {
     use std::os::unix::fs::PermissionsExt;
     let Some(sb) = Sandbox::new("paste-error") else { return };
     let w = bell_worker(&sb);
@@ -6824,9 +6825,10 @@ PATH="$TEST_TMUX_PATH" exec tmux "$@"
     let out = cmd.args(["msg", &w, "可以"]).output().unwrap();
     assert!(sb.home.join("paste-failed").exists());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("已按门铃"));
-    assert!(sb.until(|| std::fs::read_to_string(sb.home.join("bell-submit")).is_ok_and(|s| s.contains("「可以」"))));
-    assert_eq!(delivery_methods(&sb, &w), ["bell"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("未确认"));
+    assert_eq!(sb.json(&["inbox", &w, "--json"])[0]["stage"], "unconfirmed");
+    assert_eq!(sb.as_session(&w, &["inbox", "take"], "{}").status.code(), Some(0));
+    assert!(delivery_methods(&sb, &w).is_empty());
 }
 
 #[test]
@@ -6840,9 +6842,9 @@ fn connected_claude_types_when_idle_and_rings_while_busy_or_with_a_draft() {
     let before = std::fs::read(&bell).unwrap();
     let send = || sb.aca(&["msg", &w, "可以"]);
     let submits = || session_events(&sb, &w, "turn.started");
-    assert!(send().contains("已输入并发送"));
+    assert!(send().contains("已按回车,收件未确认"));
     assert!(sb.until(|| submits().iter().any(|e| e["prompt"] == "可以")));
-    assert_eq!(delivery_methods(&sb, &w), ["type"]);
+    assert!(delivery_methods(&sb, &w).is_empty());
     assert_eq!(std::fs::read(bell).unwrap(), before);
 
     assert!(send().contains("已按门铃"));
@@ -6852,7 +6854,7 @@ fn connected_claude_types_when_idle_and_rings_while_busy_or_with_a_draft() {
     assert!(send().contains("已按门铃"));
     assert!(sb.until(|| submits().len() == 3));
     assert!(submits()[1..].iter().all(|e| e["prompt"].as_str().unwrap().starts_with("<task-notification>")));
-    assert_eq!(delivery_methods(&sb, &w), ["type", "bell", "bell"]);
+    assert_eq!(delivery_methods(&sb, &w), ["bell", "bell"]);
     assert!(sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("❯ 我的草稿"));
     // Submit the draft still in the fake's input buffer, checking its actual contents.
     sb.tmux(&["send-keys", "-t", &pane, "Enter"]);
@@ -6879,16 +6881,16 @@ fn connected_claude_leaves_peer_mail_in_a_mixed_batch_until_stop() {
     assert!(sb.until(|| session_events(&sb, &w, "turn.started").iter().any(|e| e["prompt"] == "可以")));
     let mail = sb.json(&["inbox", &w, "--json"]);
     assert_eq!(mail[0]["stage"], "pending");
-    assert_eq!(mail[1]["stage"], "got");
-    assert_eq!(delivery_methods(&sb, &w), ["type"]);
+    assert_eq!(mail[1]["stage"], "unconfirmed");
+    assert!(delivery_methods(&sb, &w).is_empty());
     assert_eq!(std::fs::read(&bell_path).unwrap(), before);
     sb.hook(&w, "", r#"{"hook_event_name":"Stop","last_assistant_message":"完成"}"#);
     assert!(sb.until(|| sb.home.join("bell-submit").is_file()));
     assert_eq!(session_events(&sb, &w, "turn.started").len(), 2);
     let deliveries = session_events(&sb, &w, "message.delivered");
-    assert_eq!(deliveries.len(), 2);
-    assert_eq!((&deliveries[0]["id"], &deliveries[1]["id"]), (&mail[1]["id"], &mail[0]["id"]));
-    assert_eq!(deliveries[1]["how"], "bell");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["id"], mail[0]["id"]);
+    assert_eq!(deliveries[0]["how"], "bell");
     assert_ne!(std::fs::read(&bell_path).unwrap(), before);
     let bell = std::fs::read_to_string(sb.home.join("bell-submit")).unwrap();
     assert!(bell.contains("同事写的") && !bell.contains("可以"), "{bell}");
@@ -6906,14 +6908,14 @@ fn connected_claude_receives_interface_replies_as_user_mail() {
     ui.pick("worker");
     ui.keys(&["s", "text:可以", "Enter"]);
     assert!(sb.until(|| session_events(&sb, &w, "turn.started").iter().any(|e| e["prompt"] == "可以")));
-    assert_eq!(delivery_methods(&sb, &w), ["type"]);
+    assert!(delivery_methods(&sb, &w).is_empty());
     ui.keys(&["s", "text:再说一句"]);
     sb.tmux(&["select-pane", "-T", "⠋ Working", "-t", &pane]);
     ui.keys(&["Enter"]);
     assert!(sb.until(|| std::fs::read_to_string(sb.home.join("bell-submit")).is_ok_and(|s| s.contains("再说一句"))));
     let mail = sb.json(&["inbox", &w, "--json"]);
     assert!(mail.as_array().unwrap().iter().all(|m| m["from"] == "you" && m["kind"] == "msg" && m["at"] == 0 && m["what"] == ""));
-    assert_eq!(delivery_methods(&sb, &w), ["type", "bell"]);
+    assert_eq!(delivery_methods(&sb, &w), ["bell"]);
 }
 
 #[test]
@@ -6944,8 +6946,8 @@ fn connected_claude_router_types_channel_mail_and_only_its_first_quote_to_a_work
     assert_eq!(mail[0]["quoted"], true);
     assert!(mail[1].get("quoted").is_none());
     assert_eq!(mail[1]["text"], "第二句");
-    assert_eq!(delivery_methods(&sb, &w), ["type", "bell"]);
-    assert_eq!(delivery_methods(&sb, &r), ["type"]);
+    assert_eq!(delivery_methods(&sb, &w), ["bell"]);
+    assert!(delivery_methods(&sb, &r).is_empty());
     assert_eq!(std::fs::read_to_string(sb.home.join(format!("got-{r}"))).unwrap(), format!("{words}\n"));
     sb.hook(&r, "", r#"{"hook_event_name":"Stop","last_assistant_message":"已转交"}"#);
     assert_eq!(session_events(&sb, &r, "turn.done").last().unwrap()["via"], "Discord");
@@ -7596,7 +7598,7 @@ exec "$REAL_TMUX" "$@"
         assert!(result.status.success(), "{result:?}");
         String::from_utf8(result.stdout).unwrap()
     };
-    assert!(send_at_age(600, "warm").contains("已输入并发送"));
+    assert!(send_at_age(600, "warm").contains("已按回车,收件未确认"));
     assert_eq!(show()["conv"], first);
     assert_eq!(sb.as_session(&id, &["inbox", "take"], "").status.code(), Some(0));
     assert!(send_at_age(3601, "cold").contains("新一班"));
@@ -7928,10 +7930,17 @@ fn channel_mail_to_ordinary_agents_preserves_the_input_and_tracks_its_turn() {
         if kind == "codex" {
             assert!(sb.queued().contains(&format!("--message\n{words}\n")));
         } else {
-            assert!(sent.contains("已输入并发送"), "{sent}");
+            assert!(sent.contains("已按回车,收件未确认"), "{sent}");
             assert!(sb.wait_screen(&pane, words).contains(words));
         }
-        let submit = |text| sb.hook_as(kind, &id, &pane, &json!({"hook_event_name":"UserPromptSubmit","prompt":text}).to_string());
+        let submit = |text| {
+            sb.hook_as(
+                kind,
+                &id,
+                &pane,
+                &json!({"hook_event_name":"UserPromptSubmit","session_id":"channel-thread","prompt":text}).to_string(),
+            )
+        };
         let done = || {
             sb.hook_as(kind, &id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"received"}"#);
             sb.aca(&["events", "-n", "50"])
@@ -7940,7 +7949,8 @@ fn channel_mail_to_ordinary_agents_preserves_the_input_and_tracks_its_turn() {
                 .rfind(|e| e["session"] == id && e["event"] == "turn.done")
                 .unwrap()
         };
-        submit(words);
+        let q = sb.queued();
+        submit(if kind == "codex" { q.split_once("--message\n").unwrap().1.strip_suffix("\n----\n").unwrap() } else { words });
         assert_eq!(done()["via"], "Matrix");
         submit("local");
         assert!(done().get("via").is_none());
@@ -8225,4 +8235,839 @@ fn rm_takes_several_ids_and_names_the_ones_it_couldnt_delete() {
     // One id alone: as before, its error is the command's
     let o = sb.run(&["rm", "nope-nope"]);
     assert!(!o.status.success() && !String::from_utf8_lossy(&o.stderr).starts_with("nope-nope:"));
+}
+
+#[test]
+fn rm_freezes_ambiguous_names_before_removing_any_session() {
+    let Some(sb) = Sandbox::new("rm-ambiguous") else { return };
+    let held = || sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "duplicate"]);
+    let a = held();
+    let b = held();
+    let o = sb.run(&["rm", &a, "duplicate"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("duplicate"));
+    assert_eq!(sb.json(&["show", "duplicate", "--json"])["id"], b);
+}
+
+#[test]
+fn rm_freezes_duplicate_ids_even_if_another_title_matches() {
+    let Some(sb) = Sandbox::new("rm-twice") else { return };
+    let a = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "first"]);
+    let b = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &a]);
+    let o = sb.run(&["rm", &a, &a]);
+    assert!(!o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 1);
+    assert_eq!(sb.json(&["show", &b, "--json"])["title"], a);
+}
+
+#[test]
+fn rm_never_removes_a_foreign_worktree_or_ignored_data() {
+    let Some(sb) = Sandbox::new("rm-foreign") else { return };
+    let repo = Path::new(&sb.proj()).canonicalize().unwrap();
+    git(&repo, &["init", "-q"]);
+    write(&repo.join(".gitignore"), "ignored.tmp\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(&repo, &["worktree", "add", "-b", "outside", ".worktrees/outside"]);
+    let wt = repo.join(".worktrees/outside");
+    let external = sb.aca(&["new", "shell", &wt.to_string_lossy(), "--hold"]);
+    let own = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-w", "other"]);
+    let ignored = repo.join(".worktrees/other/ignored.tmp");
+    write(&ignored, "preserve");
+    sb.aca(&["rm", &external, &own]);
+    assert!(wt.join(".git").exists());
+    assert_eq!(std::fs::read_to_string(ignored).unwrap(), "preserve");
+}
+
+#[test]
+fn inbox_take_requires_a_persisted_receipt() {
+    let Some(sb) = Sandbox::new("take-error") else { return };
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    sb.aca(&["msg", &id, "private-test-body"]);
+    let dir = sb.home.join("state/inbox");
+    let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+    for ext in ["state", "lock"] {
+        let p = dir.join(format!("{id}.{ext}"));
+        if p.is_file() {
+            std::fs::remove_file(&p).unwrap();
+        }
+        std::fs::create_dir(&p).unwrap();
+        let o = take();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("private-test-body"));
+        std::fs::remove_dir(p).unwrap();
+    }
+    // The ledger is readable but its atomic replacement fails. Hold stdin open until the
+    // temporary path for this child is occupied, then let take_cmd proceed.
+    let child = sb
+        .cmd()
+        .args(["inbox", "take"])
+        .env("ACA_SESSION_ID", &id)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let temp = dir.join(format!(".{id}.state.{}.tmp", child.id()));
+    std::fs::create_dir(&temp).unwrap();
+    let blocked = child.wait_with_output().unwrap();
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&blocked.stderr).contains("private-test-body"));
+    std::fs::remove_dir(temp).unwrap();
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    let o = take();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("private-test-body"));
+    assert_eq!(take().status.code(), Some(0));
+    let state = dir.join(format!("{id}.state"));
+    std::fs::remove_file(&state).unwrap();
+    assert_eq!(take().status.code(), Some(1));
+    assert_eq!(delivery_methods(&sb, &id).len(), 1);
+    write(&state, "{broken");
+    assert_eq!(take().status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(state).unwrap(), "{broken");
+}
+
+#[test]
+fn inbox_preserves_long_messages_and_reports_failed_writes() {
+    let Some(sb) = Sandbox::new("long-mail") else { return };
+    let sender = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "sender"]);
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "recipient"]);
+    let file = sb.home.join(format!("state/inbox/{id}.jsonl"));
+    std::fs::create_dir_all(&file).unwrap();
+    assert!(!sb.run(&["msg", &id, "bad"]).status.success());
+    std::fs::remove_dir(file).unwrap();
+    let text = format!("{}\nENDMARK", "甲".repeat(5000));
+    assert!(sb.as_session(&sender, &["msg", &id, &text], "").status.success());
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["text"], text);
+}
+
+#[test]
+fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
+    let Some(sb) = Sandbox::new("compat-lookup") else { return };
+    let title = "review desk";
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", title]);
+    let lookup = |args: &[&str], me: &str| {
+        let mut cmd = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../compat/agent-deck"));
+        let bin = Path::new(env!("CARGO_BIN_EXE_aca")).parent().unwrap();
+        scrub(&mut cmd)
+            .args(args)
+            .env("ACA_HOME", &sb.home)
+            .env("ACA_TMUX_SOCKET", &sb.socket)
+            .env("ACA_SESSION_ID", me)
+            .env("PATH", format!("{}:{}", bin.display(), sb.path()))
+            .output()
+            .unwrap()
+    };
+    let current = lookup(&["session", "current"], &id);
+    assert!(current.status.success());
+    assert_eq!(String::from_utf8_lossy(&current.stdout), format!("ID: {id}\nTool: shell\n"));
+    let by_title = lookup(&["session", "show", title, "-json"], "");
+    let row: Value = serde_json::from_slice(&by_title.stdout).unwrap();
+    assert_eq!(row["id"], id);
+    assert_eq!(row["path"], sb.proj());
+    assert!(row.get("args").is_none());
+    assert!(!lookup(&["session", "current"], title).status.success());
+    assert!(!lookup(&["session", "show", &id[..4]], "").status.success());
+    assert!(!lookup(&["session", "send", &id, "no"], "").status.success());
+    sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", title]);
+    assert!(!lookup(&["session", "show", title], "").status.success());
+    sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &id]);
+    assert!(!lookup(&["session", "show", &id], "").status.success());
+}
+
+#[test]
+fn failed_enter_after_paste_does_not_redeliver_through_the_bell() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sb) = Sandbox::new("enter-error") else { return };
+    let w = bell_worker(&sb);
+    sb.aca(&["start", &w]);
+    assert!(sb.wait_screen(&sb.pane(&w), "ready").contains("ready"));
+    let bin = sb.home.join("bin");
+    let shim = bin.join("tmux");
+    write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$3" = send-keys ]; then
+    touch "$ACA_HOME/enter-failed"
+    exit 1
+fi
+PATH="$TEST_TMUX_PATH" exec tmux "$@"
+"#,
+    );
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let out = sb
+        .cmd()
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .env("TEST_TMUX_PATH", path)
+        .args(["msg", &w, "only once"])
+        .output()
+        .unwrap();
+    assert!(sb.home.join("enter-failed").exists());
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("未确认"));
+    assert_eq!(sb.json(&["inbox", &w, "--json"])[0]["stage"], "unconfirmed");
+    assert_eq!(sb.as_session(&w, &["inbox", "take"], "{}").status.code(), Some(0));
+    assert!(delivery_methods(&sb, &w).is_empty());
+}
+
+#[test]
+fn agy_adopt_imported_shell_preserves_identity_and_process() {
+    let Some(sb) = Sandbox::new("agy-adopt") else { return };
+    let db = sb.home.join(".local/share/agent-deck/profiles/default/state.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let sql = "create table groups(path text, sort_order integer, default_path text); insert into groups values('g',1,'');
+        create table instances(id text,title text,title_locked integer,group_path text,sort_order integer,tool text,account text,
+        project_path text,tool_data text,tmux_session text,archived_at integer,parent_session_id text,created_at integer);
+        insert into instances values('ad-77','testagy',1,'g',2,'shell','','/p','{}','agentdeck_agy',0,'',1790000000);";
+    assert!(Command::new("sqlite3").arg(&db).arg(sql).status().unwrap().success());
+    let aca = |args: &[&str]| at_home(&sb, args);
+    let settings = sb.home.join("permissions.json");
+    let policy = r#"{"permissions":{"allow":[],"deny":["*"]}}"#;
+    write(&settings, policy);
+    aca(&["import", "agent-deck", "--apply"]);
+    sb.tmux(&["new-session", "-d", "-s", "agentdeck_agy", "env AGENTDECK_INSTANCE_ID=ad-77 sleep 100"]);
+    let info = || sb.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]);
+    let original = info();
+    let reject = |args: &[&str]| {
+        let o = sb.cmd().env("HOME", &sb.home).args(args).output().unwrap();
+        assert!(!o.status.success());
+        assert_eq!(info(), original);
+        assert_eq!(sb.tmux(&["list-sessions", "-F", "#{session_name}"]), "agentdeck_agy");
+        assert_eq!(sb.json(&["show", "ad-77", "--json"])["tool"], "shell");
+    };
+    reject(&["adopt", "agentdeck_agy", "--as", "agy", "--", "--settings", "missing.json"]);
+    let set_tool = |tool: &str| {
+        assert!(Command::new("sqlite3").arg(&db).arg(format!("update instances set tool='{tool}'")).status().unwrap().success());
+    };
+    set_tool("codex");
+    reject(&["adopt", "agentdeck_agy", "--as", "agy", "--conv", "test-thread"]);
+    set_tool("shell");
+    let args = ["agentdeck_agy", "--as", "agy", "--conv", "test-thread", "--", "--settings", settings.to_str().unwrap()];
+    for prefix in [vec!["adopt", "-n", "--json"], vec!["adopt", "--json"]] {
+        let out = aca(&[prefix.as_slice(), &args].concat());
+        let plan = serde_json::from_str::<Value>(&out).unwrap();
+        for (key, expected) in [("tool", "agy"), ("id", "ad-77"), ("group", "g"), ("conv", "test-thread")] {
+            assert_eq!(plan[0][key], expected);
+        }
+        assert_eq!(plan[0]["args"], serde_json::json!(["--settings", settings]));
+    }
+    let row = sb.json(&["show", "ad-77", "--json"]);
+    assert_eq!(row["tool"], "agy");
+    assert_eq!(row["group"], "g");
+    assert_eq!(row["conv"], "test-thread");
+    assert_eq!(row["args"], serde_json::json!(["--settings", settings]));
+    assert!(!sb.run(&["adopt", "testagy", "--as", "codex"]).status.success());
+    assert_eq!(sb.json(&["show", "ad-77", "--json"]), row);
+    aca(&["release", "ad-77"]);
+    assert_eq!(info(), original);
+    // A released program still carries its agent-deck ID. Reattaching must not spawn a replacement.
+    let mut again = args;
+    again[0] = "testagy";
+    aca(&[&["adopt"][..], &again].concat());
+    assert_eq!(sb.json(&["show", "ad-77", "--json"])["tool"], "agy");
+    aca(&["release", "ad-77"]);
+    assert_eq!(info(), original);
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), policy);
+}
+
+#[test]
+fn agy_input_requires_a_known_empty_composer_and_enter_is_not_a_receipt() {
+    let Some(sb) = Sandbox::new("agy-safe") else { return };
+    sb.screen_tools();
+    let cfg = sb.home.join("config/config.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    write(&cfg, &format!("{base}\n[tools.mockagy]\nkind = \"agy\"\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("scr.sh").display()));
+    let id = sb.aca(&["new", "mockagy", &sb.proj()]);
+    let pane = sb.pane(&id);
+    use std::os::unix::fs::PermissionsExt;
+    let shim = sb.home.join("bin/tmux");
+    write(
+        &shim,
+        r#"#!/bin/sh
+case "$3" in send-keys|paste-buffer) echo "$3" >> "$ACA_HOME/inputs";; esac
+PATH="$TEST_TMUX_PATH" exec tmux "$@"
+"#,
+    );
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let send = |args: &[&str]| {
+        let path = std::env::var("PATH").unwrap();
+        sb.cmd()
+            .env("PATH", format!("{}:{path}", shim.parent().unwrap().display()))
+            .env("TEST_TMUX_PATH", path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for screen in [
+        "> UNSENTDRAFT\n? for shortcuts",
+        "unknown",
+        "Working esc to cancel\n>\n? for shortcuts",
+        "Requesting permission for:\npwd\nRun this command?\n> 1. Yes, run command\n4. No, cancel\n↑/↓ Navigate",
+    ] {
+        sb.set_screen(&id, &pane, screen);
+        assert!(!send(&["send", &id, "-m", "DIRECTPROBE"]).status.success(), "{screen}");
+        assert!(send(&["msg", &id, "MAILPROBE"]).status.success());
+        assert!(!sb.home.join("inputs").exists());
+        assert!(sb.json(&["inbox", &id, "--json"]).as_array().unwrap().iter().all(|m| m["stage"] == "pending"));
+        assert!(!sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("PROBE"));
+    }
+    sb.set_screen(&id, &pane, "readyone\n> \n? for shortcuts");
+    assert!(send(&["send", &id, "-m", "DIRECTPROBE"]).status.success());
+    assert_eq!(std::fs::read_to_string(sb.home.join("inputs")).unwrap(), "paste-buffer\nsend-keys\n");
+    assert!(sb.wait_screen(&pane, "DIRECTPROBE").contains("DIRECTPROBE"));
+    sb.set_screen(&id, &pane, "readytwo\n> \n? for shortcuts");
+    sb.aca(&["msg", &id, "MAILPROBE"]);
+    assert!(sb.wait_screen(&pane, "MAILPROBE").contains("MAILPROBE"));
+    assert!(sb.json(&["inbox", &id, "--json"]).as_array().unwrap().iter().all(|m| m["stage"] == "unconfirmed"));
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn codex_queue_receipts_require_exact_batch_and_thread() {
+    let Some(sb) = Sandbox::new("queue-proof") else { return };
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let hook = |event: &str, thread: &str, prompt: &str| {
+        sb.hook_as("codex", &id, &pane, &serde_json::json!({"hook_event_name":event,"session_id":thread,"prompt":prompt}).to_string())
+    };
+    hook("SessionStart", "thread-a", "");
+    for text in ["plan 17 completed", "plan 17", "plan 17"] {
+        sb.aca(&["msg", &id, text]);
+    }
+    let stages = || {
+        sb.json(&["inbox", &id, "--json"]).as_array().unwrap().iter().map(|m| m["stage"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(stages(), ["queued", "queued", "queued"]);
+    let log = sb.queued();
+    let inputs: Vec<_> = log.split_terminator("----\n").map(|q| q.split_once("--message\n").unwrap().1.trim_end()).collect();
+    assert_eq!(inputs.len(), 3);
+    assert_ne!(inputs[1], inputs[2]);
+    hook("UserPromptSubmit", "thread-a", "plan 17 completed");
+    assert_eq!(stages(), ["queued", "queued", "queued"]);
+    hook("UserPromptSubmit", "thread-a", &inputs[0].replace("completed", "tampered"));
+    assert_eq!(stages(), ["queued", "queued", "queued"]);
+    hook("UserPromptSubmit", "thread-a", inputs[0]);
+    hook("UserPromptSubmit", "thread-a", inputs[2]);
+    assert_eq!(stages(), ["got", "queued", "got"]);
+    hook("UserPromptSubmit", "thread-a", inputs[0]);
+    hook("UserPromptSubmit", "", inputs[1]);
+    hook("UserPromptSubmit", "thread-b", inputs[1]);
+    assert_eq!(stages(), ["got", "queued", "got"]);
+    assert_eq!(delivery_methods(&sb, &id).len(), 2);
+}
+
+#[test]
+fn codex_unknown_thread_and_failed_queue_never_type_or_retry() {
+    let Some(sb) = Sandbox::new("queue-fail") else { return };
+    sb.screen_tools();
+    let script = sb.home.join("scr.sh");
+    write(&script, &std::fs::read_to_string(&script).unwrap().replace("exit 0", "exit 1"));
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let other = sb.aca(&["new", "fcx", &sb.proj()]);
+    sb.hook_as("codex", &other, &sb.pane(&other), r#"{"hook_event_name":"SessionStart","session_id":"other"}"#);
+    sb.set_screen(&id, &pane, "ready\n› ");
+    sb.hook_as("codex", &id, &sb.pane(&other), r#"{"hook_event_name":"SessionStart","session_id":"other"}"#);
+    sb.aca(&["msg", &id, "NO_BLIND_INPUT"]);
+    for _ in 0..5 {
+        assert!(!sb.run(&["send", &id, "-m", "NO_BLIND_INPUT"]).status.success());
+    }
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    assert!(sb.queued().is_empty());
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"other"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(sb.queued().is_empty());
+    assert!(!sb.run(&["send", &id, "-m", "NO_BLIND_INPUT"]).status.success());
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"mine"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(sb.until(|| sb.json(&["inbox", &id, "--json"])[0]["stage"] == "unconfirmed"));
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"mine","prompt":"busy"}"#);
+    sb.aca(&["msg", &id, "OLD_THREAD_ONLY"]);
+    assert!(!sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("NO_BLIND_INPUT"));
+    sb.aca(&["stop", &id]);
+    sb.aca(&["start", &id]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"new-thread"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert_eq!(sb.queued().matches("NO_BLIND_INPUT").count(), 1);
+    assert!(!sb.queued().contains("OLD_THREAD_ONLY"));
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[1]["stage"], "pending");
+    assert!(!sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("NO_BLIND_INPUT"));
+}
+
+#[test]
+fn independent_ledger_reset() {
+    let sb = Sandbox::new("resetledger").expect("tmux");
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    sb.aca(&["msg", &id, "ONE_DELIVERY"]);
+    let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+    assert_eq!(take().status.code(), Some(2));
+    let file = sb.home.join("state/inbox").join(format!("{id}.state"));
+    std::fs::write(file, "{}").unwrap();
+    let r = take();
+    println!("second rc={:?} repeated={}", r.status.code(), String::from_utf8_lossy(&r.stderr).contains("ONE_DELIVERY"));
+    assert_eq!(r.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("ONE_DELIVERY") && r.stdout.is_empty());
+    assert_eq!(delivery_methods(&sb, &id).len(), 1);
+}
+
+#[test]
+fn independent_thread_change_take() {
+    let sb = Sandbox::new("changedtake").expect("tmux");
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"old"}"#);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"old","prompt":"busy"}"#);
+    sb.aca(&["msg", &id, "ONLY_OLD"]);
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    sb.aca(&["stop", &id]);
+    sb.aca(&["start", &id]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"new"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(!sb.queued().contains("ONLY_OLD"));
+    let r = sb.as_session(&id, &["inbox", "take"], r#"{"session_id":"new"}"#);
+    let stage = sb.json(&["inbox", &id, "--json"])[0]["stage"].clone();
+    let old = String::from_utf8_lossy(&r.stderr).contains("ONLY_OLD");
+    println!("take rc={:?} old_body={} stage={}", r.status.code(), old, stage);
+    assert!(r.status.success() && r.stdout.is_empty());
+    assert!(!old && stage == "pending");
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn independent_unbound_restart() {
+    let sb = Sandbox::new("unboundrestart").expect("tmux");
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    sb.aca(&["msg", &id, "MISSING_THREAD"]);
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    sb.aca(&["stop", &id]);
+    sb.aca(&["start", &id]);
+    let pane = sb.pane(&id);
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"replacement"}"#);
+    sb.aca(&["inbox", "deliver", &id]);
+    assert!(!sb.queued().contains("MISSING_THREAD"));
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "pending");
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn independent_ledger_rollback() {
+    let sb = Sandbox::new("rollbackledger").expect("tmux");
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+    let path = sb.home.join(format!("state/inbox/{id}.state"));
+    sb.aca(&["msg", &id, "first"]);
+    assert_eq!(take().status.code(), Some(2));
+    let prior = std::fs::read(&path).unwrap();
+    sb.aca(&["msg", &id, "SECOND_ONLY_ONCE"]);
+    assert_eq!(take().status.code(), Some(2));
+    let current = std::fs::read(&path).unwrap();
+    std::fs::write(&path, prior).unwrap();
+    let out = take();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SECOND_ONLY_ONCE"));
+    assert_eq!(delivery_methods(&sb, &id).len(), 2);
+    std::fs::write(&path, current).unwrap();
+    assert_eq!(take().status.code(), Some(0));
+}
+
+#[test]
+fn independent_delayed_thread_same_launch_only() {
+    let sb = Sandbox::new("latebinding").expect("tmux");
+    sb.screen_tools();
+    let id = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane = sb.pane(&id);
+    sb.aca(&["msg", &id, "DELAYED_THREAD"]);
+    let take = || sb.as_session(&id, &["inbox", "take"], r#"{"session_id":"same"}"#);
+    assert_eq!(take().status.code(), Some(0));
+    sb.hook_as("codex", &id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"same"}"#);
+    assert_eq!(take().status.code(), Some(0));
+    sb.aca(&["inbox", "deliver", &id]);
+    assert_eq!(sb.queued().matches("DELAYED_THREAD").count(), 1);
+    assert_eq!(sb.json(&["inbox", &id, "--json"])[0]["stage"], "queued");
+    assert!(delivery_methods(&sb, &id).is_empty());
+}
+
+#[test]
+fn task_ref_persists_across_processes_and_separates_wake_accept_and_review() {
+    let Some(sb) = Sandbox::new("task-ref") else { return };
+    let new = |name: &str, g: &str| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-t", name, "-g", g]);
+    let (source, worker, reviewer, other, outsider) = (
+        sb.aca(&["new", "fake", &sb.proj(), "-t", "source", "-g", "p"]),
+        new("worker", "p"),
+        new("reviewer", "p"),
+        new("other", "p"),
+        new("outside", "q"),
+    );
+    sb.aca(&["group", "dir", "p", &sb.proj()]);
+    sb.aca(&["group", "router", "p", &source]);
+    sb.hook(&source, &sb.pane(&source), r#"{"hook_event_name":"SessionStart","session_id":"conv-one"}"#);
+    let n = sb.aca(&["task", "add", "-g", "p", "-t", "fixture"]);
+    let call = |id: &str, args: &[&str], input: &str| sb.as_session(id, &[&["task", "ref"][..], args, &["--json"]].concat(), input);
+    let ok = |out: Output| -> Value {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let denied = |out: Output| {
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    };
+    let text = "  selected v1\n";
+    let publish = |rev: &str, body: &str| call(&source, &["publish", &n, rev, &worker, &reviewer], body);
+    denied(call(&source, &["publish", &n, "1", &outsider, &reviewer], text));
+    denied(call(&other, &["publish", &n, "1", &worker, &reviewer], text));
+    let db = rusqlite::Connection::open(sb.home.join("data/aca.db")).unwrap();
+    assert_eq!(ok(call(&worker, &["mine"], "")), serde_json::json!([]));
+    db.execute_batch("create trigger fail_publish before insert on task_refs begin select raise(abort,'injected'); end;").unwrap();
+    denied(publish("1", text));
+    assert_eq!(sb.json(&["task", "show", &n, "--json"])["state"], "todo");
+    db.execute_batch("drop trigger fail_publish").unwrap();
+    // Mailbox write failure must not erase the committed assignment.
+    let path = sb.home.join(format!("state/inbox/{worker}.jsonl"));
+    std::fs::create_dir_all(&path).unwrap();
+    let one = ok(publish("1", text));
+    let sha = one["sha256"].as_str().unwrap();
+    assert_eq!(one["wake"], "pending");
+    assert_eq!(one["accepted"], false);
+    assert_eq!(sb.json(&["task", "show", &n, "--json"])["state"], "doing");
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(ok(publish("1", text))["ref"], one["ref"]);
+    assert!(!path.exists());
+    denied(publish("1", "changed"));
+    sb.hook(&source, &sb.pane(&source), r#"{"hook_event_name":"SessionStart","session_id":"conv-two"}"#);
+    denied(publish("1", text));
+    let mine = ok(call(&worker, &["mine"], ""));
+    assert_eq!(mine[0]["ref"], one["ref"]);
+    assert!(mine[0].get("content").is_none());
+    let get = |id: &str, rev: &str| call(id, &["get", &n, rev], "");
+    denied(get(&outsider, "1"));
+    denied(get(&other, "1"));
+    denied(get(&worker, "999"));
+    assert_eq!(ok(get(&worker, "1"))["content"], text);
+    denied(call(&worker, &["submit", &n, "1", sha], "premature"));
+    denied(sb.as_session(&worker, &["task", "done", &n, "bypass"], ""));
+    denied(sb.run(&["task", "give", &n, &other]));
+    let claim = |id: &str, digest: &str| call(id, &["accept", &n, "1", digest], "");
+    denied(claim(&reviewer, sha));
+    denied(claim(&worker, "bad"));
+    let mut claims = std::thread::scope(|scope| {
+        let a = scope.spawn(|| ok(claim(&worker, sha))["first_accept"].as_bool().unwrap());
+        let b = ok(claim(&worker, sha))["first_accept"].as_bool().unwrap();
+        [a.join().unwrap(), b]
+    });
+    claims.sort();
+    assert_eq!(claims, [false, true]);
+    let result = ok(call(&worker, &["submit", &n, "1", sha], "approved result"));
+    let result_sha = result["result_sha256"].as_str().unwrap();
+    let review = |id: &str, rev: &str, digest: &str| call(id, &["review", &n, rev, sha, digest, "pass"], "");
+    denied(review(&worker, "1", result_sha));
+    denied(review(&reviewer, "1", "tampered"));
+    assert_eq!(ok(review(&reviewer, "1", result_sha))["review"], "pass");
+    let two = ok(publish("2", "selected v2"));
+    assert_ne!(two["ref"], one["ref"]);
+    assert_eq!(two["wake"], "stored");
+    assert_eq!(two["source_conv"], "conv-two");
+    assert_eq!(two["conversation_received"], "unknown");
+    assert_eq!(two["processing_started"], "unknown");
+    assert!(two["review"].is_null());
+    assert_eq!(two["accepted"], false);
+    assert_eq!(sb.json(&["inbox", &worker, "--json"])[0]["text"], format!("#{}@2", n.trim_start_matches('#')));
+    denied(review(&reviewer, "2", result_sha));
+    denied(claim(&worker, sha));
+    sb.aca(&["release", &source]);
+    let old = ok(get(&worker, "1"));
+    assert_eq!(old["content"], text);
+    assert_eq!(old["source_conv"], "conv-one");
+    assert_eq!(old["review"], "pass");
+    assert_eq!(ok(get(&worker, "2"))["content"], "selected v2");
+
+    println!("published={one} mine={mine} claims={claims:?} reviewed={old} next={two}");
+    assert_eq!(db.query_row("select count(*) from task_refs", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    db.execute("update task_refs set content='mutated' where revision=1", []).unwrap();
+    denied(get(&worker, "1"));
+    let events = std::fs::read_to_string(sb.home.join("state/events.jsonl")).unwrap();
+    assert!(!events.contains("selected v1") && !events.contains("selected v2") && !events.contains("approved result"));
+    assert_eq!(events.matches("task.ref.submitted").count(), 1);
+    assert_eq!(events.matches("task.ref.reviewed").count(), 1);
+    assert_eq!(events.matches("task.ref.accepted").count(), 1);
+    assert_eq!(events.matches("task.ref.published").count(), 2);
+}
+
+#[test]
+fn independent_legacy_receipts_upgrade_without_replaying_history() {
+    let sb = Sandbox::new("legacy-ledger").expect("tmux");
+    for marker in [None, Some("1")] {
+        let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+        let take = || sb.as_session(&id, &["inbox", "take"], "{}");
+        sb.aca(&["msg", &id, "PREVIOUSLY_TAKEN"]);
+        let old = sb.json(&["inbox", &id, "--json"])[0]["id"].clone();
+        let state = sb.home.join(format!("state/inbox/{id}.state"));
+        let flag = state.with_extension("receipts");
+        let legacy = serde_json::json!({"got":[old],"queued":[]}).to_string();
+        write(&state, &legacy);
+        if let Some(value) = marker {
+            write(&flag, value);
+        }
+        sb.aca(&["msg", &id, "FRESH_MAIL"]);
+        let out = take();
+        assert_eq!(out.status.code(), Some(2));
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("FRESH_MAIL") && !text.contains("PREVIOUSLY_TAKEN"));
+        assert_eq!(std::fs::read_to_string(&flag).unwrap(), "2");
+        assert!(take().status.success());
+        write(&state, &legacy);
+        write(&flag, "1");
+        assert_eq!(take().status.code(), Some(1));
+        assert_eq!(delivery_methods(&sb, &id).len(), 1);
+    }
+}
+
+// Each call starts a fresh process. Check the public work list after every transition.
+fn lifecycle_scenario(case: &str) {
+    let sb = Sandbox::new(case).expect("private tmux");
+    let group = if case.starts_with("history") { "parent/project" } else { "p" };
+    let source = sb.aca(&["new", "fake", &sb.proj(), "-t", "source", "-g", group]);
+    let new = |name: &str| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-t", name, "-g", group]);
+    let worker = new("worker");
+    let reviewer = new("reviewer");
+    sb.aca(&["group", "dir", group, &sb.proj()]);
+    sb.aca(&["group", "router", group, &source]);
+    sb.hook(&source, &sb.pane(&source), r#"{"hook_event_name":"SessionStart","session_id":"conv-one"}"#);
+    let n = sb.aca(&["task", "add", "-g", group, "-t", "fixture"]);
+    let call = |id: &str, args: &[&str], input: &str| sb.as_session(id, &[&["task", "ref"][..], args, &["--json"]].concat(), input);
+    let ok = |out: Output| -> Value {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let replacement = new("replacement");
+    // No participant can rely on an inbox notification.
+    for id in [&worker, &replacement, &reviewer] {
+        std::fs::create_dir_all(sb.home.join(format!("state/inbox/{id}.jsonl"))).unwrap();
+    }
+    let one = ok(call(&source, &["publish", &n, "1", &worker, &reviewer], "v1"));
+    let sha = one["sha256"].as_str().unwrap();
+    let mine = |who: &str| ok(call(who, &["mine"], ""));
+    let state = || sb.json(&["task", "show", &n, "--json"])["state"].clone();
+    assert_eq!(one["wake"], "pending");
+    let check = |owner: &str, action: &str, phase: &str, rev: i64| {
+        let mut count = 0;
+        for id in [&source, &worker, &reviewer, &replacement] {
+            let rows = mine(id);
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), usize::from(id == owner), "{phase} {id}");
+            for item in rows {
+                assert_eq!(item["owner"], owner);
+                assert_eq!(item["next_action"], action);
+                assert_eq!(item["phase"], phase);
+                assert_eq!(item["revision"], rev);
+                assert!(item.get("content").is_none() && item.get("result").is_none());
+                count += 1;
+            }
+        }
+        assert_eq!(count, usize::from(phase != "approved"));
+        assert_eq!(state(), if phase == "approved" { "done" } else { "doing" });
+    };
+    check(&worker, "accept", "assigned", 1);
+    assert_eq!(ok(call(&worker, &["accept", &n, "1", sha], ""))["first_accept"], true);
+    check(&worker, "submit", "accepted", 1);
+    let publish = || call(&source, &["publish", &n, "2", &replacement, &reviewer], "v1");
+    let submit = |body: &str| call(&worker, &["submit", &n, "1", sha], body);
+    let revoke = |who: &str| call(who, &["revoke", &n, "1", sha], "");
+    if case == "race" {
+        let (submitted, revoked) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| submit("first").status.success());
+            let b = revoke(&source).status.success();
+            (a.join().unwrap(), b)
+        });
+        assert_ne!(submitted, revoked);
+        if submitted {
+            check(&reviewer, "review", "submitted", 1)
+        } else {
+            check(&source, "publish", "revoked", 1)
+        }
+        return;
+    }
+    if case == "removed" {
+        for op in ["rm", "release", "archive"] {
+            assert!(!sb.run(&[op, &worker]).status.success());
+        }
+        assert!(!sb.run(&["rm", &reviewer]).status.success());
+        assert!(!publish().status.success());
+        assert!(!revoke(&worker).status.success());
+        assert!(!revoke(&reviewer).status.success());
+        let revoked = ok(revoke(&source));
+        assert_eq!(revoked["revoked_by"], source);
+        assert_eq!(ok(revoke(&source)), revoked);
+        assert!(!submit("late").status.success());
+        check(&source, "publish", "revoked", 1);
+        ok(publish());
+        check(&replacement, "accept", "assigned", 2);
+        assert!(!submit("stale").status.success());
+        assert!(!call(&worker, &["submit", &n, "2", sha], "wrong worker").status.success());
+        assert!(!call(&worker, &["accept", &n, "1", sha], "").status.success());
+        assert!(!revoke(&source).status.success());
+        let events = std::fs::read_to_string(sb.home.join("state/events.jsonl")).unwrap();
+        assert_eq!(events.matches("task.ref.revoked").count(), 1);
+        sb.aca(&["rm", &worker]);
+        assert_eq!(ok(call(&replacement, &["accept", &n, "2", sha], ""))["first_accept"], true);
+        ok(call(&replacement, &["submit", &n, "2", sha], "replacement result"));
+        assert_eq!(mine(&reviewer)[0]["revision"], 2);
+        return;
+    }
+    let out = ok(submit("first"));
+    let digest = out["result_sha256"].as_str().unwrap();
+    let review = |decision: &str| call(&reviewer, &["review", &n, "1", sha, digest, decision], "");
+    check(&reviewer, "review", "submitted", 1);
+    assert!(!publish().status.success());
+    assert!(!revoke(&source).status.success());
+    if case == "discover" {
+        assert_eq!(mine(&reviewer)[0]["ref"], one["ref"]);
+        assert_eq!(ok(call(&reviewer, &["get", &n, "1"], ""))["result"], "first");
+    } else if case.starts_with("history") {
+        ok(review("redo"));
+        ok(publish());
+        ok(call(&replacement, &["accept", &n, "2", sha], ""));
+        let second = ok(call(&replacement, &["submit", &n, "2", sha], "second"));
+        let result = second["result_sha256"].as_str().unwrap();
+        ok(call(&reviewer, &["review", &n, "2", sha, result, "pass"], ""));
+        check("", "", "approved", 2);
+        let history = || ["1", "2"].map(|v| ok(call(&reviewer, &["get", &n, v], "")));
+        let before = history();
+        assert_eq!(before[0]["review"], "redo");
+        assert_eq!(before[1]["review"], "pass");
+        if case == "history-repair" {
+            let db = rusqlite::Connection::open(sb.home.join("data/aca.db")).unwrap();
+            let original_dir = sb.proj();
+            let target = ["group", "dir", group, &original_dir];
+            let wrong = sb.home.join("wrong");
+            std::fs::create_dir(&wrong).unwrap();
+            let wrong = wrong.to_str().unwrap();
+            for previous in ["", wrong] {
+                // Simulate the previous group policy after approval. The second iteration
+                // leaves the C1 view installed, as on an already upgraded registry.
+                db.execute_batch("drop trigger ref_keep_project").unwrap();
+                db.execute("update groups set default_path=?1 where path=?2", [previous, group]).unwrap();
+                if previous.is_empty() {
+                    db.execute_batch("drop trigger ref_keep_group; drop view ref_projects;").unwrap();
+                } else {
+                    db.execute_batch(include_str!("../../aca-core/src/store/ref_keep_project.sql")).unwrap();
+                }
+                let get = call(&reviewer, &["get", &n, "1"], "");
+                assert!(!get.status.success() && get.stdout.is_empty());
+                if previous.is_empty() {
+                    assert!(String::from_utf8_lossy(&get.stderr).contains("task reference directory mismatch"));
+                }
+                assert!(!sb.as_session(&source, &target, "").status.success());
+                assert!(!sb.run(&["group", "dir", group, sb.home.to_str().unwrap()]).status.success());
+                assert!(!sb.run(&["group", "create", group, &original_dir]).status.success());
+                sb.aca(&["group", "create", "occupant", &original_dir]);
+                assert!(!sb.run(&target).status.success());
+                sb.aca(&["group", "rm", "occupant"]);
+                db.execute_batch("update task_refs set content='tampered' where revision=1").unwrap();
+                assert!(!sb.run(&target).status.success());
+                db.execute("update task_refs set content=?1 where revision=1", [before[0]["content"].as_str().unwrap()]).unwrap();
+                db.execute_batch("create trigger fail_repair before update of default_path on groups
+                                  begin select raise(abort,'injected failure'); end;").unwrap();
+                let failed = sb.run(&target);
+                assert!(!failed.status.success() && String::from_utf8_lossy(&failed.stderr).contains("injected failure"));
+                db.execute_batch("drop trigger fail_repair").unwrap();
+                assert_eq!(sb.aca(&["group", "dir", group]), previous);
+                assert!(db.execute("update groups set default_path=?1 where path=?2", [&original_dir, group]).is_err());
+                sb.aca(&target);
+                assert_eq!(history(), before);
+                assert!(!sb.run(&["group", "dir", group, wrong]).status.success());
+            }
+        }
+        for path in [group, "parent"] {
+            let rename = sb.run(&["group", "rename", path, "renamed"]);
+            assert!(!rename.status.success() && String::from_utf8_lossy(&rename.stderr).contains("task reference history"));
+            assert!(!sb.run(&["group", "rm", path]).status.success());
+            assert_eq!(history(), before);
+        }
+        assert!(!sb.run(&["group", "dir", group, ""]).status.success());
+        sb.aca(&["group", "create", "parent/other"]);
+        sb.aca(&["group", "rename", "parent/other", "sibling"]);
+        assert!(!sb.run(&["group", "rename", "sibling", group]).status.success());
+        let outsider = sb.aca(&["new", "fake", &sb.proj(), "--hold", "-g", "sibling"]);
+        for v in ["1", "2"] {
+            assert!(!call(&outsider, &["get", &n, v], "").status.success());
+        }
+        assert_eq!(history(), before);
+    } else if case == "redo" {
+        let redo = ok(review("redo"));
+        assert_eq!(ok(review("redo")), redo);
+        assert!(!review("pass").status.success());
+        assert!(!submit("different").status.success());
+        check(&source, "publish", "redo", 1);
+        assert!(!sb.run(&["release", &source]).status.success());
+        ok(publish());
+        check(&replacement, "accept", "assigned", 2);
+        let old = ok(call(&source, &["get", &n, "1"], ""));
+        assert_eq!(old["review"], "redo");
+        assert_eq!(old["result"], "first");
+        assert!(old["next_action"].is_null());
+        assert!(!review("pass").status.success());
+    } else if case == "fallback" {
+        sb.aca(&["release", &source]);
+        let redone = ok(review("redo"));
+        assert_eq!(redone["owner"], reviewer);
+        assert_eq!(mine(&reviewer)[0]["next_action"], "restore_router");
+        let retry = || call(&reviewer, &["publish", &n, "2", &replacement, &reviewer], "repair");
+        assert!(!retry().status.success());
+        sb.aca(&["group", "router", "p", &reviewer]);
+        assert_eq!(mine(&reviewer)[0]["next_action"], "publish");
+        ok(retry());
+        assert_eq!(mine(&replacement)[0]["revision"], 2);
+    } else {
+        assert_eq!(ok(submit("first"))["result_sha256"], digest);
+        assert!(!submit("different").status.success());
+        assert_eq!(ok(review("pass"))["review"], "pass");
+        assert_eq!(ok(review("pass"))["review"], "pass");
+        assert!(!review("redo").status.success());
+        check("", "", "approved", 1);
+        for args in [vec!["task", "set", &n, "-t", "changed"], vec!["task", "rm", &n]] {
+            assert!(!sb.run(&args).status.success());
+        }
+        let saved = ok(call(&reviewer, &["get", &n, "1"], ""));
+        assert_eq!(saved["review"], "pass");
+        assert_eq!(saved["result"], "first");
+    }
+}
+#[test]
+fn lifecycle_source_release_requires_explicit_router_recovery() {
+    lifecycle_scenario("fallback");
+}
+#[test]
+fn lifecycle_submit_races_revocation() {
+    lifecycle_scenario("race");
+}
+#[test]
+fn lifecycle_discovery() {
+    lifecycle_scenario("discover");
+}
+#[test]
+fn lifecycle_redo() {
+    lifecycle_scenario("redo");
+}
+#[test]
+fn lifecycle_replay() {
+    lifecycle_scenario("repeat");
+}
+#[test]
+fn lifecycle_removed() {
+    lifecycle_scenario("removed");
+}
+
+#[test]
+fn lifecycle_approved_history_pins_the_project_and_ancestors() {
+    lifecycle_scenario("history");
+}
+
+#[test]
+fn lifecycle_legacy_directory_recovery_checks_all_versions_and_rolls_back() {
+    lifecycle_scenario("history-repair");
 }

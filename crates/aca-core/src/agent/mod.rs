@@ -220,9 +220,19 @@ pub trait Agent: Sync {
     }
 
     /// The mark at the start of the input box (Claude's ❯, Codex's ›): before typing, check whether the input box has text you
-    /// haven't sent. None = can't tell, don't check
+    /// haven't sent. None = can't verify that typing is safe
     fn prompt_mark(&self) -> Option<char> {
         None
+    }
+
+    /// Additional tool-specific checks on the plain screen before accepting an empty prompt.
+    fn composer_visible(&self, _lines: &[String]) -> bool {
+        true
+    }
+
+    /// Reject unsafe restart arguments before attaching to a live process.
+    fn validate_adoption(&self, _tool: &Tool, _session: &Session, _live: &Live, _argv: &[String]) -> Res<()> {
+        Ok(())
     }
 
     /// Keys to press when answering a permission prompt for it: (approve, deny). None = untested, don't press for it

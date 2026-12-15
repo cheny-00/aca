@@ -858,7 +858,7 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
                     None => return Err(tr!("没有分组 {path}", "no group {path}")),
                 },
                 Some(d) if d.is_empty() => store.group_set_dir(&path, "")?,
-                Some(d) => store.group_set_dir(&path, &real_dir(&d)?)?,
+                Some(d) => store.operator_group_dir(&path, &real_dir(&d)?)?,
             }
         }
         "order" => {
@@ -1024,6 +1024,27 @@ fn task_text(store: &Store, t: &Task, now: u64) -> String {
 /// `json`: `--json` (already taken out of the arguments before getting here)
 fn task_cmd(store: &Store, cfg: &config::Config, mut a: Args, json: bool, literal: Option<Vec<String>>) -> Res<i32> {
     let sub = a.next(SUB)?;
+    if sub == "ref" {
+        use aca_core::store::references::Action;
+        let mut body = String::new();
+        if matches!(a.0.first().map(String::as_str), Some("publish" | "submit")) {
+            std::io::stdin().read_to_string(&mut body).map_err(|e| e.to_string())?;
+        }
+        let args: Vec<_> = a.0.iter().map(String::as_str).collect();
+        let action = match args.as_slice() {
+            ["mine"] => Action::Mine,
+            ["publish", _, _, worker, reviewer] => Action::Publish { worker, reviewer, content: &body },
+            ["get", _, _] => Action::Get,
+            ["accept", _, _, sha] => Action::Accept(sha),
+            ["revoke", _, _, sha] => Action::Revoke(sha),
+            ["submit", _, _, sha] => Action::Submit(sha, &body),
+            ["review", _, _, sha, result, verdict] => Action::Review(sha, result, verdict),
+            _ => return Err("aca task ref publish|get|mine|accept|submit|review|revoke (aca help task)".into()),
+        };
+        let (n, rev) = if args.len() == 1 { (0, 0) } else { (task::number(args[1])?, task::number(args[2])?) };
+        println!("{}", store.reference(cfg, n, rev, action)?);
+        return Ok(0);
+    }
     let num = Tr::new("任务单号", "a task number");
     // Whose command this is: the session it runs in; outside any, yours
     let me = task::me(store);
@@ -1264,6 +1285,10 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
     };
     let mut out = vec![];
     for p in &plans {
+        if dry && json_out {
+            out.push(adopt_json(p, &p.tmux));
+            continue;
+        }
         if dry {
             println!("{}", tr!("将接管  {}", "would adopt  {}", adopt_line(store, p)));
             p.notes.iter().for_each(|n| println!("  · {n}"));
@@ -1285,7 +1310,7 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
         println!("  {group} · {}{args}", short_conv(&s.conv));
         p.notes.iter().for_each(|n| println!("  · {n}"));
     }
-    if json_out && !dry {
+    if json_out {
         println!("{}", serde_json::Value::Array(out));
     }
     if all && plans.is_empty() {
@@ -1502,7 +1527,8 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
     let Some(key) = key else {
         let mut any = false;
         for s in store.sessions(false)? {
-            let waiting = inbox::pending(&s.id).len();
+            let waiting =
+                inbox::list(&s.id)?.iter().filter(|(_, st)| matches!(st, inbox::Stage::Pending | inbox::Stage::Unconfirmed)).count();
             if waiting > 0 {
                 any = true;
                 println!(
@@ -1517,7 +1543,7 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         return Ok(0);
     };
     let s = store.get(&key)?;
-    let all = inbox::list(&s.id);
+    let all = inbox::list(&s.id)?;
     let tail = &all[all.len().saturating_sub(n)..];
     if json_out {
         let rows: Vec<serde_json::Value> = tail

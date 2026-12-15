@@ -16,8 +16,7 @@
 //! - **Queue** (Codex): `codex queue --thread <conversation> --message <text>`; the Codex window checks its queue every
 //!   10 seconds and starts a turn when idle. While it's running, waiting for your confirmation, or just interrupted with
 //!   Esc, don't queue yet: wait until its own turn finishes (Stop hook) and queue then
-//! - **Typing**: when the first two can't be used (a Claude with no doorbell connected, a Codex that hasn't been spoken
-//!   to yet, other agents). Only paste and press Enter when the other side is idle, you aren't typing in that pane, and
+//! - **Typing**: when the first two can't be used (a Claude with no doorbell connected, other agents). Only paste and press Enter when the other side is idle, you aren't typing in that pane, and
 //!   the input box has no unsent text of yours; otherwise look again after 20 seconds, and if it still can't, wait for
 //!   its next hook
 //!
@@ -77,6 +76,11 @@ pub struct Msg {
     /// The router prefixed this message with the user's words for this recipient.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quoted: bool,
+    /// Never retarget pending mail after a Codex thread change.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub target_thread: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub target_launch: String,
 }
 
 impl Msg {
@@ -96,10 +100,23 @@ pub const NATIVE: &str = crate::plugin::Channel::NATIVE;
 /// Which ones were delivered: `got` reached the other side; `queued` went into Codex's queue, but it hasn't been seen
 /// starting a turn for them yet
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 struct Ledger {
     got: Vec<String>,
     queued: Vec<String>,
+    // Persist before pasting. A crash or failed Enter leaves these for manual inspection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unconfirmed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    batches: Vec<QueueBatch>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct QueueBatch {
+    thread: String,
+    ids: Vec<String>,
+    tag: String,
+    digest: [u8; 32],
 }
 
 /// How far a message has got
@@ -109,6 +126,7 @@ pub enum Stage {
     /// Scheduled, not due yet
     Scheduled,
     Pending,
+    Unconfirmed,
     Queued,
     Got,
 }
@@ -118,6 +136,7 @@ impl Stage {
         match self {
             Stage::Scheduled => t!("定时", "scheduled"),
             Stage::Pending => t!("未送达", "not delivered"),
+            Stage::Unconfirmed => t!("未确认", "unconfirmed"),
             Stage::Queued => t!("排队中", "queued"),
             Stage::Got => t!("已送达", "delivered"),
         }
@@ -133,6 +152,7 @@ pub enum Sent {
     Bell,
     Queued,
     Typed,
+    Unconfirmed,
     /// Already delivered along with another sender's (see [`taken_along`])
     Delivered,
     /// Scheduled: delivered at this moment
@@ -148,7 +168,8 @@ impl Sent {
             Sent::Starting => t!("已启动新一班", "started a new shift").into(),
             Sent::Bell => t!("已按门铃", "rang the doorbell").into(),
             Sent::Queued => t!("已排入它的队列,空闲后会自动开始一轮", "queued; it starts a turn on its own once idle").into(),
-            Sent::Typed => t!("已输入并发送", "typed in and sent").into(),
+            Sent::Unconfirmed => t!("未确认,请检查目标窗格,不会自动重发", "unconfirmed, check the target pane, no automatic retry").into(),
+            Sent::Typed => t!("已按回车,收件未确认", "Enter pressed, receipt unconfirmed").into(),
             Sent::Delivered => t!("已送达", "delivered").into(),
             Sent::Scheduled(at) => tr!("{} 送达", "delivered at {}", crate::schedule::clock(*at, paths::now())),
             Sent::Held(why) => tr!("暂存:{why}", "kept: {why}"),
@@ -183,28 +204,82 @@ pub fn bell(id: &str) -> PathBuf {
 
 /// This inbox's lock: putting, taking and marking delivered all happen under it, so of two processes taking at once only
 /// one gets the messages
-fn lock(id: &str) -> Option<std::fs::File> {
-    let _ = std::fs::create_dir_all(paths::inbox_dir());
-    let f = std::fs::OpenOptions::new().create(true).append(true).open(paths::inbox_dir().join(format!("{id}.lock"))).ok()?;
-    let _ = f.lock();
-    Some(f)
+fn lock(id: &str) -> Res<std::fs::File> {
+    std::fs::create_dir_all(paths::inbox_dir()).map_err(mail_error)?;
+    let f =
+        std::fs::OpenOptions::new().create(true).append(true).open(paths::inbox_dir().join(format!("{id}.lock"))).map_err(mail_error)?;
+    f.lock().map_err(mail_error)?;
+    Ok(f)
 }
 
-pub fn all(id: &str) -> Vec<Msg> {
-    std::fs::read_to_string(file(id)).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+fn mail_error(e: impl std::fmt::Display) -> String {
+    tr!("收件箱读写失败: {e}", "inbox storage error: {e}")
 }
 
-fn ledger(id: &str) -> Ledger {
-    std::fs::read_to_string(ledger_file(id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+// Only a missing file represents a new inbox. Never replay delivered mail on a read or decode error.
+fn read(path: PathBuf) -> Res<Option<String>> {
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(e) => Err(mail_error(e)),
+    }
 }
 
-fn save(id: &str, l: &Ledger) {
-    let _ = paths::write_atomic(&ledger_file(id), &serde_json::to_string(l).unwrap_or_default());
+pub fn all(id: &str) -> Res<Vec<Msg>> {
+    read(file(id))?.unwrap_or_default().lines().map(|line| serde_json::from_str(line).map_err(mail_error)).collect()
+}
+
+fn ledger(id: &str) -> Res<Ledger> {
+    let file = ledger_file(id);
+    let state = read(file.clone())?;
+    let marker = read(file.with_extension("receipts"))?;
+    let head = Store::open()?.receipt_head(id)?;
+    match (head.as_deref(), marker.as_deref()) {
+        (Some(body), Some("2")) if state.as_deref() == Some(body) => {}
+        // Legacy installations wrote "1" or no marker. Upgrade at the next locked save.
+        (None, None) => {}
+        (None, Some("1")) if state.is_some() => {}
+        _ => return Err(mail_error("delivery ledger missing or stale, restore the committed snapshot")),
+    }
+    let Some(text) = state else { return Ok(Ledger::default()) };
+    let ledger: Ledger = serde_json::from_str(&text).map_err(mail_error)?;
+    let mut seen = std::collections::HashSet::new();
+    if ledger.got.iter().chain(&ledger.queued).chain(&ledger.unconfirmed).any(|id| id.is_empty() || !seen.insert(id))
+        || ledger.batches.iter().any(|batch| {
+            batch.thread.is_empty()
+                || batch.ids.is_empty()
+                || batch.ids.iter().any(|x| !ledger.queued.contains(x) && !ledger.unconfirmed.contains(x))
+        })
+    {
+        return Err(mail_error("inconsistent receipt ledger"));
+    }
+    Ok(ledger)
+}
+
+// Hold the mailbox lock. No output, event or external operation until both copies commit.
+// An interrupted write leaves a detectable mismatch, never an automatic replay.
+fn save(id: &str, l: &Ledger) -> Res<()> {
+    let state = ledger_file(id);
+    let body = serde_json::to_string(l).map_err(mail_error)?;
+    let store = Store::open()?;
+    let marker = state.with_extension("receipts");
+    if read(marker.clone())?.as_deref() != Some("2") {
+        let original = read(state.clone())?.unwrap_or_else(|| r#"{"got":[],"queued":[]}"#.to_string());
+        if !state.exists() {
+            paths::write_atomic(&state, &original).map_err(mail_error)?;
+        }
+        store.save_receipt_head(id, &original)?;
+        paths::write_atomic(&marker, "2").map_err(mail_error)?;
+    }
+    paths::write_atomic(&state, &body).map_err(mail_error)?;
+    store.save_receipt_head(id, &body)
 }
 
 fn stage(l: &Ledger, m: &Msg) -> Stage {
     if l.got.contains(&m.id) {
         Stage::Got
+    } else if l.unconfirmed.contains(&m.id) {
+        Stage::Unconfirmed
     } else if l.queued.contains(&m.id) {
         Stage::Queued
     } else {
@@ -213,9 +288,9 @@ fn stage(l: &Ledger, m: &Msg) -> Stage {
 }
 
 /// All messages, with how far each has got (`aca inbox`). Not delivered and not due yet = scheduled
-pub fn list(id: &str) -> Vec<(Msg, Stage)> {
-    let (l, now) = (ledger(id), paths::now());
-    all(id)
+pub fn list(id: &str) -> Res<Vec<(Msg, Stage)>> {
+    let (l, now) = (ledger(id)?, paths::now());
+    Ok(all(id)?
         .into_iter()
         .map(|m| {
             let st = match stage(&l, &m) {
@@ -224,17 +299,44 @@ pub fn list(id: &str) -> Vec<(Msg, Stage)> {
             };
             (m, st)
         })
-        .collect()
+        .collect())
 }
 
 /// Not delivered yet: hasn't reached the other side and isn't queued; a scheduled one counts only once it's due
 pub fn pending(id: &str) -> Vec<Msg> {
-    list(id).into_iter().filter(|(_, s)| *s == Stage::Pending).map(|(m, _)| m).collect()
+    local_pending(id).unwrap_or_default()
+}
+
+/// Central eligibility gate. Queue mail is never released via bell, handoff, wait or typing.
+/// Empty legacy targets cannot be retroactively associated with a Queue launch.
+fn local_pending(id: &str) -> Res<Vec<Msg>> {
+    let s = Store::open()?.get(id)?;
+    if s.id != id || !matches!(agent::of(&crate::config::load(), &s)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
+        return Ok(vec![]);
+    }
+    eligible(&s, None)
+}
+
+fn eligible(s: &Session, queue: Option<&Run>) -> Res<Vec<Msg>> {
+    let mut mail = try_pending(&s.id)?;
+    mail.retain(|m| {
+        m.to == s.id
+            && match queue {
+                None => m.target_thread.is_empty() && m.target_launch.is_empty(),
+                Some(r) if !m.target_thread.is_empty() => m.target_thread == r.conv,
+                Some(r) => !m.target_launch.is_empty() && m.target_launch == r.queue_launch && r.queue_first_thread == r.conv,
+            }
+    });
+    Ok(mail)
+}
+
+fn try_pending(id: &str) -> Res<Vec<Msg>> {
+    Ok(list(id)?.into_iter().filter(|(_, s)| *s == Stage::Pending).map(|(m, _)| m).collect())
 }
 
 /// Scheduled and not due yet, the earliest first (marked ◷ in the list; a session that has any isn't stopped while idle)
 pub fn scheduled(id: &str) -> Vec<Msg> {
-    let mut v: Vec<Msg> = list(id).into_iter().filter(|(_, s)| *s == Stage::Scheduled).map(|(m, _)| m).collect();
+    let mut v: Vec<Msg> = list(id).unwrap_or_default().into_iter().filter(|(_, s)| *s == Stage::Scheduled).map(|(m, _)| m).collect();
     v.sort_by_key(|m| m.at);
     v
 }
@@ -249,21 +351,24 @@ pub fn scheduled_as_due(id: &str) -> Vec<Due> {
 
 /// Whether there's anything to wake it for
 pub fn wants_wake(id: &str) -> bool {
-    pending(id).iter().any(|m| m.wake)
+    try_pending(id).is_ok_and(|mail| mail.iter().any(|m| m.wake))
 }
 
 /// Puts a message into `m.to`'s inbox, filling in the id and time; if the same sender said too much within 10 minutes,
 /// it's stored without waking. Returns the message put in
-pub fn post(mut m: Msg) -> Msg {
+pub fn post(mut m: Msg) -> Res<Msg> {
     m.id = format!("m{}", paths::short_id());
     m.ts = paths::now();
     let braked = {
-        let _l = lock(&m.to);
-        let msgs = all(&m.to);
+        let _l = lock(&m.to)?;
+        let msgs = all(&m.to)?;
+        while msgs.iter().any(|existing| existing.id == m.id) {
+            m.id = format!("m{}", paths::short_id());
+        }
         let recent = msgs.iter().filter(|x| x.from == m.from && m.ts.saturating_sub(x.ts) < BRAKE_SECS).count();
         let braked = m.wake && recent >= BRAKE;
         m.wake &= !braked;
-        append_locked(&m.to, msgs, std::slice::from_ref(&m));
+        append_locked(&m.to, msgs, std::slice::from_ref(&m))?;
         braked && recent == BRAKE
     };
     sent(&m);
@@ -271,20 +376,23 @@ pub fn post(mut m: Msg) -> Msg {
     if braked {
         event::emit("message.throttled", &m.to, json!({ "from": m.from, "count": BRAKE, "secs": BRAKE_SECS }));
     }
-    m
+    Ok(m)
 }
 
 /// Adds `new` to the end of `to`'s inbox, tidying it once it's grown big (call under the lock; `msgs` is what's in it now)
-fn append_locked(to: &str, mut msgs: Vec<Msg>, new: &[Msg]) {
+fn append_locked(to: &str, mut msgs: Vec<Msg>, new: &[Msg]) -> Res<()> {
     msgs.extend_from_slice(new);
     if msgs.len() >= TIDY_AT {
         return tidy(to, msgs);
     }
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file(to)) {
-        let text: String = new.iter().map(|m| format!("{}\n", serde_json::to_string(m).unwrap_or_default())).collect();
-        let _ = f.write_all(text.as_bytes());
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file(to)).map_err(mail_error)?;
+    let mut text = Vec::new();
+    for m in new {
+        serde_json::to_writer(&mut text, m).map_err(mail_error)?;
+        text.push(b'\n');
     }
+    f.write_all(&text).map_err(mail_error)
 }
 
 /// The `message.sent` line in the event stream
@@ -308,8 +416,8 @@ pub fn native(to: &str, got: Vec<agent::Native>) {
         return;
     }
     let senders = with_socket();
-    let _l = lock(to);
-    let msgs = all(to);
+    let Ok(_l) = lock(to) else { return };
+    let Ok(msgs) = all(to) else { return };
     let mut new: Vec<Msg> = vec![];
     for n in got {
         let id = format!("c{}", n.id.chars().filter(char::is_ascii_hexdigit).take(8).collect::<String>());
@@ -332,9 +440,14 @@ pub fn native(to: &str, got: Vec<agent::Native>) {
     if new.is_empty() {
         return;
     }
-    append_locked(to, msgs, &new);
+    if let Err(e) = append_locked(to, msgs, &new) {
+        eprintln!("{e}");
+        return;
+    }
     new.iter().for_each(sent);
-    mark_locked(to, &new.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), "native");
+    if let Err(e) = mark_locked(to, &new.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), "native") {
+        eprintln!("{e}");
+    }
 }
 
 /// The sessions whose Claude has told aca its inbox socket, the most recently active first (a socket's name is a process id,
@@ -365,73 +478,105 @@ fn sent_by(r: &Run, n: &agent::Native) -> bool {
 
 /// Tidy: keep every undelivered one and only the latest few delivered; the delivered ids on record are trimmed to the
 /// ones still there too (call under the lock)
-fn tidy(id: &str, msgs: Vec<Msg>) {
-    let mut l = ledger(id);
-    let done: Vec<usize> = msgs.iter().enumerate().filter(|(_, m)| stage(&l, m) != Stage::Pending).map(|(i, _)| i).collect();
+fn tidy(id: &str, msgs: Vec<Msg>) -> Res<()> {
+    let mut l = ledger(id)?;
+    let done: Vec<usize> = msgs.iter().enumerate().filter(|(_, m)| stage(&l, m) == Stage::Got).map(|(i, _)| i).collect();
     let drop: std::collections::HashSet<usize> = done[..done.len().saturating_sub(KEEP_DONE)].iter().copied().collect();
     let kept: Vec<Msg> = msgs.into_iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, m)| m).collect();
-    let text: String = kept.iter().map(|m| format!("{}\n", serde_json::to_string(m).unwrap_or_default())).collect();
-    let _ = paths::write_atomic(&file(id), &text);
+    let mut text = String::new();
+    for m in &kept {
+        text.push_str(&serde_json::to_string(m).map_err(mail_error)?);
+        text.push('\n');
+    }
+    paths::write_atomic(&file(id), &text).map_err(mail_error)?;
     l.got.retain(|x| kept.iter().any(|m| &m.id == x));
     l.queued.retain(|x| kept.iter().any(|m| &m.id == x));
-    save(id, &l);
+    // The message file is committed. A failed prune only leaves stale ids. Reporting a failed
+    // post here would cause the sender to retry a message already in the inbox.
+    if let Err(e) = save(id, &l) {
+        eprintln!("{e}");
+    }
+    Ok(())
 }
 
 /// Marks as delivered (call under the lock), emitting a `message.delivered` for each; already marked ones aren't emitted
 /// again
-fn mark_locked(id: &str, ids: &[String], how: &str) {
-    let mut l = ledger(id);
+fn mark_locked(id: &str, ids: &[String], how: &str) -> Res<()> {
+    let mut l = ledger(id)?;
     let fresh: Vec<&String> = ids.iter().filter(|x| !l.got.contains(x)).collect();
     if fresh.is_empty() {
-        return;
+        return Ok(());
     }
     l.got.extend(fresh.iter().map(|x| x.to_string()));
+    l.unconfirmed.retain(|x| !ids.contains(x));
     l.queued.retain(|x| !ids.contains(x));
-    save(id, &l);
+    l.batches.retain(|b| !b.ids.iter().any(|x| ids.contains(x)));
+    save(id, &l)?;
     for x in fresh {
         event::emit("message.delivered", id, json!({ "id": x, "how": how }));
     }
+    Ok(())
 }
 
-pub fn mark(id: &str, ids: &[String], how: &str) {
-    let _l = lock(id);
-    mark_locked(id, ids, how);
+pub fn mark(id: &str, ids: &[String], how: &str) -> Res<()> {
+    let _l = lock(id)?;
+    let pending = local_pending(id)?;
+    let matching: Vec<_> = pending.into_iter().filter(|m| ids.contains(&m.id)).map(|m| m.id).collect();
+    mark_locked(id, &matching, how)
 }
 
 /// The doorbell rang: take every undelivered one out and mark them delivered. Only taken if there's one to wake for; if
 /// there are only non-waking ones, leave them to be carried along next time
-pub fn take(id: &str) -> Vec<Msg> {
-    let _l = lock(id);
+pub fn take(id: &str) -> Res<Vec<Msg>> {
+    let _l = lock(id)?;
     if runtime::load(id).opening_mail.is_some() {
-        return vec![];
+        return Ok(vec![]);
     }
-    let p = pending(id);
+    let p = local_pending(id)?;
     if !p.iter().any(|m| m.wake) {
-        return vec![];
+        return Ok(vec![]);
     }
-    mark_locked(id, &p.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), "bell");
-    p
+    mark_locked(id, &p.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), "bell")?;
+    Ok(p)
 }
 
-/// Queued in Codex's queue: doesn't count as delivered yet, only once it starts a turn for them (the original text shows up
-/// in UserPromptSubmit). Call under the lock: marked before `codex queue` runs, this is how a delivery claims them, so
-/// another one running at the same moment doesn't queue them again
-fn mark_queued_locked(id: &str, ids: &[String]) {
-    let mut l = ledger(id);
-    l.queued.extend(ids.iter().filter(|x| !l.queued.contains(x) && !l.got.contains(x)).cloned().collect::<Vec<_>>());
-    save(id, &l);
+fn queue_digest(input: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(input.as_bytes()).into()
 }
 
-/// Queueing them failed: undelivered again, for the next attempt
-fn unqueue(id: &str, ids: &[String]) {
-    let _l = lock(id);
-    let mut l = ledger(id);
-    l.queued.retain(|x| !ids.contains(x));
-    save(id, &l);
+/// Reserve before spawning. A crash, timeout or non-zero exit cannot prove non-delivery.
+fn reserve_queue(id: &str, thread: &str, msgs: &[Msg], input: &str) -> Res<(Vec<String>, String)> {
+    let mut l = ledger(id)?;
+    let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
+    let tag = format!("[aca queue {} {}]", paths::uuid4(), ids.join(","));
+    let wire = format!("{input}\n{tag}");
+    l.unconfirmed.extend(ids.iter().cloned());
+    l.batches.push(QueueBatch { thread: thread.into(), ids: ids.clone(), tag, digest: queue_digest(&wire) });
+    save(id, &l)?;
+    Ok((ids, wire))
+}
+
+fn queued(id: &str, ids: &[String]) -> Res<Sent> {
+    let _mail = lock(id)?;
+    let mut l = ledger(id)?;
+    if ids.iter().all(|x| l.got.contains(x)) {
+        return Ok(Sent::Delivered);
+    }
+    if !l.batches.iter().any(|b| b.ids == ids) {
+        return Ok(Sent::Unconfirmed);
+    }
+    l.unconfirmed.retain(|x| !ids.contains(x));
+    l.queued.extend(ids.iter().filter(|x| !l.got.contains(x)).cloned());
+    save(id, &l)?;
+    Ok(Sent::Queued)
 }
 
 pub fn remove(id: &str) {
-    for ext in ["jsonl", "state", "bell", "lock", "shift"] {
+    if let Ok(store) = Store::open() {
+        let _ = store.forget_receipts(id);
+    }
+    for ext in ["jsonl", "state", "receipts", "bell", "lock", "shift"] {
         let _ = std::fs::remove_file(paths::inbox_dir().join(format!("{id}.{ext}")));
     }
 }
@@ -514,17 +659,51 @@ fn hears_done(cfg: &Config, s: &Session) -> bool {
     !s.parent.is_empty() && wanted(&runtime::load(&s.id).notify, &cfg.inbox.notify, "done")
 }
 
-/// The queued messages whose original text is in this user message: Codex started a turn for them
-fn queued_in(id: &str, prompt: &str) -> Vec<String> {
-    let queued = ledger(id).queued;
-    if queued.is_empty() {
+fn bound(r: &Run, pane: &backend::Pane) -> bool {
+    r.queue_binding.as_ref().is_some_and(|(thread, handle, pid)| {
+        !thread.is_empty() && *thread == r.conv && *handle == pane.pane && *pid == pane.pid && !pane.dead
+    })
+}
+
+/// A thread claimed by two live sessions cannot identify the intended recipient.
+pub(crate) fn verified_pane(id: &str, r: &Run) -> Option<String> {
+    let panes = backend::get().panes();
+    let pane = backend::agent_pane(&panes, id)?;
+    if !r.current_shift() || !bound(r, pane) {
+        return None;
+    }
+    for other in panes.iter().filter(|p| !p.id.is_empty() && !p.dead && p.id != id) {
+        let peer = runtime::load(&other.id);
+        if peer.conv == r.conv && bound(&peer, other) {
+            return None;
+        }
+    }
+    Some(pane.pane.clone())
+}
+
+fn queue_target(s: &Session, r: &Run, pane: &str) -> bool {
+    (s.conv.is_empty() || s.conv == r.conv) && verified_pane(&s.id, r).as_deref() == Some(pane)
+}
+
+/// Match a complete ACA-generated queue input, never a substring or an untagged body.
+fn queued_in(id: &str, thread: Option<&str>, prompt: &str) -> Vec<String> {
+    let Some(thread) = thread.filter(|t| !t.is_empty()) else { return vec![] };
+    let r = runtime::load(id);
+    if r.conv != thread || verified_pane(id, &r).is_none_or(|p| backend::get().self_pane().as_ref() != Some(&p)) {
         return vec![];
     }
-    all(id)
+    let Ok(l) = ledger(id) else { return vec![] };
+    let tag = prompt.lines().last();
+    l.batches
         .into_iter()
-        .filter(|m| queued.contains(&m.id) && !m.text.trim().is_empty() && prompt.contains(m.text.trim()))
-        .map(|m| m.id)
-        .collect()
+        .find(|b| {
+            b.thread == thread
+                && tag == Some(&b.tag)
+                && b.digest == queue_digest(prompt)
+                && b.ids.iter().all(|x| l.queued.contains(x) || l.unconfirmed.contains(x))
+        })
+        .map(|b| b.ids)
+        .unwrap_or_default()
 }
 
 /// Whether the input box has unsent text of yours: find the last line starting with `mark` (that's the input box) and look
@@ -687,10 +866,15 @@ pub fn notify(id: &str, ev: &str, cfg: &Config) {
     };
     let Ok(store) = Store::open() else { return };
     let Ok(s) = store.get(id) else { return };
-    for msg in notices(&store, &s, &runtime::load(id), ev, short, cfg) {
-        let m = post(msg);
-        if m.wake {
-            later(&m.to, 0, &[]);
+    for mut msg in notices(&store, &s, &runtime::load(id), ev, short, cfg) {
+        let Ok(to) = store.get(&msg.to) else { continue };
+        if bind_target(cfg, &to, &mut msg).is_err() {
+            continue;
+        }
+        match post(msg) {
+            Ok(m) if m.wake => later(&m.to, 0, &[]),
+            Ok(_) => {}
+            Err(e) => eprintln!("{e}"),
         }
     }
 }
@@ -765,16 +949,16 @@ fn quote(words: &mut UserWords, title: &str, to: &str) -> String {
 }
 
 /// The receiving side, in its own hook (waits for nothing):
-/// - The prompt of this turn contains the original text of queued messages: mark them delivered
+/// - The prompt matches a queue batch on its target thread: mark them delivered
 /// - The turn finished, or it just started: if anything is undelivered, start a detached delivery process (for doorbell
 ///   tools just starting, `aca inbox watch` handles it)
-pub fn on_hook(id: &str, ev: &str, prompt: &str, bell_agent: bool) {
+pub fn on_hook(id: &str, ev: &str, prompt: &str, bell_agent: bool, thread: Option<&str>) {
     if ev == "UserPromptSubmit" {
-        let ids = queued_in(id, prompt);
+        let Ok(_mail) = lock(id) else { return };
+        let ids = queued_in(id, thread, prompt);
         let router = Store::open().is_ok_and(|st| st.router_role(id).ok().flatten().is_some());
         if router || !ids.is_empty() || runtime::load(id).router_input.is_some() {
-            let _mail = lock(id);
-            let queued: Vec<_> = all(id).into_iter().filter(|m| ids.contains(&m.id)).collect();
+            let queued: Vec<_> = all(id).unwrap_or_default().into_iter().filter(|m| ids.contains(&m.id)).collect();
             let mut confirmed = vec![];
             runtime::update(id, |r| {
                 if !r.current_shift() {
@@ -800,10 +984,14 @@ pub fn on_hook(id: &str, ev: &str, prompt: &str, bell_agent: bool) {
                     r.user_words = words;
                 }
             });
-            mark_locked(id, &confirmed, "handoff");
+            if let Err(e) = mark_locked(id, &confirmed, "handoff") {
+                eprintln!("{e}");
+            }
         }
         if !ids.is_empty() {
-            mark(id, &ids, "queue");
+            if let Err(e) = mark_locked(id, &ids, "queue") {
+                eprintln!("{e}");
+            }
         }
     }
     if matches!(ev, "Stop" | "StopFailure" | "Interrupt" | "SessionEnd") {
@@ -932,7 +1120,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     let shift = crate::router::shift_lock(store, cfg, &s)?;
     let slot = backend::find(&s.id);
     let pane = slot.as_ref().filter(|p| !p.dead);
-    let mut msgs = pending(&s.id);
+    let mut msgs = try_pending(&s.id)?;
     if !msgs.iter().any(|m| m.wake) {
         return Ok(Sent::Nothing);
     }
@@ -942,11 +1130,11 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
             return Ok(Sent::Starting);
         }
         // The hook may have acknowledged the opening while we checked the pane. Take a consistent new batch.
-        let _mail = lock(&s.id);
+        let _mail = lock(&s.id)?;
         if runtime::load(&s.id).opening_mail.is_some() {
             return Ok(Sent::Held(t!("等新一班接收交接", "waiting for the new shift to receive its handoff").into()));
         }
-        msgs = pending(&s.id);
+        msgs = try_pending(&s.id)?;
         if !msgs.iter().any(|m| m.wake) {
             return Ok(Sent::Nothing);
         }
@@ -958,153 +1146,144 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     {
         return held(&why);
     }
-    let sent = match agent.delivery() {
+    match agent.delivery() {
         Delivery::Keep => {
             held(t!("它是 shell,不会输入到其中;可在 aca inbox 中查看", "it's a shell, nothing is typed into it; see aca inbox"))
         }
         Delivery::Bell if pane.is_none() => held(NOT_RUNNING.get()),
         Delivery::Bell if r.bell => {
             // A concurrent sender or FileChanged hook may have taken the first snapshot.
-            let _mail = lock(&s.id);
-            let mut msgs = pending(&s.id);
+            let _mail = lock(&s.id)?;
+            let mut msgs = eligible(&s, None)?;
             let ids: Vec<String> = msgs.iter().filter(|m| m.wake).map(|m| m.id.clone()).collect();
             if ids.is_empty() {
                 return Ok(Sent::Nothing);
             }
             msgs.retain(Msg::carries_user_words);
-            // A connected bell takes over immediately if typing is held or fails.
-            if !msgs.is_empty() && matches!(type_in(cfg, &s, &*agent, pane.unwrap(), &msgs, true), Ok(Sent::Typed)) {
-                mark_locked(&s.id, &msgs.into_iter().map(|m| m.id).collect::<Vec<_>>(), "type");
-                return Ok(Sent::Typed);
+            // A connected bell may take over only before a paste is attempted.
+            if !msgs.is_empty()
+                && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) = type_in_locked(cfg, &s, &*agent, pane.unwrap(), &msgs, true)
+            {
+                return Ok(sent);
             }
             ring(&s.id);
             later(&s.id, BELL_CHECK_SECS, &["--check", &ids.join(",")]);
             Ok(Sent::Bell)
         }
         // Not into a cage's queue: that's a Codex run here on its config directory, which the one inside has open too
-        Delivery::Queue if !r.conv.is_empty() && crate::sandbox::cage_of_session(cfg, &s).is_none() => {
-            if pane.is_some() {
-                match status::one(cfg, &s, true).state {
-                    State::Running => {
-                        return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
-                    }
-                    State::Ask => {
-                        return wait_turn(
-                            &s.id,
-                            retry,
-                            t!(
-                                "它正在等待确认:确认后、本轮结束时再排入",
-                                "it's waiting for a confirmation: queued once that's answered and the turn ends"
-                            ),
-                        );
-                    }
-                    // In an interrupted conversation Codex doesn't start on queued messages by itself either (same after exiting and
-                    // resuming; tested on 0.162): wait for the next turn to finish normally
-                    _ if r.event == "Interrupt" => {
-                        return held(t!(
-                            "你刚按 Esc 中断了它:下一轮结束后再送达",
-                            "you just interrupted it with Esc: delivered after your next turn ends"
-                        ));
-                    }
-                    _ => {}
-                }
+        Delivery::Queue => {
+            if crate::sandbox::cage_of_session(cfg, &s).is_some() || !pane.is_some_and(|p| queue_target(&s, &r, &p.pane)) {
+                return held(t!("无法确认目标对话,不输入", "unverified target thread, no input"));
             }
-            // Another delivery may be running for it right now (a second sender, its own end of turn) and have read the same
-            // undelivered ones: claim them under the lock first. `codex queue` takes a second or more, so it runs outside the
-            // lock; what doesn't get in is released again
-            let ids: Vec<String> = {
-                let _mail = lock(&s.id);
-                msgs = pending(&s.id);
+            match status::one(cfg, &s, true).state {
+                State::Running => {
+                    return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
+                }
+                State::Ask => {
+                    return wait_turn(
+                        &s.id,
+                        retry,
+                        t!(
+                            "它正在等待确认:确认后、本轮结束时再排入",
+                            "it's waiting for a confirmation: queued once that's answered and the turn ends"
+                        ),
+                    );
+                }
+                // In an interrupted conversation Codex doesn't start on queued messages by itself either (same after exiting and
+                // resuming; tested on 0.162): wait for the next turn to finish normally
+                _ if r.event == "Interrupt" => {
+                    return held(t!(
+                        "你刚按 Esc 中断了它:下一轮结束后再送达",
+                        "you just interrupted it with Esc: delivered after your next turn ends"
+                    ));
+                }
+                State::Idle | State::Unread => {}
+                _ => return held(t!("无法确认目标状态", "cannot verify target state")),
+            }
+            let (ids, wire) = {
+                let _mail = lock(&s.id)?;
+                let current = runtime::load(&s.id);
+                if current.conv != r.conv || !pane.is_some_and(|p| queue_target(&s, &current, &p.pane)) {
+                    return held(t!("目标对话已改变", "target thread changed"));
+                }
+                msgs = eligible(&s, Some(&current))?;
                 if !msgs.iter().any(|m| m.wake) {
-                    return Ok(Sent::Nothing);
+                    return held(t!("没有匹配此对话的消息", "no pending message for this thread"));
                 }
-                let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
-                mark_queued_locked(&s.id, &ids);
-                ids
+                reserve_queue(&s.id, &r.conv, &msgs, &render_as_input(&msgs, paths::now(), &s.parent))?
             };
-            match enqueue(cfg, &s, &*agent, &r.conv, &render_as_input(&msgs, paths::now(), &s.parent)) {
-                Ok(()) => Ok(Sent::Queued),
-                Err(e) if pane.is_none() => {
-                    unqueue(&s.id, &ids);
-                    held(&tr!(
-                        "无法排入它的队列({e}),且它未运行:启动后再送达",
-                        "can't queue it ({e}) and it isn't running: delivered when it starts"
-                    ))
-                }
-                // Still claimed while typing, so nobody queues them meanwhile; typed ones are marked delivered below
-                Err(_) => {
-                    let typed = type_in(cfg, &s, &*agent, pane.unwrap(), &msgs, retry);
-                    if !matches!(typed, Ok(Sent::Typed)) {
-                        unqueue(&s.id, &ids);
-                    }
-                    typed
-                }
+            if enqueue(cfg, &s, &*agent, &r.conv, &wire).is_err() {
+                return Ok(Sent::Unconfirmed);
             }
+            Ok(queued(&s.id, &ids).unwrap_or(Sent::Unconfirmed))
         }
         _ => match pane {
             None => held(NOT_RUNNING.get()),
             // Another delivery may be typing the same undelivered ones right now (a second sender, its own end of turn): take a
             // fresh batch, type it and mark it under the lock, as the doorbell does, so each goes in once
             Some(p) => {
-                let _mail = lock(&s.id);
-                let msgs = pending(&s.id);
+                let _mail = lock(&s.id)?;
+                let msgs = eligible(&s, None)?;
                 if !msgs.iter().any(|m| m.wake) {
                     return Ok(Sent::Nothing);
                 }
-                let typed = type_in(cfg, &s, &*agent, p, &msgs, retry);
-                if matches!(typed, Ok(Sent::Typed)) {
-                    mark_locked(&s.id, &msgs.into_iter().map(|m| m.id).collect::<Vec<_>>(), "type");
-                }
-                return typed;
+                type_in_locked(cfg, &s, &*agent, p, &msgs, retry)
             }
         },
-    }?;
-    if sent == Sent::Typed {
-        mark(&s.id, &msgs.into_iter().map(|m| m.id).collect::<Vec<_>>(), "type");
     }
-    Ok(sent)
 }
 
-/// Queue for Codex: first write with `-c` in our own process (without bringing up the background service); if this
-/// account already has a background service running it refuses, so hand it to that service
+/// One attempt only. Even an error mentioning a daemon may follow acceptance.
 fn enqueue(cfg: &Config, s: &Session, agent: &dyn Agent, conv: &str, text: &str) -> Res<()> {
-    let run = |shared: bool| -> Res<()> {
-        let l = agent::tool_cmd(cfg, s, &agent.queue_args(conv, text, shared))?;
-        let mut c = Command::new(&l.argv[0]);
-        c.args(&l.argv[1..]).envs(l.env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-        // Wrapped in a script (changing colors per pane): don't let it think it was started inside some pane
-        c.env_remove("TMUX").env_remove("TMUX_PANE");
-        if std::path::Path::new(&s.dir).is_dir() {
-            c.current_dir(&s.dir);
+    let l = agent::tool_cmd(cfg, s, &agent.queue_args(conv, text, false))?;
+    let mut c = Command::new(&l.argv[0]);
+    c.args(&l.argv[1..]).envs(l.env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Wrapped in a script (changing colors per pane): don't let it think it was started inside some pane
+    c.env_remove("TMUX").env_remove("TMUX_PANE");
+    if std::path::Path::new(&s.dir).is_dir() {
+        c.current_dir(&s.dir);
+    }
+    let mut child = c.spawn().map_err(|e| tr!("无法启动:{e}", "can't start: {e}"))?;
+    let t = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
         }
-        let mut child = c.spawn().map_err(|e| tr!("无法启动:{e}", "can't start: {e}"))?;
-        let t = Instant::now();
-        let status = loop {
-            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-                break st;
-            }
-            if t.elapsed() > Duration::from_secs(20) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(t!("20 秒内无响应", "no answer within 20 seconds").into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
+        if t.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(t!("20 秒内无响应", "no answer within 20 seconds").into());
         }
-        if status.success() { Ok(()) } else { Err(clip(err.trim(), 300)) }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    match run(false) {
-        Err(e) if e.contains("daemon is running") => run(true),
-        other => other,
+    if status.success() { Ok(()) } else { Err(status.to_string()) }
+}
+
+/// Shared final screen check for explicit send and inbox paste.
+pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, pane: &str) -> Option<&'static str> {
+    let unknown = t!("屏幕上找不到它的输入框", "cannot verify an empty input box");
+    let Some(current) = backend::find(&s.id).filter(|p| !p.dead && p.pane == pane) else { return Some(unknown) };
+    if agent.delivery() == Delivery::Queue && !queue_target(s, &runtime::load(&s.id), &current.pane) {
+        return Some(t!("无法确认目标对话", "cannot verify target thread"));
+    }
+    if backend::typing(pane, TYPING_SECS) {
+        return Some(t!("你正在该窗格中输入", "you're typing in that pane"));
+    }
+    let lines = backend::capture_ansi(pane);
+    let plain_lines: Vec<_> = lines.iter().map(|l| plain(l)).collect();
+    if !agent.composer_visible(&plain_lines) {
+        return Some(unknown);
+    }
+    match agent.prompt_mark().and_then(|m| draft(m, &lines)) {
+        Some(false) => None,
+        Some(true) => Some(t!("输入框中有你未发送的内容", "its input box has text you haven't sent")),
+        None => Some(unknown),
     }
 }
 
 /// Delivers by typing: only types when it's idle, you aren't typing in that pane, and the input box has no unsent text of
 /// yours; otherwise look again after a while
-fn type_in(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
+fn type_in_locked(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
     let why = match status::one(cfg, s, true).state {
         State::Running => return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn")),
         State::Ask => {
@@ -1114,12 +1293,8 @@ fn type_in(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::Pane, m
                 t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
             );
         }
-        _ if backend::typing(&pane.pane, TYPING_SECS) => Some(t!("你正在该窗格中输入", "you're typing in that pane")),
-        _ => match agent.prompt_mark().map(|m| draft(m, &backend::capture_ansi(&pane.pane))) {
-            Some(Some(true)) => Some(t!("输入框中有你未发送的内容", "its input box has text you haven't sent")),
-            Some(None) => Some(t!("屏幕上找不到它的输入框", "can't find its input box on screen")),
-            _ => None,
-        },
+        State::Idle | State::Unread => input_blocked(s, agent, &pane.pane),
+        _ => Some(t!("无法确认输入状态", "cannot verify input state")),
     };
     if let Some(why) = why {
         // You're typing, or there's a draft: look again after a while; if it still can't, wait for its next hook
@@ -1129,14 +1304,35 @@ fn type_in(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::Pane, m
         return Ok(Sent::Held(why.into()));
     }
     let input = render_as_input(msgs, paths::now(), &s.parent);
-    backend::paste(&pane.pane, backend::Paste::Text(&input))?;
+    // Callers hold the inbox lock across this reservation and the terminal side effect.
+    // A backend error may follow a partial paste. Never try another transport.
+    let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
+    let mut claimed = ledger(&s.id)?;
+    claimed.unconfirmed.extend(ids.iter().cloned());
+    save(&s.id, &claimed)?;
+    if backend::paste(&pane.pane, backend::Paste::Text(&input)).is_err() {
+        return Ok(Sent::Unconfirmed);
+    }
     let words = opening_words(msgs);
     if words.as_ref().is_some_and(|w| !w.via.is_empty()) || Store::open().is_ok_and(|st| crate::task::is_router(&st, s)) {
         runtime::update(&s.id, |r| r.router_input = Some((pasted_input_hash(r, &input), words)));
     }
     std::thread::sleep(Duration::from_millis(150));
-    backend::get().keys(&pane.pane, &[backend::Key::Enter])?;
+    if backend::get().keys(&pane.pane, &[backend::Key::Enter]).is_err() {
+        return Ok(Sent::Unconfirmed);
+    }
     Ok(Sent::Typed)
+}
+
+fn bind_target(cfg: &Config, to: &Session, msg: &mut Msg) -> Res<()> {
+    if agent::of(cfg, to)?.0.delivery() == Delivery::Queue {
+        let r = runtime::load(&to.id);
+        msg.target_thread = if r.conv.is_empty() { to.conv.clone() } else { r.conv };
+        if msg.target_thread.is_empty() {
+            msg.target_launch = if r.queue_launch.is_empty() { "unbound".into() } else { r.queue_launch };
+        }
+    }
+    Ok(())
 }
 
 /// `aca msg`: puts a message in the other side's inbox and tries delivering it at once. Called from inside a session, the
@@ -1195,13 +1391,14 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to:
     // Preserve whitespace and long pastes in the input box and the router's handoff.
     let keep_words = me.is_none() && msg.what.is_empty() && (crate::task::is_router(store, &to) || (at == 0 && connected_bell(cfg, &to)));
     if !keep_words {
-        msg.text = clip(crate::task::said(store, me.as_ref(), &msg.text), 4000);
+        msg.text = crate::task::said(store, me.as_ref(), &msg.text).to_owned();
         if at == 0 && msg.what.is_empty() {
             msg.prepend_quote(&router_quote(store, me.as_ref(), &to.id));
         }
     }
+    bind_target(cfg, &to, &mut msg)?;
     let what = if !msg.what.is_empty() && crate::task::is_router(store, &to) { msg.what } else { String::new() };
-    let m = post(Msg { from, who, to: to.id.clone(), kind: "msg".into(), wake: true, what, ..msg });
+    let m = post(Msg { from, who, to: to.id.clone(), kind: "msg".into(), wake: true, what, ..msg })?;
     if m.wake && at > paths::now() {
         later_at(&to.id, at);
         return Ok((m, Sent::Scheduled(at)));
@@ -1222,7 +1419,11 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to:
         let e = clip(e.trim(), 300);
         Sent::Held(tr!("无法送达({e}),{RETRY_SECS} 秒后重试一次", "couldn't deliver it ({e}); trying once more in {RETRY_SECS} seconds"))
     });
-    let sent = taken_along(sent, stage(&ledger(&to.id), &m));
+    let sent = match ledger(&to.id) {
+        Ok(l) => taken_along(sent, stage(&l, &m)),
+        Err(_) if sent == Sent::Unconfirmed => sent,
+        Err(e) => Sent::Held(e),
+    };
     Ok((m, sent))
 }
 
@@ -1231,6 +1432,8 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to:
 /// to wake it)
 fn taken_along(sent: Sent, st: Stage) -> Sent {
     match (sent, st) {
+        (Sent::Typed, Stage::Unconfirmed) => Sent::Typed,
+        (_, Stage::Unconfirmed) => Sent::Unconfirmed,
         (Sent::Nothing, Stage::Queued) => Sent::Queued,
         (Sent::Nothing, Stage::Got) => Sent::Delivered,
         (sent, _) => sent,
@@ -1247,32 +1450,38 @@ pub fn take_cmd() -> i32 {
     if std::env::var_os("CLAUDE_JOB_DIR").is_some() {
         return 0;
     }
-    let Some(text) = take_bell(&id) else { return 0 };
+    let text = match take_bell(&id) {
+        Ok(Some(text)) => text,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     eprint!("{text}");
     2
 }
 
-fn take_bell(id: &str) -> Option<String> {
-    let store = Store::open().ok();
-    let session = store.as_ref().and_then(|st| st.get(id).ok());
-    let _shift = match (store.as_ref(), session.as_ref()) {
-        (Some(st), Some(s)) => crate::router::shift_lock(st, &crate::config::load(), s).ok()?,
-        _ => None,
-    };
+fn take_bell(id: &str) -> Res<Option<String>> {
+    let store = Store::open()?;
+    let me = store.get(id)?;
+    if me.id != id {
+        return Err(t!("收件箱需要完整会话 id", "inbox requires the full session id").into());
+    }
+    let _shift = crate::router::shift_lock(&store, &crate::config::load(), &me)?;
     let r = runtime::load(id);
     if !r.current_shift() {
-        return None;
+        return Ok(None);
     }
     // Compacting, or about to: they stay for its PostCompact to deliver (see `held_for_compaction`)
     if crate::session::compaction_hold(&r, paths::now()).is_some() {
-        return None;
+        return Ok(None);
     }
-    let got = take(id);
+    let got = take(id)?;
     if got.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let me = session.unwrap_or_default();
-    let router = store.as_ref().is_some_and(|st| crate::task::is_router(st, &me));
+    let router = crate::task::is_router(&store, &me);
     let words = opening_words(&got);
     runtime::update(id, |r| {
         if !matches!(r.status.as_str(), "running" | "waiting") {
@@ -1284,7 +1493,7 @@ fn take_bell(id: &str) -> Option<String> {
             r.bell_via = Some(r.turn_via.clone());
         }
     });
-    Some(render_bell(&got, paths::now(), &me.parent, hears_done(&crate::config::load(), &me), router))
+    Ok(Some(render_bell(&got, paths::now(), &me.parent, hears_done(&crate::config::load(), &me), router)))
 }
 
 /// `aca inbox watch`: the extra one run on Claude's SessionStart and CwdChanged. Replies with `watchPaths` so it watches
@@ -1393,7 +1602,13 @@ fn outcome(cfg: &Config, s: &Session, since: u64, now: u64) -> Option<Outcome> {
             if pane.and_then(|p| r.codex_turn(p.pid)).is_some_and(|t| t != runtime::CodexTurn::Done) {
                 return None;
             }
-            let busy = list(&s.id).iter().any(|(m, st)| m.wake && *st != Stage::Got);
+            let Ok(items) = list(&s.id) else { return Some(Outcome::Failed) };
+            // An uncertain paste cannot make progress on its own. A later turn can still finish
+            // normally without changing the older message's delivery record.
+            if items.iter().any(|(m, st)| m.wake && *st == Stage::Unconfirmed && m.ts >= r.turn) {
+                return Some(Outcome::Failed);
+            }
+            let busy = items.iter().any(|(m, st)| m.wake && !matches!(st, Stage::Got | Stage::Unconfirmed));
             let never = r.turn == 0 && r.done == 0;
             let early = now.saturating_sub(since) < 3 && r.done < since;
             // Ended the turn with background tasks still running (Claude): it's woken for a new turn when they end, so it
@@ -1445,7 +1660,7 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             .map(|m| m.id)
             .collect();
         if !ids.is_empty() {
-            mark(&me, &ids, "wait");
+            mark(&me, &ids, "wait")?;
         }
     }
     Ok(out)
@@ -1520,6 +1735,8 @@ mod tests {
             at: 0,
             via: String::new(),
             quoted: false,
+            target_thread: String::new(),
+            target_launch: String::new(),
         }
     }
 
@@ -1621,8 +1838,8 @@ mod tests {
         let (agent, _) = agent::of(&cfg, &s).unwrap();
         let words = "怎么还失败了,派个 agent 看看。…";
         for via in ["", "Discord"] {
-            let m = post(Msg { via: via.into(), from: "you".into(), ..msg("", "msg", words) });
-            let text = take_bell(&s.id).unwrap();
+            let m = post(Msg { via: via.into(), from: "you".into(), ..msg("", "msg", words) }).unwrap();
+            let text = take_bell(&s.id).unwrap().unwrap();
             let prompt = format!(
                 "<task-notification>\n<summary>aca: 收件箱有新消息</summary>\n</task-notification>\n<system-reminder>\n[aca] {text}\n</system-reminder>"
             );

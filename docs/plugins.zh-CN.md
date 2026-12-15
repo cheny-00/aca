@@ -383,6 +383,11 @@ plugins.toml 里不用写它(sync 不会安装它,也不会删除它);要关闭�
 | `task.done` | `n` `group` `title` `by`(谁标的)`result`(说的结果) `routers`(往来里显示这条结果的 router id 列表,有时才有) | 任务单标成了完成 |
 | `task.changed` | `n` `group` `title` `by` | 改了任务单的名字、完成标准、那一行字或盯单设置 |
 | `task.removed` | `n` `group` `title` `by` | 删除了任务单 |
+| `task.ref.published` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | 操作会话已提交这次版本变更。正文和结果保存在 SQLite。 |
+| `task.ref.accepted` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | 操作会话已提交这次版本变更。正文和结果保存在 SQLite。 |
+| `task.ref.submitted` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | 操作会话已提交这次版本变更。正文和结果保存在 SQLite。 |
+| `task.ref.reviewed` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | 操作会话已提交这次版本变更。正文和结果保存在 SQLite。 |
+| `task.ref.revoked` | `task_id` `revision` `ref` `sha256` `assignee` `reviewer` `result_sha256` `review` | 操作会话已提交这次版本变更。正文和结果保存在 SQLite。 |
 
 任务结果的 `routers` 记的是事件发生时单子所在分组的 router 和交这张单的 router,与盯没盯无关。一轮可能涉及做活会话手上的多张未完成单。
 只要一轮由用户的渠道来话开头,任何会话的轮次事件都可能带 `via`。

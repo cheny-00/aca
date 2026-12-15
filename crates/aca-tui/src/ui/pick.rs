@@ -285,7 +285,7 @@ impl App {
                 let worktrees = count(&|s| s.worktree);
                 add(busy, tr!("{busy} 个正在运行或等待回应，将被中断", "{busy} running or waiting for you; this interrupts them"));
                 add(attached, tr!("⇄ {attached} 个在别处打开，将被断开", "⇄ {attached} open elsewhere; they will be disconnected"));
-                add(worktrees, tr!("同时删除 {worktrees} 个 worktree 目录", "{worktrees} worktree directories are deleted too"));
+                add(worktrees, tr!("保留 {worktrees} 个 worktree 目录", "{worktrees} worktree directories stay"));
                 add(windows, tr!("同时关闭其中的 {windows} 个窗口 / 窗格", "{windows} windows / panes opened inside close too"));
                 add(kids, tr!("{kids} 个子会话未选中，不会删除", "{kids} child sessions aren't selected and won't be deleted"));
                 (rows.iter().map(|s| target_of(s)).collect(), true)

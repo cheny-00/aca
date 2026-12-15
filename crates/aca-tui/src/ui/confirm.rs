@@ -1184,7 +1184,7 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
                 t!("移入回收站，保留 1 天 · b 恢复", "goes to the trash; b brings it back within a day").to_string()
             }];
             if r.worktree {
-                notes.push(t!("同时删除 worktree 目录", "the worktree directory is deleted too").to_string());
+                notes.push(t!("保留 worktree 目录", "the worktree directory stays").to_string());
             }
             if r.others > 0 {
                 notes.push(tr!("同时关闭其中的 {} 个窗口 / 窗格", "{} windows / panes opened inside close too", r.others));
@@ -2264,7 +2264,7 @@ mod tests {
                 args: vec!["--yolo".into()],
                 ..Default::default()
             },
-            known: false,
+            previous: None,
             sid: "$外".into(),
             tmux: "agentdeck_x".into(),
             pane: "%9".into(),
