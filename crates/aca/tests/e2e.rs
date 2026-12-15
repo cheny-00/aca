@@ -14,6 +14,7 @@ mod context;
 mod discord_threads;
 mod services;
 mod x1_context;
+mod x2_basket;
 
 struct Sandbox {
     home: PathBuf,
@@ -11062,4 +11063,19 @@ fn v03_x1_target_copy() {
 #[test]
 fn v03_x1_failed_write() {
     x1_context::run_failed_write();
+}
+
+#[test]
+fn v03_x2_basket_order() {
+    x2_basket::run_basket_order();
+}
+
+#[test]
+fn v03_x2_cancel_no_write() {
+    x2_basket::run_cancel_no_write();
+}
+
+#[test]
+fn v03_x2_revocation_clears_and_blocks() {
+    x2_basket::run_revocation_clears_and_blocks();
 }
