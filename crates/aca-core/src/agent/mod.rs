@@ -160,6 +160,9 @@ pub trait Agent: Sync {
     /// call back into
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>>;
 
+    /// The destination block is only known inside the Tern runner, after argv was prepared.
+    fn tern_argv(&self, _argv: &mut Vec<String>, _env: &dyn Fn(&str) -> Option<String>) {}
+
     /// Extra environment at startup (for tools whose hooks / extensions must come in through environment variables, such as
     /// opencode's `OPENCODE_CONFIG_CONTENT`). `set` is what the tool and account layers already set (on a name clash what's
     /// returned here wins: merge it yourself if it needs merging)

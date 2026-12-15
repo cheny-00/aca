@@ -179,7 +179,8 @@ fn go(id: &str) -> Res<i32> {
     tern::again::note_waits(&s.id, me);
     let cfg = config::load();
     // The tool's word before the agent's titles, for Tern to show its icon on the tab (see [`tern::tag`])
-    let word = crate::agent::of(&cfg, &s).ok().and_then(|(a, _)| tern::tag::word(a.name()));
+    let agent = crate::agent::of(&cfg, &s).ok().map(|(a, _)| a);
+    let word = agent.as_ref().and_then(|a| tern::tag::word(a.name()));
     let mut term = Term::open(Mode::Pass);
     if let Some(w) = word {
         let tagged = tern::tag::Tagged::new(w);
@@ -189,14 +190,17 @@ fn go(id: &str) -> Res<i32> {
     // Paused for a change in between and nothing came in time: ends as stopped
     let mut let_go = false;
     let status = loop {
-        let cmd = match tern::take_spawn(&s.id) {
-            Some(sp) => command(&sp),
+        let mut sp = match tern::take_spawn(&s.id) {
+            Some(sp) => sp,
             None => {
                 let (now, l) = crate::session::relaunch(&cfg, &store.get(id)?)?;
-                command(&Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv })
+                Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv }
             }
         };
-        let ran = term.run(cmd, &s.id, Some(&AGAIN));
+        if let Some(a) = &agent {
+            a.tern_argv(&mut sp.argv, &|k| std::env::var(k).ok());
+        }
+        let ran = term.run(command(&sp), &s.id, Some(&AGAIN));
         if AGAIN.swap(false, Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
             let _ = out.write_all(RESET.as_bytes());
             // Paused for a change in between (another account): wait here for the next command, or end as stopped

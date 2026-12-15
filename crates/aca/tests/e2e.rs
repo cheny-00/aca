@@ -8238,6 +8238,127 @@ fn rm_takes_several_ids_and_names_the_ones_it_couldnt_delete() {
 }
 
 #[test]
+fn v03_h1_codex_parity() {
+    use aca_core::agent::{How, builtin};
+    use aca_core::{config::Tool, runtime::Run, store::Session};
+    use aca_records::{agent::Agent, dialog, usage::fixtures::codex_seen};
+    use serde_json::json;
+
+    let agent = builtin("codex").unwrap();
+    let mut tool = Tool {
+        cmd: vec!["/bin/test codex".into()],
+        args: ["--search", "-m", "old", "-c", "model_reasoning_effort=low"].map(String::from).into(),
+        ..Default::default()
+    };
+    let args = ["-m", "new", "-c", "model_reasoning_effort=high"];
+    let s = Session { id: "d00dcafe".into(), tool: "codex".into(), args: args.map(String::from).into(), ..Default::default() };
+    let start = |t: &Tool, how| agent.argv(t, &s, &how, "/app dir/aca").unwrap();
+    let fresh = start(&tool, How::Fresh);
+    assert_eq!(fresh[..2], ["/bin/test codex", "-c"]);
+    assert!(fresh.ends_with(&["--search".into(), "-m".into(), "new".into(), "-c".into(), "model_reasoning_effort=high".into()]));
+    assert!(!fresh.iter().any(|a| a.contains("bypass") || a == "old" || a == "model_reasoning_effort=low"));
+    assert!(fresh.iter().any(|a| a == "shell_environment_policy.set.ACA_SESSION_ID=\"d00dcafe\""));
+    let hooks: Vec<_> = fresh.iter().filter_map(|arg| arg.strip_prefix("hooks.")).collect();
+    let names: Vec<_> = hooks.iter().map(|h| h.split_once('=').unwrap().0).collect();
+    assert_eq!(
+        names,
+        [
+            "SessionStart",
+            "UserPromptSubmit",
+            "Stop",
+            "Interrupt",
+            "PermissionRequest",
+            "PreCompact",
+            "PostCompact",
+            "SessionEnd",
+            "PreToolUse",
+            "PostToolUse",
+        ]
+    );
+    for h in &hooks {
+        assert!(h.contains("'/app dir/aca' hook codex"), "{h}");
+        assert_eq!(h.contains("^request_user_input$"), h.starts_with("PreToolUse=") || h.starts_with("PostToolUse="));
+    }
+    let resume = agent.resume("th1", &Run::default());
+    let resumed = start(&tool, resume);
+    assert_eq!(resumed[..3], ["/bin/test codex", "resume", "th1"]);
+    assert_eq!(resumed[3..], fresh[1..]);
+    tool.hook_trust = "bypass".into();
+    let fork = start(&tool, How::Fork("th1".into()));
+    assert_eq!(fork[..3], ["/bin/test codex", "fork", "th1"]);
+    assert_eq!(fork.iter().filter(|a| *a == "--dangerously-bypass-hook-trust").count(), 1);
+    tool.bare = true;
+    assert_eq!(start(&tool, How::Fresh), ["/bin/test codex", "--search", "-m", "new", "-c", "model_reasoning_effort=high"]);
+    assert_eq!(agent.queue_args("th1", "hi", false), ["-c", "notify=[]", "queue", "--thread", "th1", "--message", "hi"]);
+    assert_eq!(agent.queue_args("th1", "hi", true), ["queue", "--thread", "th1", "--message", "hi"]);
+
+    // Two isolated accounts have a rollout with the same thread id.
+    let root = std::env::temp_dir().join(format!("aca-h1-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let log = root.join("a/rollout-th1.jsonl");
+    let other = root.join("b/rollout-th1.jsonl");
+    let usage = json!({"input_tokens":12,"cached_input_tokens":7,"output_tokens":3,"total_tokens":15});
+    let count = json!({"type":"event_msg","timestamp":"2026-01-02T01:02:03Z","payload":{"type":"token_count",
+        "info":{"last_token_usage":usage,"total_token_usage":usage}}});
+    let done = |reply: &str| {
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1",
+        "completed_at":200,"last_agent_message":reply}})
+    };
+    let rows = [
+        json!({"type":"turn_context","payload":{"model":"new","effort":"high"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"text":"<environment_context>injected</environment_context>"},{"text":"question-X"}]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"reply-A"}]}}),
+        count.clone(),
+        count,
+        done("reply-A"),
+    ];
+    write(&log, &rows.map(|v| v.to_string()).join("\n"));
+    write(&other, &done("reply-B").to_string());
+    let mut run = Run { transcript: log.display().to_string(), ..Default::default() };
+    agent.on_hook(&mut run, &json!({"hook_event_name":"UserPromptSubmit","prompt":"question-X"}), 120);
+    assert_eq!((run.status.as_str(), run.turn), ("running", 120));
+    let end = agent.unreported_end(&run).unwrap();
+    assert_eq!(end, json!({"hook_event_name":"Stop","last_assistant_message":"reply-A","at":200,"turn_id":"t1"}));
+    agent.on_hook(&mut run, &end, 200);
+    assert_eq!((run.status.as_str(), run.last.as_str()), ("done", "reply-A"));
+    assert_eq!(agent.last_reply(&run).as_deref(), Some("reply-A"));
+    let model = agent.last_model(&run).unwrap();
+    assert_eq!((model.model.as_str(), model.effort.as_deref()), ("new", Some("high")));
+    run.transcript = other.display().to_string();
+    assert_eq!(agent.last_reply(&run).as_deref(), Some("reply-B"));
+    let d = dialog::dialog(&log, Agent::Codex).unwrap();
+    let text = dialog::render("test", &log, Agent::Codex, &d, 201, 0);
+    assert!(text.contains("question-X") && text.contains("reply-A") && !text.contains("injected") && !text.contains("reply-B"));
+    assert_eq!(codex_seen(&log), [("new".into(), [5, 0, 0, 7, 3])]);
+    assert!(codex_seen(&other).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v03_h1_declared_unchanged() {
+    use aca_core::agent::{Agent, How, declared::Declared};
+    use aca_core::{config::Tool, runtime::Run, store::Session};
+
+    let mut tool = Tool {
+        cmd: vec!["wrapper".into(), "custom".into()],
+        args: vec!["--keep".into()],
+        resume: vec!["--session={conv}".into(), "{conv}".into()],
+        ..Default::default()
+    };
+    let s = Session { args: vec!["--extra".into()], ..Default::default() };
+    let a = Declared::new("sample", &tool).unwrap();
+    assert!(!a.can_fork());
+    let how = a.resume("abc", &Run::default());
+    assert_eq!(a.resume("", &Run::default()), How::Fresh);
+    assert_eq!(a.argv(&tool, &s, &How::Fresh, "aca").unwrap(), ["wrapper", "custom", "--keep", "--extra"]);
+    assert_eq!(a.argv(&tool, &s, &how, "aca").unwrap(), ["wrapper", "custom", "--session=abc", "abc", "--keep", "--extra"]);
+    tool.ask = vec!["[".into()];
+    let err = Declared::new("sample", &tool).err().unwrap();
+    assert!(err.contains("sample") && err.contains("ask"), "{err}");
+}
+
+#[test]
 fn rm_freezes_ambiguous_names_before_removing_any_session() {
     let Some(sb) = Sandbox::new("rm-ambiguous") else { return };
     let held = || sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "duplicate"]);

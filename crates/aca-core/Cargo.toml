@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aca-harness.workspace = true
 libc.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

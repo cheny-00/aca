@@ -17,6 +17,7 @@ dependencies = [
 name = "aca-core"
 version = "0.1.4"
 dependencies = [
+ "aca-harness",
  "libc",
  "regex",
  "rusqlite",
@@ -27,10 +28,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aca-harness"
+version = "0.1.4"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "aca-records"
 version = "0.1.4"
 dependencies = [
  "aca-core",
+ "aca-harness",
  "memchr",
  "regex",
  "rusqlite",

@@ -1,0 +1,15 @@
+[package]
+name = "aca-harness"
+description = "各家 agent harness 的纯适配逻辑:启动参数、hook 与记录解析"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

@@ -249,57 +249,27 @@ fn tag<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     Some(s[i..j].trim())
 }
 
-/// What Codex injects for you at the start of each turn (AGENTS.md, environment, skill instructions...), not said by a person
-const CODEX_INJECTED: [&str; 7] = [
-    "<environment_context>",
-    "# AGENTS.md",
-    "<user_instructions>",
-    "<skill>",
-    "<recommended_plugins>",
-    "<codex_internal_context",
-    "<turn_aborted>",
-];
-
 /// Codex: user / assistant messages in `response_item` (developer ones are system instructions, dropped), `compacted` from
 /// compaction; changed files come from a successful apply_patch's `patch_apply_end`, newer versions also record a
 /// `FileChange` (same paths, merged)
 fn codex_line(v: &Value, d: &mut Dialog) {
-    let p = &v["payload"];
-    match (v["type"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or("")) {
-        ("response_item", "message") => {
-            let who = match p["role"].as_str() {
-                Some("user") => Who::User,
-                Some("assistant") => Who::Agent,
-                _ => return,
+    use aca_harness::codex::{DialogEntry, DialogRole, parse_dialog_line};
+    match parse_dialog_line(v) {
+        Some(DialogEntry::Message { role, text }) => {
+            let who = match role {
+                DialogRole::User => Who::User,
+                DialogRole::Assistant => Who::Agent,
+                DialogRole::Summary => Who::Summary,
             };
-            let parts: Vec<&str> = p["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|b| b["text"].as_str())
-                .filter(|t| !CODEX_INJECTED.iter().any(|x| t.trim_start().starts_with(x)))
-                .collect();
-            d.say(said(who, v, &parts.join("\n")));
+            d.say(Some(Said { who, at: at(v), text }));
         }
-        ("compacted", _) => d.say(said(Who::Summary, v, p["message"].as_str().unwrap_or(""))),
-        ("event_msg", "patch_apply_end") if p["success"] == true => codex_changes(&p["changes"], at(v), d),
-        ("event_msg", "item_completed") if p["item"]["type"] == "FileChange" && p["item"]["status"] == "completed" => {
-            codex_changes(&p["item"]["changes"], at(v), d)
-        }
-        _ => {}
-    }
-}
-
-/// `changes`: path → {type: add / update / delete, move_path}
-fn codex_changes(c: &Value, at: i64, d: &mut Dialog) {
-    for (path, ch) in c.as_object().into_iter().flatten() {
-        match ch["move_path"].as_str() {
-            Some(to) => {
-                d.touch(path, at, true);
-                d.touch(to, at, false);
+        Some(DialogEntry::Changes(changes)) => {
+            let ts = at(v);
+            for ch in changes {
+                d.touch(ch.path, ts, ch.deleted);
             }
-            None => d.touch(path, at, ch["type"] == "delete"),
         }
+        None => {}
     }
 }
 

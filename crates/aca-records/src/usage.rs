@@ -248,10 +248,6 @@ fn num<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     Ok(Option::<u64>::deserialize(d)?.unwrap_or(0))
 }
 
-fn numf<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.0))
-}
-
 #[derive(Deserialize)]
 struct CLine {
     #[serde(rename = "type")]
@@ -364,152 +360,56 @@ fn claude_line(s: &mut Seen, line: &[u8], at: u64) {
     s.push(r);
 }
 
-#[derive(Deserialize)]
-struct XLine {
-    timestamp: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    payload: Option<XPayload>,
-}
-
-#[derive(Deserialize)]
-struct XPayload {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    parent_thread_id: Option<String>,
-    forked_from_id: Option<String>,
-    /// "cli" / {"subagent": {"thread_spawn": {"parent_thread_id"}}}
-    source: Option<serde_json::Value>,
-    history_base: Option<serde_json::Value>,
-    cwd: Option<String>,
-    model: Option<String>,
-    info: Option<XInfo>,
-    rate_limits: Option<XRate>,
-    thread_settings: Option<XSettings>,
-}
-
-#[derive(Deserialize)]
-struct XSettings {
-    model: Option<String>,
-}
-
-/// token_count usage (the session record, `trace_codex`, reads it the same way and gets the same numbers)
-#[derive(Deserialize)]
-pub(crate) struct XInfo {
-    pub total_token_usage: Option<XUsage>,
-    pub last_token_usage: Option<XUsage>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub(crate) struct XUsage {
-    #[serde(deserialize_with = "num")]
-    pub input_tokens: u64,
-    #[serde(deserialize_with = "num")]
-    pub cached_input_tokens: u64,
-    #[serde(deserialize_with = "num")]
-    pub cache_write_input_tokens: u64,
-    #[serde(deserialize_with = "num")]
-    pub output_tokens: u64,
-    #[serde(deserialize_with = "num")]
-    pub reasoning_output_tokens: u64,
-    #[serde(deserialize_with = "num")]
-    pub total_tokens: u64,
-}
-
-/// Quota recorded by Codex
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct XRate {
-    pub primary: Option<XWin>,
-    pub secondary: Option<XWin>,
-    pub plan_type: Option<String>,
-    pub credits: Option<XCredits>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct XWin {
-    #[serde(default, deserialize_with = "numf")]
-    pub used_percent: f64,
-    pub window_minutes: Option<u64>,
-    pub resets_at: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct XCredits {
-    #[serde(default)]
-    pub has_credits: bool,
-    #[serde(default)]
-    pub unlimited: bool,
-    pub balance: Option<serde_json::Value>,
-}
+pub(crate) use aca_harness::codex::XInfo;
+pub use aca_harness::codex::{XCredits, XRate, XWin};
 
 /// One Codex line: its own session_meta (parent thread, directory), turn_context (model), token_count (usage and quota)
 fn codex_line(s: &mut Seen, line: &[u8]) {
+    use aca_harness::codex::{UsageLine, parse_usage_line};
     let meta = !s.conv_set && F_META.find(line).is_some();
     if !meta && F_TURN.find(line).is_none() && F_TOKEN_COUNT.find(line).is_none() && F_SETTINGS.find(line).is_none() {
         return;
     }
-    let Ok(l) = serde_json::from_slice::<XLine>(line) else { return };
-    let Some(p) = l.payload else { return };
-    match l.kind.as_deref() {
+    let Some(entry) = parse_usage_line(line) else { return };
+    match entry {
         // Fork / subagent files later get the parent conversation's session_meta copied in as well; only the first one counts
-        Some("session_meta") if !s.conv_set => {
+        UsageLine::SessionMeta { timestamp, parent, copied_history, cwd } if !s.conv_set => {
             s.conv_set = true;
-            let spawn = p
-                .source
-                .as_ref()
-                .and_then(|v| v.pointer("/subagent/thread_spawn/parent_thread_id"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let parent = p.parent_thread_id.filter(|x| !x.is_empty()).or(spawn.filter(|x| !x.is_empty()));
             // Child threads and forked threads start with a full copy of the parent thread's history, token_count included,
             // with every timestamp changed to the moment the new thread was created (the dedup keys don't match the parent's,
             // so it would count again). Across 135 files on this machine: the copies all fall within 0.2 s of creation, and
             // the thread's own first call comes 4.8 s later at the earliest — so usage within 2 s of creation doesn't count.
             // Paged forks (history_base) don't copy
-            if (parent.is_some() || p.forked_from_id.is_some()) && p.history_base.is_none() {
-                s.copied_until = parse_ts(l.timestamp.as_deref().unwrap_or("")) + 2;
+            if copied_history {
+                s.copied_until = parse_ts(&timestamp) + 2;
             }
             if let Some(parent) = parent {
                 s.conv = parent;
             }
-            s.cwd = p.cwd.unwrap_or_default();
+            s.cwd = cwd;
         }
-        Some("turn_context") => {
-            if let Some(m) = p.model.filter(|m| !m.is_empty()) {
-                learn(s, m);
-            }
-        }
-        // Threads without a turn_context (subagents and such) write the model here, often after the first token_count
-        Some("event_msg") if p.kind.as_deref() == Some("thread_settings_applied") => {
-            if let Some(m) = p.thread_settings.and_then(|t| t.model).filter(|m| !m.is_empty()) {
-                learn(s, m);
-            }
-        }
-        Some("event_msg") if p.kind.as_deref() == Some("token_count") => {
-            let stamp = l.timestamp.unwrap_or_default();
+        UsageLine::Model(m) => learn(s, m),
+        UsageLine::TokenCount { timestamp: stamp, info, rate_limits } => {
             let ts = parse_ts(&stamp);
             // Copied: the quota and usage are the parent thread's at that time
             if ts <= s.copied_until {
-                if let Some(XInfo { total_token_usage: Some(total), .. }) = p.info {
+                if let Some(XInfo { total_token_usage: Some(total), .. }) = info {
                     s.total = Some(total.total_tokens);
                 }
                 return;
             }
-            if let Some(r) = p.rate_limits
+            if let Some(r) = rate_limits
                 && s.rate.as_ref().is_none_or(|(t, _)| ts >= *t)
             {
-                s.rate = Some((ts, r));
+                s.rate = Some((ts, *r));
             }
-            let Some(XInfo { total_token_usage: Some(total), last_token_usage: Some(last) }) = p.info else { return };
+            let Some(XInfo { total_token_usage: Some(total), last_token_usage: Some(last) }) = info else { return };
             // Running total re-sent on a quota refresh: no new call
             if s.total == Some(total.total_tokens) {
                 return;
             }
             s.total = Some(total.total_tokens);
-            let cached = last.cached_input_tokens.min(last.input_tokens);
-            let write = last.cache_write_input_tokens.min(last.input_tokens - cached);
-            let tok = [last.input_tokens - cached - write, write, 0, cached, last.output_tokens];
+            let tok = last.split_tokens();
             if tok.iter().all(|&t| t == 0) {
                 return;
             }
@@ -1254,11 +1154,10 @@ fn last_rate(path: &Path) -> Option<(i64, XRate)> {
     f.seek(SeekFrom::Start(len.saturating_sub(2 << 20))).ok()?;
     let mut buf = vec![];
     f.read_to_end(&mut buf).ok()?;
-    buf.split(|b| *b == b'\n').rev().filter(|l| Finder::new(b"\"rate_limits\":{").find(l).is_some()).find_map(|l| {
-        let v: serde_json::Value = serde_json::from_slice(l).ok()?;
-        let r: XRate = serde_json::from_value(v["payload"]["rate_limits"].clone()).ok()?;
-        Some((parse_ts(v["timestamp"].as_str()?), r))
-    })
+    buf.split(|b| *b == b'\n')
+        .rev()
+        .filter(|l| Finder::new(b"\"rate_limits\":{").find(l).is_some())
+        .find_map(|l| aca_harness::codex::parse_rate_line(l).map(|(ts, r)| (parse_ts(&ts), r)))
 }
 
 /// Local UTC offset (seconds): borrowed from SQLite's localtime, follows TZ
