@@ -865,6 +865,28 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
             let path = a.next(GROUP_PATH)?;
             store.group_order(&path, a.next(POS)?.parse().map_err(|_| tr!("位置应为数字", "the position must be a number"))?)?;
         }
+        "visibility" => {
+            let path = aca_core::acl::normalize_group(&a.next(GROUP_PATH)?);
+            match a.maybe() {
+                None => {
+                    let vis = store.group_visibility(&path)?;
+                    if json {
+                        println!("{}", json!({ "path": path, "visibility": vis.as_str() }));
+                    } else {
+                        println!("{vis}");
+                    }
+                }
+                Some(raw) => {
+                    let vis = aca_core::acl::Visibility::parse(&raw).map_err(|_| {
+                        tr!("可见性只能是 share 或 private,无法识别 {raw}", "visibility must be share or private, not {raw}")
+                    })?;
+                    store.group_set_visibility(&path, vis)?;
+                    if json {
+                        println!("{}", json!({ "path": path, "visibility": vis.as_str() }));
+                    }
+                }
+            }
+        }
         // Internal, for Rex's 「新建分组」 (new group) action: the group's Rex session, made with a shell tab in DIR (else the
         // group's default directory) when Rex doesn't have one. Prints its id
         "rex" => {
@@ -1672,7 +1694,7 @@ fn run(mut a: Args) -> Res<i32> {
         }
         // Resolve a default directory or tool for plugins/router/router.sh.
         "router-default" => {
-            let store = Store::open()?;
+            let store = Store::open_scoped()?;
             let group = a.next(GROUP_PATH)?;
             let g = store.groups()?.into_iter().find(|g| g.path == group).ok_or_else(|| tr!("没有分组 {group}", "no group {group}"))?;
             let (dir, tool) = aca_core::router::defaults(&g, &status::peek(&store)?, &aca_tui::new_group_dir());
@@ -1829,7 +1851,7 @@ fn run(mut a: Args) -> Res<i32> {
             std::process::Command::new(&l.argv[0]).args(&l.argv[1..]).envs(l.env).exec()
         ));
     }
-    let store = Store::open()?;
+    let store = Store::open_scoped()?;
     // What follows `--` goes to the agent as is, not taken as aca's own arguments
     let passed = a.0.iter().position(|x| x == "--").map(|i| a.0.split_off(i).split_off(1));
     let pass = passed.clone().unwrap_or_default();

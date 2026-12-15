@@ -11,6 +11,7 @@ pub mod references;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use crate::acl::{self, Actor, CallerEnv, GroupPolicy, Visibility};
 use crate::paths::{self, Res};
 use crate::{t, tr};
 
@@ -134,6 +135,7 @@ impl Task {
 
 pub struct Store {
     conn: Connection,
+    viewer: Actor,
 }
 
 const SCHEMA: &str = "
@@ -209,6 +211,12 @@ const TASK_COLS: &str =
 /// 5: adds the tasks table. 6: opt-in notifications for individual tickets.
 const VERSION: i64 = 6;
 const ADD_WATCH: &str = "alter table tasks add column watch integer not null default 0";
+const GROUP_VISIBILITY: &str = "
+create table if not exists group_visibility(
+  path text primary key,
+  visibility text not null check(visibility in ('share', 'private'))
+);
+";
 
 fn e(err: rusqlite::Error) -> String {
     tr!("登记表:{err}", "registry: {err}")
@@ -271,6 +279,190 @@ impl Store {
         Store::at(Connection::open(&path).map_err(e)?)
     }
 
+    /// Opens the registry scoped to the verified caller from the process environment.
+    ///
+    /// Fails closed if caller identity is invalid/unknown or if the visibility policy cannot be read.
+    pub fn open_scoped() -> Res<Store> {
+        let mut store = Store::open()?;
+        let actor = store.resolve_env_actor()?;
+        let _ = store.visibility_policy()?;
+        store.viewer = actor;
+        Ok(store)
+    }
+
+    /// Returns this store scoped to an explicit verified [`Actor`].
+    pub fn with_actor(mut self, actor: Actor) -> Self {
+        self.viewer = actor;
+        self
+    }
+
+    /// Scopes this store to the exact registered session `id` (fails closed if not found).
+    pub fn scoped_to_session(mut self, id: &str) -> Res<Self> {
+        let Some(s) = self.raw_get_exact(id)? else {
+            return Err(tr!("无法确认调用者身份", "can't verify the caller"));
+        };
+        let _ = self.visibility_policy()?;
+        self.viewer = Actor::session(s.id, s.group);
+        Ok(self)
+    }
+
+    pub fn actor(&self) -> &Actor {
+        &self.viewer
+    }
+
+    pub fn is_owner(&self) -> bool {
+        self.viewer.is_owner()
+    }
+
+    pub fn caller_id(&self) -> Option<&str> {
+        self.viewer.session_id()
+    }
+
+    pub fn caller_session(&self) -> Option<Session> {
+        self.viewer.session_id().and_then(|id| self.raw_get_exact(id).ok().flatten())
+    }
+
+    /// Resolves caller identity strictly from environment variables against exact session ids.
+    fn resolve_env_actor(&self) -> Res<Actor> {
+        let unknown = || t!("无法确认调用者身份", "can't verify the caller").to_string();
+        let read_var = |name: &str| -> Option<Result<String, ()>> {
+            match std::env::var(name) {
+                Ok(v) if !v.is_empty() => Some(Ok(v)),
+                Ok(_) | Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => Some(Err(())),
+            }
+        };
+        let session_id = read_var("ACA_SESSION_ID");
+        let invoked_by = read_var("ACA_INVOKED_BY");
+        let has_marker = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let has_session_markers = has_marker("ACA_RUN_GEN") || has_marker("ACA_ROUTER_SHIFT");
+        let matched = match &session_id {
+            Some(Ok(id)) => self.raw_get_exact(id)?,
+            _ => None,
+        };
+        let env = CallerEnv {
+            session_id: session_id.as_ref().map(|r| r.as_deref().map_err(|&()| ())),
+            invoked_by: invoked_by.as_ref().map(|r| r.as_deref().map_err(|&()| ())),
+            has_session_markers,
+            matched_session: matched.as_ref().map(|s| (s.id.as_str(), s.group.as_str())),
+        };
+        acl::resolve_actor(env).map_err(|_| unknown())
+    }
+
+    /// Exact canonical session lookup without prefix/title matching or visibility filtering.
+    pub(crate) fn raw_get_exact(&self, id: &str) -> Res<Option<Session>> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!("select {COLS} from sessions where id = ?1");
+        let mut st = self.conn.prepare_cached(&sql).map_err(e)?;
+        st.query_row([id], row).optional().map_err(e)
+    }
+
+    pub(crate) fn raw_session_exists(&self, id: &str) -> Res<bool> {
+        if id.is_empty() {
+            return Ok(false);
+        }
+        self.conn.query_row("select exists(select 1 from sessions where id = ?1)", [id], |r| r.get(0)).map_err(e)
+    }
+
+    /// Loads the current group visibility policy snapshot.
+    ///
+    /// Fails closed on database errors or unrecognized stored visibility values.
+    /// Databases created before `group_visibility` existed default every group to `share`.
+    pub fn visibility_policy(&self) -> Res<GroupPolicy> {
+        if !self.conn.table_exists(None, "group_visibility").map_err(e)? {
+            return Ok(GroupPolicy::default());
+        }
+        let mut st = self.conn.prepare_cached("select path, visibility from group_visibility").map_err(e)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(e)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(e)?;
+        GroupPolicy::from_entries(rows).map_err(|err| tr!("分组可见性策略无效:{err}", "invalid group visibility policy: {err}"))
+    }
+
+    /// Effective visibility of `path` (`share` or `private`). Hidden groups fail as nonexistent.
+    pub fn group_visibility(&self, path: &str) -> Res<Visibility> {
+        let path = acl::normalize_group(path);
+        let policy = self.visibility_policy()?;
+        let exists: bool = self
+            .conn
+            .query_row("select exists(select 1 from groups where path = ?1)", [&path], |r| r.get(0))
+            .map_err(e)?;
+        if !exists || !policy.can_see_group(&self.viewer, &path) {
+            return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
+        Ok(policy.effective_visibility(&path))
+    }
+
+    /// Sets `path`'s visibility (`share` or `private`). Owner only; hidden groups fail as nonexistent.
+    pub fn group_set_visibility(&self, path: &str, vis: Visibility) -> Res<()> {
+        let path = acl::normalize_group(path);
+        let policy = self.visibility_policy()?;
+        let exists: bool = self
+            .conn
+            .query_row("select exists(select 1 from groups where path = ?1)", [&path], |r| r.get(0))
+            .map_err(e)?;
+        if !exists || !policy.can_see_group(&self.viewer, &path) {
+            return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
+        if !policy.can_manage_visibility(&self.viewer) {
+            return Err(t!("只有所有者可以修改分组可见性", "only the owner can change group visibility").into());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+        let still_exists: bool =
+            tx.query_row("select exists(select 1 from groups where path = ?1)", [&path], |r| r.get(0)).map_err(e)?;
+        if !still_exists {
+            return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
+        let fresh = self.visibility_policy()?;
+        if vis == Visibility::Share
+            && let Some(anc) = fresh.private_ancestor(&path)
+        {
+            return Err(tr!(
+                "上级分组 {anc} 为 private,无法将 {path} 设为 share",
+                "ancestor group {anc} is private; cannot set {path} to share"
+            ));
+        }
+        tx.execute_batch(GROUP_VISIBILITY).map_err(e)?;
+        tx.execute(
+            "insert into group_visibility(path, visibility) values(?1, ?2) on conflict(path) do update set visibility = excluded.visibility",
+            [path.as_str(), vis.as_str()],
+        )
+        .map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    /// Removes stored visibility rows for deleted groups that have no remaining sessions, notes, or tasks.
+    pub fn prune_orphan_visibility(&self, paths: &[String]) -> Res<()> {
+        if paths.is_empty() || !self.conn.table_exists(None, "group_visibility").map_err(e)? {
+            return Ok(());
+        }
+        for raw in paths {
+            let path = acl::normalize_group(raw);
+            if path.is_empty() {
+                continue;
+            }
+            let in_use: bool = self
+                .conn
+                .query_row(
+                    "select exists(select 1 from groups where path = ?1)
+                     or exists(select 1 from sessions where group_path = ?1)
+                     or exists(select 1 from notes where group_path = ?1)
+                     or exists(select 1 from tasks where group_path = ?1)",
+                    [&path],
+                    |r| r.get(0),
+                )
+                .map_err(e)?;
+            if !in_use {
+                self.conn.execute("delete from group_visibility where path = ?1", [&path]).map_err(e)?;
+            }
+        }
+        Ok(())
+    }
+
     // Independent committed copy: a well-formed older JSON file is not a valid receipt.
     pub(crate) fn receipt_head(&self, id: &str) -> Res<Option<String>> {
         if !self.conn.table_exists(None, "inbox_heads").map_err(e)? {
@@ -325,7 +517,7 @@ impl Store {
                 Err(err) => return Err(e(err)),
             }
         }
-        let store = Store { conn };
+        let store = Store { conn, viewer: Actor::Owner };
         if v < 2 {
             // Forks used to be recorded in parent, indistinguishable from delegated workers; the recognizable ones are those whose runtime
             // records which conversation they forked from (`Run::fork_from`, written at fork time and kept)
@@ -581,20 +773,49 @@ impl Store {
 
     /// Remove a group: its sessions (including those in subgroups) move up one level
     pub fn group_remove(&self, path: &str) -> Res<usize> {
+        let path = acl::normalize_group(path);
+        let policy = self.visibility_policy()?;
         let tx = self.conn.unchecked_transaction().map_err(e)?;
-        if !tx.query_row("select exists(select 1 from groups where path=?1)", [path], |r| r.get::<_, bool>(0)).map_err(e)? {
+        if !tx.query_row("select exists(select 1 from groups where path=?1)", [&path], |r| r.get::<_, bool>(0)).map_err(e)? {
             return Err(tr!("没有分组 {path}", "no group {path}"));
         }
-        self.may_remove_group(path)?;
+        self.may_remove_group(&path)?;
+        let prefix = format!("{path}/");
         let up = path.rsplit_once('/').map_or("", |x| x.0);
+        let session_groups: Vec<String> = {
+            let mut st = tx
+                .prepare("select distinct group_path from sessions where group_path=?1 or substr(group_path,1,length(?2))=?2")
+                .map_err(e)?;
+            st.query_map(params![&path, &prefix], |r| r.get(0))
+                .map_err(e)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(e)?
+        };
+        let refs: Vec<&str> = session_groups.iter().map(String::as_str).collect();
+        if !policy.can_remove_group_to(&refs, up) {
+            return Err(tr!(
+                "分组 {path} 包含 private 会话,删除会将其回迁到更公开的上级分组;请先手动移动或删除会话,或显式修改可见性",
+                "group {path} has private sessions; removing it would expose them in a less-private parent; move/remove them or change visibility explicitly first"
+            ));
+        }
+        let dropped: Vec<String> = {
+            let mut st = tx
+                .prepare("select path from groups where path=?1 or substr(path,1,length(?2))=?2")
+                .map_err(e)?;
+            st.query_map(params![&path, &prefix], |r| r.get(0))
+                .map_err(e)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(e)?
+        };
         let moved = tx
             .execute(
                 "update sessions set group_path=?3 where group_path=?1 or substr(group_path,1,length(?2))=?2",
-                params![path, format!("{path}/"), up],
+                params![&path, &prefix, up],
             )
             .map_err(e)?;
-        self.group_drop(path)?;
-        self.notes_bin_group(path, "")?;
+        self.group_drop(&path)?;
+        self.notes_bin_group(&path, "")?;
+        self.prune_orphan_visibility(&dropped)?;
         tx.commit().map_err(e)?;
         Ok(moved)
     }
@@ -647,6 +868,9 @@ impl Store {
         if let Some(g) = groups.iter().find(|g| g.path.eq_ignore_ascii_case(to) && g.path != from) {
             return Err(tr!("分组 {} 已存在", "group {} already exists", g.path));
         }
+        let policy = self.visibility_policy()?;
+        let was_private = policy.effective_visibility(from) == Visibility::Private;
+        let has_vis = self.conn.table_exists(None, "group_visibility").map_err(e)?;
         // Itself and "it/…"; no like: _ and % in a group name would be taken as wildcards
         let tx = self.conn.unchecked_transaction().map_err(e)?;
         tx.execute(
@@ -655,6 +879,23 @@ impl Store {
             [from, to],
         )
         .map_err(e)?;
+        if has_vis {
+            tx.execute(
+                "update group_visibility set path = ?2 || substr(path, length(?1) + 1)
+                 where path = ?1 or substr(path, 1, length(?1) + 1) = ?1 || '/'",
+                [from, to],
+            )
+            .map_err(e)?;
+        }
+        // Moving a subgroup out of a private parent must not implicitly re-expose it as share.
+        if was_private && policy.private_ancestor(to).is_none() {
+            tx.execute_batch(GROUP_VISIBILITY).map_err(e)?;
+            tx.execute(
+                "insert into group_visibility(path, visibility) values(?1, 'private') on conflict(path) do update set visibility = 'private'",
+                [to],
+            )
+            .map_err(e)?;
+        }
         let moved = tx
             .execute(
                 "update sessions set group_path = ?2 || substr(group_path, length(?1) + 1)
@@ -1851,5 +2092,90 @@ mod tests {
         st.group_drop("x").unwrap();
         assert_eq!(st.group_of_rex("session:s3").unwrap(), None);
         assert!(st.group_set_rex("", "session:s4").is_err());
+    }
+
+    #[test]
+    fn v03_a1_legacy_and_new_groups_default_to_share_without_schema_bump() {
+        let st = Store::memory();
+        st.group_create("legacy", "").unwrap();
+        st.group_create("work/app", "").unwrap();
+        let version: i64 = st.conn.query_row("pragma user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, VERSION);
+        assert!(!st.conn.table_exists(None, "group_visibility").unwrap());
+        assert_eq!(st.group_visibility("legacy").unwrap(), Visibility::Share);
+        assert_eq!(st.group_visibility("work/app").unwrap(), Visibility::Share);
+        assert!(st.group_visibility("missing").is_err());
+    }
+
+    #[test]
+    fn v03_a1_visibility_persistence_and_owner_only_management() {
+        let st = Store::memory();
+        st.group_create("A", "").unwrap();
+        st.group_create("B", "").unwrap();
+        st.group_create("B/sub", "").unwrap();
+        st.insert(&s("a1", "a", "A")).unwrap();
+        st.insert(&s("b1", "b", "B")).unwrap();
+
+        st.group_set_visibility("B", Visibility::Private).unwrap();
+        assert_eq!(st.group_visibility("B").unwrap(), Visibility::Private);
+        assert_eq!(st.group_visibility("B/sub").unwrap(), Visibility::Private);
+        assert_eq!(st.group_visibility("A").unwrap(), Visibility::Share);
+        // Cannot mark a subgroup share while its ancestor is private.
+        assert!(st.group_set_visibility("B/sub", Visibility::Share).is_err());
+
+        // Member of B can view B and A, but cannot change visibility.
+        let st_b = st.with_actor(Actor::session("b1", "B"));
+        assert_eq!(st_b.group_visibility("B").unwrap(), Visibility::Private);
+        assert_eq!(st_b.group_visibility("A").unwrap(), Visibility::Share);
+        assert!(st_b.group_set_visibility("B", Visibility::Share).is_err());
+        assert!(st_b.group_set_visibility("A", Visibility::Private).is_err());
+
+        // Outsider in A gets identical missing-group error for hidden private B.
+        let st_a = st_b.with_actor(Actor::session("a1", "A"));
+        assert_eq!(st_a.group_visibility("B").unwrap_err(), st_a.group_visibility("nope").unwrap_err().replace("nope", "B"));
+        assert_eq!(
+            st_a.group_set_visibility("B", Visibility::Share).unwrap_err(),
+            st_a.group_set_visibility("nope", Visibility::Share).unwrap_err().replace("nope", "B")
+        );
+
+        // Owner retains management rights.
+        let owner = st_a.with_actor(Actor::Owner);
+        owner.group_set_visibility("B", Visibility::Share).unwrap();
+        assert_eq!(owner.group_visibility("B").unwrap(), Visibility::Share);
+    }
+
+    #[test]
+    fn v03_a1_corrupt_visibility_policy_fails_closed() {
+        let st = Store::memory();
+        st.group_create("B", "").unwrap();
+        st.conn.execute_batch("create table group_visibility(path text primary key, visibility text not null)").unwrap();
+        st.conn.execute("insert into group_visibility(path, visibility) values('B', 'corrupt')", []).unwrap();
+        assert!(st.visibility_policy().is_err());
+        assert!(st.group_visibility("B").is_err());
+    }
+
+    #[test]
+    fn v03_a1_rename_and_remove_preserve_privacy() {
+        let st = Store::memory();
+        st.group_create("priv/sub", "").unwrap();
+        st.insert(&s("p1", "p", "priv/sub")).unwrap();
+        st.group_set_visibility("priv", Visibility::Private).unwrap();
+
+        // Removing priv/sub moves p1 up into priv (still private) -> allowed.
+        assert_eq!(st.group_remove("priv/sub").unwrap(), 1);
+        assert_eq!(st.get("p1").unwrap().group, "priv");
+        // Removing priv would move p1 up to ungrouped "" (share) -> refused!
+        assert!(st.group_remove("priv").is_err());
+        assert_eq!(st.get("p1").unwrap().group, "priv");
+
+        // Moving a subgroup out of a private parent materializes private so it is not implicitly re-exposed.
+        st.group_create("priv/child", "").unwrap();
+        st.group_rename("priv/child", "moved").unwrap();
+        assert_eq!(st.group_visibility("moved").unwrap(), Visibility::Private);
+
+        // Empty private group with no sessions/notes/tasks can be removed and cleans up visibility.
+        assert_eq!(st.group_remove("moved").unwrap(), 0);
+        st.group_create("moved", "").unwrap();
+        assert_eq!(st.group_visibility("moved").unwrap(), Visibility::Share);
     }
 }
