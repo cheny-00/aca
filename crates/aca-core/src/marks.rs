@@ -17,8 +17,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::backend::{Kind, Pane};
 use crate::backend::route::{Location, Ticket, Viewport};
+use crate::backend::{Kind, Pane};
 use crate::paths::{self, Res};
 use crate::runtime::{self, Run};
 

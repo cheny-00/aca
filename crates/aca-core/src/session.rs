@@ -440,8 +440,8 @@ fn verify_tern_block(id: &str, block: &backend::tern::TernBlock, m: &runtime::Ba
 pub struct TernTarget {
     pub server: Option<String>,
     pub pane: String,
-    pub pid: u32,
-    pub adopted: bool,
+    pid: u32,
+    adopted: bool,
 }
 
 impl TernTarget {
@@ -454,7 +454,7 @@ impl TernTarget {
 }
 
 /// Verifies that `id` maps uniquely to a live Tern block on `server` and, when requested, is currently in front.
-pub fn verify_tern_in(
+fn verify_tern_in(
     id: &str,
     server: Option<&str>,
     world: &backend::tern::World,
@@ -491,15 +491,13 @@ pub fn verify_tern_in(
     if require_front && !backend::tern::in_front(world, &state.pane) {
         return Err(tr!("Tern 未将焦点切到格子 {}", "Tern did not bring block {} to the front", state.pane));
     }
-    let Some(pid) = verify_proc(*block, state)?.filter(|&p| p > 0) else {
+    let Some(pid) = verify_proc(block, state)?.filter(|&p| p > 0) else {
         return Err(location_conflict(id));
     };
     let panes = backend::tern::panes_in(world, marks, &|p| p == pid);
     let probe = backend::route::Probe { host: session.host, kind: backend::tern::KIND, server, panes: Some(&panes) };
     match backend::route::locate(session, Some(state), &[probe]) {
-        backend::route::Owner::Live(loc)
-            if loc.kind == backend::Kind::Tern && loc.server == server && loc.pane == state.pane.as_str() =>
-        {
+        backend::route::Owner::Live(loc) if loc.kind == backend::Kind::Tern && loc.server == server && loc.pane == state.pane.as_str() => {
             Ok(TernTarget {
                 server: server.map(str::to_owned),
                 pane: state.pane.clone(),
@@ -517,9 +515,7 @@ pub fn verify_tern(id: &str, require_front: bool) -> Res<(TernTarget, Run)> {
     let world = backend::tern::try_world()?;
     let run = runtime::try_load(id)?;
     let marks = backend::tern::marks();
-    let target = verify_tern_in(id, server.as_deref(), &world, &marks, &run, require_front, |block, m| {
-        verify_tern_block(id, block, m)
-    })?;
+    let target = verify_tern_in(id, server.as_deref(), &world, &marks, &run, require_front, |block, m| verify_tern_block(id, block, m))?;
     Ok((target, run))
 }
 
@@ -2310,6 +2306,71 @@ pub fn seen(store: &Store, key: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tern_focus_verification_checks_front_instance_block_and_ownership() {
+        use crate::backend::tern;
+        let state = runtime::BackendState {
+            kind: tern::KIND.into(),
+            pane: "20".into(),
+            runner_pid: Some(4242),
+            agent_pid: None,
+            server: Some("/tmp/lab.sock".into()),
+        };
+        let run = runtime::Run { backend: Some(state.clone()), ..Default::default() };
+        let marks = vec![("targ1234".to_string(), state.clone())];
+        let mut world = tern::World {
+            sessions: vec![tern::TernSession {
+                id: 1,
+                name: Some("focus".into()),
+                shown: true,
+                tabs: vec![
+                    tern::TernTab {
+                        id: 2,
+                        number: 1,
+                        shown: true,
+                        blocks: vec![tern::TernBlock { id: 10, focused: true, ..Default::default() }],
+                        ..Default::default()
+                    },
+                    tern::TernTab {
+                        id: 3,
+                        number: 2,
+                        shown: false,
+                        blocks: vec![tern::TernBlock { id: 20, focused: true, ..Default::default() }],
+                        ..Default::default()
+                    },
+                ],
+            }],
+            detached: vec![],
+        };
+        let ok_proc = |_: &tern::TernBlock, _: &runtime::BackendState| Ok(Some(4242));
+
+        // Pre-focus accepts a live non-front block on the matching instance; post-focus rejects it until in front.
+        let want = TernTarget { server: Some("/tmp/lab.sock".into()), pane: "20".into(), pid: 4242, adopted: false };
+        assert_eq!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &world, &marks, &run, false, ok_proc), Ok(want.clone()));
+        assert!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &world, &marks, &run, true, ok_proc).is_err());
+        assert!(verify_tern_in("targ1234", Some("/tmp/other.sock"), &world, &marks, &run, false, ok_proc).is_err());
+        let dup_marks = vec![("targ1234".to_string(), state.clone()), ("peer5678".to_string(), state)];
+        assert!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &world, &dup_marks, &run, false, ok_proc).is_err());
+
+        // Switching the target tab to the front satisfies arrival; exited, detached, or vanished blocks fail.
+        world.sessions[0].tabs[0].shown = false;
+        world.sessions[0].tabs[1].shown = true;
+        assert_eq!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &world, &marks, &run, true, ok_proc), Ok(want));
+
+        let mut exited = world.clone();
+        exited.sessions[0].tabs[1].blocks[0].exited = Some(0);
+        assert!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &exited, &marks, &run, true, ok_proc).is_err());
+
+        let mut detached = world.clone();
+        let blk = detached.sessions[0].tabs[1].blocks.remove(0);
+        detached.detached.push(blk);
+        assert!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &detached, &marks, &run, true, ok_proc).is_err());
+
+        let mut lost = world;
+        lost.sessions[0].tabs[1].blocks.clear();
+        assert!(verify_tern_in("targ1234", Some("/tmp/lab.sock"), &lost, &marks, &run, true, ok_proc).is_err());
+    }
 
     /// Messages wait while it compacts and while a compaction is on its way, each with the moment the hold runs out even if no
     /// hook ever says it's over; past that, or with neither, they don't
