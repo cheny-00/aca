@@ -9470,6 +9470,95 @@ esac"#,
 }
 
 #[test]
+fn v03_u1_navigation_parity() {
+    let sb = Sandbox::new("u1-nav").expect("tmux required");
+    let start = |title| sb.aca(&["new", "fake", &sb.proj(), "-t", title]);
+    let (a, b) = (start("ZuluDesk"), start("AlphaDesk"));
+    let pane = sb.pane(&b);
+    sb.hook(&b, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"ready"}"#);
+    sb.hook(&b, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    write(&sb.home.join("state/ui/pinned"), &format!("{a}\n"));
+    let run = sb.home.join(format!("state/run/{b}.json"));
+    let marks = sb.home.join("state/ui/read");
+    let saved = || (std::fs::read(&run).unwrap(), std::fs::read(&marks).ok(), sb.event_names());
+    let before = saved();
+    let page = sb.json(&["ui", "-l", "--json"]);
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(page["selected"], a);
+    for (row, id, title, key, pin) in [(&rows[0], &a, "ZuluDesk", "d", true), (&rows[1], &b, "AlphaDesk", "f", false)] {
+        assert_eq!(row["id"], *id);
+        assert_eq!(row["title"], title);
+        assert_eq!(row["key"], key);
+        assert_eq!(row["pin"], pin);
+    }
+    assert_eq!(rows[1]["state"], "unread");
+    let filtered = sb.json(&["ui", "-l", "--json", "alpha"]);
+    assert_eq!(filtered["selected"], b);
+    assert_eq!(filtered["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["rows"][0]["id"], b);
+    assert_eq!(filtered["rows"][0]["key"], "d");
+    assert_eq!(saved(), before, "listing must not acknowledge or reconcile");
+    let tui = sb.aca(&["ui", "--snapshot", "150x34"]);
+    assert!(tui.find("ZuluDesk").unwrap() < tui.find("AlphaDesk").unwrap(), "{tui}");
+    assert!(tui.lines().any(|l| l.contains('▌') && l.contains("ZuluDesk")), "{tui}");
+    assert!(tui.lines().any(|l| l.contains('◐') && l.contains("AlphaDesk")), "{tui}");
+    for row in rows {
+        let keys = format!(" {}", row["key"].as_str().unwrap());
+        let screen = sb.aca(&["ui", "--snapshot", "150x34", &keys]);
+        assert!(screen.contains(&format!("[attach → {}]", row["id"].as_str().unwrap())), "{screen}");
+    }
+}
+
+#[test]
+fn v03_u1_failed_rehome() {
+    let sb = Sandbox::new("u1-move").expect("tmux required");
+    let outer = Sandbox::new("u1-move-pty").unwrap();
+    let cfg = sb.home.join("config/config.toml");
+    let accounts = format!("[accounts.claude]\na = \"{0}/a\"\nb = \"{0}/b\"\n", sb.home.display());
+    write(&cfg, &(std::fs::read_to_string(&cfg).unwrap() + &accounts));
+    write(
+        &sb.home.join("agent.sh"),
+        "#!/bin/sh\necho live-$$\nwhile IFS= read -r msg; do echo \"$msg\" >> \"$ACA_HOME/$ACA_SESSION_ID.input\"; done\n",
+    );
+    let id = sb.aca(&["new", "fake:a", &sb.proj()]);
+    let other = sb.aca(&["new", "fake:b", &sb.proj()]);
+    let (pane, peer) = (sb.pane(&id), sb.pane(&other));
+    for p in [&pane, &peer] {
+        assert!(sb.wait_screen(p, "live-").contains("live-"));
+    }
+    let (_, tty) = v03_outer_pty(&sb, &outer, &["attach", &id]);
+    assert!(sb.until(|| v03_client_at(&sb, &tty, &pane)));
+    // The source account has a conversation id but its transcript was removed before the transfer.
+    sb.hook(&id, &pane, r#"{"hook_event_name":"SessionStart","session_id":"lost-record"}"#);
+    sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","prompt":"check"}"#);
+    sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","last_assistant_message":"still here"}"#);
+    let run = sb.home.join(format!("state/run/{id}.json"));
+    let read = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&run).unwrap()).unwrap();
+    let before = read();
+    assert!(before.has_unread());
+    let state = || {
+        let pids = sb.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]);
+        let screens = [&pane, &peer].map(|p| sb.tmux(&["capture-pane", "-p", "-t", p]));
+        (pids, screens, std::fs::read(sb.home.join("state/ui/read")).ok())
+    };
+    let original = state();
+    let out = sb.run(&["restart", &id, "--as", "b"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && error.contains("找不到对话 lost-record"), "{error}");
+    assert!(v03_client_at(&sb, &tty, &pane));
+    assert_eq!(state(), original);
+    assert_eq!(read().seen_seq, before.seen_seq);
+    assert!(read().has_unread());
+    let row = sb.json(&["show", &id, "--json"]);
+    assert_eq!(row["account"], "a");
+    assert_eq!(row["pane"], pane);
+    for name in [&id, &other] {
+        assert!(!sb.home.join(format!("{name}.input")).exists());
+    }
+}
+
+#[test]
 fn v03_b2_late_switch() {
     let Some(sb) = Sandbox::new("b2-late") else { return };
     let outer = Sandbox::new("b2-late-pty").unwrap();
