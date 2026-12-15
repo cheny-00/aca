@@ -514,12 +514,12 @@ those are listed as waiting; look at aca output <id> before deciding.
                 ),
             },
             Cmd {
-                // One row with handoff: the overview has to fit a screen
-                names: &["restart", "handoff"],
-                short: Tr::same("restart | handoff <id>"),
+                // One row with handoff and context: the overview has to fit a screen
+                names: &["restart", "handoff", "context"],
+                short: Tr::same("restart | handoff | context"),
                 brief: Tr::new(
-                    "原地重启;--fresh 开始新对话;--as 换账号 / 交接给新会话",
-                    "restart in place; --fresh anew, --as other account / hand off",
+                    "原地重启 / 交接给新会话 / 交接已选历史与改动",
+                    "restart in place / hand off / pack selected history & diff",
                 ),
                 usage: &[
                     Tr::new(
@@ -529,6 +529,10 @@ those are listed as waiting; look at aca output <id> before deciding.
                     Tr::new(
                         "handoff <id> [--to 工具[:账号]] [--also 话] [--wait 秒] [--json]",
                         "handoff <id> [--to TOOL[:ACCOUNT]] [--also TEXT] [--wait SECS] [--json]",
+                    ),
+                    Tr::new(
+                        "context [--to id] [--turns 轮数] [--diff id] [--budget 值] [--write] [--token 值] [--json]",
+                        "context [--to id] [--turns SPEC] [--diff id] [--budget BYTES] [--write] [--token TOKEN] [--json]",
                     ),
                 ],
                 more: Tr::new(
@@ -550,7 +554,16 @@ handoff:界面里 H 做的事。在原会话的目录和分组里新开一个会
   --wait 秒         整条命令最多用这么久(含新建),不写时新建后最多等一分钟;Rex 的命令面板用它赶在 30 秒内做完
   --json            输出 JSON(供脚本读取):id、sent、msg
 到时没发出去(比如新账号第一次进这个目录,在问要不要信任),交接说明留在新会话的便签里,界面里按 s 发出;退出码仍是 0,
-会说明没发出去",
+会说明没发出去
+
+context:只在 localhost 组合已登记会话的明确轮次与工作区 Diff,默认仅预览,显式加 --write 才写入本机状态目录 0600 原子文件
+(30 天清理仅本功能生成的过期文件)。按参数出现顺序多选,调用方可见且目标当前也有权读取每个来源时才放行,写入前再次重验。
+  --to id           目标已登记会话 ID(必须写,目标当前必须有权读取每个来源)
+  --turns 轮数      选某来源会话的明确轮次,写为 <源ID>:<起>..<止>(1 起闭区间,可多次出现并按顺序组合)
+  --diff id         选某来源会话当前工作区未提交 Diff(经 sandbox::git 执行,关闭外部 diff 与 textconv,可多次出现)
+  --budget 值       总字节预算(默认 32768,范围 128..=262144),严格截断且不切坏 UTF-8
+  --write           显式提交并原子写入本机 0600 文件(不写则仅预览,不产生任何文件)
+  --token 值        配合 --write 校验与预览时的来源/归属/权限指纹一致,变化则拒绝写入",
                     "A Claude router opens a new conversation with a handoff on every restart. Other sessions resume by default.
 
   --fresh              don't resume the conversation, start a new one
@@ -576,7 +589,18 @@ and text version are, so it reads them and carries on.
                        minute once it's made); Rex's palette uses it to be done within its 30 seconds
   --json               print as JSON (for scripts): id, sent, msg
 Not sent in time (say the new account asks whether to trust the folder): the note is left as the new
-session's note, s in the UI sends it; the exit code is still 0 and it says it wasn't sent",
+session's note, s in the UI sends it; the exit code is still 0 and it says it wasn't sent
+
+context: local-only handoff packing explicit turn ranges and workspace diffs from registered ACA sessions in
+argument order. Previews by default; only explicit --write commits an atomic 0600 file under the local state
+directory (pruning only this feature's own files older than 30 days). Both caller and target must be allowed
+to read every source, and identity, attribution, and permissions are re-verified before writing.
+  --to id              registered target session id (required; target must be allowed to read every source)
+  --turns SPEC         select explicit turns as <SOURCE_ID>:<START>..<END> (1-based inclusive; repeatable)
+  --diff id            select uncommitted workspace diff via sandbox::git with external diff/textconv off (repeatable)
+  --budget BYTES       strict total byte budget (default 32768, range 128..=262144), UTF-8 safe
+  --write              re-verify and atomically write the local 0600 bundle file (preview only when omitted)
+  --token TOKEN        with --write, require the re-verified preview fingerprint to match before writing",
                 ),
             },
             Cmd {

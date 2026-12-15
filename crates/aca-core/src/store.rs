@@ -528,6 +528,32 @@ impl Store {
         Ok(policy.can_see_group(&self.viewer, path))
     }
 
+    /// Returns true when `canon_path` intersects a private group's configured default directory
+    /// that `actor` is not allowed to see under the current visibility policy.
+    /// When `include_ancestors` is true (e.g. workspace diffs), an ancestor directory containing
+    /// a hidden private group's default directory is also treated as restricted.
+    pub fn is_restricted_group_dir(&self, actor: &Actor, canon_path: &std::path::Path, include_ancestors: bool) -> Res<bool> {
+        if actor.is_owner() {
+            return Ok(false);
+        }
+        let policy = self.visibility_policy()?;
+        if !policy.has_private() {
+            return Ok(false);
+        }
+        for g in self.raw_groups()? {
+            if g.default_path.is_empty() || policy.can_see_group(actor, &g.path) {
+                continue;
+            }
+            let dir = paths::expand(g.default_path.trim());
+            if let Ok(canon_dir) = std::fs::canonicalize(&dir)
+                && (canon_path.starts_with(&canon_dir) || (include_ancestors && canon_dir.starts_with(canon_path)))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Refuses creating a resource or group inside a hidden private group or colliding case-insensitively with one.
     pub fn can_create_in_group(&self, path: &str) -> Res<()> {
         let norm = acl::normalize_group(path);

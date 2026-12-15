@@ -2441,6 +2441,13 @@ fn run(mut a: Args) -> Res<i32> {
                 false => println!("{}  {}", h.id, h.msg),
             }
         }
+        "context" => {
+            if passed.is_some() {
+                SHORT.store(true, Ordering::Relaxed);
+                return Err(t!("context 不接受 -- 之后的额外参数", "context does not accept extra arguments after --").into());
+            }
+            return context_cmd(&store, &cfg, a, json_out);
+        }
         "group" => return group_cmd(&store, a, json_out),
         "note" => return note_cmd(&store, a, json_out),
         "task" => return task_cmd(&store, &cfg, a, json_out, passed.filter(|_| router_tool())),
@@ -2464,6 +2471,129 @@ fn run(mut a: Args) -> Res<i32> {
         },
         // In the help.rs table, but no branch written here yet
         other => return Err(tr!("{other} 尚未实现", "{other} isn't wired up yet")),
+    }
+    Ok(0)
+}
+
+/// `aca context --to <id> [--turns <src>:<start>..<end>]... [--diff <src>]... [--budget <bytes>] [--write] [--token <token>] [--json]`
+fn context_cmd(store: &Store, cfg: &config::Config, a: Args, json_out: bool) -> Res<i32> {
+    use aca_records::context as ctx;
+
+    let mut to: Option<String> = None;
+    let mut items: Vec<ctx::Selection> = Vec::new();
+    let mut budget: Option<usize> = None;
+    let mut write = false;
+    let mut token: Option<String> = None;
+
+    let mut it = a.0.into_iter();
+    let next_val = |flag: &str, it: &mut std::vec::IntoIter<String>| -> Res<String> {
+        it.next().ok_or_else(|| {
+            SHORT.store(true, Ordering::Relaxed);
+            tr!("{flag} 后面需要一个值", "{flag} needs a value after it")
+        })
+    };
+
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--to" => {
+                let v = next_val("--to", &mut it)?;
+                if to.replace(v).is_some() {
+                    return Err(t!("--to 只能指定一次", "--to may only be given once").into());
+                }
+            }
+            "--turns" => {
+                let v = next_val("--turns", &mut it)?;
+                items.push(ctx::parse_turns_spec(&v)?);
+            }
+            "--diff" => {
+                let v = next_val("--diff", &mut it)?;
+                items.push(ctx::parse_diff_spec(&v)?);
+            }
+            "--budget" => {
+                let v = next_val("--budget", &mut it)?;
+                let n = v.parse::<usize>().map_err(|_| tr!("--budget 须为正整数:{v}", "--budget must be a positive integer: {v}"))?;
+                if budget.replace(n).is_some() {
+                    return Err(t!("--budget 只能指定一次", "--budget may only be given once").into());
+                }
+            }
+            "--write" => write = true,
+            "--token" => {
+                let v = next_val("--token", &mut it)?;
+                if token.replace(v).is_some() {
+                    return Err(t!("--token 只能指定一次", "--token may only be given once").into());
+                }
+            }
+            other => {
+                SHORT.store(true, Ordering::Relaxed);
+                return Err(tr!(
+                    "无法识别的参数(仅接受 --to/--turns/--diff/--budget/--write/--token/--json):{other}",
+                    "unrecognized argument (only --to/--turns/--diff/--budget/--write/--token/--json are accepted): {other}"
+                ));
+            }
+        }
+    }
+
+    if token.is_some() && !write {
+        return Err(t!("--token 需配合 --write 使用", "--token requires --write").into());
+    }
+    let Some(to) = to else {
+        SHORT.store(true, Ordering::Relaxed);
+        return Err(t!("需要 --to <已登记目标ID>", "needs --to <REGISTERED_TARGET_ID>").into());
+    };
+    if items.is_empty() {
+        SHORT.store(true, Ordering::Relaxed);
+        return Err(t!("至少需要一个 --turns 或 --diff 选择项", "needs at least one --turns or --diff selection").into());
+    }
+
+    let req = ctx::Request {
+        target: ctx::Target::Session(to),
+        items,
+        budget: budget.unwrap_or(ctx::DEFAULT_BUDGET),
+    };
+
+    if write {
+        let out = ctx::deliver(store, cfg, &req, token.as_deref())?;
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "mode": "write",
+                    "written": true,
+                    "path": out.path.to_string_lossy(),
+                    "token": out.token,
+                    "target": out.target,
+                    "budget": out.budget,
+                    "bytes": out.bytes,
+                    "truncated": out.truncated,
+                    "items": out.items,
+                    "content": out.content,
+                    "handoff_note": out.handoff_note,
+                })
+            );
+        } else {
+            println!("{}", out.handoff_note);
+        }
+    } else {
+        let pv = ctx::preview(store, cfg, &req)?;
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "mode": "preview",
+                    "written": false,
+                    "path": serde_json::Value::Null,
+                    "token": pv.token,
+                    "target": pv.target,
+                    "budget": pv.budget,
+                    "bytes": pv.bytes,
+                    "truncated": pv.truncated,
+                    "items": pv.items,
+                    "content": pv.content,
+                })
+            );
+        } else {
+            print!("{}", pv.content);
+        }
     }
     Ok(0)
 }
