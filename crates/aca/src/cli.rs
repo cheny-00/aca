@@ -1025,7 +1025,7 @@ fn task_text(store: &Store, t: &Task, now: u64) -> String {
 fn task_cmd(store: &Store, cfg: &config::Config, mut a: Args, json: bool, literal: Option<Vec<String>>) -> Res<i32> {
     let sub = a.next(SUB)?;
     if sub == "ref" {
-        use aca_core::store::references::Action;
+        use aca_core::task::ReferenceAction as Action;
         let mut body = String::new();
         if matches!(a.0.first().map(String::as_str), Some("publish" | "submit")) {
             std::io::stdin().read_to_string(&mut body).map_err(|e| e.to_string())?;
@@ -1042,7 +1042,7 @@ fn task_cmd(store: &Store, cfg: &config::Config, mut a: Args, json: bool, litera
             _ => return Err("aca task ref publish|get|mine|accept|submit|review|revoke (aca help task)".into()),
         };
         let (n, rev) = if args.len() == 1 { (0, 0) } else { (task::number(args[1])?, task::number(args[2])?) };
-        println!("{}", store.reference(cfg, n, rev, action)?);
+        println!("{}", task::reference(store, cfg, n, rev, action)?);
         return Ok(0);
     }
     let num = Tr::new("任务单号", "a task number");

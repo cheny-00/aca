@@ -22,6 +22,55 @@ use crate::paths::Res;
 use crate::store::{Session, Store, Task, TaskState};
 use crate::{event, inbox, t, tr};
 
+pub use crate::store::references::Action as ReferenceAction;
+
+/// Notify synchronously after the transaction. A failed wake cannot undo a published revision.
+pub fn reference(store: &Store, cfg: &Config, n: i64, rev: i64, action: ReferenceAction<'_>) -> Res<Value> {
+    let id = std::env::var("ACA_SESSION_ID").map_err(|_| "reference unavailable for this session or project")?;
+    let crate::store::references::Applied { mut info, changed, wake } = store.reference(&id, n, rev, action)?;
+    if let Some(name) = changed {
+        event::emit(
+            name,
+            &id,
+            json!({
+                "task_id": n, "revision": rev, "ref": info["ref"], "sha256": info["sha256"],
+                "assignee": info["assignee"], "reviewer": info["reviewer"],
+                "result_sha256": info["result_sha256"], "review": info["review"],
+            }),
+        );
+    }
+    if let Some((actor, worker)) = wake {
+        let hint = inbox::Msg { text: format!("#{n}@{rev}"), what: "task.ref".into(), ..Default::default() };
+        match inbox::send_message(store, cfg, Some(actor), &worker, hint) {
+            Ok((msg, sent)) => {
+                use inbox::Sent;
+                info["delivery"] = json!(match &sent {
+                    Sent::Nothing => "nothing",
+                    Sent::Starting => "starting",
+                    Sent::Bell => "bell",
+                    Sent::Queued => "queued",
+                    Sent::Typed => "typed",
+                    Sent::Unconfirmed => "unconfirmed",
+                    Sent::Delivered => "delivered",
+                    Sent::Scheduled(_) => "scheduled",
+                    Sent::Held(_) => "held",
+                });
+                if let Sent::Held(reason) = sent {
+                    info["delivery_error"] = json!(reason);
+                }
+                // The notification may already be visible even if recording its ID fails.
+                info["wake"] = json!(if store.record_wake(n, rev, &msg.id).unwrap_or(false) { "stored" } else { "unknown" });
+                info["message_id"] = json!(msg.id);
+            }
+            Err(e) => {
+                info["delivery"] = json!("failed");
+                info["delivery_error"] = json!(e);
+            }
+        }
+    }
+    Ok(info)
+}
+
 /// What a new ticket is made from. `to`: the session it's handed to right away (empty = nobody yet), `say`: what's said
 /// handing it over
 #[derive(Clone, Debug, Default)]

@@ -158,6 +158,8 @@ notify = ["done", "failed"]    # 还有 "exited"、"waiting";"all" 表示全部
 
 参与会话使用同一分组和组目录。来源 router 用完整会话 ID 在待办单上运行
 `aca task ref publish N 1 WORKER REVIEWER < selection.txt`，只发布选中的正文，收件箱只收到短编号。
+首次发布先提交任务，再返回 `delivery`，失败原因见 `delivery_error`。
+`wake=stored` 表示已记录消息 ID。接单与审核另行确认。若投递失败，先用 `mine` 查待办。
 启动时及收到通知后执行 `aca task ref mine`，即使通知丢失也能找到自己负责的 `phase` 与 `next_action`。
 用 `aca task ref get N REV` 读取指定版本并核对包含空白在内的 SHA-256。
 

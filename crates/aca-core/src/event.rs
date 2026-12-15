@@ -173,6 +173,8 @@ pub fn matches(on: &str, name: &str) -> bool {
     }
 }
 
+const REF_FIELDS: &[&str] = &["task_id", "revision", "ref", "sha256", "assignee", "reviewer", "result_sha256", "review"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +308,3 @@ mod tests {
         assert!(matches("*", "agent.waiting"));
     }
 }
-
-const REF_FIELDS: &[&str] = &["task_id", "revision", "ref", "sha256", "assignee", "reviewer", "result_sha256", "review"];

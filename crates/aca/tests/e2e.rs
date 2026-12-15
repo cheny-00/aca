@@ -8759,6 +8759,8 @@ fn task_ref_persists_across_processes_and_separates_wake_accept_and_review() {
     let one = ok(publish("1", text));
     let sha = one["sha256"].as_str().unwrap();
     assert_eq!(one["wake"], "pending");
+    assert_eq!(one["delivery"], "failed");
+    assert!(one["delivery_error"].as_str().is_some_and(|reason| !reason.is_empty()));
     assert_eq!(one["accepted"], false);
     assert_eq!(sb.json(&["task", "show", &n, "--json"])["state"], "doing");
     std::fs::remove_dir(&path).unwrap();
@@ -8797,6 +8799,8 @@ fn task_ref_persists_across_processes_and_separates_wake_accept_and_review() {
     let two = ok(publish("2", "selected v2"));
     assert_ne!(two["ref"], one["ref"]);
     assert_eq!(two["wake"], "stored");
+    assert!(two["delivery"].is_string());
+    assert_ne!(two["delivery"], "failed");
     assert_eq!(two["source_conv"], "conv-two");
     assert_eq!(two["conversation_received"], "unknown");
     assert_eq!(two["processing_started"], "unknown");
