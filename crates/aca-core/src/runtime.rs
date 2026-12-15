@@ -223,6 +223,9 @@ pub struct Run {
     /// Monotonic sequence number for waiting/ask prompts.
     #[serde(skip_serializing_if = "is_zero")]
     pub ask_seq: u64,
+    /// Last attempted answer and its numbered screen, kept across redraws and ambiguous key delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_attempt: Option<(u64, Option<u64>)>,
     /// Explicitly marked unread; keeps the session unread until cleared or confirmed seen.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual_unread: bool,

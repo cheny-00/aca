@@ -142,8 +142,21 @@ pub fn next(args: &[String]) -> i32 {
         }
     };
     let (rows, store) = rows;
+    let is_tmux = b.kind() == "tmux";
+    let origin = if is_tmux && in_tmux {
+        match backend::tmux::switch_origin(client.as_deref()) {
+            Ok(origin) => Some(origin),
+            Err(e) => {
+                say(&e);
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let here = opt("--session")
-        .or_else(|| in_tmux.then(|| b.client(None).and_then(|c| b.pane(&c.pane).ok()).map(|p| p.id).unwrap_or_default()))
+        .or_else(|| origin.as_ref().and_then(|(_, c)| b.pane(&c.pane).ok()).map(|p| p.id))
+        .or_else(|| (!is_tmux && in_tmux).then(|| b.client(None).and_then(|c| b.pane(&c.pane).ok()).map(|p| p.id).unwrap_or_default()))
         .unwrap_or_default();
     let mut reads = Reads::open(Reads::default_path());
     let now = aca_core::paths::now();
@@ -156,14 +169,19 @@ pub fn next(args: &[String]) -> i32 {
     };
     // The Ctrl+Q and hotkey bindings are gone after a server restart: redo them before going into a session (as `aca attach` does)
     b.ensure_keys(&aca_core::plugin::hotkey_binds);
-    let is_tmux = b.kind() == "tmux";
     let sid = if !in_tmux { backend::find(&r.id).map(|p| p.sid).unwrap_or_default() } else { String::new() };
     let foreground_matches = || {
         !sid.is_empty()
             && b.pane(&b.session_pane(&sid)).is_ok_and(|p| !p.dead && p.agent && p.id == r.id && p.sid == sid && p.pane == r.pane)
     };
-    let server = if is_tmux { b.server() } else { None };
-    let mut view = backend::route::Viewport::new(client.as_deref().unwrap_or("tmux"));
+    let server = if let Some((server, _)) = &origin {
+        Some(server.clone())
+    } else if is_tmux {
+        b.server()
+    } else {
+        None
+    };
+    let mut view = backend::route::Viewport::new(origin.as_ref().map_or("tmux", |(_, c)| &c.name));
     let receipt = if is_tmux && (in_tmux || foreground_matches()) {
         let loc = backend::route::Location {
             session: backend::route::SessionRef { host: "local", id: &r.id },
@@ -195,11 +213,8 @@ pub fn next(args: &[String]) -> i32 {
         Ok(left) => {
             if is_tmux {
                 let shown = if in_tmux {
-                    let live_pane = match client.as_deref() {
-                        Some(c) => b.clients().into_iter().find(|x| !x.control && x.name == c).map(|x| x.pane),
-                        None => b.client(None).map(|x| x.pane),
-                    };
-                    live_pane.as_deref() == Some(r.pane.as_str()) && b.pane(&r.pane).is_ok_and(|p| p.id == r.id)
+                    b.clients().iter().any(|c| !c.control && c.name == view.client() && c.pane == r.pane)
+                        && b.pane(&r.pane).is_ok_and(|p| p.id == r.id)
                 } else {
                     left.as_deref() == Some(sid.as_str()) && foreground_matches()
                 };

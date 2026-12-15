@@ -401,25 +401,29 @@ pub fn local_term() -> bool {
     ["kitty", "ghostty", "wezterm"].iter().any(|t| term.contains(t))
 }
 
+/// Already inside tmux: switch this client to `session` (and `pane` when given) without moving global focus beforehand.
+pub fn switch_to_pane(session: &str, pane: Option<&str>) -> Result<(), String> {
+    let to = Target { session, pane: pane.filter(|p| !p.is_empty()) };
+    backend::get().go(&to, &Viewer { client: client(), quiet: true, ..Viewer::default() }).map(drop)
+}
+
 /// Already inside tmux: switch this client to that session (no nested attach). Callers add the Ctrl+Q binding first
 /// (`Backend::ensure_keys`)
 pub fn switch_to(name: &str) -> std::io::Result<()> {
-    let to = Target { session: name, pane: None };
-    backend::get().go(&to, &Viewer { client: client(), quiet: true, ..Viewer::default() }).map(drop).map_err(std::io::Error::other)
+    switch_to_pane(name, None).map_err(std::io::Error::other)
 }
 
 /// Follow (see follow.rs): take this client to that session's pane without quitting the UI — the popup belongs to the client and
-/// stays when the session switches. Done in one tmux command (switch to the pane first, then the session); without `--client`
-/// it does nothing, since a bare switch-client might switch another terminal
-pub fn show(session: &str, pane: &str) {
-    let to = Target { session, pane: Some(pane) };
-    let _ = backend::get().go(&to, &Viewer { client: client(), stay: true, ..Viewer::default() });
+/// stays when the session switches. Returns an error when the switch cannot be verified.
+pub fn show(session: &str, pane: &str) -> Result<(), String> {
+    let to = Target { session, pane: (!pane.is_empty()).then_some(pane) };
+    backend::get().go(&to, &Viewer { client: client(), stay: true, ..Viewer::default() }).map(drop)
 }
 
 /// Which session and pane this client is in now (highlighted as soon as the popup opens)
 pub fn client_at() -> Option<(String, String)> {
     let cl = CLIENT.get()?;
-    backend::get().clients().into_iter().find(|c| &c.name == cl).map(|c| (c.session, c.pane))
+    backend::get().clients().into_iter().find(|c| !c.control && &c.name == cl).map(|c| (c.session, c.pane))
 }
 
 /// This client's previous session (the one tmux's `switch-client -l` goes back to); none right after connecting, before any switch
@@ -1128,8 +1132,8 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
         let conv = if r.conv.is_empty() { s.conv.clone() } else { r.conv.clone() };
         // Waiting for you: what it asks as answering reads it, and what the list can answer it with
         let asked = (state == State::Ask).then(|| {
-            let what = answer::asking(&r, &plain);
-            Asked { offer: answer::offer(handle.as_deref(), &what), what }
+            let what = answer::asking(&r, &plain).at(s, p);
+            Asked { offer: answer::offer(handle.as_deref().filter(|_| p.agent), &what), what }
         });
         let group = group_name(&s.group);
         // A shell session's dir is wherever it cd'd to (the registered one is only where it opened)

@@ -54,6 +54,10 @@ pub struct Follow {
     home: Place,
     /// Where the client has been taken now
     at: Place,
+    /// Where the client was before the latest step, restored if the switch fails
+    prev: Option<Place>,
+    /// The last target whose switch failed, skipped until the highlight moves elsewhere
+    failed: Option<Place>,
     /// Esc was pressed: the next step goes back home
     back: bool,
     /// The layout used this time
@@ -62,24 +66,42 @@ pub struct Follow {
 
 impl Follow {
     pub fn new(home: Place) -> Self {
-        Follow { at: home.clone(), home, back: false, layout: Preview::Off }
+        Follow { at: home.clone(), home, prev: None, failed: None, back: false, layout: Preview::Off }
     }
 
     /// The highlight settled on want (None = not settled yet, or on a row that can't be switched to). Returns where to switch to if
     /// needed; nothing if already there
     pub fn step(&mut self, want: Option<Place>) -> Option<Place> {
         let to = match want {
-            _ if self.back => self.home.clone(),
+            _ if self.back => {
+                self.failed = None;
+                self.home.clone()
+            }
             // Back to the row it opened on: land on the original pane, not that row's own pane
             Some(w) if w.row == self.home.row => self.home.clone(),
             Some(w) => w,
             None => return None,
         };
+        if !self.back && self.failed.as_ref().is_some_and(|f| f.same_place(&to)) {
+            return None;
+        }
+        self.failed = None;
         if to.same_place(&self.at) {
             return None;
         }
+        self.prev = Some(self.at.clone());
         self.at = to.clone();
         Some(to)
+    }
+
+    /// Reverts the latest step when the backend switch failed so `stayed` stays accurate and the failed row is not retried in a loop.
+    pub fn revert(&mut self, failed: &Place) {
+        if let Some(prev) = self.prev.take() {
+            self.at = prev;
+        }
+        if !self.back {
+            self.failed = Some(failed.clone());
+        }
     }
 
     /// Esc: go back to where it was when opened
@@ -94,7 +116,7 @@ impl Follow {
 
     /// You stayed in another session on close: its session id
     pub fn stayed(&self) -> Option<&str> {
-        (!self.is_home(&self.at.session)).then_some(self.at.session.as_str())
+        (!self.back && !self.is_home(&self.at.session)).then_some(self.at.session.as_str())
     }
 }
 
@@ -139,5 +161,25 @@ mod tests {
     #[test]
     fn the_preview_is_off_until_asked_for() {
         assert_eq!(Follow::new(Place::default()).layout, Preview::Off);
+    }
+
+    #[test]
+    fn failed_switch_reverts_tracked_place_and_avoids_retry_loop() {
+        let mut f = Follow::new(spot("a", "$1", "%7"));
+        let b = spot("b", "$2", "%3");
+        assert_eq!(f.step(Some(b.clone())), Some(b.clone()));
+        f.revert(&b);
+        assert_eq!(f.stayed(), None);
+        // Same failed row is not retried on every tick, while moving to another row works normally.
+        assert_eq!(f.step(Some(b.clone())), None);
+        let c = spot("c", "$3", "%4");
+        assert_eq!(f.step(Some(c.clone())), Some(c.clone()));
+        assert_eq!(f.stayed(), Some("$3"));
+        // Esc never reports stayed even if returning home later fails.
+        f.back();
+        let home = f.step(Some(c));
+        assert_eq!(home, Some(spot("a", "$1", "%7")));
+        f.revert(home.as_ref().unwrap());
+        assert_eq!(f.stayed(), None);
     }
 }

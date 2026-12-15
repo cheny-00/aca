@@ -301,7 +301,7 @@ fn out_of_sight(s: &Session) -> bool {
     runs && !b.panes().iter().any(|p| p.id == s.id && !p.dead)
 }
 
-fn local_kind() -> Option<backend::Kind> {
+pub(crate) fn local_kind() -> Option<backend::Kind> {
     match backend::get().kind() {
         "tmux" => Some(backend::Kind::Tmux),
         "tern" => Some(backend::Kind::Tern),
@@ -557,7 +557,7 @@ fn locate_local(id: &str, current: backend::Kind) -> Res<LocalSlot> {
 }
 
 /// Returns `id`'s verified pane in `current` (live or unique dead pane); refuses if live elsewhere or conflicting.
-fn locate_current(id: &str, current: backend::Kind) -> Res<Option<Pane>> {
+pub(crate) fn locate_current(id: &str, current: backend::Kind) -> Res<Option<Pane>> {
     match locate_local(id, current)? {
         LocalSlot::Live(loc) if loc.kind == current => Ok(Some(loc.pane)),
         LocalSlot::Live(loc) => Err(already_elsewhere(id, loc.kind.as_str())),
@@ -2137,7 +2137,7 @@ fn send_when_ready(cfg: &Config, s: &Session, source: backend::Paste<'_>, wait: 
                 None => *first.get_or_insert_with(|| now.clone()) != now,
             };
         let settled = now.iter().any(|l| !l.trim().is_empty()) && now == last && drawn;
-        let busy = matches!(status::one(cfg, s, true).state, State::Running | State::Ask);
+        let busy = matches!(status::state_on_screen(cfg, s, &p, &now), State::Running | State::Ask);
         if settled
             && !busy
             && (!matches!(source, backend::Paste::File(_)) || crate::inbox::draft('❯', &backend::capture_ansi(&p.pane)) == Some(false))

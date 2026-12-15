@@ -805,6 +805,9 @@ impl App {
     /// A key in the answer box: the numbers / y / n it lists answer (in the background, see `Job::Answer`); ⏎ goes in, as on the
     /// list; Esc / q / s close it; any other key closes it too, answering nothing. No highlighted row: ⏎ never picks for you
     pub(super) fn on_answer_key(&mut self, k: KeyEvent) {
+        if self.burst {
+            return;
+        }
         let Some(Confirm::Answer { t, question, shown, offer }) = self.confirm.take() else { return };
         let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let reply = match (k.code, &offer) {
@@ -3165,5 +3168,16 @@ mod tests {
         // ⏎ goes in, to that window
         keys(&mut app, "s⏎");
         assert_eq!((app.attach.take().as_deref(), app.focus.take().as_deref()), (Some("闲"), Some("%2")));
+    }
+
+    #[test]
+    fn pasted_text_cannot_allow_a_permission_prompt() {
+        let mut app = fixture();
+        app.set_sessions(asking("permission", "Bash: pwd", &[], Agent::Claude));
+        select(&mut app, "问");
+        press(&mut app, KeyCode::Char('s'));
+        app.burst = true;
+        keys(&mut app, "yes");
+        assert!(app.confirm.is_some() && app.take_job().is_none());
     }
 }

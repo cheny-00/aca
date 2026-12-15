@@ -440,6 +440,14 @@ pub fn one(cfg: &Config, s: &Session, read_screen: bool) -> Row {
     row(s, pane.as_ref(), &r, seen.as_ref(), paths::now())
 }
 
+/// Judge readiness from the frame the sender compared, even if a gate closes during the check.
+pub(crate) fn state_on_screen(cfg: &Config, s: &Session, pane: &Pane, screen: &[String]) -> State {
+    let agent = agent_of(cfg, s);
+    let seen = agent.as_deref().map(|a| look(&s.id, a, screen));
+    let r = reconcile(cfg, s, Some(pane), agent.as_deref(), seen.as_ref());
+    merge(Some(pane), &r, seen.as_ref(), paths::now()).0
+}
+
 /// A session observed on an explicit backend and verified pane without consulting [`backend::get`].
 pub(crate) fn one_in(cfg: &Config, s: &Session, back: &dyn backend::Backend, pane: Option<&Pane>, read_screen: bool) -> Row {
     let (r, seen) = observe_in(cfg, s, back, pane, read_screen);

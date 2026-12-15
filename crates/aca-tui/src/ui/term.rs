@@ -152,6 +152,14 @@ impl App {
         Some(to)
     }
 
+    /// Handles a failed follow switch: restores the tracked client location and shows the error in the bottom bar.
+    pub fn follow_failed(&mut self, failed: &Place, err: &str) {
+        if let Some(f) = self.following.as_mut() {
+            f.revert(failed);
+        }
+        self.flash(&tr!("无法切换:{err}", "can't switch: {err}"));
+    }
+
     /// Closed while following (^\ / qq; ⏎ and Esc each go elsewhere): you stay on the session showing beside; it counts as seen
     pub fn follow_done(&mut self) {
         if let Some(session) = self.following.as_ref().and_then(|f| f.stayed()).map(String::from) {

@@ -9214,6 +9214,355 @@ fn v03_c1_next_foreground() {
     assert!(state().has_unread());
 }
 
+// Record only requests made through this test's isolated ACA process.
+fn v03_tmux_command(sb: &Sandbox, script: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let shim = sb.home.join("shim/tmux");
+    write(&shim, &format!("#!/bin/sh\nset -eu\n{script}\nexec \"$REAL_TMUX\" \"$@\"\n"));
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmux = std::env::split_paths(&sb.path()).map(|d| d.join("tmux")).find(|p| p.is_file()).unwrap();
+    let mut cmd = sb.cmd();
+    cmd.env("REAL_TMUX", tmux).env("PATH", format!("{}:{}", sb.home.join("shim").display(), sb.path()));
+    cmd
+}
+
+fn v03_choice(sb: &Sandbox, id: &str, pane: &str) {
+    sb.set_screen(id, pane, " ☐ Test\nChoose one\n❯ 1. A\n  2. B\nEnter to select · ↑/↓ to navigate · Esc to cancel");
+    sb.hook(
+        id,
+        pane,
+        r#"{"hook_event_name":"PreToolUse","session_id":"c2","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Choose one","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}}"#,
+    );
+}
+
+#[test]
+fn v03_c2_authorized_once() {
+    let Some(sb) = Sandbox::new("c2-once") else { return };
+    sb.screen_tools();
+    let parent = sb.aca(&["new", "fake", &sb.proj()]);
+    let stranger = sb.aca(&["new", "fake", &sb.proj()]);
+    let id = sb.aca(&["new", "scr", &sb.proj(), "--parent", &parent]);
+    let pane = sb.pane(&id);
+    v03_choice(&sb, &id, &pane);
+    let args = ["answer", &id, "2"];
+    for who in [&stranger, &id] {
+        assert!(!sb.as_session(who, &args, "").status.success());
+    }
+    assert!(!sb.run(&["send", &id, "-m", "2"]).status.success());
+    let screen = || sb.tmux(&["capture-pane", "-p", "-t", &pane]);
+    assert!(screen().ends_with("Esc to cancel"), "{}", screen());
+
+    // Hold the first key in flight while the other caller tries to answer the same prompt.
+    let log = sb.home.join("presses");
+    let mut cmd = v03_tmux_command(
+        &sb,
+        r#"
+case " $* " in
+  *" send-keys "*)
+    echo key >> "$ACA_HOME/presses"
+    n=0
+    while [ ! -e "$ACA_HOME/go" ] && [ "$n" -lt 200 ]; do sleep 0.02; n=$((n+1)); done
+    ;;
+esac"#,
+    );
+    cmd.args(args).env("ACA_SESSION_ID", &parent).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let first = cmd.spawn().unwrap();
+    assert!(sb.until(|| log.exists()), "first answer never reached tmux");
+    let mut second = cmd.spawn().unwrap();
+    let count = || std::fs::read_to_string(&log).unwrap().lines().count();
+    for _ in 0..40 {
+        if count() > 1 || second.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    write(&sb.home.join("go"), "");
+    let a = first.wait_with_output().unwrap();
+    let b = second.wait_with_output().unwrap();
+    assert_eq!(count(), 1, "same question pressed twice");
+    assert!(a.status.success() && !b.status.success(), "{a:?} {b:?}");
+    assert!(screen().ends_with("Esc to cancel\n2"), "{}", screen());
+    let events = sb.aca(&["events", "-n", "100"]);
+    assert_eq!(events.lines().filter(|l| l.contains("ask.answered") && l.contains(&id) && l.contains(&parent)).count(), 1);
+}
+
+#[test]
+fn v03_c2_changed_prompt() {
+    let Some(sb) = Sandbox::new("c2-change") else { return };
+    sb.screen_tools();
+    let id = sb.aca(&["new", "scr", &sb.proj(), "-t", "CheckPrompt"]);
+    let pane = sb.pane(&id);
+    v03_choice(&sb, &id, &pane);
+    let ui = Ui::open(&sb, "");
+    let file = sb.home.join(format!("state/run/{id}.json"));
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    for key in ["ask_seq", "run_gen", "ask_opts"] {
+        ui.keys(&["s"]);
+        assert!(sb.until(|| ui.screen().contains("2 B") && ui.screen().contains("Choose one")), "{}", ui.screen());
+        let mut r = read();
+        if key == "ask_opts" {
+            r[key][1] = serde_json::json!("C");
+        } else {
+            r[key] = serde_json::json!(r[key].as_u64().unwrap() + 1);
+        }
+        let tmp = file.with_extension("replacement");
+        write(&tmp, &r.to_string());
+        std::fs::rename(tmp, &file).unwrap();
+        ui.keys(&["2"]);
+        assert!(sb.until(|| ui.screen().contains("问题变了")), "stale {key} accepted: {}", ui.screen());
+        assert_eq!(read()["status"], "waiting");
+        assert!(!sb.aca(&["events", "-n", "100"]).contains("ask.answered"));
+        assert!(sb.tmux(&["capture-pane", "-p", "-t", &pane]).ends_with("Esc to cancel"));
+        // Refresh the list before taking the next snapshot.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+    }
+}
+
+fn v03_outer_pty(sb: &Sandbox, outer: &Sandbox, args: &[&str]) -> (String, String) {
+    let home = format!("HOME={}", sb.home.display());
+    let root = format!("ACA_HOME={}", sb.home.display());
+    let socket = format!("ACA_TMUX_SOCKET={}", sb.socket);
+    let path = format!("PATH={}", sb.path());
+    let mut cmd = vec![
+        "-f",
+        "/dev/null",
+        "new-session",
+        "-d",
+        "-x",
+        "160",
+        "-y",
+        "40",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "/usr/bin/env",
+        "-i",
+        &home,
+        &root,
+        &socket,
+        &path,
+        "TERM=xterm-256color",
+        "LANG=en_US.UTF-8",
+        "SHELL=/bin/sh",
+        "ACA_LANG=zh",
+        env!("CARGO_BIN_EXE_aca"),
+    ];
+    cmd.extend_from_slice(args);
+    let term = outer.tmux(&cmd);
+    assert!(term.starts_with('%'), "no PTY: {term}");
+    let tty = outer.tmux(&["display-message", "-p", "-t", &term, "#{pane_tty}"]);
+    assert!(tty.starts_with("/dev/"));
+    (term, tty)
+}
+
+fn v03_client_at(sb: &Sandbox, tty: &str, pane: &str) -> bool {
+    sb.tmux(&["list-clients", "-F", "#{client_tty} #{pane_id}"]).lines().any(|l| l == format!("{tty} {pane}"))
+}
+
+#[test]
+fn v03_b2_return_to_list() {
+    let Some(sb) = Sandbox::new("b2-list") else { return };
+    let outer = Sandbox::new("b2-list-pty").unwrap();
+    write(
+        &sb.home.join("agent.sh"),
+        r#"#!/bin/sh
+echo "$$" >> "$ACA_HOME/$ACA_SESSION_ID.starts"
+echo "live-$$"
+while IFS= read -r msg; do echo "$msg" >> "$ACA_HOME/$ACA_SESSION_ID.input"; done
+"#,
+    );
+    let start = |title| sb.aca(&["new", "fake", &sb.proj(), "-t", title]);
+    let (a, b, c) = (start("alphaDesk"), start("bravoDesk"), start("charlieDesk"));
+    let (pa, pb, pc) = (sb.pane(&a), sb.pane(&b), sb.pane(&c));
+    let pids = || [&a, &b, &c].map(|id| std::fs::read_to_string(sb.home.join(format!("{id}.starts"))).unwrap());
+    let windows = || sb.tmux(&["list-windows", "-a", "-F", "#{session_id} #{window_id} #{pane_id} #{pane_pid}"]);
+    for pane in [&pa, &pb, &pc] {
+        assert!(sb.wait_screen(pane, "live-").contains("live-"));
+    }
+    let original = (pids(), windows());
+    let (_, second) = v03_outer_pty(&sb, &outer, &["attach", &b]);
+    assert!(sb.until(|| v03_client_at(&sb, &second, &pb)));
+    let (term, first) = v03_outer_pty(&sb, &outer, &["ui"]);
+    assert_ne!(first, second);
+    let screen = || outer.tmux(&["capture-pane", "-p", "-t", &term]);
+    assert!(sb.until(|| screen().contains("charlieDesk")), "{}", screen());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let send = |key| {
+        outer.tmux(&["send-keys", "-t", &term, key]);
+    };
+    send("/");
+    assert!(sb.until(|| screen().contains("/ ▏")), "{}", screen());
+    send("alpha");
+    assert!(sb.until(|| screen().contains("/ alpha") && !screen().contains("charlieDesk")), "{}", screen());
+    send("Enter");
+    let selected = || {
+        let s = screen();
+        s.contains("/ alpha")
+            && !s.contains("alpha▏")
+            && !s.contains("bravoDesk")
+            && s.lines().any(|l| l.split_once('▌').is_some_and(|(_, row)| row.contains("alphaDesk")))
+    };
+    assert!(sb.until(selected), "{}", screen());
+    send("Enter");
+    assert!(sb.until(|| v03_client_at(&sb, &first, &pa)), "{}", screen());
+    let at = |p| v03_client_at(&sb, &first, p) && v03_client_at(&sb, &second, &pb);
+    for (id, pane) in [(&b, &pb), (&c, &pc)] {
+        sb.aca(&["attach", id, "--client", &first]);
+        assert!(at(pane), "wrong client or pane after switch to {id}");
+    }
+    sb.hook(&c, &pc, r#"{"hook_event_name":"UserPromptSubmit","prompt":"later"}"#);
+    sb.hook(&c, &pc, r#"{"hook_event_name":"Stop","last_assistant_message":"new"}"#);
+    sb.tmux(&["detach-client", "-t", &first]);
+    assert!(sb.until(selected), "lost filter or selection: {}", screen());
+    assert!(v03_client_at(&sb, &second, &pb));
+    assert_eq!(sb.json(&["show", &c, "--json"])["state"], "unread");
+    assert_eq!((pids(), windows()), original);
+    for (id, pane) in [(&a, &pa), (&b, &pb), (&c, &pc)] {
+        let input = sb.home.join(format!("{id}.input"));
+        assert!(!input.exists(), "unexpected input to {id}");
+        sb.tmux(&["send-keys", "-t", pane, "ping", "Enter"]);
+        assert!(sb.until(|| std::fs::read_to_string(&input).unwrap_or_default() == "ping\n"));
+    }
+}
+
+#[test]
+fn v03_b2_failed_switch() {
+    let Some(sb) = Sandbox::new("b2-fail") else { return };
+    let outer = Sandbox::new("b2-fail-pty").unwrap();
+    let start = |title| sb.aca(&["new", "fake", &sb.proj(), "-t", title]);
+    let (a, b, c) = (start("home"), start("lost"), start("other"));
+    let (pa, pb, pc) = (sb.pane(&a), sb.pane(&b), sb.pane(&c));
+    let (_, one) = v03_outer_pty(&sb, &outer, &["attach", &a]);
+    let (_, two) = v03_outer_pty(&sb, &outer, &["attach", &c]);
+    let home = || v03_client_at(&sb, &one, &pa) && v03_client_at(&sb, &two, &pc);
+    assert!(sb.until(home));
+    sb.hook(&b, &pb, r#"{"hook_event_name":"UserPromptSubmit","prompt":"first"}"#);
+    sb.hook(&b, &pb, r#"{"hook_event_name":"Stop","last_assistant_message":"ready"}"#);
+    let path = sb.home.join(format!("state/run/{b}.json"));
+    let read = || serde_json::from_slice::<aca_core::runtime::Run>(&std::fs::read(&path).unwrap()).unwrap();
+    let before = read();
+    assert!(before.has_unread());
+    let mut cmd = v03_tmux_command(
+        &sb,
+        r#"
+case " $* " in
+  *" switch-client "*)
+    echo "$FAILURE" >> "$ACA_HOME/switches"
+    case "$FAILURE" in
+      refuse) exit 1 ;;
+      lost) "$REAL_TMUX" -L "$ACA_TMUX_SOCKET" kill-pane -t "$VANISH" ;;
+      no-op) exit 0 ;;
+    esac
+    ;;
+esac"#,
+    );
+    cmd.args(["attach", &b, "--client", &one]).env("VANISH", &pb);
+    for cause in ["refuse", "no-op", "lost"] {
+        let out = cmd.env("FAILURE", cause).output().unwrap();
+        assert!(!out.status.success(), "reported success with no confirmed arrival: {cause}");
+        assert!(home(), "lost original client on {cause}");
+        assert_eq!(read().seen_seq, before.seen_seq);
+        assert!(read().has_unread());
+    }
+    assert_eq!(std::fs::read_to_string(sb.home.join("switches")).unwrap(), "refuse\nno-op\nlost\n");
+    sb.aca(&["attach", &c, "--client", &one]);
+    assert!(v03_client_at(&sb, &one, &pc) && v03_client_at(&sb, &two, &pc));
+}
+
+#[test]
+fn v03_b2_late_switch() {
+    let Some(sb) = Sandbox::new("b2-late") else { return };
+    let outer = Sandbox::new("b2-late-pty").unwrap();
+    let start = |name| sb.aca(&["new", "fake", &sb.proj(), "-t", name]);
+    let (a, b, c) = (start("one"), start("two"), start("three"));
+    let (pa, pb, pc) = (sb.pane(&a), sb.pane(&b), sb.pane(&c));
+    let (_, tty) = v03_outer_pty(&sb, &outer, &["attach", &a]);
+    assert!(sb.until(|| v03_client_at(&sb, &tty, &pa)));
+    sb.hook(&b, &pb, r#"{"hook_event_name":"UserPromptSubmit","prompt":"late"}"#);
+    sb.hook(&b, &pb, r#"{"hook_event_name":"Stop","last_assistant_message":"later"}"#);
+    // The user changes to C before B's switch command returns. The late verification must not switch back to A.
+    let out = v03_tmux_command(
+        &sb,
+        r#"
+case " $* " in
+  *" switch-client "*)
+    if [ ! -f "$ACA_HOME/newer" ]; then
+        touch "$ACA_HOME/newer"
+        "$REAL_TMUX" "$@"
+        exec "$REAL_TMUX" -L "$ACA_TMUX_SOCKET" switch-client -c "$TTY_ONE" -t "$NEW_PANE"
+    fi
+    ;;
+esac"#,
+    )
+    .args(["attach", &b, "--client", &tty])
+    .env("TTY_ONE", &tty)
+    .env("NEW_PANE", &pc)
+    .output()
+    .unwrap();
+    assert!(sb.home.join("newer").exists() && !out.status.success(), "{out:?}");
+    assert!(v03_client_at(&sb, &tty, &pc), "late B confirmation stole focus from C");
+    assert_eq!(sb.json(&["show", &b, "--json"])["state"], "unread");
+}
+
+#[test]
+fn v03_c2_failed_delivery() {
+    let Some(sb) = Sandbox::new("c2-failed") else { return };
+    sb.screen_tools();
+    let parent = sb.aca(&["new", "fake", &sb.proj()]);
+    let id = sb.aca(&["new", "scr", &sb.proj(), "--parent", &parent]);
+    let pane = sb.pane(&id);
+    v03_choice(&sb, &id, &pane);
+    let mut cmd = v03_tmux_command(
+        &sb,
+        r#"
+case " $* " in
+  *" send-keys "*)
+    echo attempted >> "$ACA_HOME/ambiguous"
+    "$REAL_TMUX" "$@"
+    exit 1 ;;
+esac"#,
+    );
+    cmd.args(["answer", &id, "2"]).env("ACA_SESSION_ID", &parent);
+    for _ in 0..2 {
+        assert!(!cmd.output().unwrap().status.success());
+    }
+    assert_eq!(std::fs::read_to_string(sb.home.join("ambiguous")).unwrap(), "attempted\n");
+    assert!(sb.tmux(&["capture-pane", "-p", "-t", &pane]).ends_with("Esc to cancel\n2"));
+    assert!(!sb.aca(&["events", "-n", "100"]).contains("ask.answered"));
+}
+
+#[test]
+fn an_opening_message_never_uses_a_stable_gate_with_a_later_idle_frame() {
+    let Some(sb) = Sandbox::new("gate-redraw") else { return };
+    sb.screen_tools();
+    // The gate vanishes between checking the second stable frame and reading status.
+    let out = v03_tmux_command(
+        &sb,
+        r#"
+case " $* " in
+  *" capture-pane "*)
+    file="$ACA_HOME/frame"
+    n=0
+    if [ -f "$file" ]; then read -r n < "$file"; fi
+    n=$((n+1))
+    echo "$n" > "$file"
+    case "$n" in
+      1|2|3) printf ' Accessing workspace:\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n' ;;
+      4) echo 'Loading…' ;;
+      *) printf '● ready\n\n❯ \n' ;;
+    esac
+    exit 0 ;;
+  *" paste-buffer "*) cat "$ACA_HOME/frame" >> "$ACA_HOME/pasted" ;;
+esac"#,
+    )
+    .args(["new", "scr", &sb.proj(), "--say", "resume"])
+    .output()
+    .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let pasted = std::fs::read_to_string(sb.home.join("pasted")).unwrap();
+    assert!(pasted.trim().parse::<u32>().unwrap() >= 6, "pasted before two ready frames, at frame {pasted}");
+}
+
 #[test]
 fn rm_freezes_ambiguous_names_before_removing_any_session() {
     let Some(sb) = Sandbox::new("rm-ambiguous") else { return };

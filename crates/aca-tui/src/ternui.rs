@@ -442,7 +442,8 @@ fn inspect(verb: &str, args: &[String]) -> Res<Value> {
     let cfg = aca_core::config::load();
     let id = args.first().ok_or(t!("需要会话 id", "needs a session id"))?;
     let s = store.get(id)?;
-    if verb == "reply" && backend::find(&s.id).is_none_or(|p| p.dead) {
+    let pane = if verb == "diff" { None } else { backend::find(&s.id).filter(|p| !p.dead) };
+    if verb == "reply" && pane.is_none() {
         return Err(t!("会话已停止或已移走", "session stopped or moved").into());
     }
     if verb == "reply" && args.len() == 1 {
@@ -486,10 +487,16 @@ fn inspect(verb: &str, args: &[String]) -> Res<Value> {
         "conv":row.conv, "last":run.last, "err":error_of(&row), "state":jump::attention(&row, &jump::reads()).name()
     });
     if row.state == status::State::Ask {
-        let a = answer::asking(&run, &backend::capture(&row.pane));
+        let mut a = answer::asking(&run, &backend::capture(&row.pane));
         let tool = agent::of(&cfg, &s).ok().map(|(a, _)| a);
-        let offer = answer::offer(tool.as_deref(), &a);
-        let p = prompt(&a, offer.clone(), run.ts);
+        let offer = match pane.filter(|p| p.agent && p.pane == row.pane) {
+            Some(pane) => {
+                a = a.at(&s, &pane);
+                answer::offer(tool.as_deref(), &a)
+            }
+            None => answer::Offer::Nothing,
+        };
+        let p = prompt(&a, offer.clone(), a.stamp);
         if verb == "reply" {
             if args.len() != 3 || p["token"] != args[1] {
                 return Err(crate::ops::changed_msg());
