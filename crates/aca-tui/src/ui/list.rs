@@ -1390,15 +1390,27 @@ mod tests {
 
     #[test]
     fn a_session_with_its_own_schedule_shows_when_next_and_the_preview_lists_them() {
-        use aca_core::schedule::Due;
-        let now = epoch();
-        let hm = |t: u64| {
-            let d = aca_core::schedule::local(t);
-            format!("{:02}:{:02}", d.h, d.mi)
+        use aca_core::schedule::{Due, local};
+        // Anchor on a fixed mid-June day (no DST transitions worldwide, and never today), normalized to local 2020-06-15 00:00
+        // regardless of the machine's time zone
+        let anchor = 1_592_222_400u64; // 2020-06-15T12:00:00Z
+        let base = local(anchor);
+        let day0 = anchor - (u64::from(base.h) * 3600 + u64::from(base.mi) * 60);
+        let day0 = match base.d {
+            16 => day0 - 86400,
+            14 => day0 + 86400,
+            _ => day0,
         };
-        let (soon, later) = (now + 1200, now + 3 * 86400);
-        let loop_ = Due { cron: String::new(), recurring: false, prompt: "接着看\n部署".into(), next: Some(soon), inbox: false };
+        let d0 = local(day0);
+        assert_eq!((d0.y, d0.m, d0.d, d0.h, d0.mi), (2020, 6, 15, 0, 0));
+        let local_at = |h: u64, mi: u64| day0 + h * 3600 + mi * 60;
+        let same_now = local_at(10, 15);
+        let (same_soon, later) = (same_now + 1200, same_now + 3 * 86400);
+        let late_now = local_at(23, 41);
+        let overnight = late_now + 1200; // 2020-06-16 00:01 local
+        let loop_ = Due { cron: String::new(), recurring: false, prompt: "接着看\n部署".into(), next: Some(same_soon), inbox: false };
         let daily = Due { cron: "57 8 * * *".into(), recurring: true, prompt: "看一眼".into(), next: Some(later), inbox: false };
+        let loop_next_day = Due { next: Some(overnight), ..loop_.clone() };
         let mut v = sessions();
         v.iter_mut().find(|s| s.title == "闲").unwrap().due = vec![loop_.clone(), daily.clone()];
         let mut app = fixture();
@@ -1406,20 +1418,27 @@ mod tests {
         let by = |t: &str| app.all.iter().find(|s| s.title == t).unwrap().clone();
         // After the title: the time of the earliest due one (today's: hour and minute only; other days add month and day), +N
         // when there are several; nothing when none is scheduled
-        assert_eq!(due_badge(&by("闲"), now), format!(" ◷ {} +1", hm(soon)));
-        assert_eq!(due_badge(&by("跑"), now), "");
-        let day = aca_core::schedule::local(later);
-        assert_eq!(local_when(later, now), format!("{}/{} {}", day.m, day.d, hm(later)));
+        let idle = by("闲");
+        assert_eq!(due_badge(&idle, same_now), " ◷ 10:35 +1");
+        let idle_overnight = Session { due: vec![loop_next_day.clone(), daily.clone()], ..idle.clone() };
+        assert_eq!(due_badge(&idle_overnight, late_now), " ◷ 6/16 00:01 +1");
+        assert_eq!(due_badge(&by("跑"), same_now), "");
+        assert_eq!(local_when(same_soon, same_now), "10:35");
+        assert_eq!(local_when(overnight, late_now), "6/16 00:01");
+        assert_eq!(local_when(later, same_now), "6/18 10:15");
         // One row each: kind, cron, time, the prompt (newlines joined into one line); one whose time can't be read says so
-        assert_eq!(due_line(&loop_, now), format!("◷ /loop 下一次 {} · 接着看 部署", hm(soon)));
-        assert_eq!(due_line(&daily, now), format!("◷ 循环定时 57 8 * * * · 下次 {} · 看一眼", local_when(later, now)));
+        assert_eq!(due_line(&loop_, same_now), "◷ /loop 下一次 10:35 · 接着看 部署");
+        assert_eq!(due_line(&loop_next_day, late_now), "◷ /loop 下一次 6/16 00:01 · 接着看 部署");
+        assert_eq!(due_line(&daily, same_now), "◷ 循环定时 57 8 * * * · 下次 6/18 10:15 · 看一眼");
         let odd = Due { cron: "@daily".into(), recurring: false, prompt: String::new(), next: None, inbox: false };
-        assert_eq!(due_line(&odd, now), "◷ 一次性定时 @daily · 无法识别时间");
+        assert_eq!(due_line(&odd, same_now), "◷ 一次性定时 @daily · 无法识别时间");
         // A scheduled message in the inbox (aca msg --in): Codex and pi have them too
-        let msg = Due { cron: String::new(), recurring: false, prompt: "回来看看 CI".into(), next: Some(soon), inbox: true };
-        assert_eq!(due_line(&msg, now), format!("◷ 定时消息 {} · 回来看看 CI", hm(soon)));
+        let msg = Due { cron: String::new(), recurring: false, prompt: "回来看看 CI".into(), next: Some(same_soon), inbox: true };
+        assert_eq!(due_line(&msg, same_now), "◷ 定时消息 10:35 · 回来看看 CI");
+        let msg_next_day = Due { next: Some(overnight), ..msg };
+        assert_eq!(due_line(&msg_next_day, late_now), "◷ 定时消息 6/16 00:01 · 回来看看 CI");
         // The row of a subagent it spawned isn't marked along with it
-        let mut parent = by("闲");
+        let mut parent = idle;
         parent.subagents = vec![];
         let a = Subagent {
             id: "a1".into(),
@@ -1436,7 +1455,7 @@ mod tests {
         assert!(agent_row(&parent, 0, &a).due.is_empty());
         select(&mut app, "闲");
         let rows = reader_rows(&mut app, 100, 30);
-        shows(&rows, &[&format!("闲 ◷ {} +1", hm(soon)), &format!("◷ /loop 下一次 {} · 接着看 部署", hm(soon)), "◷ 循环定时 57 8 * * *"]);
+        shows(&rows, &["闲 ◷ 6/15 10:35 +1", "◷ /loop 下一次 6/15 10:35 · 接着看 部署", "◷ 循环定时 57 8 * * *"]);
     }
 
     /// What's read back after the write: groups in the order given
