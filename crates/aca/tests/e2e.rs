@@ -9486,7 +9486,7 @@ fn v03_u1_navigation_parity() {
     let rows = page["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(page["selected"], a);
-    for (row, id, title, key, pin) in [(&rows[0], &a, "ZuluDesk", "d", true), (&rows[1], &b, "AlphaDesk", "f", false)] {
+    for (row, id, title, key, pin) in [(&rows[0], &a, "ZuluDesk", "d", true), (&rows[1], &b, "AlphaDesk", "s", false)] {
         assert_eq!(row["id"], *id);
         assert_eq!(row["title"], title);
         assert_eq!(row["key"], key);
@@ -9497,7 +9497,7 @@ fn v03_u1_navigation_parity() {
     assert_eq!(filtered["selected"], b);
     assert_eq!(filtered["rows"].as_array().unwrap().len(), 1);
     assert_eq!(filtered["rows"][0]["id"], b);
-    assert_eq!(filtered["rows"][0]["key"], "d");
+    assert_eq!(filtered["rows"][0]["key"], "s");
     assert_eq!(saved(), before, "listing must not acknowledge or reconcile");
     let tui = sb.aca(&["ui", "--snapshot", "150x34"]);
     assert!(tui.find("ZuluDesk").unwrap() < tui.find("AlphaDesk").unwrap(), "{tui}");
