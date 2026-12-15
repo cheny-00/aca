@@ -369,7 +369,7 @@ impl Gw {
 
 /// The session's tool, which tool kind it starts as, and its account (deciding which plugins can reach it)
 pub(crate) fn facts(session: &str) -> (String, String, String) {
-    let Some(s) = (!session.is_empty()).then(|| crate::store::Store::open().ok()?.get(session).ok()).flatten() else {
+    let Some(s) = (!session.is_empty()).then(|| crate::store::Store::open().ok()?.raw_get_exact(session).ok().flatten()).flatten() else {
         return Default::default();
     };
     let kind = crate::agent::tool(&crate::config::load(), &s.tool).map(|t| t.kind).unwrap_or_default();
@@ -379,7 +379,7 @@ pub(crate) fn facts(session: &str) -> (String, String, String) {
 fn session_dir(session: &str) -> String {
     crate::store::Store::open()
         .ok()
-        .and_then(|st| st.get(session).ok())
+        .and_then(|st| st.raw_get_exact(session).ok().flatten())
         .map(|s| s.dir)
         .unwrap_or_else(|| paths::home().to_string_lossy().into_owned())
 }

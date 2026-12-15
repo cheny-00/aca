@@ -169,7 +169,13 @@ pub fn signature(kind: &str, tool: &str, account: &str, role: Option<crate::stor
 
 /// Running sessions whose plugin offerings differ from what they started with (a restart is needed to get them): (id, title)
 pub fn stale() -> Vec<(String, String)> {
-    let (Ok(store), cfg) = (crate::store::Store::open(), crate::config::load()) else { return vec![] };
+    let Ok(store) = crate::store::Store::open() else { return vec![] };
+    stale_in(&store)
+}
+
+/// Like [`stale`], scoped to the sessions visible in `store`.
+pub fn stale_in(store: &crate::store::Store) -> Vec<(String, String)> {
+    let cfg = crate::config::load();
     let panes = crate::backend::get().panes();
     let mut out = vec![];
     for s in store.sessions(false).unwrap_or_default() {

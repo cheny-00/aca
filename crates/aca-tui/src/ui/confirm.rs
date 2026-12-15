@@ -1435,7 +1435,7 @@ fn draw_many(f: &mut Frame, act: Batch, ts: &[Target], notes: &[String], all: &[
 
 /// `A`: work out what adopting this tmux session would look like (look only, touch nothing)
 pub(super) fn adopt_plan(target: &str) -> Result<aca_core::adopt::Plan, String> {
-    let store = aca_core::store::Store::open()?;
+    let store = aca_core::store::Store::open_scoped()?;
     aca_core::adopt::plan(&store, &aca_core::config::load(), target, &aca_core::adopt::Opts::default())
 }
 

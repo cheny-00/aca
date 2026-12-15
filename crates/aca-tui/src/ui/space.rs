@@ -172,7 +172,7 @@ impl App {
             return;
         }
         // One of a sandbox with its own workspace goes there instead (see `Boxed`)
-        if let Ok(s) = aca_core::store::Store::open().and_then(|st| st.get(id))
+        if let Ok(s) = aca_core::store::Store::open_scoped().and_then(|st| st.get(id))
             && aca_core::sandbox::space(&aca_core::config::load(), &s.tool, &s.account).is_some_and(spaces::is_key)
         {
             return;

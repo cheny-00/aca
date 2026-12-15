@@ -112,37 +112,53 @@ fn take_opt(args: &mut Vec<String>, flag: &str) -> Option<String> {
 
 /// Builds the list view used without the interface (`-l` / straight in by keyword): with pins, notes,
 /// seen marks and workspaces, on the last workspace. When `readonly` is true, all UI state stores are detached.
-fn loaded(kw: &str, readonly: bool) -> ui::App {
-    let sessions = if readonly { data::collect_readonly() } else { data::collect() };
+fn loaded(kw: &str, readonly: bool) -> anyhow::Result<ui::App> {
+    let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
+    let restricted = readonly || !store.is_owner();
+    let sessions = data::collect_for(&store, !restricted, !restricted);
     let mut pins = pins::Pins::open(pins::Pins::default_path());
     let mut notes = notes::Notes::open(notes::Notes::default_path());
+    notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
     let mut reads = reads::Reads::open(reads::Reads::default_path());
     let mut spaces = spaces::Spaces::open(spaces::Spaces::default_path());
     let mut trash = trash::Trash::open(trash::Trash::default_path());
-    if readonly {
+    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
+    if restricted {
         pins = pins.detached();
         notes = notes.detached();
         reads = reads.detached();
         spaces = spaces.detached();
         trash = trash.detached();
     }
+    let mut view = aca_records::paths::state_file("view").map(|p| state::View::load(&p)).unwrap_or_default();
+    if !store.is_owner() {
+        if let Some(g) = &view.group
+            && !store.can_see_group(g).unwrap_or(false)
+        {
+            view.group = None;
+        }
+        if let Some(sel) = &view.selected
+            && !sessions.iter().any(|s| s.tmux == *sel || s.name == *sel)
+        {
+            view.selected = None;
+        }
+    }
     let app = ui::App::new(kw.to_string(), sessions)
         .with_pins(pins)
         .with_notes(notes)
         // A copy: printing writes nothing (a group's note still in the notes file shows, and stays there)
-        .with_book(book::Book::copy())
+        .with_book(book::Book::copy_from(&store))
         .with_marks(reads, spaces)
         .with_trash(trash)
         // The scratch group's sessions come first here as in the interface. Only found, never made: printing writes nothing
         .with_group_hints(data::group_hints)
         .with_scratch(config::scratch_dir, |_| Err(String::new()));
-    let view = aca_records::paths::state_file("view").map(|p| state::View::load(&p)).unwrap_or_default();
     // The interactive list restores its last cursor and scope only when opened without a filter.
-    if readonly && kw.is_empty() { app.restore(view) } else { app.in_space(view.space) }
+    Ok(if readonly && kw.is_empty() { app.restore(view) } else { app.in_space(view.space) })
 }
 
-fn print_list(kw: &str) {
-    let app = loaded(kw, false);
+fn print_list(kw: &str) -> anyhow::Result<()> {
+    let app = loaded(kw, false)?;
     let (rows, hidden) = app.visible();
     let width = ratatui::crossterm::terminal::size()
         .map(|(w, _)| w as usize)
@@ -170,9 +186,10 @@ fn print_list(kw: &str) {
     let mut out = std::io::stdout().lock();
     for l in lines {
         if writeln!(out, "{l}").is_err() {
-            return;
+            return Ok(());
         }
     }
+    Ok(())
 }
 
 /// aca cost: print the billing panel's content (including the parts the panel only shows after m)
@@ -340,12 +357,16 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     }
     // On exit the interface starts this child process to really delete what has expired in the trash (see trash.rs)
     if args.iter().any(|a| a == "--purge") {
-        trash::purge();
+        let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
+        if store.is_owner() {
+            trash::purge();
+        }
         return Ok(());
     }
     // $ in the interface starts this child process to do the reading (it takes a lot of memory, freed when done); the result
         // comes back as JSON
     if args.iter().any(|a| a == "--cost-json") {
+        let _store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
         // An older binary ignores the flag. Let clients distinguish that response without guessing from model names.
         #[derive(serde::Serialize)]
         struct Billing {
@@ -391,7 +412,7 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     }
     if list_only || (!tty && !dry) {
         if json_out {
-            let list = loaded(&kw, true).list_snapshot();
+            let list = loaded(&kw, true)?.list_snapshot();
             let json = serde_json::to_string(&list)?;
             if let Err(e) = writeln!(std::io::stdout().lock(), "{json}")
                 && e.kind() != std::io::ErrorKind::BrokenPipe
@@ -399,14 +420,14 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
                 return Err(e.into());
             }
         } else {
-            print_list(&kw);
+            print_list(&kw)?;
         }
         return Ok(());
     }
     let mut filter = kw.clone();
     if !kw.is_empty() {
         // Only look in the workspace you were last on (other workspaces, h especially, are neither entered directly nor printed)
-        let app = loaded("", false);
+        let app = loaded("", false)?;
         let hits = app.matching(&kw);
         if dry {
             match hits.as_slice() {
@@ -429,7 +450,8 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
 /// `aca ref <id>`: the two lines `c` → `b` pastes in the interface: who the session is, how to look at it and send it word.
 /// None = not a registered session with an agent
 pub fn reference_of(id: &str) -> Option<String> {
-    data::collect().iter().find(|s| s.deck_id == id).and_then(data::reference)
+    let store = aca_core::store::Store::open_scoped().ok()?;
+    data::collect_for(&store, false, false).iter().find(|s| s.deck_id == id).and_then(data::reference)
 }
 
 /// What `aca handoff` did
@@ -449,7 +471,8 @@ pub struct HandedOff {
 pub fn handoff(id: &str, to: &str, also: &str, within: Option<std::time::Duration>) -> Result<HandedOff, String> {
     use aca_records::agent::Agent;
     let by = within.map(|w| std::time::Instant::now() + w);
-    let s = data::collect().into_iter().find(|s| s.deck_id == id).ok_or_else(|| tr!("没有会话 {id}", "no session {id}"))?;
+    let store = aca_core::store::Store::open_scoped()?;
+    let s = data::collect_for(&store, false, false).into_iter().find(|s| s.deck_id == id).ok_or_else(|| tr!("没有会话 {id}", "no session {id}"))?;
     if !matches!(s.agent, Agent::Claude | Agent::Codex) {
         return Err(t!("只能交接 Claude / Codex 会话", "only Claude / Codex sessions can be handed off").into());
     }

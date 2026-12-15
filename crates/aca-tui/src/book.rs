@@ -22,6 +22,8 @@ pub struct Book {
     /// It's the registry on disk. Otherwise a copy in memory (unit tests, --snapshot, the printed list): nothing done to it
     /// leaves this process
     disk: bool,
+    /// Only the owner migrates legacy group notes out of the shared UI notes file.
+    can_adopt: bool,
     rows: Vec<Note>,
     /// The note started under a `group:<path>` key: (that key, its id), once something was written
     fresh: Option<(String, String)>,
@@ -31,33 +33,31 @@ pub struct Book {
 
 impl Default for Book {
     fn default() -> Self {
-        Book { store: Rc::new(Store::memory()), disk: false, rows: vec![], fresh: None, blank: None }
+        Book { store: Rc::new(Store::memory()), disk: false, can_adopt: true, rows: vec![], fresh: None, blank: None }
     }
 }
 
 impl Book {
-    /// The registry's notes, read and written in place. If the registry can't be opened: an empty one in memory
-    pub fn open() -> Book {
-        let mut b = match Store::open() {
-            Ok(store) => Book { store: Rc::new(store), disk: true, ..Book::default() },
-            Err(_) => Book::default(),
-        };
+    /// Opens the registry scoped to the verified caller, failing closed on invalid caller or policy.
+    pub fn open_scoped() -> Res<Book> {
+        let store = Store::open_scoped()?;
+        let can_adopt = store.is_owner();
+        let mut b = Book { store: Rc::new(store), disk: true, can_adopt, ..Book::default() };
         b.reload();
-        b
+        Ok(b)
     }
 
-    /// The registry's notes as they are now, copied into memory: changes stay in this process
-    pub fn copy() -> Book {
-        let mut b = Book::default();
-        let from = Store::open();
-        let read = |f: fn(&Store) -> Res<Vec<Note>>| from.as_ref().ok().and_then(|s| f(s).ok()).unwrap_or_default();
+    /// Copies the notes and tickets visible in `store` into an in-memory book.
+    pub fn copy_from(store: &Store) -> Book {
+        let mut b = Book { can_adopt: store.is_owner(), ..Book::default() };
+        let read = |f: fn(&Store) -> Res<Vec<Note>>| f(store).unwrap_or_default();
         // Last listed first: ones changed within the same second keep their order (the one written later comes first). The
         // ones deleted on their own come along: the trash page lists them
         for n in read(Store::notes).iter().rev().chain(read(Store::notes_gone).iter().rev()) {
             let _ = b.store.note_put(n);
         }
         // The task tickets too: they're read from the same registry (see tickets.rs)
-        for t in from.as_ref().ok().and_then(|s| s.tasks().ok()).unwrap_or_default() {
+        for t in store.tasks().unwrap_or_default() {
             let _ = b.store.task_put(&t);
         }
         b.reload();
@@ -159,7 +159,10 @@ impl Book {
             // A deleted one written again is back
             (Some(id), ..) => self.store.note_set(id, text)?,
             (None, _, Some(id)) => self.store.note_set(&id, text)?,
-            (None, Some(g), None) => self.fresh = Some((key.to_string(), self.store.note_add(g, text, "")?.id)),
+            (None, Some(g), None) => {
+                let by = self.store.caller_id().unwrap_or("");
+                self.fresh = Some((key.to_string(), self.store.note_add(g, text, by)?.id));
+            }
             (None, None, None) => {}
         }
         self.reload();
@@ -200,6 +203,9 @@ impl Book {
 
     /// Take in the groups' notes still in the notes file (see [`adopt`])
     pub fn adopt(&mut self, notes: &mut Notes) {
+        if !self.can_adopt || !self.store.is_owner() {
+            return;
+        }
         // A copy in memory doesn't take them out of a file on disk: they'd be in neither
         let take = self.disk || !notes.attached();
         if adopt(&self.store, notes, take) > 0 {
@@ -218,6 +224,9 @@ const TYPING: u64 = 600;
 /// round, when it's being cut back): that's the same note written on, not another one. `take`: they're taken out of the file
 /// once written. Returns how many the file had
 pub fn adopt(store: &Store, notes: &mut Notes, take: bool) -> usize {
+    if !store.is_owner() {
+        return 0;
+    }
     let old = notes.of_groups();
     let now = aca_core::paths::now();
     for (group, text) in &old {
@@ -360,5 +369,41 @@ mod tests {
         // What ^Z does: write the old text under its key again
         b.save(&key, "重新写").unwrap();
         assert_eq!((b.done(&key), texts(&b, "work")), (Some(key), vec!["重新写".to_string()]));
+    }
+
+    #[test]
+    fn v03_a1_non_owner_book_blocks_adopt_and_private_writes() {
+        use aca_core::acl::{Actor, Visibility};
+        use aca_core::store::Session;
+
+        let store = Store::memory();
+        store.group_create("A", "").unwrap();
+        store.group_create("B", "").unwrap();
+        store.group_set_visibility("B", Visibility::Private).unwrap();
+        store.insert(&Session { id: "a1".into(), group: "A".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+        store.note_add("B", "secret note", "").unwrap();
+
+        let st_a = store.with_actor(Actor::session("a1", "A"));
+        let mut legacy = Notes::default();
+        legacy.set(&group_key("B"), "legacy secret").unwrap();
+
+        // Non-owner copy never adopts legacy group notes or sees private notes.
+        let mut copy = Book::copy_from(&st_a);
+        assert_eq!(copy.of("B").count(), 0);
+        copy.adopt(&mut legacy);
+        assert_eq!(copy.of("B").count(), 0);
+        assert_eq!(legacy.get(&group_key("B")), Some("legacy secret"));
+
+        // Non-owner scoped book attributes writes to caller id and rejects hidden private groups.
+        let mut b = Book { store: Rc::new(st_a), disk: false, can_adopt: false, ..Book::default() };
+        b.reload();
+        assert_eq!(b.of("B").count(), 0);
+        b.adopt(&mut legacy);
+        assert_eq!(legacy.get(&group_key("B")), Some("legacy secret"));
+        assert!(b.save(&group_key("B"), "attempt").is_err());
+        b.save(&group_key("A"), "hello from a1").unwrap();
+        let added = b.of("A").next().unwrap();
+        assert_eq!(added.text, "hello from a1");
+        assert_eq!(added.by, "a1");
     }
 }

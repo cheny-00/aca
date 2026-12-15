@@ -19,7 +19,7 @@ use crate::ui::App;
 
 /// The groups held in Rex sessions, with the interface's letters for them when asked for (`with_keys`)
 pub fn held(with_keys: bool) -> Vec<Held> {
-    let Ok(store) = Store::open() else { return vec![] };
+    let Ok(store) = Store::open_scoped() else { return vec![] };
     let recorded = store.groups_rex().unwrap_or_default();
     if recorded.is_empty() {
         return vec![];

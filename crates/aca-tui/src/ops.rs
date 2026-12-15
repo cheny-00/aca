@@ -117,21 +117,23 @@ impl TaskAct {
 
     fn run(&self, store: &Store, cfg: &aca_core::config::Config) -> Outcome {
         use aca_core::task;
+        let me = store.caller_session();
+        let me = me.as_ref();
         let r = match self {
             TaskAct::Add { group, title, criteria } => {
                 let new = task::New { group: group.clone(), title: title.clone(), criteria: criteria.clone(), ..Default::default() };
-                task::add(store, cfg, None, new).map(|t| tr!("已新建任务 #{}", "made task #{}", t.n))
+                task::add(store, cfg, me, new).map(|t| tr!("已新建任务 #{}", "made task #{}", t.n))
             }
             TaskAct::Set { n, title, criteria } => {
-                task::set(store, cfg, None, *n, task::Changes { title: Some(title), criteria: Some(criteria), ..Default::default() })
+                task::set(store, cfg, me, *n, task::Changes { title: Some(title), criteria: Some(criteria), ..Default::default() })
                     .map(|t| tr!("已修改任务 #{}", "changed task #{}", t.n))
             }
-            TaskAct::Give { n, to, name } => task::give(store, cfg, None, *n, to, "", None).map(|t| match to.is_empty() {
+            TaskAct::Give { n, to, name } => task::give(store, cfg, me, *n, to, "", None).map(|t| match to.is_empty() {
                 true => tr!("已取回任务 #{}", "took task #{} back", t.n),
                 false => tr!("已将任务 #{} 交给「{}」", "handed task #{} to “{}”", t.n, short(name)),
             }),
-            TaskAct::Done { n } => task::done(store, cfg, None, Some(*n), "").map(|t| tr!("任务 #{} 已完成", "task #{} is done", t.n)),
-            TaskAct::Remove { n } => task::remove(store, cfg, None, *n).map(|t| tr!("已删除任务 #{}", "deleted task #{}", t.n)),
+            TaskAct::Done { n } => task::done(store, cfg, me, Some(*n), "").map(|t| tr!("任务 #{} 已完成", "task #{} is done", t.n)),
+            TaskAct::Remove { n } => task::remove(store, cfg, me, *n).map(|t| tr!("已删除任务 #{}", "deleted task #{}", t.n)),
         };
         match r {
             Ok(msg) => Outcome::Done(msg),
@@ -308,7 +310,7 @@ fn short(s: &str) -> String {
 }
 
 pub fn run(job: &Job) -> Outcome {
-    let store = match Store::open() {
+    let store = match Store::open_scoped() {
         Ok(s) => s,
         Err(e) => return Outcome::Failed(e),
     };
@@ -437,6 +439,9 @@ pub fn run(job: &Job) -> Outcome {
         },
         Job::Restore { item, start } => restore(&store, item, start),
         Job::Purge { item } => {
+            if !item.visible_to(&store).unwrap_or(false) {
+                return Outcome::Failed(tr!("找不到{}", "can't find {}", item.name()));
+            }
             let n = crate::trash::drop_now(&store, item);
             match (item.group.is_empty(), n) {
                 (true, _) | (false, 0) => Outcome::Done(tr!("已永久删除{}", "deleted {} for good", item.name())),
@@ -507,6 +512,9 @@ fn remove_many(jobs: &[Job]) -> Outcome {
 /// changing its settings), unarchive (ones already archived before the delete stay so), start the ones in start again. Ones
 /// deleted for good elsewhere meanwhile are skipped and reported
 fn restore(store: &Store, item: &crate::trash::Item, start: &[String]) -> Outcome {
+    if !item.visible_to(store).unwrap_or(false) {
+        return Outcome::Failed(tr!("找不到{}", "can't find {}", item.name()));
+    }
     let had: Vec<String> = store.groups().unwrap_or_default().into_iter().map(|g| g.path).collect();
     // A note deleted on its own: back in its notebook. Its group deleted meanwhile is recreated, as for a session (a note in a
     // group that isn't there shows nowhere, until a group of that name is made again)

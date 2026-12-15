@@ -157,7 +157,7 @@ impl Env {
 /// What each registered session uses (agent, account, title; untitled ones get the directory name), and whether it's running
 pub(crate) fn session_accounts() -> Vec<crate::acctpage::Use> {
     let cfg = aca_core::config::load();
-    let all = aca_core::store::Store::open().and_then(|s| s.sessions(false)).unwrap_or_default();
+    let all = aca_core::store::Store::open_scoped().and_then(|s| s.sessions(false)).unwrap_or_default();
     let name = |s: &aca_core::store::Session| match s.title.trim() {
         "" => s.dir.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&s.id).to_string(),
         t => t.to_string(),

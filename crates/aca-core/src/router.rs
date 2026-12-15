@@ -181,17 +181,23 @@ pub(crate) fn handoff(
     say: Option<&str>,
     mail: &[crate::inbox::Msg],
 ) -> Res<(String, String)> {
+    let policy = store.visibility_policy()?;
+    let actor = crate::acl::Actor::session(&session.id, &session.group);
     let mut rows = crate::status::peek(store)?;
+    rows.retain(|r| policy.can_see_session(&actor, &r.group));
     crate::status::with_context(&crate::config::load(), &mut rows);
-    let groups = store.groups()?;
+    let mut groups = store.groups()?;
+    groups.retain(|g| policy.can_see_group(&actor, &g.path));
     let group =
         groups.iter().find(|g| g.path == session.group).ok_or_else(|| tr!("找不到项目 {}", "Project not found: {}", session.group))?;
     let (dir, _) = defaults(group, &rows, &session.dir);
     let mut out = vec![];
     if role == RouterRole::Desk {
         out.push(t!("总台交接 · 项目", "Desk handoff · Projects").into());
-        let routers = store.routers()?;
-        let tasks = store.tasks()?;
+        let mut routers = store.routers()?;
+        let mut tasks = store.tasks()?;
+        routers.retain(|(g, _)| policy.can_see_group(&actor, g));
+        tasks.retain(|t| policy.can_see_group(&actor, &t.group));
         out.extend(desk_projects(groups.iter().filter(|g| g.path != group.path), &rows, &routers, &tasks, now));
     }
     out.push(tr!("项目交接 · {}", "Project handoff · {}", group.path));
@@ -235,8 +241,9 @@ pub(crate) fn handoff(
     section(&mut out, t!("本组会话", "Sessions"), lines);
     let mut threads = crate::thread::Threads::new();
     threads.refresh(std::slice::from_ref(&session.id));
+    let entries = crate::thread::filter_entries(store, &actor, threads.of(&session.id).to_vec())?;
     let mut recent = Vec::new();
-    for e in threads.of(&session.id).iter().rev().filter(|e| !mail.iter().any(|m| m.id == e.id)).take(15) {
+    for e in entries.iter().rev().filter(|e| !mail.iter().any(|m| m.id == e.id)).take(15) {
         use crate::thread::Kind::*;
         let action = match e.kind {
             You => t!("用户", "user"),

@@ -415,6 +415,16 @@ pub fn collect_placed(store: &Store, cfg: &Config, read_screen: bool) -> Res<(Ve
         let key = |r: &Row| (rank.get(&r.group).copied().unwrap_or(i64::MAX), r.group.clone(), r.order, r.created);
         key(a).cmp(&key(b))
     });
+    if !store.is_owner() {
+        let visible: std::collections::HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let raw = store.raw_session_ids(true)?;
+        let hidden_sids: std::collections::HashSet<String> = panes
+            .iter()
+            .filter(|p| !p.id.is_empty() && raw.contains(&p.id) && !visible.contains(p.id.as_str()))
+            .map(|p| p.sid.clone())
+            .collect();
+        panes.retain(|p| !hidden_sids.contains(&p.sid) && (p.id.is_empty() || !raw.contains(&p.id) || visible.contains(p.id.as_str())));
+    }
     Ok((rows, panes))
 }
 

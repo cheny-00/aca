@@ -8,6 +8,8 @@
 
 pub mod references;
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -249,6 +251,9 @@ pub enum RouterRole {
 
 impl Store {
     pub fn claim_router(&self, s: &Session) -> Res<()> {
+        if !s.group.is_empty() {
+            self.can_create_in_group(&s.group)?;
+        }
         let n = self
             .conn
             .execute(
@@ -364,6 +369,216 @@ impl Store {
             return Ok(false);
         }
         self.conn.query_row("select exists(select 1 from sessions where id = ?1)", [id], |r| r.get(0)).map_err(e)
+    }
+
+    pub(crate) fn raw_sessions(&self, archived: bool) -> Res<Vec<Session>> {
+        let sql =
+            format!("select {COLS} from sessions {} order by sort_order, created_at", if archived { "" } else { "where archived_at = 0" });
+        let mut st = self.conn.prepare_cached(&sql).map_err(e)?;
+        st.query_map([], row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)
+    }
+
+    /// Raw registered session ids without visibility filtering (used to keep hidden registered sessions out of foreign-pane lists).
+    pub fn raw_session_ids(&self, archived: bool) -> Res<HashSet<String>> {
+        let sql = if archived { "select id from sessions" } else { "select id from sessions where archived_at = 0" };
+        let mut st = self.conn.prepare_cached(sql).map_err(e)?;
+        st.query_map([], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<HashSet<_>>>().map_err(e)
+    }
+
+    pub(crate) fn raw_groups(&self) -> Res<Vec<Group>> {
+        let mut st =
+            self.conn.prepare_cached("select path, sort_order, default_path, router from groups order by sort_order, path").map_err(e)?;
+        st.query_map([], |r| Ok(Group { path: r.get(0)?, order: r.get(1)?, default_path: r.get(2)?, router: r.get(3)? }))
+            .map_err(e)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(e)
+    }
+
+    fn raw_session_groups(&self) -> Res<HashMap<String, String>> {
+        let mut st = self.conn.prepare_cached("select id, group_path from sessions").map_err(e)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(e)?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()
+            .map_err(e)
+    }
+
+    fn visible_session_id(&self, policy: &GroupPolicy, sgroups: &HashMap<String, String>, id: &str) -> bool {
+        if id.is_empty() || self.viewer.is_owner() {
+            return true;
+        }
+        sgroups.get(id).is_some_and(|group| policy.can_see_session(&self.viewer, group))
+    }
+
+    fn redact_session(&self, s: &mut Session, policy: &GroupPolicy, sgroups: &HashMap<String, String>) {
+        if !self.visible_session_id(policy, sgroups, &s.parent) {
+            s.parent.clear();
+        }
+        if !self.visible_session_id(policy, sgroups, &s.fork_of) {
+            s.fork_of.clear();
+        }
+    }
+
+    fn redact_group(&self, g: &mut Group, policy: &GroupPolicy, sgroups: &HashMap<String, String>) {
+        if !self.visible_session_id(policy, sgroups, &g.router) {
+            g.router.clear();
+        }
+    }
+
+    fn redact_note(&self, n: &mut Note, policy: &GroupPolicy, sgroups: &HashMap<String, String>) {
+        if !self.visible_session_id(policy, sgroups, &n.by) {
+            n.by.clear();
+        }
+    }
+
+    fn redact_task(&self, t: &mut Task, policy: &GroupPolicy, sgroups: &HashMap<String, String>) {
+        if !self.visible_session_id(policy, sgroups, &t.session) {
+            t.session.clear();
+        }
+        if !self.visible_session_id(policy, sgroups, &t.by) {
+            t.by.clear();
+        }
+        if !self.visible_session_id(policy, sgroups, &t.given_by) {
+            t.given_by.clear();
+        }
+    }
+
+    fn ensure_visible_session(&self, id: &str) -> Res<Session> {
+        let policy = self.visibility_policy()?;
+        let Some(s) = self.raw_get_exact(id)? else {
+            return Err(tr!("没有会话 {id}", "no session {id}"));
+        };
+        if !policy.can_see_session(&self.viewer, &s.group) {
+            return Err(tr!("没有会话 {id}", "no session {id}"));
+        }
+        Ok(s)
+    }
+
+    fn ensure_visible_note(&self, id: &str, include_gone: bool) -> Res<()> {
+        let policy = self.visibility_policy()?;
+        if self.viewer.is_owner() {
+            return Ok(());
+        }
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row("select group_path, gone_at from notes where id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(e)?;
+        match row {
+            Some((group, gone)) if (include_gone || gone == 0) && policy.can_see_group(&self.viewer, &group) => Ok(()),
+            _ => Err(tr!("没有笔记 {id}", "no note {id}")),
+        }
+    }
+
+    /// True when the store's viewer may see `path`.
+    pub fn can_see_group(&self, path: &str) -> Res<bool> {
+        let policy = self.visibility_policy()?;
+        Ok(policy.can_see_group(&self.viewer, path))
+    }
+
+    /// Refuses creating a resource or group inside a hidden private group or colliding case-insensitively with one.
+    pub fn can_create_in_group(&self, path: &str) -> Res<()> {
+        let norm = acl::normalize_group(path);
+        let policy = self.visibility_policy()?;
+        if norm.is_empty() || self.viewer.is_owner() {
+            return Ok(());
+        }
+        if !policy.can_create_in_group(&self.viewer, &norm) {
+            return Err(tr!("无法使用分组 {norm}", "cannot use group {norm}"));
+        }
+        for g in self.raw_groups()? {
+            if !policy.can_see_group(&self.viewer, &g.path) && acl::within_ci(&norm, &g.path) {
+                return Err(tr!("无法使用分组 {norm}", "cannot use group {norm}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses moving a session across a private group boundary unless called by the owner.
+    pub fn can_move_session(&self, from: &str, to: &str) -> Res<()> {
+        let policy = self.visibility_policy()?;
+        if self.viewer.is_owner() {
+            return Ok(());
+        }
+        let to_norm = acl::normalize_group(to);
+        if !policy.can_see_group(&self.viewer, &to_norm) {
+            return Err(tr!("无法使用分组 {to_norm}", "cannot use group {to_norm}"));
+        }
+        if !policy.can_move_session(&self.viewer, from, &to_norm) {
+            return Err(t!("只有所有者可以跨私有分组边界移动会话", "only the owner can move sessions across a private group boundary").into());
+        }
+        if !to_norm.is_empty() {
+            self.can_create_in_group(&to_norm)?;
+        }
+        Ok(())
+    }
+
+    /// Read-only preflight matching [`Store::group_remove`] visibility and non-re-exposure rules.
+    pub fn check_group_remove(&self, path: &str) -> Res<()> {
+        let path = acl::normalize_group(path);
+        let policy = self.visibility_policy()?;
+        let exists: bool =
+            self.conn.query_row("select exists(select 1 from groups where path=?1)", [&path], |r| r.get(0)).map_err(e)?;
+        if !exists || !policy.can_see_group(&self.viewer, &path) {
+            return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
+        if self.has_hidden_under(&policy, &path)? {
+            return Err(tr!("无法删除分组 {path}", "cannot remove group {path}"));
+        }
+        Ok(())
+    }
+
+    /// Read-only preflight matching [`Store::group_rename`] visibility and boundary rules.
+    pub fn check_group_rename(&self, from: &str, to: &str) -> Res<()> {
+        let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
+        let policy = self.visibility_policy()?;
+        let groups = self.raw_groups()?;
+        if !groups.iter().any(|g| g.path == from) || !policy.can_see_group(&self.viewer, from) {
+            return Err(tr!("没有分组 {from}", "no group {from}"));
+        }
+        if to.is_empty() || to == from {
+            return Ok(());
+        }
+        if !self.viewer.is_owner() {
+            self.can_create_in_group(to)?;
+            if self.has_hidden_under(&policy, from)? {
+                return Err(tr!("无法移动分组 {from}", "cannot move group {from}"));
+            }
+            if !policy.preserves_privacy(from, to) || !policy.preserves_privacy(to, from) {
+                return Err(t!("只有所有者可以跨私有分组边界移动分组", "only the owner can move groups across a private group boundary").into());
+            }
+        }
+        if let Some(g) = groups.iter().find(|g| g.path.eq_ignore_ascii_case(to) && g.path != from) {
+            if policy.can_see_group(&self.viewer, &g.path) {
+                return Err(tr!("分组 {} 已存在", "group {} already exists", g.path));
+            }
+            return Err(tr!("无法使用分组 {to}", "cannot use group {to}"));
+        }
+        Ok(())
+    }
+
+    /// Read-only preflight checking that `dir` is not already another group's default directory.
+    pub fn check_dir_free(&self, path: &str, dir: &str) -> Res<()> {
+        self.dir_free(path, dir)
+    }
+
+    fn has_hidden_under(&self, policy: &GroupPolicy, path: &str) -> Res<bool> {
+        if self.viewer.is_owner() {
+            return Ok(false);
+        }
+        let prefix = format!("{path}/");
+        let check = |sql: &str| -> Res<bool> {
+            let mut st = self.conn.prepare_cached(sql).map_err(e)?;
+            let groups: Vec<String> = st
+                .query_map(params![path, &prefix], |r| r.get(0))
+                .map_err(e)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(e)?;
+            Ok(groups.iter().any(|g| !policy.can_see_group(&self.viewer, g)))
+        };
+        Ok(check("select path from groups where path = ?1 or substr(path, 1, length(?2)) = ?2")?
+            || check("select distinct group_path from sessions where group_path = ?1 or substr(group_path, 1, length(?2)) = ?2")?
+            || check("select distinct group_path from notes where group_path = ?1 or substr(group_path, 1, length(?2)) = ?2")?
+            || check("select distinct group_path from tasks where group_path = ?1 or substr(group_path, 1, length(?2)) = ?2")?)
     }
 
     /// Loads the current group visibility policy snapshot.
@@ -548,10 +763,15 @@ impl Store {
 
     /// Not archived, in their order within the group
     pub fn sessions(&self, archived: bool) -> Res<Vec<Session>> {
-        let sql =
-            format!("select {COLS} from sessions {} order by sort_order, created_at", if archived { "" } else { "where archived_at = 0" });
-        let mut st = self.conn.prepare_cached(&sql).map_err(e)?;
-        let v = st.query_map([], row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        let policy = self.visibility_policy()?;
+        let mut v = self.raw_sessions(archived)?;
+        if !self.viewer.is_owner() {
+            v.retain(|s| policy.can_see_session(&self.viewer, &s.group));
+            let sgroups = self.raw_session_groups()?;
+            for s in &mut v {
+                self.redact_session(s, &policy, &sgroups);
+            }
+        }
         Ok(v)
     }
 
@@ -565,16 +785,30 @@ impl Store {
         if key.is_empty() {
             return Err(t!("需要会话 id", "missing a session id").into());
         }
-        let mut hit = one(&format!("select {COLS} from sessions where id = ?1"), key)?;
+        let policy = self.visibility_policy()?;
+        let filter = |mut rows: Vec<Session>| -> Vec<Session> {
+            if !self.viewer.is_owner() {
+                rows.retain(|s| policy.can_see_session(&self.viewer, &s.group));
+            }
+            rows
+        };
+        let mut hit = filter(one(&format!("select {COLS} from sessions where id = ?1"), key)?);
         if hit.is_empty() {
-            hit = one(&format!("select {COLS} from sessions where substr(id, 1, length(?1)) = ?1"), key)?;
+            hit = filter(one(&format!("select {COLS} from sessions where substr(id, 1, length(?1)) = ?1"), key)?);
         }
         if hit.is_empty() {
-            hit = one(&format!("select {COLS} from sessions where title = ?1 and archived_at = 0"), key)?;
+            hit = filter(one(&format!("select {COLS} from sessions where title = ?1 and archived_at = 0"), key)?);
         }
         match hit.len() {
             0 => Err(tr!("没有会话 {key}", "no session {key}")),
-            1 => Ok(hit.remove(0)),
+            1 => {
+                let mut s = hit.remove(0);
+                if !self.viewer.is_owner() {
+                    let sgroups = self.raw_session_groups()?;
+                    self.redact_session(&mut s, &policy, &sgroups);
+                }
+                Ok(s)
+            }
             n => Err(tr!("{key} 匹配到 {n} 个会话,请写得更完整", "{key} matches {n} sessions; type more of it")),
         }
     }
@@ -588,6 +822,9 @@ impl Store {
     }
 
     pub fn insert(&self, s: &Session) -> Res<()> {
+        if !s.group.is_empty() {
+            self.can_create_in_group(&s.group)?;
+        }
         self.conn
             .execute(
                 &format!("insert into sessions({COLS}) values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),
@@ -616,6 +853,9 @@ impl Store {
     }
 
     fn set(&self, id: &str, col: &str, v: &dyn rusqlite::ToSql) -> Res<()> {
+        if !self.viewer.is_owner() {
+            self.ensure_visible_session(id)?;
+        }
         let n = self.conn.execute(&format!("update sessions set {col} = ?2 where id = ?1"), params![id, v]).map_err(e)?;
         if n == 1 { Ok(()) } else { Err(tr!("没有会话 {id}", "no session {id}")) }
     }
@@ -661,6 +901,8 @@ impl Store {
 
     /// Move to another group (created if missing), placed last in that group
     pub fn set_group(&self, id: &str, group: &str) -> Res<()> {
+        let current = self.ensure_visible_session(id)?;
+        self.can_move_session(&current.group, group)?;
         if !group.is_empty() {
             self.group_create(group, "")?;
         }
@@ -680,7 +922,7 @@ impl Store {
             return Ok(());
         }
         let mut ids: Vec<String> =
-            self.sessions(true)?.into_iter().filter(|s| s.group == me.group && s.id != me.id).map(|s| s.id).collect();
+            self.raw_sessions(true)?.into_iter().filter(|s| s.group == me.group && s.id != me.id).map(|s| s.id).collect();
         let at = ids.iter().position(|x| *x == it.id).map_or(ids.len(), |p| p + 1);
         ids.insert(at, me.id);
         let tx = self.conn.unchecked_transaction().map_err(e)?;
@@ -691,6 +933,14 @@ impl Store {
     }
 
     pub fn remove(&self, id: &str) -> Res<()> {
+        if !self.viewer.is_owner() {
+            let policy = self.visibility_policy()?;
+            if let Some(s) = self.raw_get_exact(id)?
+                && !policy.can_see_session(&self.viewer, &s.group)
+            {
+                return Ok(());
+            }
+        }
         self.conn.execute("delete from sessions where id = ?1", [id]).map(|_| ()).map_err(e)
     }
 
@@ -702,13 +952,15 @@ impl Store {
     }
 
     pub fn groups(&self) -> Res<Vec<Group>> {
-        let mut st =
-            self.conn.prepare_cached("select path, sort_order, default_path, router from groups order by sort_order, path").map_err(e)?;
-        let v = st
-            .query_map([], |r| Ok(Group { path: r.get(0)?, order: r.get(1)?, default_path: r.get(2)?, router: r.get(3)? }))
-            .map_err(e)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(e)?;
+        let policy = self.visibility_policy()?;
+        let mut v = self.raw_groups()?;
+        if !self.viewer.is_owner() {
+            v.retain(|g| policy.can_see_group(&self.viewer, &g.path));
+            let sgroups = self.raw_session_groups()?;
+            for g in &mut v {
+                self.redact_group(g, &policy, &sgroups);
+            }
+        }
         Ok(v)
     }
 
@@ -719,7 +971,11 @@ impl Store {
         if path.is_empty() {
             return Err(t!("需要一个分组", "needs a group").into());
         }
+        let policy = self.visibility_policy()?;
         if id.is_empty() {
+            if !policy.can_see_group(&self.viewer, path) {
+                return Err(tr!("没有分组 {path}", "no group {path}"));
+            }
             let n = self.conn.execute("update groups set router = '' where path = ?1", [path]).map_err(e)?;
             return if n == 1 { Ok(()) } else { Err(tr!("没有分组 {path}", "no group {path}")) };
         }
@@ -734,6 +990,7 @@ impl Store {
     /// The routers that count, as (group, session): the session a group names is still registered, not deleted, and still in
     /// that group. One deleted or moved away leaves its group without a router, and is it again once put back
     pub fn routers(&self) -> Res<Vec<(String, String)>> {
+        let policy = self.visibility_policy()?;
         let mut st = self
             .conn
             .prepare_cached(
@@ -741,12 +998,20 @@ impl Store {
                  where g.router != '' and s.group_path = g.path and s.archived_at = 0 order by g.sort_order, g.path",
             )
             .map_err(e)?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        let mut v: Vec<(String, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        if !self.viewer.is_owner() {
+            v.retain(|(group, _)| policy.can_see_group(&self.viewer, group));
+        }
         Ok(v)
     }
 
     /// Left alone if it exists (a missing default directory gets filled in); `a/b` creates the parent `a` too
     pub fn group_create(&self, path: &str, default_path: &str) -> Res<()> {
+        let norm = acl::normalize_group(path);
+        if !norm.is_empty() {
+            self.can_create_in_group(&norm)?;
+        }
         let mut upto = String::new();
         for part in path.split('/').filter(|p| !p.is_empty()) {
             if !upto.is_empty() {
@@ -767,6 +1032,10 @@ impl Store {
     }
 
     pub fn group_order(&self, path: &str, order: i64) -> Res<()> {
+        let policy = self.visibility_policy()?;
+        if !policy.can_see_group(&self.viewer, path) {
+            return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
         let n = self.conn.execute("update groups set sort_order = ?2 where path = ?1", params![path, order]).map_err(e)?;
         if n == 1 { Ok(()) } else { Err(tr!("没有分组 {path}", "no group {path}")) }
     }
@@ -776,8 +1045,13 @@ impl Store {
         let path = acl::normalize_group(path);
         let policy = self.visibility_policy()?;
         let tx = self.conn.unchecked_transaction().map_err(e)?;
-        if !tx.query_row("select exists(select 1 from groups where path=?1)", [&path], |r| r.get::<_, bool>(0)).map_err(e)? {
+        if !tx.query_row("select exists(select 1 from groups where path=?1)", [&path], |r| r.get::<_, bool>(0)).map_err(e)?
+            || !policy.can_see_group(&self.viewer, &path)
+        {
             return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
+        if self.has_hidden_under(&policy, &path)? {
+            return Err(tr!("无法删除分组 {path}", "cannot remove group {path}"));
         }
         self.may_remove_group(&path)?;
         let prefix = format!("{path}/");
@@ -824,6 +1098,15 @@ impl Store {
     /// group, its sessions are already archived along with it and its notes deleted with [`Store::notes_bin_group`], see aca-tui's
     /// trash.rs). Returns how many groups were dropped
     pub fn group_drop(&self, path: &str) -> Res<usize> {
+        let policy = self.visibility_policy()?;
+        if !self.viewer.is_owner() {
+            if !policy.can_see_group(&self.viewer, path) {
+                return Ok(0);
+            }
+            if self.has_hidden_under(&policy, &acl::normalize_group(path))? {
+                return Err(tr!("无法删除分组 {path}", "cannot remove group {path}"));
+            }
+        }
         // No like: _ and % in a group name would be taken as wildcards
         self.conn
             .execute("delete from groups where path = ?1 or substr(path, 1, length(?2)) = ?2", params![path, format!("{path}/")])
@@ -832,8 +1115,14 @@ impl Store {
 
     /// Decide the group by directory (`-g .`), only looking, not creating. Rules in [`group_by_dir`]
     pub fn dir_group(&self, dir: &str) -> Res<(String, bool)> {
+        let real = paths::real(dir);
         let groups: Vec<(String, String)> = self.groups()?.into_iter().map(|g| (g.path, paths::real(&g.default_path))).collect();
-        group_by_dir(&groups, &paths::real(dir))
+        let (g, new) = group_by_dir(&groups, &real)?;
+        if !self.viewer.is_owner() {
+            self.can_create_in_group(&g)?;
+            self.dir_free(&g, &real)?;
+        }
+        Ok((g, new))
     }
 
     /// Decide the group by directory (see [`Store::dir_group`]), creating it if missing; a group with no default directory yet gets
@@ -851,8 +1140,9 @@ impl Store {
     /// default directory and order unchanged; a missing parent of the new path is created. Returns how many sessions moved
     pub fn group_rename(&self, from: &str, to: &str) -> Res<usize> {
         let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
-        let groups = self.groups()?;
-        if !groups.iter().any(|g| g.path == from) {
+        let policy = self.visibility_policy()?;
+        let groups = self.raw_groups()?;
+        if !groups.iter().any(|g| g.path == from) || !policy.can_see_group(&self.viewer, from) {
             return Err(tr!("没有分组 {from}", "no group {from}"));
         }
         if to.is_empty() {
@@ -864,11 +1154,22 @@ impl Store {
         if to.strip_prefix(from).is_some_and(|r| r.starts_with('/')) {
             return Err(tr!("{from} 不能移到它自己下面", "{from} can't move under itself"));
         }
+        if !self.viewer.is_owner() {
+            self.can_create_in_group(to)?;
+            if self.has_hidden_under(&policy, from)? {
+                return Err(tr!("无法移动分组 {from}", "cannot move group {from}"));
+            }
+            if !policy.preserves_privacy(from, to) || !policy.preserves_privacy(to, from) {
+                return Err(t!("只有所有者可以跨私有分组边界移动分组", "only the owner can move groups across a private group boundary").into());
+            }
+        }
         // A case difference still counts as existing; changing only the case (Work → work) isn't a clash
         if let Some(g) = groups.iter().find(|g| g.path.eq_ignore_ascii_case(to) && g.path != from) {
-            return Err(tr!("分组 {} 已存在", "group {} already exists", g.path));
+            if policy.can_see_group(&self.viewer, &g.path) {
+                return Err(tr!("分组 {} 已存在", "group {} already exists", g.path));
+            }
+            return Err(tr!("无法使用分组 {to}", "cannot use group {to}"));
         }
-        let policy = self.visibility_policy()?;
         let was_private = policy.effective_visibility(from) == Visibility::Private;
         let has_vis = self.conn.table_exists(None, "group_visibility").map_err(e)?;
         // Itself and "it/…"; no like: _ and % in a group name would be taken as wildcards
@@ -925,6 +1226,10 @@ impl Store {
     /// Change a group's default directory (empty = no longer recorded). A directory is the default of only one group: `-g .` finds
     /// the group by it
     pub fn group_set_dir(&self, path: &str, dir: &str) -> Res<()> {
+        let policy = self.visibility_policy()?;
+        if !policy.can_see_group(&self.viewer, path) {
+            return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
         self.dir_free(path, dir)?;
         let n = self.conn.execute("update groups set default_path = ?2 where path = ?1", [path, dir]).map_err(e)?;
         if n == 1 { Ok(()) } else { Err(tr!("没有分组 {path}", "no group {path}")) }
@@ -933,6 +1238,7 @@ impl Store {
     /// Create a group that works in `dir`. Nothing is created when that directory is already another group's default; a group
     /// that's already there keeps the default directory it has
     pub fn group_create_in(&self, path: &str, dir: &str) -> Res<()> {
+        self.can_create_in_group(path)?;
         self.dir_free(path, dir)?;
         self.group_create(path, "")?;
         self.conn.execute("update groups set default_path = ?2 where path = ?1 and default_path = ''", [path, dir]).map_err(e)?;
@@ -944,16 +1250,28 @@ impl Store {
         if dir.is_empty() {
             return Ok(());
         }
+        let policy = self.visibility_policy()?;
         let real = paths::real(dir);
-        match self.groups()?.iter().find(|g| g.path != path && !g.default_path.is_empty() && paths::real(&g.default_path) == real) {
-            Some(g) => Err(tr!("{dir} 已是分组 {} 的默认目录", "{dir} is already the default directory of group {}", g.path)),
+        match self.raw_groups()?.iter().find(|g| g.path != path && !g.default_path.is_empty() && paths::real(&g.default_path) == real) {
+            Some(g) if policy.can_see_group(&self.viewer, &g.path) => {
+                Err(tr!("{dir} 已是分组 {} 的默认目录", "{dir} is already the default directory of group {}", g.path))
+            }
+            Some(_) => Err(tr!("无法将 {dir} 设为默认目录", "cannot use {dir} as a default directory")),
             None => Ok(()),
         }
     }
 
     fn note_rows(&self, rest: &str, args: impl rusqlite::Params) -> Res<Vec<Note>> {
+        let policy = self.visibility_policy()?;
         let mut st = self.conn.prepare_cached(&format!("select {NOTE_COLS} from notes {rest}")).map_err(e)?;
-        let v = st.query_map(args, note_row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        let mut v = st.query_map(args, note_row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        if !self.viewer.is_owner() {
+            v.retain(|n| policy.can_see_group(&self.viewer, &n.group));
+            let sgroups = self.raw_session_groups()?;
+            for n in &mut v {
+                self.redact_note(n, &policy, &sgroups);
+            }
+        }
         Ok(v)
     }
 
@@ -965,6 +1283,10 @@ impl Store {
 
     /// One group's notes (not its subgroups'), in the same order
     pub fn notes_in(&self, group: &str) -> Res<Vec<Note>> {
+        let policy = self.visibility_policy()?;
+        if !policy.can_see_group(&self.viewer, group) {
+            return Ok(vec![]);
+        }
         self.note_rows("where gone_at = 0 and group_path = ?1 order by pinned desc, updated_at desc, rowid desc", [group])
     }
 
@@ -991,6 +1313,7 @@ impl Store {
 
     /// Write a new note into a group's notebook. `by`: the session that wrote it, empty = you
     pub fn note_add(&self, group: &str, text: &str, by: &str) -> Res<Note> {
+        self.can_create_in_group(group)?;
         let now = paths::now();
         let mut n = Note {
             id: String::new(),
@@ -1013,6 +1336,7 @@ impl Store {
 
     /// Record a note exactly as given (its id, times and all). False = a note with this id is already there, nothing changed
     pub fn note_put(&self, n: &Note) -> Res<bool> {
+        self.can_create_in_group(&n.group)?;
         let done = self
             .conn
             .execute(
@@ -1030,31 +1354,42 @@ impl Store {
 
     /// Rewrite a note. A deleted one is brought back by it
     pub fn note_set(&self, id: &str, text: &str) -> Res<()> {
+        self.ensure_visible_note(id, true)?;
         let sql = "update notes set body = ?2, updated_at = ?3, gone_at = 0, gone_with = '' where id = ?1";
         self.note_change(id, sql, params![id, text, paths::now() as i64])
     }
 
     pub fn note_pin(&self, id: &str, on: bool) -> Res<()> {
+        self.ensure_visible_note(id, false)?;
         self.note_change(id, "update notes set pinned = ?2 where id = ?1", params![id, on as i64])
     }
 
     /// Delete a note: it's kept, out of every list, until [`Store::notes_purge`] (or [`Store::note_unbin`] brings it back)
     pub fn note_bin(&self, id: &str) -> Res<()> {
+        self.ensure_visible_note(id, false)?;
         self.note_change(id, "update notes set gone_at = ?2, gone_with = '' where id = ?1", params![id, paths::now() as i64])
     }
 
     pub fn note_unbin(&self, id: &str) -> Res<()> {
+        self.ensure_visible_note(id, true)?;
         self.note_change(id, "update notes set gone_at = 0, gone_with = '' where id = ?1", params![id])
     }
 
     /// Delete a note for good, right now
     pub fn note_remove(&self, id: &str) -> Res<()> {
+        if !self.viewer.is_owner() && self.ensure_visible_note(id, true).is_err() {
+            return Ok(());
+        }
         self.conn.execute("delete from notes where id = ?1", [id]).map(|_| ()).map_err(e)
     }
 
     /// A group is being deleted: its notes and its subgroups' are deleted with it. `with`: the key of the trash entry they go
     /// along with (they come back with it, see [`Store::notes_unbin_with`]); empty = each deleted on its own. Returns how many
     pub fn notes_bin_group(&self, group: &str, with: &str) -> Res<usize> {
+        let policy = self.visibility_policy()?;
+        if !self.viewer.is_owner() && (!policy.can_see_group(&self.viewer, group) || self.has_hidden_under(&policy, &acl::normalize_group(group))?) {
+            return Ok(0);
+        }
         // No like: _ and % in a group name would be taken as wildcards
         self.conn
             .execute(
@@ -1083,13 +1418,39 @@ impl Store {
 
     /// Delete for good the notes deleted at `before` or earlier
     pub fn notes_purge(&self, before: u64) -> Res<usize> {
+        let policy = self.visibility_policy()?;
+        if !self.viewer.is_owner() {
+            let mut st = self.conn.prepare_cached("select id, group_path from notes where gone_at > 0 and gone_at <= ?1").map_err(e)?;
+            let doomed: Vec<String> = st
+                .query_map([before as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(e)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(e)?
+                .into_iter()
+                .filter(|(_, g)| policy.can_see_group(&self.viewer, g))
+                .map(|(id, _)| id)
+                .collect();
+            let mut n = 0;
+            for id in doomed {
+                n += self.conn.execute("delete from notes where id = ?1", [&id]).map_err(e)?;
+            }
+            return Ok(n);
+        }
         self.conn.execute("delete from notes where gone_at > 0 and gone_at <= ?1", [before as i64]).map_err(e)
     }
 
     /// Every ticket, by number
     pub fn tasks(&self) -> Res<Vec<Task>> {
+        let policy = self.visibility_policy()?;
         let mut st = self.conn.prepare_cached(&format!("select {TASK_COLS} from tasks order by n")).map_err(e)?;
-        let v = st.query_map([], task_row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        let mut v = st.query_map([], task_row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        if !self.viewer.is_owner() {
+            v.retain(|t| policy.can_see_group(&self.viewer, &t.group));
+            let sgroups = self.raw_session_groups()?;
+            for t in &mut v {
+                self.redact_task(t, &policy, &sgroups);
+            }
+        }
         Ok(v)
     }
 
@@ -1101,21 +1462,65 @@ impl Store {
 
     /// Threads that follow this worker's open tickets, or one specific ticket at completion.
     pub fn task_routers(&self, worker: &str, ticket: Option<i64>) -> Res<Vec<String>> {
+        let policy = self.visibility_policy()?;
+        let worker_group = self.raw_get_exact(worker)?.map(|s| s.group);
         let mut st = self.conn.prepare_cached(
-            "select distinct g.router from tasks t join groups g on g.path = t.group_path or g.router = t.given_by
+            "select distinct g.router, g.path, t.group_path from tasks t join groups g on g.path = t.group_path or g.router = t.given_by
              join sessions s on s.id = g.router and s.group_path = g.path and s.archived_at = 0
              where t.n = ?2 or (?2 is null and t.session = ?1 and t.done_at = 0) order by g.router"
         ).map_err(e)?;
-        st.query_map(params![worker, ticket], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)
+        let rows: Vec<(String, String, String)> = st
+            .query_map(params![worker, ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(e)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(e)?;
+        let mut out = Vec::new();
+        for (router, router_group, task_group) in rows {
+            if !policy.can_deliver_notice(&router_group, &task_group) {
+                continue;
+            }
+            if let Some(wg) = worker_group.as_deref()
+                && !policy.can_deliver_notice(&router_group, wg)
+            {
+                continue;
+            }
+            if !self.viewer.is_owner()
+                && (!policy.can_see_group(&self.viewer, &router_group) || !policy.can_see_group(&self.viewer, &task_group))
+            {
+                continue;
+            }
+            if !out.contains(&router) {
+                out.push(router);
+            }
+        }
+        Ok(out)
     }
 
     pub fn task(&self, n: i64) -> Res<Task> {
+        let policy = self.visibility_policy()?;
         let sql = format!("select {TASK_COLS} from tasks where n = ?1");
-        self.conn.query_row(&sql, [n], task_row).optional().map_err(e)?.ok_or_else(|| tr!("没有任务 #{n}", "no task #{n}"))
+        let mut t = self
+            .conn
+            .query_row(&sql, [n], task_row)
+            .optional()
+            .map_err(e)?
+            .ok_or_else(|| tr!("没有任务 #{n}", "no task #{n}"))?;
+        if !self.viewer.is_owner() {
+            if !policy.can_see_group(&self.viewer, &t.group) {
+                return Err(tr!("没有任务 #{n}", "no task #{n}"));
+            }
+            let sgroups = self.raw_session_groups()?;
+            self.redact_task(&mut t, &policy, &sgroups);
+        }
+        Ok(t)
     }
 
     /// Record a new ticket as given, but for its number (the next one) and when it was made (now). Returns it as recorded
     pub fn task_add(&self, t: &Task) -> Res<Task> {
+        self.can_create_in_group(&t.group)?;
+        if !self.viewer.is_owner() && !t.session.is_empty() {
+            self.get(&t.session)?;
+        }
         let now = paths::now();
         self.conn
             .execute(
@@ -1182,6 +1587,7 @@ impl Store {
 
     fn set_watch(&self, n: i64, watch: Option<bool>) -> Res<()> {
         if let Some(watch) = watch {
+            self.task(n)?;
             self.task_change(n, "update tasks set watch = ?2 where n = ?1", params![n, watch])?;
         }
         Ok(())
@@ -1199,6 +1605,10 @@ impl Store {
     pub fn task_give(&self, n: i64, session: &str, by: &str, say: &str) -> Res<()> {
         if self.conn.is_autocommit() {
             return self.edit_tasks(|| self.task_give(n, session, by, say));
+        }
+        self.task(n)?;
+        if !self.viewer.is_owner() && !session.is_empty() {
+            self.get(session)?;
         }
         self.ordinary_task(n)?;
         self.assign_ticket(n, session, by, say)
@@ -1234,6 +1644,7 @@ impl Store {
         if self.conn.is_autocommit() {
             return self.edit_tasks(|| self.task_done(n, result));
         }
+        self.task(n)?;
         self.ordinary_task(n)?;
         self.finish_ticket(n, result)
     }
@@ -1252,6 +1663,7 @@ impl Store {
         if self.conn.is_autocommit() {
             return self.edit_tasks(|| self.task_set(n, title, criteria, note));
         }
+        self.task(n)?;
         self.ordinary_task(n)?;
         let sql = "update tasks set title = coalesce(?2, title), criteria = coalesce(?3, criteria), note = coalesce(?4, note) where n = ?1";
         self.task_change(n, sql, params![n, title, criteria, note])
@@ -1262,6 +1674,7 @@ impl Store {
         if self.conn.is_autocommit() {
             return self.edit_tasks(|| self.task_remove(n));
         }
+        self.task(n)?;
         self.ordinary_task(n)?;
         self.task_change(n, "delete from tasks where n = ?1", [n])
     }
@@ -1326,6 +1739,10 @@ impl Store {
 
     /// The Rex session holding this group's tabs; empty = none recorded (or no such group)
     pub fn group_rex(&self, path: &str) -> Res<String> {
+        let policy = self.visibility_policy()?;
+        if !policy.can_see_group(&self.viewer, path) {
+            return Ok(String::new());
+        }
         self.rex_column()?;
         let got: Option<String> =
             self.conn.query_row("select rex_session from groups where path = ?1", [path], |r| r.get(0)).optional().map_err(e)?;
@@ -1339,6 +1756,7 @@ impl Store {
         if path.is_empty() {
             return Err(t!("需要一个分组", "needs a group").into());
         }
+        self.can_create_in_group(path)?;
         self.rex_column()?;
         self.group_create(path, "")?;
         let tx = self.conn.unchecked_transaction().map_err(e)?;
@@ -1354,18 +1772,26 @@ impl Store {
         if session.is_empty() {
             return Ok(None);
         }
+        let policy = self.visibility_policy()?;
         self.rex_column()?;
-        self.conn.query_row("select path from groups where rex_session = ?1", [session], |r| r.get(0)).optional().map_err(e)
+        let got: Option<String> =
+            self.conn.query_row("select path from groups where rex_session = ?1", [session], |r| r.get(0)).optional().map_err(e)?;
+        Ok(got.filter(|g| policy.can_see_group(&self.viewer, g)))
     }
 
     /// Every group with a Rex session recorded: (group, Rex session)
     pub fn groups_rex(&self) -> Res<Vec<(String, String)>> {
+        let policy = self.visibility_policy()?;
         self.rex_column()?;
         let mut st = self
             .conn
             .prepare_cached("select path, rex_session from groups where rex_session != '' order by sort_order, path")
             .map_err(e)?;
-        let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        let mut v: Vec<(String, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        if !self.viewer.is_owner() {
+            v.retain(|(g, _)| policy.can_see_group(&self.viewer, g));
+        }
         Ok(v)
     }
 }
@@ -2177,5 +2603,167 @@ mod tests {
         assert_eq!(st.group_remove("moved").unwrap(), 0);
         st.group_create("moved", "").unwrap();
         assert_eq!(st.group_visibility("moved").unwrap(), Visibility::Share);
+    }
+
+    #[test]
+    fn v03_a1_filter_before_match_redaction_and_direct_write_guards() {
+        let st = Store::memory();
+        st.group_create("A", "").unwrap();
+        st.group_create("B", "").unwrap();
+        st.group_set_visibility("B", Visibility::Private).unwrap();
+
+        let mut a1 = s("abcd2222", "shared-name", "A");
+        a1.parent = "abcd1111".into();
+        a1.fork_of = "abcd1111".into();
+        let b1 = s("abcd1111", "shared-name", "B");
+        let b2 = s("bb222222", "peer", "B");
+        st.insert(&b1).unwrap();
+        st.insert(&b2).unwrap();
+        st.insert(&a1).unwrap();
+        st.group_set_router("B", "abcd1111").unwrap();
+        st.group_set_router("A", "abcd2222").unwrap();
+
+        let n_priv = Note { id: "cafe1111".into(), group: "B".into(), text: "secret".into(), by: "abcd1111".into(), ..Note::default() };
+        let n_pub = Note { id: "cafe2222".into(), group: "A".into(), text: "public".into(), by: "abcd1111".into(), ..Note::default() };
+        st.note_put(&n_priv).unwrap();
+        st.note_put(&n_pub).unwrap();
+
+        let t_priv = st.task_add(&Task { group: "B".into(), title: "priv task".into(), session: "abcd1111".into(), ..Task::default() }).unwrap();
+        let t_pub = st
+            .task_add(&Task {
+                group: "A".into(),
+                title: "pub task".into(),
+                session: "abcd1111".into(),
+                by: "abcd1111".into(),
+                given_by: "abcd1111".into(),
+                ..Task::default()
+            })
+            .unwrap();
+        // Cross-group task in A assigned to private worker b1: router of A must NOT receive notifications for private worker b1.
+        assert_eq!(st.task_routers("abcd1111", Some(t_pub.n)).unwrap(), vec!["abcd1111".to_string()]);
+        assert_eq!(st.task_routers("abcd1111", Some(t_priv.n)).unwrap(), vec!["abcd1111".to_string()]);
+
+        let st_a = st.with_actor(Actor::session("abcd2222", "A"));
+        // Prefix and identical-title matching filter out hidden private sessions BEFORE checking ambiguity.
+        assert_eq!(st_a.get("abcd").unwrap().id, "abcd2222");
+        assert_eq!(st_a.get("shared-name").unwrap().id, "abcd2222");
+        // Known exact full id matches nonexistent error identically.
+        assert_eq!(st_a.get("abcd1111").unwrap_err(), st_a.get("deadbeef").unwrap_err().replace("deadbeef", "abcd1111"));
+        let batch = st_a.resolve_batch(&["abcd".into(), "abcd1111".into()]).unwrap();
+        assert_eq!(batch[0].as_ref().unwrap().id, "abcd2222");
+        assert!(batch[1].is_err());
+
+        // Associated fields referencing hidden sessions are redacted.
+        let seen_a1 = st_a.get("abcd2222").unwrap();
+        assert_eq!(seen_a1.parent, "");
+        assert_eq!(seen_a1.fork_of, "");
+        assert_eq!(st_a.groups().unwrap().iter().map(|g| g.path.as_str()).collect::<Vec<_>>(), vec!["A"]);
+        assert_eq!(st_a.routers().unwrap(), vec![("A".into(), "abcd2222".into())]);
+
+        // Notes filter before prefix match and redact hidden authors.
+        assert_eq!(st_a.note("cafe").unwrap().id, "cafe2222");
+        assert_eq!(st_a.note("cafe2222").unwrap().by, "");
+        assert_eq!(st_a.note("cafe1111").unwrap_err(), st_a.note("deadbeef").unwrap_err().replace("deadbeef", "cafe1111"));
+        assert!(st_a.notes_in("B").unwrap().is_empty());
+
+        // Tasks filter private group tasks and redact hidden session/by/given_by on shared tasks.
+        assert_eq!(st_a.tasks().unwrap().len(), 1);
+        assert_eq!(st_a.task(t_priv.n).unwrap_err(), st_a.task(9999).unwrap_err().replace("9999", &t_priv.n.to_string()));
+        let seen_t = st_a.task(t_pub.n).unwrap();
+        assert_eq!((seen_t.session.as_str(), seen_t.by.as_str(), seen_t.given_by.as_str()), ("", "", ""));
+
+        // Direct writes on hidden targets fail with zero side effects.
+        assert!(st_a.set_title("abcd1111", "hacked", true).is_err());
+        st_a.remove("abcd1111").unwrap();
+        assert!(st_a.note_bin("cafe1111").is_err());
+        st_a.note_remove("cafe1111").unwrap();
+        assert!(st_a.task_done(t_priv.n, "hacked").is_err());
+        assert!(st_a.task_remove(t_priv.n).is_err());
+
+        // Verify zero mutations as Owner.
+        let owner = st_a.with_actor(Actor::Owner);
+        assert_eq!(owner.get("abcd1111").unwrap().title, "shared-name");
+        assert_eq!(owner.note("cafe1111").unwrap().text, "secret");
+        assert_eq!(owner.task(t_priv.n).unwrap().done, 0);
+    }
+
+    #[test]
+    fn v03_a1_anti_escalation_and_nested_private_guards() {
+        let st = Store::memory();
+        st.group_create("A", "").unwrap();
+        st.group_create_in("Secret", "/v03-a1-secret-dir").unwrap();
+        st.group_create("parent/priv", "").unwrap();
+        st.group_set_visibility("Secret", Visibility::Private).unwrap();
+        st.group_set_visibility("parent/priv", Visibility::Private).unwrap();
+        st.insert(&s("a1", "a1", "A")).unwrap();
+        st.insert(&s("b1", "b1", "Secret")).unwrap();
+        st.insert(&s("p1", "p1", "parent/priv")).unwrap();
+
+        let st_a = st.with_actor(Actor::session("a1", "A"));
+        // Cannot create same-name, case-clashing, or nested groups under a hidden private group.
+        assert!(st_a.group_create("Secret", "").is_err());
+        assert!(st_a.group_create("secret", "").is_err());
+        assert!(st_a.group_create("Secret/sub", "").is_err());
+        // Cannot hijack a hidden private group's default directory or basename via -g . / dir_group / group_create_in.
+        let dir_err = st_a.group_create_in("other", "/v03-a1-secret-dir").unwrap_err();
+        assert!(!dir_err.contains("Secret"), "must not leak hidden group name: {dir_err}");
+        assert!(st_a.dir_group("/v03-a1-secret-dir").is_err());
+        assert!(st_a.dir_group("/tmp/Secret").is_err());
+        // Cannot move own session into hidden private group.
+        assert!(st_a.set_group("a1", "Secret").is_err());
+        // Cannot remove or rename a visible parent containing a hidden private subgroup.
+        assert!(st_a.group_remove("parent").is_err());
+        assert!(st_a.group_rename("parent", "moved").is_err());
+
+        // Member of Secret cannot escalate a1 in or re-expose b1 out, nor rename Secret itself,
+        // but can move b1 into a subgroup inside Secret.
+        let st_b = st_a.with_actor(Actor::session("b1", "Secret"));
+        assert!(st_b.set_group("b1", "A").is_err());
+        assert!(st_b.set_group("a1", "Secret").is_err());
+        assert!(st_b.group_rename("Secret", "Secret2").is_err());
+        st_b.set_group("b1", "Secret/sub").unwrap();
+        assert_eq!(st_b.get("b1").unwrap().group, "Secret/sub");
+
+        // Verify untouched hidden resources as Owner.
+        let owner = st_b.with_actor(Actor::Owner);
+        assert_eq!(owner.get("a1").unwrap().group, "A");
+        assert_eq!(owner.get("p1").unwrap().group, "parent/priv");
+        assert!(owner.groups().unwrap().iter().any(|g| g.path == "parent/priv"));
+    }
+
+    #[test]
+    fn v03_a1_deleted_refs_match_with_or_without_private_groups() {
+        let make = |with_private: bool| -> Store {
+            let st = Store::memory();
+            st.group_create("A", "").unwrap();
+            let mut a1 = s("a1", "a1", "A");
+            a1.parent = "gone9999".into();
+            st.insert(&a1).unwrap();
+            st.note_add("A", "public note", "gone9999").unwrap();
+            if with_private {
+                st.group_create("B", "").unwrap();
+                st.group_set_visibility("B", Visibility::Private).unwrap();
+                st.insert(&s("b1", "b1", "B")).unwrap();
+            }
+            st
+        };
+
+        let plain = make(false);
+        let with_priv = make(true);
+
+        // Owner still sees historical deleted session ids in both fixtures.
+        assert_eq!(plain.get("a1").unwrap().parent, "gone9999");
+        assert_eq!(with_priv.get("a1").unwrap().parent, "gone9999");
+        assert_eq!(plain.notes_in("A").unwrap()[0].by, "gone9999");
+        assert_eq!(with_priv.notes_in("A").unwrap()[0].by, "gone9999");
+
+        // A non-owner in A must get identical results regardless of whether an unrelated private group exists.
+        let a_plain = plain.with_actor(Actor::session("a1", "A"));
+        let a_priv = with_priv.with_actor(Actor::session("a1", "A"));
+        assert_eq!(a_plain.get("a1").unwrap().parent, "");
+        assert_eq!(a_priv.get("a1").unwrap().parent, "");
+        assert_eq!(a_plain.sessions(false).unwrap(), a_priv.sessions(false).unwrap());
+        assert_eq!(a_plain.notes_in("A").unwrap()[0].by, "");
+        assert_eq!(a_priv.notes_in("A").unwrap()[0].by, "");
     }
 }

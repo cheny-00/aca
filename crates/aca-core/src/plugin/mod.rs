@@ -1618,7 +1618,9 @@ pub(crate) fn agent_context() -> Context {
 /// Aimed at this session (requests forwarded by the gateway say who in `_meta`)
 pub(crate) fn agent_context_for(session: &str) -> Context {
     let session = session.to_string();
-    let s = (!session.is_empty()).then(|| crate::store::Store::open().ok()?.get(&session).ok()).flatten();
+    let s = (!session.is_empty())
+        .then(|| crate::store::Store::open().ok()?.scoped_to_session(&session).ok()?.get(&session).ok())
+        .flatten();
     let (dir, parent) = s.map(|s| (s.dir, s.parent)).unwrap_or_default();
     Context { dir, parent, session, source: "agent".into(), ..Default::default() }
 }
@@ -1704,7 +1706,7 @@ pub fn dispatch(event: &str, session: &str, line: &str) {
         return;
     }
     // Only look up the session when someone subscribes; the pane is known only inside the hook (it runs in that very pane)
-    let s = crate::store::Store::open().ok().and_then(|st| st.get(session).ok());
+    let s = crate::store::Store::open().ok().and_then(|st| st.raw_get_exact(session).ok().flatten());
     let (dir, parent) = s.as_ref().map(|s| (s.dir.clone(), s.parent.clone())).unwrap_or_default();
     let in_hook = std::env::var("ACA_SESSION_ID").is_ok_and(|id| id == session);
     let pane = crate::backend::get().self_pane().filter(|_| in_hook).unwrap_or_default();

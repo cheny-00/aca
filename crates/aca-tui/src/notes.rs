@@ -90,6 +90,27 @@ impl Notes {
         self.map.get(key).map(String::as_str)
     }
 
+    /// Keeps only notes belonging to groups or sessions visible to `store`'s viewer.
+    pub fn retain_visible(&mut self, store: &aca_core::store::Store) -> aca_core::paths::Res<()> {
+        let policy = store.visibility_policy()?;
+        if store.is_owner() {
+            return Ok(());
+        }
+        let visible_ids: std::collections::HashSet<String> = store.sessions(true)?.into_iter().map(|s| s.id).collect();
+        let raw_ids = store.raw_session_ids(true)?;
+        let actor = store.actor();
+        self.map.retain(|k, _| {
+            if let Some(g) = group_of(k) {
+                policy.can_see_group(actor, g)
+            } else if k.starts_with("tmux:") {
+                true
+            } else {
+                !raw_ids.contains(k) || visible_ids.contains(k)
+            }
+        });
+        Ok(())
+    }
+
     /// It reads and writes a file (not in memory only)
     pub fn attached(&self) -> bool {
         self.path.is_some()
@@ -215,5 +236,35 @@ mod tests {
             n.map.iter().filter(|(k, _)| is_group_key(k)).map(|(k, t)| (&k[GROUP.len()..], t.as_str())).collect();
         assert_eq!(groups, [("funny", "别的组"), ("play/fun", "整体"), ("play/fun/a", "子组")]);
         assert_eq!(n.get("id-1"), Some("会话的"));
+    }
+
+    #[test]
+    fn v03_a1_notes_retain_visible_drops_private_entries() {
+        use aca_core::acl::{Actor, Visibility};
+        use aca_core::store::{Session, Store};
+
+        let store = Store::memory();
+        store.group_create("A", "").unwrap();
+        store.group_create("B/sub", "").unwrap();
+        store.group_set_visibility("B", Visibility::Private).unwrap();
+        store.insert(&Session { id: "a1".into(), group: "A".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+        store.insert(&Session { id: "b1".into(), group: "B".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+
+        let st_a = store.with_actor(Actor::session("a1", "A"));
+        let mut n = Notes::default();
+        n.set(&group_key("A"), "public group note").unwrap();
+        n.set(&group_key("B"), "private group note").unwrap();
+        n.set(&group_key("B/sub"), "nested private note").unwrap();
+        n.set("a1", "public session note").unwrap();
+        n.set("b1", "private session note").unwrap();
+        n.set("plain-tmux", "unregistered tmux note").unwrap();
+
+        n.retain_visible(&st_a).unwrap();
+        assert_eq!(n.get(&group_key("A")), Some("public group note"));
+        assert_eq!(n.get(&group_key("B")), None);
+        assert_eq!(n.get(&group_key("B/sub")), None);
+        assert_eq!(n.get("a1"), Some("public session note"));
+        assert_eq!(n.get("b1"), None);
+        assert_eq!(n.get("plain-tmux"), Some("unregistered tmux note"));
     }
 }

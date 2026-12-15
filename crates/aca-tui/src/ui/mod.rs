@@ -1241,7 +1241,7 @@ impl App {
         if let Some(s) = self.all.iter().find(|s| s.sub.is_none() && s.name == name) {
             return (s.profile == crate::data::REGISTERED && !s.deck_id.is_empty()).then(|| s.deck_id.clone());
         }
-        aca_core::store::Store::open().ok()?.get(name).ok().filter(|s| s.id == name).map(|s| s.id)
+        aca_core::store::Store::open_scoped().ok()?.get(name).ok().filter(|s| s.id == name).map(|s| s.id)
     }
 
     /// Refreshes the in-memory read cache and row state after a foreground receipt confirms read state.

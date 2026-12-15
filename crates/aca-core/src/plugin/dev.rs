@@ -261,7 +261,7 @@ pub fn emit(event: &str, ctx: &Context, fields: serde_json::Map<String, Value>, 
         o.extend(fields);
     }
     let line = line.to_string();
-    let s = crate::store::Store::open().ok().and_then(|st| st.get(&ctx.session).ok());
+    let s = crate::store::Store::open_scoped().ok().and_then(|st| st.get(&ctx.session).ok());
     let facts = super::facts(&line, s.as_ref());
     let subs: Vec<&Entry> = reg
         .iter()

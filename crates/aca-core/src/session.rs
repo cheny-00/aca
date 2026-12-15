@@ -52,8 +52,9 @@ pub struct New {
 pub(crate) fn fresh_id(store: &Store) -> String {
     loop {
         let id = paths::short_id();
-        if store.get(&id).is_err() {
-            return id;
+        match store.raw_session_exists(&id) {
+            Ok(false) | Err(_) => return id,
+            Ok(true) => continue,
         }
     }
 }
@@ -92,7 +93,15 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
     }
     // Whose command this is: the session it is run in, whatever parent it names for the new one (none, when it is the
     // person at the interface)
-    let by = if n.by_you { None } else { std::env::var("ACA_SESSION_ID").ok().filter(|p| store.get(p).is_ok()) };
+    let by = if n.by_you {
+        None
+    } else if let Some(id) = store.caller_id() {
+        Some(id.to_string())
+    } else if !store.is_owner() {
+        None
+    } else {
+        std::env::var("ACA_SESSION_ID").ok().filter(|p| store.raw_get_exact(p).ok().flatten().is_some())
+    };
     // A cage is closed (see crate::sandbox): no session in it is started by another session, unless it takes work in.
     // A session that says the new one has no parent (`--parent -`) is starting it all the same
     if let Some((name, _)) = crate::sandbox::cage_of(cfg, agent.name(), &account).filter(|(_, b)| !b.delegate) {
@@ -107,6 +116,10 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
             ));
         }
     }
+    let requested_group = n.group.trim_matches('/');
+    if !n.group.is_empty() && requested_group != BY_DIR {
+        store.can_create_in_group(requested_group)?;
+    }
     let dir = if n.worktree.is_empty() { dir } else { crate::worktree::make(&dir, n.worktree.trim())? };
     // Created from inside a session: becomes its child and joins the same group
     let parent = match n.parent.as_str() {
@@ -116,7 +129,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         "-" => None,
         p => Some(store.get(p)?),
     };
-    let group = match n.group.trim_matches('/') {
+    let group = match requested_group {
         // No group named: the parent's; with no parent, the group of where it's asked from (Rex: the Rex session of the
         // terminal it's run in, when that session holds one)
         _ if n.group.is_empty() => match &parent {
@@ -126,6 +139,9 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         BY_DIR => store.group_claim(&dir.to_string_lossy())?.0,
         g => g.to_string(),
     };
+    if !group.is_empty() {
+        store.can_create_in_group(&group)?;
+    }
     let title = n.title.trim();
     let s = Session {
         id: fresh_id(store),
@@ -1002,7 +1018,7 @@ fn unsettled(store: &Store, cfg: &Config, s: &Session, p: &Pane) -> Option<Strin
     }
     let panes = backend::get().panes();
     let open = |id: &str| backend::agent_pane(&panes, id).is_some_and(|p| !p.dead);
-    let kids = store.sessions(false).unwrap_or_default().into_iter().filter(|k| k.parent == s.id && open(&k.id)).count();
+    let kids = store.raw_sessions(false).unwrap_or_default().into_iter().filter(|k| k.parent == s.id && open(&k.id)).count();
     (kids > 0).then(|| tr!("它派出去的 {kids} 个会话还开着", "{kids} sessions it sent out are still open"))
 }
 
@@ -1103,13 +1119,27 @@ pub struct Idled {
 pub fn stop_idle(store: &Store, cfg: &Config, after: Option<u64>, spare: &dyn Fn(&str) -> bool) -> Res<Vec<Idled>> {
     let rows = status::collect(store, cfg, true)?;
     let routers: HashSet<String> = store.routers()?.into_iter().map(|(_, id)| id).collect();
+    // Hidden open children still protect their visible parent from being idle-stopped.
+    let raw_open_kids: HashSet<String> = if store.is_owner() {
+        HashSet::new()
+    } else {
+        let panes = backend::get().panes();
+        store
+            .raw_sessions(false)?
+            .into_iter()
+            .filter(|k| !k.parent.is_empty() && backend::agent_pane(&panes, &k.id).is_some_and(|p| !p.dead))
+            .map(|k| k.parent)
+            .collect()
+    };
     let mut out = vec![];
     for (row, after) in candidates(&rows, paths::now(), after, &routers, cfg) {
         let Ok(s) = store.get(&row.id) else { continue };
         let _guard = crate::router::lock_shift(&s.id)?;
         let Ok(s) = store.get(&s.id) else { continue };
         let router_shift = is_router_shift(store, cfg, &s)?;
-        if !router_shift && (spare(&s.id) || how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh) {
+        if !router_shift
+            && (raw_open_kids.contains(&s.id) || spare(&s.id) || how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh)
+        {
             continue;
         }
         let Some(idle) = idle_for(cfg, &s, after, router_shift) else { continue };
@@ -1609,9 +1639,20 @@ pub fn unlock(store: &Store, key: &str) -> Res<()> {
 /// Returns which group it went into
 pub fn move_to(store: &Store, key: &str, group: &str) -> Res<String> {
     let s = store.get(key)?;
+    let preview = preview_group(store, &s, group)?;
+    if s.group != preview {
+        store.can_move_session(&s.group, &preview)?;
+    }
     let group = group_named(store, &s, group)?;
     place(store, &s, &group, "")?;
     Ok(group)
+}
+
+fn preview_group(store: &Store, s: &Session, group: &str) -> Res<String> {
+    Ok(match group.trim_matches('/') {
+        BY_DIR => store.dir_group(&s.dir)?.0,
+        g => g.to_string(),
+    })
 }
 
 /// The group `aca move` names for this session: as written, or the one its directory decides
@@ -1645,10 +1686,10 @@ fn place(store: &Store, s: &Session, group: &str, by: &str) -> Res<()> {
 pub fn move_all(store: &Store, keys: &[String], group: &str, tree: bool, by: &str) -> Res<Vec<(String, String)>> {
     let heads: Vec<Session> = keys.iter().map(|k| store.get(k)).collect::<Res<_>>()?;
     let all = if tree { store.sessions(true)? } else { vec![] };
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = vec![];
+    // Validate every planned move before creating any target group or mutating any session.
+    let mut planned: Vec<(Session, Vec<Session>)> = Vec::with_capacity(heads.len());
     for head in heads {
-        let to = group_named(store, &head, group)?;
+        let preview = preview_group(store, &head, group)?;
         let mut batch = vec![head.clone()];
         let mut i = 0;
         while i < batch.len() {
@@ -1657,6 +1698,17 @@ pub fn move_all(store: &Store, keys: &[String], group: &str, tree: bool, by: &st
             batch.extend(kids.cloned().collect::<Vec<_>>());
             i += 1;
         }
+        for s in &batch {
+            if s.group != preview {
+                store.can_move_session(&s.group, &preview)?;
+            }
+        }
+        planned.push((head, batch));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = vec![];
+    for (head, batch) in planned {
+        let to = group_named(store, &head, group)?;
         for s in batch {
             if !seen.insert(s.id.clone()) {
                 continue;
@@ -1922,7 +1974,7 @@ fn compact_in(
         start_to_compact(store, cfg, s, &*agent)?;
         wait = Some(wait.unwrap_or(START_IDLE));
     }
-    let me = std::env::var("ACA_SESSION_ID").is_ok_and(|id| id == s.id);
+    let me = store.caller_id() == Some(s.id.as_str()) || (store.is_owner() && std::env::var("ACA_SESSION_ID").is_ok_and(|id| id == s.id));
     let t = Instant::now();
     // Waited for: idle twice in a row, half a second apart (right after a turn ends the agent may still be finishing it)
     let mut idle_once = false;

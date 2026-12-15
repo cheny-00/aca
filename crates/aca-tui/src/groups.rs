@@ -153,7 +153,7 @@ pub fn job(a: &Act) -> Outcome {
         Act::Delete { profile, group } => delete(profile, group),
         Act::Edit { group, to, dir, .. } => edit(group, to, dir.as_ref().map(|d| d.1.as_str())),
         // Created: nothing more to say (the new-session box is open); not created: say so plainly
-        Act::Create { group } => match Store::open().and_then(|s| s.group_create(group, "")) {
+        Act::Create { group } => match Store::open_scoped().and_then(|s| s.group_create(group, "")) {
             Ok(()) => Outcome::Done(String::new()),
             Err(e) => Outcome::Failed(tr!("创建分组失败:{e}", "creating the group failed: {e}")),
         },
@@ -165,7 +165,7 @@ pub fn job(a: &Act) -> Outcome {
 /// Any that didn't stop: the group stays, those aren't in this entry (they're still listed in the group); say so plainly
 fn delete(profile: &str, group: &str) -> Outcome {
     let failed = |e: String| Outcome::Failed(tr!("删除分组失败:{e}", "deleting the group failed: {e}"));
-    let store = match Store::open() {
+    let store = match Store::open_scoped() {
         Ok(s) => s,
         Err(e) => return failed(e),
     };
@@ -179,6 +179,9 @@ fn delete(profile: &str, group: &str) -> Outcome {
     if groups.is_empty() {
         return Outcome::Done(tr!("分组 {group} 已不存在", "group {group} was already gone"));
     }
+    if let Err(e) = store.check_group_remove(group) {
+        return failed(e);
+    }
     if let Err(e) = store.may_remove_group(group) {
         return failed(e);
     }
@@ -191,7 +194,7 @@ fn delete(profile: &str, group: &str) -> Outcome {
             .iter()
             .filter(|s| s.archived == 0)
             .map(|s| {
-                sc.spawn(move || Store::open().and_then(|st| aca_core::session::archive(&st, &s.id, true)).err().map(|e| (s.id.clone(), e)))
+                sc.spawn(move || Store::open_scoped().and_then(|st| aca_core::session::archive(&st, &s.id, true)).err().map(|e| (s.id.clone(), e)))
             })
             .collect();
         hs.into_iter().filter_map(|h| h.join().unwrap_or_else(|_| Some((String::new(), "panic".into())))).collect()
@@ -236,22 +239,17 @@ fn delete(profile: &str, group: &str) -> Outcome {
 /// Rename, change the default directory. The directory is checked first (if it clashes with another group's, nothing changes),
 /// then the rename, then the directory is recorded
 fn edit(group: &str, to: &str, dir: Option<&str>) -> Outcome {
-    let store = match Store::open() {
+    let store = match Store::open_scoped() {
         Ok(s) => s,
         Err(e) => return Outcome::Failed(tr!("修改分组失败:{e}", "changing the group failed: {e}")),
     };
+    if let Err(e) = store.check_group_rename(group, to) {
+        return Outcome::Failed(tr!("修改分组失败:{e}", "changing the group failed: {e}"));
+    }
     if let Some(d) = dir.filter(|d| !d.is_empty())
-        && let Some(g) =
-            store.groups().unwrap_or_default().into_iter().find(|g| {
-                g.path != group && !g.default_path.is_empty() && aca_core::paths::real(&g.default_path) == aca_core::paths::real(d)
-            })
+        && let Err(e) = store.check_dir_free(group, d)
     {
-        return Outcome::Failed(tr!(
-            "未修改:{} 已是分组 {} 的默认目录",
-            "unchanged: {} is already the default directory of group {}",
-            aca_records::words::tilde(d),
-            g.path
-        ));
+        return Outcome::Failed(tr!("未修改:{e}", "unchanged: {e}"));
     }
     let mut said = vec![];
     if to != group {
@@ -281,7 +279,7 @@ fn edit(group: &str, to: &str, dir: Option<&str>) -> Outcome {
 /// The registry's groups in tree order (each parent followed by its subgroups, siblings by sort_order then name), with how many
 /// sessions each has
 pub fn load() -> Vec<Row> {
-    let Ok(store) = Store::open() else { return vec![] };
+    let Ok(store) = Store::open_scoped() else { return vec![] };
     rows_of(&store)
 }
 

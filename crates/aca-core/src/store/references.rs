@@ -181,11 +181,20 @@ impl Store {
     /// Only an explicit operator request may repair a legacy directory. Never
     /// guess a root from a session, the working directory or the latest version.
     pub fn operator_group_dir(&self, group: &str, dir: &str) -> Res<()> {
+        let policy = self.visibility_policy()?;
+        if !policy.can_see_group(&self.viewer, group) {
+            return Err(crate::tr!("没有分组 {group}", "no group {group}"));
+        }
         self.edit_tasks(|| {
             if !self.has_view("ref_projects")? {
                 return self.group_set_dir(group, dir);
             }
-            let old: String = self.conn.query_row("select default_path from groups where path=?1", [group], |r| r.get(0)).map_err(e)?;
+            let old: String = self
+                .conn
+                .query_row("select default_path from groups where path=?1", [group], |r| r.get(0))
+                .optional()
+                .map_err(e)?
+                .ok_or_else(|| crate::tr!("没有分组 {group}", "no group {group}"))?;
             if dir == old {
                 return self.group_set_dir(group, dir);
             }
@@ -205,7 +214,7 @@ impl Store {
                 if rev != expected || row.get::<_, String>(0).map_err(e)? != group {
                     return Err(INVALID.into());
                 }
-                if std::env::var_os("ACA_SESSION_ID").is_some() {
+                if !self.is_owner() || std::env::var_os("ACA_SESSION_ID").is_some() {
                     return Err(DENIED.into());
                 }
                 self.verified_snapshot(n, rev, |m| {
