@@ -112,7 +112,8 @@ fn take_opt(args: &mut Vec<String>, flag: &str) -> Option<String> {
 
 /// Builds the list view used without the interface (`-l` / straight in by keyword): with pins, notes,
 /// seen marks and workspaces, on the last workspace. When `readonly` is true, all UI state stores are detached.
-fn loaded_with(kw: &str, sessions: Vec<data::Session>, readonly: bool) -> ui::App {
+fn loaded(kw: &str, readonly: bool) -> ui::App {
+    let sessions = if readonly { data::collect_readonly() } else { data::collect() };
     let mut pins = pins::Pins::open(pins::Pins::default_path());
     let mut notes = notes::Notes::open(notes::Notes::default_path());
     let mut reads = reads::Reads::open(reads::Reads::default_path());
@@ -125,7 +126,8 @@ fn loaded_with(kw: &str, sessions: Vec<data::Session>, readonly: bool) -> ui::Ap
         spaces = spaces.detached();
         trash = trash.detached();
     }
-    ui::App::new(kw.to_string(), sessions)
+    let app = ui::App::new(kw.to_string(), sessions)
+        .with_pins(pins)
         .with_notes(notes)
         // A copy: printing writes nothing (a group's note still in the notes file shows, and stays there)
         .with_book(book::Book::copy())
@@ -133,33 +135,14 @@ fn loaded_with(kw: &str, sessions: Vec<data::Session>, readonly: bool) -> ui::Ap
         .with_trash(trash)
         // The scratch group's sessions come first here as in the interface. Only found, never made: printing writes nothing
         .with_group_hints(data::group_hints)
-        .with_scratch(config::scratch_dir, |_| Err(String::new()))
-        .with_pins(pins)
-        .in_space(aca_records::paths::state_file("view").map_or(spaces::HOME, |p| state::View::load(&p).space))
-}
-
-/// The list used without the interface (`-l` / straight in by keyword): with pins, notes, seen marks and workspaces, on the
-/// last workspace
-fn loaded(kw: &str) -> ui::App {
-    loaded_with(kw, data::collect(), false)
-}
-
-/// Read-only list state for `aca ui -l --json`: collects without mutating titles, runtime status, or events,
-/// and detaches all UI state stores so listing never writes to disk.
-fn loaded_readonly(kw: &str) -> ui::App {
-    loaded_with(kw, data::collect_readonly(), true)
-}
-
-fn print_list_json(kw: &str) {
-    let snap = loaded_readonly(kw).list_snapshot();
-    if let Ok(json) = serde_json::to_string(&snap) {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{json}");
-    }
+        .with_scratch(config::scratch_dir, |_| Err(String::new()));
+    let view = aca_records::paths::state_file("view").map(|p| state::View::load(&p)).unwrap_or_default();
+    // The interactive list restores its last cursor and scope only when opened without a filter.
+    if readonly && kw.is_empty() { app.restore(view) } else { app.in_space(view.space) }
 }
 
 fn print_list(kw: &str) {
-    let app = loaded(kw);
+    let app = loaded(kw, false);
     let (rows, hidden) = app.visible();
     let width = ratatui::crossterm::terminal::size()
         .map(|(w, _)| w as usize)
@@ -392,10 +375,7 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
         if !kw.is_empty() || dry || list_only || json_out {
             anyhow::bail!(
                 "{}",
-                tr!(
-                    "--accounts 不能和关键词、-l、--json 或 -n 一起用",
-                    "--accounts cannot be combined with a keyword, -l, --json or -n"
-                )
+                tr!("--accounts 不能和关键词、-l、--json 或 -n 一起用", "--accounts cannot be combined with a keyword, -l, --json or -n")
             );
         }
         if !tty {
@@ -411,7 +391,13 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     }
     if list_only || (!tty && !dry) {
         if json_out {
-            print_list_json(&kw);
+            let list = loaded(&kw, true).list_snapshot();
+            let json = serde_json::to_string(&list)?;
+            if let Err(e) = writeln!(std::io::stdout().lock(), "{json}")
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
+            }
         } else {
             print_list(&kw);
         }
@@ -420,7 +406,7 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     let mut filter = kw.clone();
     if !kw.is_empty() {
         // Only look in the workspace you were last on (other workspaces, h especially, are neither entered directly nor printed)
-        let app = loaded("");
+        let app = loaded("", false);
         let hits = app.matching(&kw);
         if dry {
             match hits.as_slice() {

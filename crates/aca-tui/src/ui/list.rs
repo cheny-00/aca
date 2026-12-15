@@ -198,8 +198,8 @@ pub struct Row {
 
 #[cfg(test)]
 use crate::nav::JUMP_CHARS;
-use crate::nav::section_key;
 pub use crate::nav::Jump;
+use crate::nav::section_key;
 pub(super) use crate::nav::{HintMatch, group_letters, jump_hints, jump_targets, match_hint};
 
 /// The states a group's row says how many it holds of, in the top bar's order: ◆ needs you, ● running, ◐ unread, ✕ error

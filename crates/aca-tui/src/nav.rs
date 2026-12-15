@@ -236,13 +236,7 @@ pub(crate) fn list_snapshot(view: &[&Session], sectioned: bool, selected: Option
         .zip(hints)
         .map(|(pos, key)| {
             let s = view[pos];
-            ListRow {
-                id: s.name.clone(),
-                title: s.title.clone(),
-                key,
-                pin: s.pinned,
-                state: Attention::of_ui(s.state).name(),
-            }
+            ListRow { id: s.name.clone(), title: s.title.clone(), key, pin: s.pinned, state: Attention::of_ui(s.state).name() }
         })
         .collect();
     let selected = selected.filter(|id| rows.iter().any(|r| r.id == *id)).map(str::to_string);
