@@ -560,7 +560,7 @@ context:只在 localhost 组合已登记会话的明确轮次与工作区 Diff,�
 (30 天清理仅本功能生成的过期文件)。按参数出现顺序多选,调用方可见且目标当前也有权读取每个来源时才放行,写入前再次重验。
   --to id           目标已登记会话 ID(必须写,目标当前必须有权读取每个来源)
   --turns 轮数      选某来源会话的明确轮次,写为 <源ID>:<起>..<止>(1 起闭区间,可多次出现并按顺序组合)
-  --diff id         选某来源会话当前工作区未提交 Diff(经 sandbox::git 执行,关闭外部 diff 与 textconv,可多次出现)
+  --diff id         选某来源会话当前工作区的 Git 已跟踪改动(含暂存,不收集未跟踪文件;经 sandbox::git 关闭外部 diff 与 textconv,可多次出现)
   --budget 值       总字节预算(默认 32768,范围 128..=262144),严格截断且不切坏 UTF-8
   --write           显式提交并原子写入本机 0600 文件(不写则仅预览,不产生任何文件)
   --token 值        配合 --write 校验与预览时的来源/归属/权限指纹一致,变化则拒绝写入",
@@ -597,7 +597,7 @@ directory (pruning only this feature's own files older than 30 days). Both calle
 to read every source, and identity, attribution, and permissions are re-verified before writing.
   --to id              registered target session id (required; target must be allowed to read every source)
   --turns SPEC         select explicit turns as <SOURCE_ID>:<START>..<END> (1-based inclusive; repeatable)
-  --diff id            select uncommitted workspace diff via sandbox::git with external diff/textconv off (repeatable)
+  --diff id            select tracked Git diff including staged changes (never untracked files; via sandbox::git with external diff/textconv off; repeatable)
   --budget BYTES       strict total byte budget (default 32768, range 128..=262144), UTF-8 safe
   --write              re-verify and atomically write the local 0600 bundle file (preview only when omitted)
   --token TOKEN        with --write, require the re-verified preview fingerprint to match before writing",

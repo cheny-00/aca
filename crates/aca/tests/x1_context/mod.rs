@@ -119,9 +119,15 @@ pub(super) fn run_target_copy() {
     std::fs::set_permissions(&ext_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&textconv_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     write(&repo_a.join(".gitattributes"), "*.txt diff=bad\n");
-    git(&repo_a, &["add", ".gitattributes"]);
+    write(&repo_a.join("tracked.md"), "tracked-v0\n");
+    git(&repo_a, &["add", ".gitattributes", "tracked.md"]);
     git(&repo_a, &["commit", "-q", "-m", "attrs"]);
     write(&repo_a.join("app.txt"), "base\nchanged-in-repo-a\n");
+    write(&repo_a.join("tracked.md"), "tracked-v0\nstaged-tracked-change\n");
+    git(&repo_a, &["add", "tracked.md"]);
+    // Ordinary regular untracked files must NEVER be collected into preview or written bundles.
+    write(&repo_a.join(".env"), "UNTRACKED_DOTENV_SECRET=super-secret-token\n");
+    write(&repo_a.join("scratch-copy"), "UNTRACKED_SCRATCH_COPY_BODY\n");
     git(&repo_a, &["config", "diff.external", ext_script.to_str().unwrap()]);
     git(&repo_a, &["config", "diff.bad.command", ext_script.to_str().unwrap()]);
     git(&repo_a, &["config", "diff.bad.textconv", textconv_script.to_str().unwrap()]);
@@ -359,8 +365,16 @@ pub(super) fn run_target_copy() {
     let content = preview["content"].as_str().unwrap();
     assert_eq!(preview["bytes"].as_u64().unwrap() as usize, content.len());
     assert!(content.len() <= 8192);
-    // Exact turn 2 only; no turn 1/3, no stale old-account copy, no wrong same-name copy.
+    // Exact turn 2 only; tracked unstaged & staged diff included; no turn 1/3, stale/wrong copies, or untracked files.
     assert!(content.contains("TURN_2_BETA_中文段落") && content.contains("REPLY_2_BETA_中文回复"), "{content}");
+    assert!(content.contains("tracked.md") && content.contains("staged-tracked-change"), "staged tracked diff missing:\n{content}");
+    let forbidden_untracked = [
+        ".env",
+        "UNTRACKED_DOTENV_SECRET",
+        "super-secret-token",
+        "scratch-copy",
+        "UNTRACKED_SCRATCH_COPY_BODY",
+    ];
     for forbidden in [
         "TURN_1_ALPHA",
         "TURN_3_GAMMA",
@@ -369,7 +383,10 @@ pub(super) fn run_target_copy() {
         "WRONG_DUPLICATE_TURN_1",
         "LOCALBOX_TURN_2",
         "SYMLINK_ESCAPE_SECRET",
-    ] {
+    ]
+    .into_iter()
+    .chain(forbidden_untracked)
+    {
         assert!(!content.contains(forbidden), "content unexpectedly included {forbidden}:\n{content}");
     }
     // Verify exact order of sections in rendered content.
@@ -435,6 +452,10 @@ pub(super) fn run_target_copy() {
     assert_eq!(mode, 0o600, "bundle file must be 0600, got {mode:o}");
     let on_disk = std::fs::read_to_string(&bundle_path).unwrap();
     assert_eq!(on_disk, written["content"].as_str().unwrap());
+    assert!(on_disk.contains("tracked.md") && on_disk.contains("staged-tracked-change"), "written file missing staged tracked diff:\n{on_disk}");
+    for forbidden in forbidden_untracked {
+        assert!(!on_disk.contains(forbidden), "written target file unexpectedly included untracked {forbidden}:\n{on_disk}");
+    }
     assert!(written["handoff_note"].as_str().unwrap().contains(bundle_path.to_str().unwrap()));
     assert!(!expired_own.exists(), "expired own bundle (>30d) must be pruned");
     assert!(unrelated_old.exists(), "unrelated old file in state/context must NOT be deleted");
@@ -444,13 +465,29 @@ pub(super) fn run_target_copy() {
         list_dir_names(&ctx_dir)
     );
 
-    // 9. Bilingual help works in both zh and en.
+    // 9. Bilingual help works in both zh and en and states tracked-only diff scope.
     let help_zh = sb.aca(&["help", "context"]);
-    assert!(help_zh.contains("--to") && help_zh.contains("--turns") && help_zh.contains("--diff") && help_zh.contains("--write"), "{help_zh}");
+    assert!(
+        help_zh.contains("--to")
+            && help_zh.contains("--turns")
+            && help_zh.contains("--diff")
+            && help_zh.contains("--write")
+            && help_zh.contains("已跟踪")
+            && help_zh.contains("未跟踪"),
+        "{help_zh}"
+    );
     let help_en_out = sb.cmd().env("ACA_LANG", "en").args(["help", "context"]).output().unwrap();
     assert!(help_en_out.status.success());
     let help_en = String::from_utf8_lossy(&help_en_out.stdout);
-    assert!(help_en.contains("--to") && help_en.contains("--turns") && help_en.contains("--diff") && help_en.contains("--write"), "{help_en}");
+    assert!(
+        help_en.contains("--to")
+            && help_en.contains("--turns")
+            && help_en.contains("--diff")
+            && help_en.contains("--write")
+            && help_en.contains("tracked")
+            && help_en.contains("untracked"),
+        "{help_en}"
+    );
 }
 
 /// Verifies post-preview revocation, outsider non-visibility with zero leaks,
@@ -610,6 +647,21 @@ pub(super) fn run_failed_write() {
     assert!(!sym_dir_fail.status.success(), "write through symlinked state/context dir must fail");
     assert!(list_dir_names(&outside_dir).is_empty(), "symlinked state/context dir must receive zero files");
     std::fs::remove_file(&ctx_dir).unwrap();
+
+    // 3d: Symlinked parent `state` directory pointing outside.
+    let state_dir = sb.home.join("state");
+    let state_real = sb.home.join("state-real");
+    std::fs::rename(&state_dir, &state_real).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, &state_dir).unwrap();
+    let sym_state_fail = call_as(
+        &sb,
+        Some(&pub_caller),
+        &["context", "--to", &pub_target, "--turns", &format!("{team_src}:1..1"), "--write"],
+    );
+    std::fs::remove_file(&state_dir).unwrap();
+    std::fs::rename(&state_real, &state_dir).unwrap();
+    assert!(!sym_state_fail.status.success(), "write through symlinked state dir must fail");
+    assert!(list_dir_names(&outside_dir).is_empty(), "symlinked state dir must receive zero files");
 
     // 4. Zero delivery across every session (empty inboxes, no live tmux sessions).
     for id in [pub_caller.as_str(), pub_target.as_str(), team_src.as_str(), sec_src.as_str(), sec_target.as_str()] {

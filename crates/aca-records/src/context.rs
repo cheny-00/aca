@@ -1,9 +1,10 @@
 //! Local-only selected context handoff (X1).
 //!
 //! Builds a verified, strictly budgeted context bundle from explicit 1-based turn ranges
-//! and uncommitted workspace diffs of registered ACA sessions, enforces caller and target
-//! ACL visibility plus transcript/path attribution checks, and commits a program-named
-//! `0600` atomic file under `<state_dir>/context/` only when explicitly written.
+//! and tracked Git workspace diffs (including staged changes; never untracked files) of
+//! registered ACA sessions, enforces caller and target ACL visibility plus transcript/path
+//! attribution checks, and commits a program-named `0600` atomic file under
+//! `<state_dir>/context/` only when explicitly written.
 //!
 //! Reusable by both `aca context` and the X2 TUI staging basket (current-target paste or
 //! opening material for a new session).
@@ -38,8 +39,6 @@ pub const KEEP_DAYS: u64 = 30;
 
 const KEEP: Duration = Duration::from_secs(KEEP_DAYS * 86_400);
 const MAX_DIFF_READ_BYTES: usize = 2 * 1024 * 1024;
-const MAX_UNTRACKED_FILES: usize = 20;
-const MAX_UNTRACKED_FILE_BYTES: usize = 64 * 1024;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Destination of a local context handoff bundle.
@@ -56,7 +55,7 @@ pub enum Target {
 pub enum Selection {
     /// Explicit 1-based inclusive turn range `start..=end` of `session`.
     Turns { session: String, start: usize, end: usize },
-    /// Uncommitted git workspace diff of `session`.
+    /// Tracked Git workspace diff (including staged changes; never untracked files) of `session`.
     Diff { session: String },
 }
 
@@ -247,8 +246,7 @@ pub fn write_preview(store: &Store, cfg: &Config, pv: &Preview) -> Result<Delive
     if rechecked.pinned != pv.pinned || rechecked.token != pv.token {
         return Err(t!("预览后上下文来源、归属或权限已变化,已取消写入", "context source, attribution, or permissions changed after preview; write aborted").into());
     }
-    let dir = context_dir();
-    let path = write_private_bundle(&dir, &rechecked.content)?;
+    let (dir, path) = write_private_bundle(&rechecked.content)?;
     let _ = prune_expired_in(&dir, SystemTime::now(), Some(&path));
     let handoff_note = format_handoff_note(&path, &rechecked.target, &rechecked.items, rechecked.bytes, rechecked.truncated);
     Ok(Delivered {
@@ -289,12 +287,32 @@ pub fn format_handoff_note(path: &Path, target: &TargetInfo, items: &[ItemSummar
 
 /// Deletes expired (`> 30` days) bundle files created by this feature inside `<state_dir>/context/`.
 pub fn prune_expired() -> usize {
-    prune_expired_in(&context_dir(), SystemTime::now(), None)
+    let state = paths::state_dir();
+    let Ok(state_meta) = std::fs::symlink_metadata(&state) else { return 0 };
+    if state_meta.file_type().is_symlink() || !state_meta.file_type().is_dir() {
+        return 0;
+    }
+    let dir = context_dir();
+    let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else { return 0 };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return 0;
+    }
+    let (Ok(canon_state), Ok(canon_dir)) = (std::fs::canonicalize(&state), std::fs::canonicalize(&dir)) else {
+        return 0;
+    };
+    if canon_dir != canon_state.join("context") {
+        return 0;
+    }
+    prune_expired_in(&canon_dir, SystemTime::now(), None)
 }
 
 /// Deletes expired (`> 30` days) bundle files created by this feature inside `dir`.
 /// Never follows symlinks and never touches unrelated files.
 pub fn prune_expired_in(dir: &Path, now: SystemTime, keep_path: Option<&Path>) -> usize {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else { return 0 };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return 0;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     let mut removed = 0;
     for entry in rd.flatten() {
@@ -322,23 +340,59 @@ fn is_owned_bundle_name(name: &str) -> bool {
     !ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit()) && hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn write_private_bundle(dir: &Path, content: &str) -> Result<PathBuf, String> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
-            return Err(tr!("状态目录不可写或类型非法:{}", "state context directory is not a writable real directory: {}", dir.display()));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir).map_err(|e| tr!("无法创建上下文目录 {}:{e}", "can't create context directory {}: {e}", dir.display()))?;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            let m = std::fs::symlink_metadata(dir).map_err(|e| tr!("无法核查上下文目录 {}:{e}", "can't inspect context directory {}: {e}", dir.display()))?;
-            if m.file_type().is_symlink() || !m.file_type().is_dir() {
-                return Err(tr!("状态目录类型非法:{}", "state context directory is invalid: {}", dir.display()));
+fn verify_delivery_dir() -> Result<PathBuf, String> {
+    let state = paths::state_dir();
+    let dir = context_dir();
+    let base = if state.file_name() == Some(std::ffi::OsStr::new("state")) {
+        state.parent().unwrap_or(&state).to_path_buf()
+    } else {
+        paths::home()
+    };
+    let rel = dir
+        .strip_prefix(&base)
+        .map_err(|_| tr!("状态目录路径异常:{}", "unexpected state context directory path: {}", dir.display()))?;
+
+    let mut cur = base.clone();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                return Err(tr!("状态目录不可写或类型非法:{}", "state context directory is not a writable real directory: {}", cur.display()));
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(err) = std::fs::create_dir(&cur)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(tr!("无法创建上下文目录 {}:{err}", "can't create context directory {}: {err}", cur.display()));
+                }
+                if cur == dir {
+                    let _ = std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700));
+                }
+                let m = std::fs::symlink_metadata(&cur)
+                    .map_err(|e| tr!("无法核查上下文目录 {}:{e}", "can't inspect context directory {}: {e}", cur.display()))?;
+                if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                    return Err(tr!("状态目录类型非法:{}", "state context directory is invalid: {}", cur.display()));
+                }
+            }
+            Err(e) => return Err(tr!("无法访问上下文目录 {}:{e}", "can't access context directory {}: {e}", cur.display())),
         }
-        Err(e) => return Err(tr!("无法访问上下文目录 {}:{e}", "can't access context directory {}: {e}", dir.display())),
     }
 
+    let canon_base = std::fs::canonicalize(&base)
+        .map_err(|e| tr!("无法规范化状态根目录 {}:{e}", "can't canonicalize state base {}: {e}", base.display()))?;
+    let canon_state = std::fs::canonicalize(&state)
+        .map_err(|e| tr!("无法规范化状态目录 {}:{e}", "can't canonicalize state directory {}: {e}", state.display()))?;
+    let canon_dir = std::fs::canonicalize(&dir)
+        .map_err(|e| tr!("无法规范化上下文目录 {}:{e}", "can't canonicalize context directory {}: {e}", dir.display()))?;
+    if !canon_state.starts_with(&canon_base) || canon_dir != canon_state.join("context") {
+        return Err(tr!("状态目录路径越界:{}", "state context directory escapes expected state boundary: {}", dir.display()));
+    }
+    Ok(canon_dir)
+}
+
+fn write_private_bundle(content: &str) -> Result<(PathBuf, PathBuf), String> {
+    let dir = verify_delivery_dir()?;
     let dest = dir.join(format!("aca-ctx-{}-{}{}.md", paths::now(), paths::short_id(), paths::short_id()));
     let tmp = dir.join(format!(".aca-ctx-{}-{}.tmp", std::process::id(), paths::short_id()));
     let file = OpenOptions::new()
@@ -352,7 +406,7 @@ fn write_private_bundle(dir: &Path, content: &str) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(tr!("写入上下文文件失败:{e}", "failed to write context bundle: {e}"));
     }
-    Ok(dest)
+    Ok((dir, dest))
 }
 
 fn finish_write(mut file: File, content: &str, tmp: &Path, dest: &Path) -> std::io::Result<()> {
@@ -962,59 +1016,18 @@ fn extract_diff(
         .unwrap_or_else(|| "HEAD".to_string());
     let base = if git_text(&canon_top, &["rev-parse", "--verify", "-q", "HEAD"]).is_some() { "HEAD" } else { EMPTY_TREE };
 
-    let (mut patch, mut cut) = git_capped(
+    // Only Git tracked changes (working tree and staged index vs HEAD/empty tree); never collect untracked files.
+    let (patch, cut) = git_capped(
         &canon_top,
         &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--src-prefix=a/", "--dst-prefix=b/", base],
     )?;
 
-    // Include safe, regular, non-symlink untracked files (honoring .gitignore / .git/info/exclude).
-    if let Some(raw_untracked) = git_text(&canon_top, &["ls-files", "--others", "--exclude-standard", "-z"]) {
-        let mut added = 0usize;
-        for rel in raw_untracked.split('\0').filter(|p| !p.is_empty()) {
-            if added >= MAX_UNTRACKED_FILES {
-                cut = true;
-                break;
-            }
-            let full = canon_top.join(rel);
-            let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                continue;
-            }
-            let Ok(canon_file) = std::fs::canonicalize(&full) else { continue };
-            if !canon_file.starts_with(&canon_top) {
-                continue;
-            }
-            if let Some(snippet) = read_untracked_diff(rel, &canon_file, &mut cut) {
-                if !patch.is_empty() && !patch.ends_with('\n') {
-                    patch.push('\n');
-                }
-                patch.push_str(&snippet);
-                added += 1;
-            }
-        }
-    }
-
-    let body = if patch.trim().is_empty() { t!("(无未提交改动)", "(no uncommitted changes)").to_string() } else { patch.trim_end_matches('\n').to_string() };
+    let body = if patch.trim().is_empty() {
+        t!("(无已跟踪改动)", "(no tracked changes)").to_string()
+    } else {
+        patch.trim_end_matches('\n').to_string()
+    };
     Ok((branch, canon_top, body, cut))
-}
-
-fn read_untracked_diff(rel: &str, canon_file: &Path, cut: &mut bool) -> Option<String> {
-    let mut buf = Vec::new();
-    let n = File::open(canon_file).ok()?.take(MAX_UNTRACKED_FILE_BYTES as u64 + 1).read_to_end(&mut buf).ok()?;
-    if n > MAX_UNTRACKED_FILE_BYTES {
-        *cut = true;
-        buf.truncate(MAX_UNTRACKED_FILE_BYTES);
-    }
-    if buf[..buf.len().min(8000)].contains(&0) {
-        return None;
-    }
-    let mut out = format!("diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n");
-    for line in String::from_utf8_lossy(&buf).lines() {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
-    }
-    Some(out)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
