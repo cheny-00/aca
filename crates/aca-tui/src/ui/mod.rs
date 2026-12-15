@@ -935,6 +935,9 @@ impl App {
 
     pub fn with_pins(mut self, pins: Pins) -> Self {
         self.pins = pins;
+        // Re-anchor initial selection to the top of the pinned order when pins are attached during startup.
+        self.selected = None;
+        self.list.select(None);
         let v = std::mem::take(&mut self.all);
         self.set_sessions(v);
         self
@@ -1588,6 +1591,13 @@ impl App {
     /// Sessions visible now + how many the scope leaves out (for `aca ui -l`)
     pub fn visible(&self) -> (Vec<&Session>, usize) {
         (self.view.iter().map(|&i| &self.all[i]).collect(), self.hidden)
+    }
+
+    /// Read-only list snapshot with first-screen jump hints (for `aca ui -l --json`).
+    pub fn list_snapshot(&self) -> crate::nav::ListSnapshot {
+        let (view, _) = self.visible();
+        let selected = self.current().filter(|s| !s.blank && self.head.is_none()).map(|s| s.name.as_str());
+        crate::nav::list_snapshot(&view, self.sectioned(), selected)
     }
 
     fn select(&mut self, idx: Option<usize>) {

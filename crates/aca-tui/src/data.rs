@@ -528,38 +528,8 @@ pub fn hangs(v: &[Session]) -> HashMap<String, String> {
     v.iter().filter(|s| s.sub.is_none()).filter_map(|s| Some((s.name.clone(), s.under()?.to_string()))).collect()
 }
 
-/// Position depends only on group and order within the group; state, activity time and title (Claude changes it) don't
-/// affect it — rows don't jump on the 2-second refresh.
-/// What needs handling is found by icons, the top bar counts, `i` and `@`.
-/// Unfolded subagents follow right under their session (nearest first: those in the same process come first), in the
-/// order they started;
-/// sub-panes come after them, by window and pane index; child sessions hanging under it (with their windows and whatever
-/// they spawned) come after the parent's windows, in their own order within the group.
-/// Same at every depth: after a session comes its whole family, then its next sibling.
-/// A group's router leads its siblings whatever its order and creation time say: flush left (as it is unless it hangs under
-/// another session) it is the group's first row, its family behind it. Only the interface's list sorts this way; `aca ls`
-/// keeps the registry's order
-pub fn sort_sessions(v: &mut [Session]) {
-    // (group's rank, not the router, order within the group, creation time)
-    let place = |s: &Session| (s.slot.0, !s.router, s.slot.1, s.slot.2);
-    let slots: HashMap<String, (usize, bool, i64, i64)> =
-        v.iter().filter(|s| s.sub.is_none()).map(|s| (s.name.clone(), place(s))).collect();
-    let hangs = hangs(v);
-    v.sort_by_cached_key(|s| {
-        // Walk from the flush-left one down to this family level by level, each step (position in group, key); if a parent
-        // isn't in the list, count flush left from there
-        let mut path: Vec<_> = s.ancestors(&hangs).map_while(|p| Some((1, *slots.get(p)?, p.to_string(), (0, 0, 0)))).collect();
-        path.reverse();
-        // A window or subagent row sorts at its session's place (it isn't marked the router itself)
-        let own = slots.get(s.family()).copied().unwrap_or_else(|| place(s));
-        path.push((1, own, s.family().to_string(), (0, 0, 0)));
-        // Windows and subagents come before this family's child sessions (first element smaller than the session step's)
-        if let Some(x) = &s.sub {
-            path.push((0, (0, false, 0, 0), String::new(), (if s.subagent.is_some() { 1 } else { 2 }, x.win, x.pane)));
-        }
-        path
-    });
-}
+/// Shared session ordering for the TUI list (see [`crate::nav::sort_sessions`]).
+pub use crate::nav::sort_sessions;
 
 /// Order of groups, as a tree: a parent group is followed right by its subgroups; siblings by the registry's sort_order,
 /// then by name
@@ -870,16 +840,22 @@ pub struct Inputs {
 }
 
 pub fn collect() -> Vec<Session> {
-    gather(true)
+    gather(true, true)
 }
 
 /// The first screen when the UI opens: schedules aren't read (the first time every session's transcript is read, hundreds of MB
 /// taking a few tenths of a second); the refresh two seconds later fills them in
 pub fn collect_first() -> Vec<Session> {
-    gather(false)
+    gather(false, true)
 }
 
-fn gather(schedules: bool) -> Vec<Session> {
+/// Read-only snapshot collection for `aca ui -l --json`: skips title syncing, turn-end reconciliation, and schedule scans
+/// so listing never mutates session titles, runtime status, read marks, or events.
+pub(crate) fn collect_readonly() -> Vec<Session> {
+    gather(false, false)
+}
+
+fn gather(schedules: bool, reconcile: bool) -> Vec<Session> {
     let now = paths::now();
     let cfg = aca_core::config::load();
     let (sessions, groups, routers) = match Store::open() {
@@ -889,7 +865,9 @@ fn gather(schedules: bool) -> Vec<Session> {
     let panes = backend::get().panes();
     // Record pane titles whose title changed first (so the state files read below are current); no need to relist when the
     // session name follows, since registered sessions aren't identified by session name
-    status::follow_titles(&cfg, &sessions, &panes);
+    if reconcile {
+        status::follow_titles(&cfg, &sessions, &panes);
+    }
     // Capture every pane's screen in one tmux command (one per pane would be dozens of processes per refresh); the process table and
     // attached clients are queried at the same time.
     // With color / link escape sequences (-e): the preview is colored as is, they're stripped when judging state
@@ -900,10 +878,12 @@ fn gather(schedules: bool) -> Vec<Session> {
         (screens, other.join().unwrap_or_default())
     });
     // Fill in turn ends it didn't report (Codex errors, an untrusted Stop hook) first: so the state files read below are current
-    status::settle(&cfg, &sessions, &panes, &|p| {
-        let at = panes.iter().position(|q| q.pane == p.pane);
-        at.map(|i| screens[i].iter().map(|l| crate::ansi::strip(l)).collect()).unwrap_or_default()
-    });
+    if reconcile {
+        status::settle(&cfg, &sessions, &panes, &|p| {
+            let at = panes.iter().position(|q| q.pane == p.pane);
+            at.map(|i| screens[i].iter().map(|l| crate::ansi::strip(l)).collect()).unwrap_or_default()
+        });
+    }
     let homes = homes_of(&panes, &kids);
     let home_of = |pid: u32, a: Agent| homes.get(&(pid, a)).cloned().flatten();
     let mut out = build(Inputs { now, cfg, sessions, groups, panes, screens, attached, kids }, &status::load, &home_of);

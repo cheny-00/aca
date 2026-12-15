@@ -13,49 +13,11 @@ use serde_json::{Value, json};
 
 use crate::reads::Reads;
 
-/// How much a session wants you, most first
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Attention {
-    Ask,
-    Error,
-    Unread,
-    Running,
-    Idle,
-    Stopped,
-}
-
-impl Attention {
-    pub fn name(self) -> &'static str {
-        match self {
-            Attention::Ask => "ask",
-            Attention::Error => "error",
-            Attention::Unread => "unread",
-            Attention::Running => "running",
-            Attention::Idle => "idle",
-            Attention::Stopped => "stopped",
-        }
-    }
-}
+pub use crate::nav::{Attention, attention, by_attention};
 
 /// The state with legacy interface marks layered on; migrated sessions use their authoritative core state directly.
 fn state(r: &Row, reads: &Reads) -> State {
     crate::reads::core_state(r.state, &r.id, reads, r.active)
-}
-
-pub fn attention(r: &Row, reads: &Reads) -> Attention {
-    match state(r, reads) {
-        State::Ask => Attention::Ask,
-        State::Error => Attention::Error,
-        State::Unread => Attention::Unread,
-        State::Running => Attention::Running,
-        State::Idle => Attention::Idle,
-        State::Exited | State::Stopped => Attention::Stopped,
-    }
-}
-
-/// Sorts by [`Attention`], the most recently active first within each kind; ties keep the list's order
-pub fn by_attention(rows: &mut [Row], reads: &Reads) {
-    rows.sort_by_key(|r| (attention(r, reads), std::cmp::Reverse(r.active)));
 }
 
 /// The next one that needs you: asks, failures, then finished and not seen (a worker that finished isn't one: the session that

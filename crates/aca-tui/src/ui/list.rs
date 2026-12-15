@@ -196,99 +196,11 @@ pub struct Row {
     pub lines: Vec<Vec<(String, Style)>>,
 }
 
-/// Hint letters for jump mode: agent-deck's (Vimium's default, home row) without a, which there is the key that goes back
-/// to where the jump was started from
-const JUMP_CHARS: &str = "sdfjklewcmpgh";
-
-/// Hints for n rows, by agent-deck's (Vimium's) algorithm: one letter where possible, all single letters up to 13 rows;
-/// two-letter ones are inserted among the single letters
-pub(super) fn jump_hints(n: usize) -> Vec<String> {
-    if n == 0 {
-        return vec![];
-    }
-    let mut hints = vec![String::new()];
-    let mut offset = 0;
-    while hints.len() - offset < n || hints.len() == 1 {
-        let h = hints[offset].clone();
-        offset += 1;
-        hints.extend(JUMP_CHARS.chars().map(|c| format!("{c}{h}")));
-    }
-    let mut r = hints[offset..offset + n].to_vec();
-    r.sort();
-    r.into_iter().map(|s| s.chars().rev().collect()).collect()
-}
-
-/// The order groups are given letters in when their names have none free: the home row first
-const GROUP_CHARS: &str = "sadfjklewcmpgh";
-
-/// The letter jump mode gives each group, for the groups in the order given (the rail's): ⇧ and that letter goes into the
-/// group. It's the first letter of the group's name no group before it took (its last level first, then the whole name),
-/// else the next free one of `GROUP_CHARS`, then of a–z. While the groups and their order stay the same, so do the
-/// letters: once learned, no need to look. Past 26 groups the rest have none
-pub(super) fn group_letters(groups: &[&str]) -> Vec<Option<char>> {
-    let mut used: Vec<char> = vec![];
-    groups
-        .iter()
-        .map(|g| {
-            let name = group_label(g);
-            let last = name.rsplit('/').next().unwrap_or(name);
-            let free = |c: &char| c.is_ascii_lowercase() && !used.contains(c);
-            let c = last
-                .chars()
-                .chain(name.chars())
-                .map(|c| c.to_ascii_lowercase())
-                .find(free)
-                .or_else(|| GROUP_CHARS.chars().chain('a'..='z').find(free))?;
-            used.push(c);
-            Some(c.to_ascii_uppercase())
-        })
-        .collect()
-}
-
-/// Where the highlight can stop (jumps and j / k all go by this): a session (index in the visible list), or a group header
-/// (recorded as the group's first session)
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Jump {
-    Row(usize),
-    Head(usize),
-}
-
-/// Jump targets, ordered top to bottom as on screen: in sections, a group header comes before its sessions.
-/// The pinned block's header doesn't count
-pub(super) fn jump_targets(view: &[&Session], sections: bool) -> Vec<Jump> {
-    let mut v = vec![];
-    let mut cur = None;
-    for (pos, s) in view.iter().enumerate() {
-        if sections && cur != Some(section_key(s)) {
-            cur = Some(section_key(s));
-            if !s.pinned {
-                v.push(Jump::Head(pos));
-            }
-        }
-        // An empty group has only its header
-        if !s.blank {
-            v.push(Jump::Row(pos));
-        }
-    }
-    v
-}
-
-pub(super) enum HintMatch {
-    /// Matches exactly one row
-    Hit(usize),
-    /// Still the start of some hint; wait for the next letter
-    Prefix,
-    Miss,
-}
-
-pub(super) fn match_hint(hints: &[String], typed: &str) -> HintMatch {
-    let exact = hints.iter().position(|h| h == typed);
-    match (exact, hints.iter().filter(|h| h.starts_with(typed)).count()) {
-        (Some(p), 1) => HintMatch::Hit(p),
-        (_, 0) => HintMatch::Miss,
-        _ => HintMatch::Prefix,
-    }
-}
+#[cfg(test)]
+use crate::nav::JUMP_CHARS;
+use crate::nav::section_key;
+pub use crate::nav::Jump;
+pub(super) use crate::nav::{HintMatch, group_letters, jump_hints, jump_targets, match_hint};
 
 /// The states a group's row says how many it holds of, in the top bar's order: ◆ needs you, ● running, ◐ unread, ✕ error
 pub(super) const TALLY_MARKS: [State; 4] = [State::Ask, State::Running, State::Unread, State::Error];
@@ -417,11 +329,6 @@ pub(super) fn list_rows_keyed(
         rows.push(Row { pos: Some(pos), head: None, lines: row_segments(lead, s, width, who_w, tree, cont, fit) });
     }
     rows
-}
-
-/// Section key: the pinned block is one section, the rest go by group
-fn section_key(s: &Session) -> (bool, &str) {
-    (s.pinned, if s.pinned { "" } else { s.group.as_str() })
 }
 
 /// Tree branches are drawn at most this many levels deep (two cells each); deeper ones are drawn level with this one: titles on narrow

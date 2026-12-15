@@ -83,11 +83,10 @@ impl App {
         // Child panes go with their own session (pinned together); hanging child sessions that aren't pinned themselves go with the
         // nearest pinned one above (the parent, the one above that…)
         let hangs = hangs(&self.all);
-        let rank = |pins: &Pins, s: &Session| pins.rank(s.family()).or_else(|| s.ancestors(&hangs).find_map(|p| pins.rank(p)));
         let boxed = Boxed::load();
         let space: Vec<char> = self.all.iter().map(|s| space_of(&self.all, &self.spaces, &boxed, s, true)).collect();
         for (s, c) in self.all.iter_mut().zip(space) {
-            s.pinned = rank(&self.pins, s).is_some();
+            s.pinned = crate::nav::pin_rank(&self.pins, &hangs, s).is_some();
             s.noted = self.notes.get(&notes::key(s)).is_some();
             s.group_noted = self.book.top(&s.group).is_some();
             s.space = c;
@@ -107,16 +106,7 @@ impl App {
                 (None, None) => String::new(),
             };
         }
-        let (pins, scratch) = (&self.pins, self.scratch.as_deref());
-        // The desk (with its windows and what it started itself) leads the scratch group's rows: the group's other sessions
-        // are drawn under it (see `tree_marks`)
-        let desk = self.all.iter().find(|s| s.desk && s.sub.is_none()).map(|s| s.name.clone());
-        let of_desk = |s: &Session| desk.as_deref().is_some_and(|d| s.family() == d || s.ancestors(&hangs).any(|p| p == d));
-        self.all.sort_by_key(|s| match rank(pins, s) {
-            Some(r) => (1, r),
-            None if !s.blank && scratch.is_some_and(|g| groups::within(&s.group, g)) => (0, usize::from(!of_desk(s))),
-            None => (2, 0),
-        });
+        crate::nav::order_pinned(&mut self.all, &self.pins, &hangs, self.scratch.as_deref());
     }
 
     /// ⇧↑ ⇧↓ moves not yet written to the registry are applied to the list first: the whole family (windows, all levels of child

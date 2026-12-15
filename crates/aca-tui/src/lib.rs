@@ -36,6 +36,7 @@ mod kit;
 mod mcp;
 mod modelpick;
 mod modrow;
+mod nav;
 mod notes;
 mod ops;
 mod overlay;
@@ -109,20 +110,52 @@ fn take_opt(args: &mut Vec<String>, flag: &str) -> Option<String> {
     (i < args.len()).then(|| args.remove(i))
 }
 
-/// The list used without the interface (`-l` / straight in by keyword): with pins, notes, seen marks and workspaces, on the
-/// last workspace
-fn loaded(kw: &str) -> ui::App {
-    ui::App::new(kw.to_string(), data::collect())
-        .with_pins(pins::Pins::open(pins::Pins::default_path()))
-        .with_notes(notes::Notes::open(notes::Notes::default_path()))
+/// Builds the list view used without the interface (`-l` / straight in by keyword): with pins, notes,
+/// seen marks and workspaces, on the last workspace. When `readonly` is true, all UI state stores are detached.
+fn loaded_with(kw: &str, sessions: Vec<data::Session>, readonly: bool) -> ui::App {
+    let mut pins = pins::Pins::open(pins::Pins::default_path());
+    let mut notes = notes::Notes::open(notes::Notes::default_path());
+    let mut reads = reads::Reads::open(reads::Reads::default_path());
+    let mut spaces = spaces::Spaces::open(spaces::Spaces::default_path());
+    let mut trash = trash::Trash::open(trash::Trash::default_path());
+    if readonly {
+        pins = pins.detached();
+        notes = notes.detached();
+        reads = reads.detached();
+        spaces = spaces.detached();
+        trash = trash.detached();
+    }
+    ui::App::new(kw.to_string(), sessions)
+        .with_notes(notes)
         // A copy: printing writes nothing (a group's note still in the notes file shows, and stays there)
         .with_book(book::Book::copy())
-        .with_marks(reads::Reads::open(reads::Reads::default_path()), spaces::Spaces::open(spaces::Spaces::default_path()))
-        .with_trash(trash::Trash::open(trash::Trash::default_path()))
+        .with_marks(reads, spaces)
+        .with_trash(trash)
         // The scratch group's sessions come first here as in the interface. Only found, never made: printing writes nothing
         .with_group_hints(data::group_hints)
         .with_scratch(config::scratch_dir, |_| Err(String::new()))
+        .with_pins(pins)
         .in_space(aca_records::paths::state_file("view").map_or(spaces::HOME, |p| state::View::load(&p).space))
+}
+
+/// The list used without the interface (`-l` / straight in by keyword): with pins, notes, seen marks and workspaces, on the
+/// last workspace
+fn loaded(kw: &str) -> ui::App {
+    loaded_with(kw, data::collect(), false)
+}
+
+/// Read-only list state for `aca ui -l --json`: collects without mutating titles, runtime status, or events,
+/// and detaches all UI state stores so listing never writes to disk.
+fn loaded_readonly(kw: &str) -> ui::App {
+    loaded_with(kw, data::collect_readonly(), true)
+}
+
+fn print_list_json(kw: &str) {
+    let snap = loaded_readonly(kw).list_snapshot();
+    if let Ok(json) = serde_json::to_string(&snap) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{json}");
+    }
 }
 
 fn print_list(kw: &str) {
@@ -351,20 +384,37 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     }
     let dry = args.iter().any(|a| a == "-n");
     let list_only = args.iter().any(|a| a == "-l");
+    let json_out = args.iter().any(|a| a == "--json");
     let kw = args.iter().filter(|a| !a.starts_with('-')).cloned().collect::<Vec<_>>().join(" ");
     let tty = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
 
     if let Some(id) = args.iter().find_map(|a| if a == "--accounts" { Some("") } else { a.strip_prefix("--accounts=") }) {
-        if !kw.is_empty() || dry || list_only {
-            anyhow::bail!("{}", tr!("--accounts 不能和关键词、-l 或 -n 一起用", "--accounts cannot be combined with a keyword, -l or -n"));
+        if !kw.is_empty() || dry || list_only || json_out {
+            anyhow::bail!(
+                "{}",
+                tr!(
+                    "--accounts 不能和关键词、-l、--json 或 -n 一起用",
+                    "--accounts cannot be combined with a keyword, -l, --json or -n"
+                )
+            );
         }
         if !tty {
             anyhow::bail!("{}", tr!("账号管理需要交互式终端", "account management requires an interactive terminal"));
         }
         return ui::run(String::new(), None, Some(id));
     }
+    if json_out && dry {
+        anyhow::bail!("{}", tr!("--json 不能和 -n 一起用", "--json cannot be combined with -n"));
+    }
+    if json_out && !list_only && tty {
+        anyhow::bail!("{}", tr!("--json 需要和 -l 一起用", "--json requires -l"));
+    }
     if list_only || (!tty && !dry) {
-        print_list(&kw);
+        if json_out {
+            print_list_json(&kw);
+        } else {
+            print_list(&kw);
+        }
         return Ok(());
     }
     let mut filter = kw.clone();
@@ -502,5 +552,87 @@ mod tests {
         assert_eq!(take_opt(&mut a, "--client"), None); // no value given
         assert_eq!(a, ["foo"]);
         assert_eq!(take_opt(&mut a, "--client"), None);
+    }
+
+    fn mk_session(id: &str, title: &str, group: &str, state: data::State, slot: (usize, i64, i64)) -> data::Session {
+        data::Session {
+            name: id.into(),
+            tmux: format!("${id}"),
+            title: title.into(),
+            group: group.into(),
+            state,
+            active_at: 100,
+            deck_id: id.into(),
+            pane: format!("%{id}"),
+            slot,
+            blank: false,
+            ..data::blank_row(group, 0)
+        }
+    }
+
+    #[test]
+    fn list_snapshot_follows_app_pins_reads_workspace_and_filter() {
+        let sessions = || {
+            vec![
+                // `b` sorts ahead of `a` before pins are applied; pinning `a` must move both order and initial selection.
+                mk_session("b", "AlphaDesk", "work", data::State::Unread, (0, 0, 10)),
+                mk_session("a", "ZuluDesk", "work", data::State::Idle, (0, 1, 20)),
+                mk_session("c", "BetaDesk", "ops", data::State::Idle, (1, 0, 30)),
+                mk_session("d", "OtherSpace", "other", data::State::Running, (2, 0, 40)),
+                mk_session("e", "StoppedOne", "work", data::State::Stopped, (0, 2, 50)),
+                data::blank_row("empty", 3),
+            ]
+        };
+        let make_app = |kw: &str, space: char| {
+            let mut pins = pins::Pins::open(None);
+            pins.toggle("a").unwrap();
+            let mut reads = reads::Reads::open(None);
+            reads.mark_unread("c", &|_| true).unwrap();
+            let mut spaces = spaces::Spaces::open(None);
+            spaces.set("d", Some('2'));
+            ui::App::new(kw.to_string(), sessions()).with_pins(pins).with_marks(reads, spaces).in_space(space)
+        };
+
+        // Workspace 1 (default Scope::Open): pinned `a`, open `b` and `c` (marked unread), excludes space 2 (`d`),
+        // hides unpinned stopped `e`, skips empty-group placeholder `empty`, and skips group headers for jump hints.
+        let home = make_app("", spaces::HOME).list_snapshot();
+        assert_eq!(home.selected.as_deref(), Some("a"));
+        assert_eq!(
+            home.rows,
+            vec![
+                nav::ListRow { id: "a".into(), title: "ZuluDesk".into(), key: "d".into(), pin: true, state: "idle" },
+                nav::ListRow { id: "b".into(), title: "AlphaDesk".into(), key: "f".into(), pin: false, state: "unread" },
+                nav::ListRow { id: "c".into(), title: "BetaDesk".into(), key: "s".into(), pin: false, state: "unread" },
+            ]
+        );
+
+        // Filtered in workspace 1: single match uses jump_hints(1) == ["s"].
+        let filtered = make_app("alpha", spaces::HOME).list_snapshot();
+        assert_eq!(filtered.selected.as_deref(), Some("b"));
+        assert_eq!(
+            filtered.rows,
+            vec![nav::ListRow { id: "b".into(), title: "AlphaDesk".into(), key: "s".into(), pin: false, state: "unread" }]
+        );
+
+        // Filtering ignores Scope::Open, so a stopped session in this workspace appears as state "stopped".
+        let stopped = make_app("stopped", spaces::HOME).list_snapshot();
+        assert_eq!(stopped.selected.as_deref(), Some("e"));
+        assert_eq!(
+            stopped.rows,
+            vec![nav::ListRow { id: "e".into(), title: "StoppedOne".into(), key: "s".into(), pin: false, state: "stopped" }]
+        );
+
+        // Workspace 2 only includes sessions assigned to workspace 2.
+        let ws2 = make_app("", '2').list_snapshot();
+        assert_eq!(ws2.selected.as_deref(), Some("d"));
+        assert_eq!(
+            ws2.rows,
+            vec![nav::ListRow { id: "d".into(), title: "OtherSpace".into(), key: "s".into(), pin: false, state: "running" }]
+        );
+
+        // Unmatched filter returns null selected and empty rows.
+        let none = make_app("nomatch", spaces::HOME).list_snapshot();
+        assert_eq!(none, nav::ListSnapshot { selected: None, rows: vec![] });
+        assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({ "selected": null, "rows": [] }));
     }
 }
