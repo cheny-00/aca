@@ -17,8 +17,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::backend::Pane;
 use crate::backend::route::{Location, Ticket, Viewport};
+use crate::backend::{Kind, Pane};
 use crate::paths::{self, Res};
 use crate::runtime::{self, Run};
 
@@ -377,16 +377,23 @@ fn check_local(loc: Location<'_>) -> Res<()> {
     runtime::check_id(loc.session.id)
 }
 
-/// Captures a read-only receipt for a local viewport transition without mutating disk state.
-pub fn request(view: &mut Viewport, loc: Location<'_>) -> Res<Receipt> {
+/// Captures a read-only receipt from an already-loaded [`Run`] snapshot without mutating disk state.
+pub fn request_from(view: &mut Viewport, loc: Location<'_>, run: &Run) -> Res<Receipt> {
     check_local(loc)?;
-    let run = runtime::try_load(loc.session.id)?;
     let ticket = view.request(loc);
     Ok(Receipt { ticket, id: loc.session.id.to_owned(), run_gen: run.run_gen, mark_rev: run.mark_rev, shown_seq: run.event_seq })
 }
 
+/// Captures a read-only receipt for a local viewport transition without mutating disk state.
+pub fn request(view: &mut Viewport, loc: Location<'_>) -> Res<Receipt> {
+    check_local(loc)?;
+    let run = runtime::try_load(loc.session.id)?;
+    request_from(view, loc, &run)
+}
+
 /// Confirms a previously requested local viewport transition and commits `seen_seq` under the session lock.
 ///
+/// For local Tern confirmations, also advances `seen` within the same locked write for recent-visit navigation.
 /// Returns `Ok(false)` without writing to disk for cross-client, wrong-target, canceled, superseded, duplicate,
 /// restarted (`run_gen` mismatch), or stale manual-mark (`mark_rev` mismatch) receipts. Rejects non-local or unsafe
 /// session ids and surfaces lock, corrupt-state, or write failures as `Err`.
@@ -403,6 +410,9 @@ pub fn confirm(view: &mut Viewport, receipt: &Receipt, observed: Location<'_>) -
         let shown = receipt.shown_seq.min(r.event_seq);
         r.seen_seq = r.seen_seq.max(shown);
         r.manual_unread = false;
+        if observed.kind == Kind::Tern {
+            r.seen = r.seen.max(paths::now());
+        }
         Ok(true)
     })?;
     if !committed {

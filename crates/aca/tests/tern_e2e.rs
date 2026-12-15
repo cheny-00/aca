@@ -1270,3 +1270,80 @@ fn v03_c1_tern_marks() {
     std::fs::remove_dir(&file).unwrap();
     assert_eq!(lab.at(&id), (block, runner));
 }
+
+// Failure injection for the existing Tern CLI path. A daemon alone cannot prove dual GUI isolation.
+#[test]
+fn v03_b3t_no_false_seen() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(lab) = Lab::new("b3seen") else { return };
+    lab.install_pid_agent();
+    let (_, home, _, home_pid) = lab.spawn_pid_session("home", "focus");
+    let (id, target, runner, pid) = lab.spawn_pid_session("target", "focus");
+    let mark = || lab.aca(&["tern", "op", "unread", "--id", &id]);
+    let state = || serde_json::from_value::<aca_core::runtime::Run>(lab.run_state(&id)).unwrap();
+    mark();
+    let before = state();
+    assert!(before.manual_unread);
+    let old_reads = || std::fs::read(lab.home.join("state/ui/read")).ok();
+    let prior = old_reads();
+    let shim = lab.home.join("tern-wrapper");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$1" = focus ] && [ "$2" = "$TARGET" ]; then
+  echo "$CAUSE" >> "$ACA_HOME/focus-attempts"
+  case "$CAUSE" in
+    refused) exit 17 ;;
+    noop) exit 0 ;;
+    late) "$REAL_TERN" "$@" || exit 1; exec "$REAL_TERN" focus "$ORIGIN" ;;
+    mark) "$REAL_TERN" "$@" || exit 1; TERN_EXE="$REAL_TERN" exec "$ACA" tern op unread --id "$ID" ;;
+    lost) exec "$REAL_TERN" close "$TARGET" ;;
+  esac
+fi
+exec "$REAL_TERN" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let go = |cause| {
+        lab.aca_with(
+            &[
+                ("TERN_EXE", shim.to_str().unwrap()),
+                ("REAL_TERN", lab.tern.to_str().unwrap()),
+                ("ACA", env!("CARGO_BIN_EXE_aca")),
+                ("ID", &id),
+                ("TARGET", &target),
+                ("ORIGIN", &home),
+                ("CAUSE", cause),
+            ],
+            &["tern", "go", &id],
+        )
+    };
+    for cause in ["refused", "noop", "late"] {
+        assert!(!go(cause).status.success(), "reported arrival on {cause}");
+        check_front(&lab.inspect(), "focus", 2, &home).unwrap();
+        assert_eq!(state().seen_seq, before.seen_seq);
+        assert_eq!(state().mark_rev, before.mark_rev);
+        assert!(state().manual_unread);
+        assert_eq!(old_reads(), prior);
+        assert!(alive(home_pid) && alive(pid) && lab.process_pids(&target).contains(&runner));
+    }
+    // A manual mark made during focus must win even though the intended block is now visible.
+    let _ = go("mark");
+    check_front(&lab.inspect(), "focus", 2, &target).unwrap();
+    assert!(state().manual_unread && state().mark_rev > before.mark_rev);
+    assert_eq!(old_reads(), prior);
+    assert!(lab.tern(&["focus", &home]).status.success());
+    let arrived: Value = serde_json::from_str(&lab.aca(&["tern", "go", &id])).unwrap();
+    assert_eq!(arrived["pane"], target);
+    check_front(&lab.inspect(), "focus", 2, &target).unwrap();
+    assert!(!state().manual_unread);
+    assert!(lab.tern(&["focus", &home]).status.success());
+    mark();
+    let lost = state();
+    assert!(!go("lost").status.success());
+    wait_for("target to disappear", || !alive(pid) && lab.block(&target).is_none());
+    assert!(state().manual_unread && state().seen_seq == lost.seen_seq && alive(home_pid));
+    check_front(&lab.inspect(), "focus", 1, &home).unwrap();
+    assert_eq!(std::fs::read_to_string(lab.home.join("focus-attempts")).unwrap(), "refused\nnoop\nlate\nmark\nlost\n");
+}

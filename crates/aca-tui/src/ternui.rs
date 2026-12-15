@@ -215,7 +215,7 @@ fn entries(rows: &[Row], panes: &[Pane], pins: &Pins, reads: &Reads, away: &Hash
             id: r.id.clone(),
             pin: pins.rank(&r.id),
             running: live_pane(panes, &r.id).is_some() || (away.contains(&r.id) && reads.read_at(&r.id).is_some()),
-            seen: reads.read_at(&r.id).unwrap_or(0),
+            seen: crate::reads::visited_at(&r.id, &r.id, reads).unwrap_or(0),
         })
         .collect()
 }
@@ -551,15 +551,59 @@ fn go(id: &str, from: &str) -> Res<Value> {
         }
         session::take(&w.store, &w.cfg, &s.id)?;
     }
-    show_here(&w, &s.id)
+    show_here(&s.id)
 }
 
-/// Has Tern show the block session `id` runs in here, counted as seen
-fn show_here(w: &World, id: &str) -> Res<Value> {
-    let p = backend::find(id).filter(|p| !p.dead).ok_or_else(|| tr!("{} 没有启动起来", "{} didn't start", id))?;
-    backend::get().focus(&p.pane);
-    jump::seen(&w.store, id);
-    Ok(json!({ "id": id, "pane": p.pane }))
+/// Commits a verified local Tern visit without clearing newer events or overriding a newer manual mark or restart.
+fn confirm_tern_visit(
+    id: &str,
+    view: &mut backend::route::Viewport,
+    receipt: &aca_core::marks::Receipt,
+    observed: backend::route::Location<'_>,
+    before: &aca_core::runtime::Run,
+    after_probe: &aca_core::runtime::Run,
+) -> Res<()> {
+    if after_probe.is_migrated() {
+        aca_core::marks::confirm(view, receipt, observed)?;
+        return Ok(());
+    }
+    // Legacy unmigrated runtime state (`state_version == 0`): update `run.seen` and `ui/read` only if still
+    // unmigrated and neither restarted, manually marked, nor updated with a newer event during focus.
+    let now = paths::now();
+    let unchanged = |r: &aca_core::runtime::Run| {
+        r.run_gen == before.run_gen && r.mark_rev == before.mark_rev && r.event_seq == before.event_seq && r.done == before.done
+    };
+    let (_, updated) = aca_core::runtime::try_update(id, |r| {
+        if !r.is_migrated() && unchanged(r) {
+            r.seen = r.seen.max(now);
+        }
+    })?;
+    if updated.is_migrated() {
+        aca_core::marks::confirm(view, receipt, observed)?;
+        return Ok(());
+    }
+    if unchanged(&updated) && view.confirm(&receipt.ticket, observed) {
+        let mut reads = Reads::open(Reads::default_path());
+        reads.mark_read(id, now, &|_| true).map_err(|e| tr!("无法保存已读记录:{e}", "failed to save read marks: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Has Tern show the block session `id` runs in here, acknowledging the visit only after verified arrival.
+fn show_here(id: &str) -> Res<Value> {
+    if backend::get().kind() != tern::KIND {
+        return Err(t!("当前后端不是 Tern", "the current backend is not Tern").into());
+    }
+    let (expected, before_run) = session::verify_tern(id, false)?;
+    let mut view = backend::route::Viewport::new(expected.server.as_deref().unwrap_or(tern::KIND));
+    let receipt = aca_core::marks::request_from(&mut view, expected.location(id)?, &before_run)?;
+    tern::try_focus(&expected.pane).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", expected.pane, e))?;
+    let (observed, after_run) = session::verify_tern(id, true)?;
+    if observed != expected {
+        return Err(tr!("切换过程中 {id} 的 Tern 归属发生变化", "Tern ownership for {id} changed during focus"));
+    }
+    confirm_tern_visit(id, &mut view, &receipt, observed.location(id)?, &before_run, &after_run)?;
+    Ok(json!({ "id": id, "pane": observed.pane }))
 }
 
 /// A tmux client run by a Tern block: its terminal, the block, and the Tern daemon the block is of (None: Tern's own)
@@ -613,7 +657,7 @@ fn hop(id: &str) -> Res<Value> {
     let s = w.store.get(id)?;
     if backend::in_tmux().contains(&s.id) {
         session::take(&w.store, &w.cfg, &s.id)?;
-        let mut v = show_here(&w, &s.id)?;
+        let mut v = show_here(&s.id)?;
         v["to"] = json!(tern::KIND);
         v["msg"] = json!(tr!("已搬到 Tern", "moved to Tern"));
         return Ok(v);
@@ -1380,5 +1424,19 @@ mod tests {
         // No Tern block for either: the one in tmux is mid-turn there, the other one's last state is stale
         assert_eq!(state_of(&mid_turn("in-tmux"), &[], &reads, &away), Attention::Running);
         assert_eq!(state_of(&mid_turn("gone"), &[], &reads, &away), Attention::Stopped);
+    }
+
+    #[test]
+    fn entries_use_migrated_seen_without_legacy_ui_read() {
+        let dir = std::env::temp_dir().join(format!("aca-ternui-seen-{}", paths::short_id()));
+        let run_dir = dir.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let run = aca_core::runtime::Run { state_version: aca_core::runtime::STATE_VERSION, seen: 500, ..Default::default() };
+        std::fs::write(run_dir.join("sess0001.json"), serde_json::to_string(&run).unwrap()).unwrap();
+        let reads = Reads::open(Some(dir.join("ui/read")));
+        let got = entries(&[mid_turn("sess0001")], &[], &Pins::open(None), &reads, &HashSet::new());
+        assert_eq!(got[0].seen, 500);
+        assert!(!dir.join("ui/read").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
