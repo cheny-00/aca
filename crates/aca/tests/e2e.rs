@@ -2072,6 +2072,43 @@ fn waiting_for_a_worker_returns_when_its_turn_ends_and_its_notice_does_not_wake_
 }
 
 #[test]
+fn queue_wait_only_acknowledges_the_returned_workers_notice() {
+    let Some(sb) = Sandbox::new("queuewait") else { return };
+    sb.screen_tools();
+    let lead = sb.aca(&["new", "fcx", &sb.proj()]);
+    let caller = sb.pane(&lead);
+    let hook = |json| sb.hook_as("codex", &lead, &caller, json);
+    hook(r#"{"hook_event_name":"SessionStart","session_id":"lead-thread"}"#);
+    hook(r#"{"hook_event_name":"UserPromptSubmit","session_id":"lead-thread","prompt":"wait"}"#);
+    sb.set_screen(&lead, &caller, "• Working (5s • esc to interrupt)");
+    sb.aca(&["msg", &lead, "UNRELATED"]);
+    let w = sb.aca(&["new", "scr", &sb.proj(), "--parent", &lead, "--notify", "done"]);
+    let pane = sb.pane(&w);
+    sb.hook(&w, &pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c1","prompt":"read"}"#);
+    let mut child = sb
+        .cmd()
+        .args(["wait", &w, "--timeout", "15"])
+        .env("ACA_SESSION_ID", &lead)
+        .env("TMUX_PANE", &caller)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none());
+    sb.set_screen(&w, &pane, "❯ ");
+    sb.hook(&w, &pane, r#"{"hook_event_name":"Stop","session_id":"c1","last_assistant_message":"RESULT"}"#);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("RESULT"), "{out:?}");
+    let mail = sb.json(&["inbox", &lead, "--json"]);
+    assert_eq!(mail[0]["stage"], "pending", "{mail}");
+    assert_eq!(mail[1]["stage"], "got", "{mail}");
+    sb.set_screen(&lead, &caller, "• Done");
+    hook(r#"{"hook_event_name":"Stop","session_id":"lead-thread","last_assistant_message":"ok"}"#);
+    assert!(sb.until(|| sb.queued().contains("UNRELATED")));
+    assert!(!sb.queued().contains("RESULT"));
+}
+
+#[test]
 fn a_turn_ended_with_background_tasks_still_running_is_not_what_wait_returns_on() {
     let Some(sb) = Sandbox::new("waitbg") else { return };
     sb.screen_tools();
