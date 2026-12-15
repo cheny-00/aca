@@ -2,8 +2,6 @@
 //! The task, snapshot and pending wake commit together. The mailbox is a hint.
 use super::{Session, Store, Task, e};
 use crate::{
-    config::Config,
-    event, inbox,
     paths::{self, Res},
     runtime,
 };
@@ -28,6 +26,12 @@ const PROJECT_GUARD: &str = include_str!("ref_keep_project.sql");
 const DENIED: &str = "reference unavailable for this session or project";
 const INVALID: &str = "invalid or inconsistent task reference";
 const STALE: &str = "wrong revision or digest";
+
+pub(crate) struct Applied {
+    pub info: Value,
+    pub changed: Option<&'static str>,
+    pub wake: Option<(Session, String)>,
+}
 
 pub enum Action<'a> {
     Mine,
@@ -357,15 +361,14 @@ impl Store {
     }
 
     /// Every authorization check is inside the same transaction as the corresponding mutation.
-    pub fn reference(&self, cfg: &Config, n: i64, rev: i64, action: Action<'_>) -> Res<Value> {
-        let id = std::env::var("ACA_SESSION_ID").map_err(|_| DENIED)?;
+    pub(crate) fn reference(&self, id: &str, n: i64, rev: i64, action: Action<'_>) -> Res<Applied> {
         let mut changed = None;
         let mut wake = None;
-        let mut out = self.edit_tasks(|| {
-            let actor = self.get(&id).map_err(|_| DENIED)?;
+        let info = self.edit_tasks(|| {
+            let actor = self.get(id).map_err(|_| DENIED)?;
             let group = self.groups()?.into_iter().find(|g| g.path == actor.group && !g.path.is_empty()).ok_or(DENIED)?;
             let dir = root(&group.default_path)?;
-            let actor = self.participant(&id, &group.path, &dir)?;
+            let actor = self.participant(id, &group.path, &dir)?;
             if !self.has_view("ref_projects")? {
                 self.conn.execute_batch(TABLE).map_err(e)?;
                 self.install_lifecycle()?;
@@ -432,7 +435,7 @@ impl Store {
                 }
                 Action::Accept(_) => {
                     if snap.info["accepted"] != true {
-                        snap.require_next(&id, "accept")?;
+                        snap.require_next(id, "accept")?;
                     }
                     let first = self
                         .conn
@@ -459,7 +462,7 @@ impl Store {
                         }
                         return Ok(snap.info);
                     }
-                    snap.require_next(&id, "submit")?;
+                    snap.require_next(id, "submit")?;
                     self.conn
                         .execute(
                             "update task_refs set submitted_at=?3,result=?4,result_sha256=?5 where task_id=?1 and revision=?2",
@@ -481,7 +484,7 @@ impl Store {
                         }
                         return Ok(snap.info);
                     }
-                    snap.require_next(&id, "review")?;
+                    snap.require_next(id, "review")?;
                     self.conn
                         .execute(
                             "update task_refs set reviewed_at=?3,verdict=?4 where task_id=?1 and revision=?2",
@@ -503,28 +506,17 @@ impl Store {
             }
             Ok(info)
         })?;
-        if let Some(name) = changed {
-            event::emit(
-                name,
-                &id,
-                json!({"task_id":n,"revision":rev,"ref":out["ref"],"sha256":out["sha256"],
-                "assignee":out["assignee"],"reviewer":out["reviewer"],"result_sha256":out["result_sha256"],"review":out["review"]}),
-            );
-        }
-        if let Some((actor, worker)) = wake {
-            let hint = inbox::Msg { text: format!("#{n}@{rev}"), what: "task.ref".into(), ..Default::default() };
-            if let Ok((msg, _)) = inbox::send_message(self, cfg, Some(actor), &worker, hint) {
-                // An ambiguous write after posting must never trigger a second wake.
-                match self.conn.execute("update task_refs set wake_message=?3 where task_id=?1 and revision=?2", params![n, rev, msg.id]) {
-                    Ok(1) => {
-                        out["wake"] = json!("stored");
-                        out["message_id"] = json!(msg.id);
-                    }
-                    _ => out["wake"] = json!("unknown"),
-                }
-            }
-        }
-        Ok(out)
+        Ok(Applied { info, changed, wake })
+    }
+
+    pub(crate) fn record_wake(&self, n: i64, rev: i64, message: &str) -> Res<bool> {
+        self.conn
+            .execute(
+                "update task_refs set wake_message=?3 where task_id=?1 and revision=?2 and wake_message is null",
+                params![n, rev, message],
+            )
+            .map(|rows| rows == 1)
+            .map_err(e)
     }
 }
 

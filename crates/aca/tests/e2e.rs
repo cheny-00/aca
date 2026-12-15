@@ -8347,7 +8347,7 @@ fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
     let title = "review desk";
     let id = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", title]);
     let lookup = |args: &[&str], me: &str| {
-        let mut cmd = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../compat/agent-deck"));
+        let mut cmd = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/examples/agent-deck/agent-deck"));
         let bin = Path::new(env!("CARGO_BIN_EXE_aca")).parent().unwrap();
         scrub(&mut cmd)
             .args(args)
@@ -8364,7 +8364,7 @@ fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
     let by_title = lookup(&["session", "show", title, "-json"], "");
     let row: Value = serde_json::from_slice(&by_title.stdout).unwrap();
     assert_eq!(row["id"], id);
-    assert_eq!(row["path"], sb.proj());
+    assert_eq!(row["path"], Path::new(&sb.proj()).canonicalize().unwrap().to_str().unwrap());
     assert!(row.get("args").is_none());
     assert!(!lookup(&["session", "current"], title).status.success());
     assert!(!lookup(&["session", "show", &id[..4]], "").status.success());
@@ -8373,6 +8373,32 @@ fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
     assert!(!lookup(&["session", "show", title], "").status.success());
     sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &id]);
     assert!(!lookup(&["session", "show", &id], "").status.success());
+}
+
+/// Optional agent-deck example plugin links cleanly and exposes read-only whitelisted JSON via `plugin run`.
+#[test]
+fn agent_deck_example_plugin_links_and_runs_list_json() {
+    let Some(sb) = Sandbox::new("agent-deck-plugin") else { return };
+    let plugin = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/examples/agent-deck");
+    let check = sb.aca(&["plugin", "check", plugin]);
+    assert!(check.contains("example.agent-deck") && check.contains("✓ 未发现问题"), "{check}");
+    let linked = sb.aca(&["plugin", "link", plugin]);
+    assert!(linked.contains("已链接 example.agent-deck") && !linked.contains("提醒:"), "{linked}");
+    let title = "review desk";
+    let id = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", title]);
+    let rows = sb.json(&["plugin", "run", "example.agent-deck.list"]);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["title"], title);
+    assert_eq!(row["tool"], "shell");
+    assert_eq!(row["path"], Path::new(&sb.proj()).canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(row.as_object().unwrap().len(), 7, "{row}");
+    assert!(row.get("tmux_session").is_some());
+    assert!(row.get("group").is_some());
+    assert!(row.get("parent_session_id").is_some());
+    assert!(row.get("args").is_none());
 }
 
 #[test]
@@ -8426,7 +8452,8 @@ fn agy_adopt_imported_shell_preserves_identity_and_process() {
     let policy = r#"{"permissions":{"allow":[],"deny":["*"]}}"#;
     write(&settings, policy);
     aca(&["import", "agent-deck", "--apply"]);
-    sb.tmux(&["new-session", "-d", "-s", "agentdeck_agy", "env AGENTDECK_INSTANCE_ID=ad-77 sleep 100"]);
+    // System sleep hides its environment on macOS. A waiting tmux client keeps the ID visible after a rename.
+    sb.tmux(&["new-session", "-d", "-s", "agentdeck_agy", "-e", "AGENTDECK_INSTANCE_ID=ad-77", "tmux", "wait-for", "agy-end"]);
     let info = || sb.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]);
     let original = info();
     let reject = |args: &[&str]| {
@@ -8732,6 +8759,8 @@ fn task_ref_persists_across_processes_and_separates_wake_accept_and_review() {
     let one = ok(publish("1", text));
     let sha = one["sha256"].as_str().unwrap();
     assert_eq!(one["wake"], "pending");
+    assert_eq!(one["delivery"], "failed");
+    assert!(one["delivery_error"].as_str().is_some_and(|reason| !reason.is_empty()));
     assert_eq!(one["accepted"], false);
     assert_eq!(sb.json(&["task", "show", &n, "--json"])["state"], "doing");
     std::fs::remove_dir(&path).unwrap();
@@ -8770,6 +8799,8 @@ fn task_ref_persists_across_processes_and_separates_wake_accept_and_review() {
     let two = ok(publish("2", "selected v2"));
     assert_ne!(two["ref"], one["ref"]);
     assert_eq!(two["wake"], "stored");
+    assert!(two["delivery"].is_string());
+    assert_ne!(two["delivery"], "failed");
     assert_eq!(two["source_conv"], "conv-two");
     assert_eq!(two["conversation_received"], "unknown");
     assert_eq!(two["processing_started"], "unknown");

@@ -797,6 +797,21 @@ Examples are in [`plugins/examples/`](../plugins/examples): `git-glance` (an eve
 row). The first-party plugins are ready-made examples too; `aca.tailnet` and `aca.remote` are the most complete (they
 only use the plugin interface, with no code inside aca; remote also uses a timer).
 
+**Run an existing Agent Deck script against ACA.** The optional [Agent Deck example](../plugins/examples/agent-deck)
+requires Python 3. From the repository root, run these commands to list sessions in Agent Deck's JSON format.
+
+```sh
+aca plugin link ./plugins/examples/agent-deck
+aca plugin run example.agent-deck.list
+```
+
+For a script that invokes `agent-deck` directly, set `PATH` only for that process, for example
+`PATH="$PWD/plugins/examples/agent-deck:$PATH" ./my-script`. The adapter supports `version`, `list -json`,
+`session current` and `session show <id-or-title>`. Both JSON flags (`-json` and `--json`) work.
+Lookups use `aca ls --json --no-screen`, omit launch arguments and reject ambiguous names and partial IDs.
+The adapter rejects other commands, including `send`. Use `aca import agent-deck` or `aca adopt` for migration.
+Adapted from [rapirent's contribution](https://github.com/cheny-00/aca/pull/1/commits/f33c9cac50e2645992baf93488a08ea6eddefb61).
+
 aca records what plugins gave an agent when it started, in the session's runtime state (`mounts`). When you later
 install, remove, enable or disable plugins or change `agents`, `aca plugin ls` and the plugins page name the running
 sessions that started with something different from what they'd get now: restart them to pick it up.

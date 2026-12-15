@@ -179,6 +179,8 @@ twice.
 Use a group router and full session IDs in the same group and group directory.
 From the router, publish selected stdin on a todo ticket with
 `aca task ref publish N 1 WORKER REVIEWER < selection.txt`. Only the short ID goes to the inbox.
+The first publish reports `delivery` and, on failure, `delivery_error` after committing the task.
+`wake=stored` means the message ID was recorded. Acceptance and approval are separate. If delivery fails, check `mine` before taking action.
 Run `aca task ref mine` on startup and after a wake. It returns the current owner's
 `phase` and `next_action` even if all notifications failed. Read the exact revision
 with `aca task ref get N REV` and verify its SHA-256, including whitespace.

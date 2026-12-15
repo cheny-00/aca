@@ -1,0 +1,22 @@
+# Opt-in read-only Agent Deck compatibility lookup plugin (adapted from rapirent PR #1 f33c9ca).
+# Link with `aca plugin link ./plugins/examples/agent-deck`, then run `aca plugin run example.agent-deck.list`.
+# For legacy Agent Deck callers, prepend this directory to PATH for a single process only; never install globally.
+
+id = "example.agent-deck"
+name = "Agent Deck 兼容查询"
+name_en = "Agent Deck Lookup"
+version = "0.1.0"
+api = 1
+description = "可选、只读的旧版 Agent Deck 查询兼容适配器：支持显式进程 PATH 查询，拒绝发送，仅返回白名单字段"
+description_en = "Opt-in read-only compatibility lookup adapter for legacy Agent Deck callers: per-process PATH lookup, rejects sends, whitelisted fields only."
+needs = ["python3"]
+
+# Expose only the read-only JSON session list over the plugin CLI.
+[[commands]]
+id = "list"
+title = "列出兼容格式的会话 JSON"
+title_en = "List sessions as Agent Deck JSON"
+desc = "以只读白名单字段输出 Agent Deck 兼容格式的 ACA 会话列表 JSON"
+desc_en = "Output ACA sessions as read-only Agent Deck compatibility JSON with whitelisted fields only."
+expose = ["cli"]
+command = ["python3", "agent-deck", "list", "--json"]
