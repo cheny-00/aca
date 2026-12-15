@@ -9508,6 +9508,18 @@ fn v03_u1_navigation_parity() {
         let screen = sb.aca(&["ui", "--snapshot", "150x34", &keys]);
         assert!(screen.contains(&format!("[attach → {}]", row["id"].as_str().unwrap())), "{screen}");
     }
+    // Restore by stable id even when the last selection is not the pinned first row.
+    let view = sb.home.join("state/ui/view");
+    let last = format!("selected={b}\n");
+    write(&view, &last);
+    let restored = sb.json(&["ui", "-l", "--json"]);
+    assert_eq!(restored["rows"], page["rows"]);
+    assert_eq!(restored["selected"], b);
+    assert_eq!(std::fs::read_to_string(&view).unwrap(), last);
+    let outer = Sandbox::new("u1-nav-pty").unwrap();
+    let (term, _) = v03_outer_pty(&sb, &outer, &["ui"]);
+    let screen = || outer.tmux(&["capture-pane", "-p", "-t", &term]);
+    assert!(sb.until(|| screen().lines().any(|l| l.contains('▌') && l.contains("AlphaDesk"))), "{}", screen());
 }
 
 #[test]
