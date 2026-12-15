@@ -171,6 +171,11 @@ pub fn try_world() -> Res<World> {
     serde_json::from_str(&out).map_err(|e| tr!("tern 给出的会话列表无法读取:{}", "can't read the sessions tern gave: {}", e))
 }
 
+/// Focuses `block` in Tern and returns any error from `tern focus`.
+pub fn try_focus(block: &str) -> Res<()> {
+    call(&["focus", block]).map(drop)
+}
+
 /// The Tern blocks aca sessions run in on this daemon, from their state files: (session id, where)
 pub fn marks() -> Vec<(String, BackendState)> {
     marks_in(&paths::state_dir().join("run"), server().as_deref())
