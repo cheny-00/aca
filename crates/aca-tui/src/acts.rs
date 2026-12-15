@@ -110,6 +110,7 @@ pub const ACTS: &[Act] = &[
     act(3, "^Z", "撤销", "undo", &[]),
     act(3, "b", "回收站", "trash", &[]),
     act(3, "c", "复制", "copy", S),
+    act(3, "@", "上下文暂存篮", "context basket", &[]),
     act(4, "$", "计费", "billing", &[]),
     act(4, "P", "插件", "plugins", &[]),
     act(4, "^S", "设置", "settings", &[]),

@@ -11,6 +11,7 @@ mod acts;
 mod acctpage;
 mod ansi;
 mod bar;
+mod basket;
 mod bill;
 mod book;
 mod browser;

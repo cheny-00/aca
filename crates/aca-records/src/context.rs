@@ -101,7 +101,7 @@ pub struct ItemSummary {
 
 /// Verified preview snapshot. Passing this to [`write_preview`] re-verifies live identity,
 /// attribution, paths, and permissions before committing the `0600` file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     pub token: String,
     pub target: TargetInfo,
@@ -220,6 +220,157 @@ pub fn parse_turns_spec(raw: &str) -> Result<Selection, String> {
 /// Parses `--diff <source_id>`.
 pub fn parse_diff_spec(raw: &str) -> Result<Selection, String> {
     Ok(Selection::Diff { session: validate_session_selector(raw)?.to_string() })
+}
+
+/// One local ACL-visible registered source session available to the X2 staging basket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceEntry {
+    pub id: String,
+    pub title: String,
+    pub group: String,
+    pub tool: String,
+    pub account: String,
+    pub dir: String,
+}
+
+/// One 1-based selectable turn of a verified registered source session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnEntry {
+    pub index: usize,
+    pub snippet: String,
+}
+
+/// Lightweight live ACL snapshot for periodic basket refresh (SQLite & sandbox metadata only;
+/// never calls backend/tmux, never reads transcripts, never runs Git).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveAccess {
+    pub target_ok: bool,
+    pub sources: Vec<(String, String)>,
+    pub groups: Vec<String>,
+}
+
+/// Evaluates lightweight live visibility for `target`, visible `(source_id, group)` pairs, and visible groups.
+pub fn live_access(store: &Store, cfg: &Config, target: Option<&Target>) -> Result<LiveAccess, String> {
+    let caller_actor = store.live_actor()?;
+    let policy = store.visibility_policy()?;
+    let groups: Vec<String> = store.groups()?.into_iter().map(|g| g.path).collect();
+
+    let target_check = match target {
+        Some(Target::Session(raw_key)) => {
+            if validate_session_selector(raw_key).is_err() {
+                return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+            }
+            let Ok(s) = store.get(raw_key) else {
+                return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+            };
+            if aca_core::sandbox::cage_of_session(cfg, &s).is_some() {
+                return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+            }
+            let Ok((ag, _)) = aca_core::agent::of(cfg, &s) else {
+                return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+            };
+            if aca_core::agent::account(cfg, &*ag, &s.account).is_err() {
+                return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+            }
+            let actor = Actor::session(s.id.clone(), s.group);
+            let target_store = if store.is_disk() {
+                Some(Store::open()?.scoped_to_session(&s.id)?)
+            } else {
+                None
+            };
+            Some((actor, target_store))
+        }
+        Some(Target::NewSession { group, tool, account, .. }) => {
+            let norm_group = acl::normalize_group(group);
+            if !norm_group.is_empty() && store.can_create_in_group(&norm_group).is_err() {
+                return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+            }
+            if !tool.is_empty() {
+                let Ok((ag, _)) = aca_core::agent::resolve(cfg, tool) else {
+                    return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+                };
+                if aca_core::agent::account(cfg, &*ag, account).is_err()
+                    || aca_core::sandbox::cage_of(cfg, ag.name(), account).is_some()
+                {
+                    return Ok(LiveAccess { target_ok: false, sources: Vec::new(), groups });
+                }
+            }
+            Some((Actor::session("", norm_group), None))
+        }
+        None => None,
+    };
+
+    let mut sources = Vec::new();
+    for s in store.sessions(false)? {
+        if !policy.can_see_session(&caller_actor, &s.group) {
+            continue;
+        }
+        if let Some((target_actor, target_store)) = &target_check
+            && (!policy.can_see_session(target_actor, &s.group)
+                || target_store.as_ref().is_some_and(|ts| !ts.get(&s.id).ok().is_some_and(|got| got.id == s.id)))
+        {
+            continue;
+        }
+        if aca_core::sandbox::cage_of_session(cfg, &s).is_some() {
+            continue;
+        }
+        sources.push((s.id, s.group));
+    }
+    Ok(LiveAccess { target_ok: true, sources, groups })
+}
+
+/// Lists local ACL-visible registered sessions that can serve as sources (optionally filtered for `target`).
+pub fn list_sources(store: &Store, cfg: &Config, target: Option<&Target>) -> Result<Vec<SourceEntry>, String> {
+    let caller_actor = store.live_actor()?;
+    let policy = store.visibility_policy()?;
+    let target_check = match target {
+        Some(t) => {
+            let (info, actor, _, _) = resolve_target(store, cfg, t)?;
+            let target_store = if store.is_disk() && !info.id.is_empty() {
+                Some(Store::open()?.scoped_to_session(&info.id)?)
+            } else {
+                None
+            };
+            Some((actor, target_store))
+        }
+        None => None,
+    };
+    let mut out = Vec::new();
+    for s in store.sessions(false)? {
+        if !policy.can_see_session(&caller_actor, &s.group) {
+            continue;
+        }
+        if let Some((target_actor, target_store)) = &target_check
+            && (!policy.can_see_session(target_actor, &s.group)
+                || target_store.as_ref().is_some_and(|ts| !ts.get(&s.id).ok().is_some_and(|got| got.id == s.id)))
+        {
+            continue;
+        }
+        if aca_core::sandbox::cage_of_session(cfg, &s).is_some() {
+            continue;
+        }
+        let title = aca_core::status::one(cfg, &s, false).title;
+        out.push(SourceEntry { id: s.id, title, group: s.group, tool: s.tool, account: s.account, dir: s.dir });
+    }
+    Ok(out)
+}
+
+/// Lists verified 1-based turns for a registered source session under live caller/target ACL and attribution checks.
+pub fn list_turns(store: &Store, cfg: &Config, target: &Target, source: &str) -> Result<Vec<TurnEntry>, String> {
+    validate_session_selector(source)?;
+    let caller_actor = store.live_actor()?;
+    let policy = store.visibility_policy()?;
+    let (target_info, target_actor, _, _) = resolve_target(store, cfg, target)?;
+    let target_store = if store.is_disk() && !target_info.id.is_empty() {
+        Some(Store::open()?.scoped_to_session(&target_info.id)?)
+    } else {
+        None
+    };
+    let src = resolve_source_session(store, target_store.as_ref(), &policy, &target_actor, cfg, source)?;
+    let canon_src_dir = verify_dir_allowed(store, cfg, &caller_actor, &target_actor, Path::new(&src.dir), false)?;
+    let (agent, _conv, canon_log) = resolve_verified_transcript(cfg, &src, &canon_src_dir)?;
+    let d = dialog::dialog_turns_only(&canon_log, agent)?;
+    Ok(dialog::turn_snippets(&d).into_iter().map(|(index, snippet)| TurnEntry { index, snippet }).collect())
 }
 
 /// Builds a verified, strictly budgeted preview without writing any files or delivering anything.
