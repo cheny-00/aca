@@ -8452,7 +8452,8 @@ fn agy_adopt_imported_shell_preserves_identity_and_process() {
     let policy = r#"{"permissions":{"allow":[],"deny":["*"]}}"#;
     write(&settings, policy);
     aca(&["import", "agent-deck", "--apply"]);
-    sb.tmux(&["new-session", "-d", "-s", "agentdeck_agy", "env AGENTDECK_INSTANCE_ID=ad-77 sleep 100"]);
+    // System sleep hides its environment on macOS. A waiting tmux client keeps the ID visible after a rename.
+    sb.tmux(&["new-session", "-d", "-s", "agentdeck_agy", "-e", "AGENTDECK_INSTANCE_ID=ad-77", "tmux", "wait-for", "agy-end"]);
     let info = || sb.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]);
     let original = info();
     let reject = |args: &[&str]| {

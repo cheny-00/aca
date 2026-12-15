@@ -341,9 +341,15 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
     {
         return Err(conflict());
     }
-    for prior in record.iter().map(|r| &r.s).chain(old) {
+    for (prior, imported) in record.iter().map(|r| (&r.s, false)).chain(old.map(|s| (s, true))) {
+        // Agent Deck account labels are profile-local. An unregistered label cannot override the live home.
+        let check_account = imported
+            || given.is_some()
+            || home.is_none()
+            || std::path::Path::new(&prior.account).is_absolute()
+            || cfg.account(agent.name(), &prior.account).is_some();
         if prior.tool != "shell" && agent::of(cfg, prior)?.0.name() != agent.name()
-            || (!prior.account.is_empty() && !s.account.is_empty() && prior.account != s.account)
+            || (check_account && !prior.account.is_empty() && !s.account.is_empty() && prior.account != s.account)
             || (!prior.conv.is_empty() && !s.conv.is_empty() && prior.conv != s.conv && (live.conv.is_empty() || !opts.conv.is_empty()))
         {
             return Err(conflict());
@@ -476,11 +482,20 @@ fn by_dir(store: &Store, s: &mut Session) -> Res<()> {
 /// registered row and the current tmux session name
 pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     let mut s = p.s.clone();
+    // Two plans for the same unregistered pane can have different session IDs.
+    let _session = crate::router::lock_shift(&s.id)?;
+    let claim = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(crate::paths::inbox_dir().join("adopt.lock"))
+        .map_err(|e| e.to_string())?;
+    claim.lock().map_err(|e| e.to_string())?;
     let target = &p.pane;
     let world = World::read();
     let current = world.panes.iter().find(|v| v.sid == p.sid && v.pane == p.pane && !v.dead);
     if current.is_none_or(|v| proc::agent_at(&world.kids, v.pid).map_or(v.pid, |r| r.1) != p.pid)
         || world.panes.iter().any(|v| v.id == s.id || v.sid == p.sid && !v.id.is_empty())
+        || session::elsewhere(&s.id).is_some()
         || store.sessions(true)?.iter().find(|o| o.id == s.id) != p.previous.as_ref()
     {
         return Err(t!("接管目标已改变", "adoption target changed").into());
@@ -494,6 +509,7 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
         let _ = backend::get().unmark(&p.sid, target, backend::Unmark::Undo);
         return Err(e);
     }
+    drop(claim);
     backend::get().ensure_keys(&crate::plugin::hotkey_binds);
     let (_, r) = runtime::update(&s.id, |r| {
         r.locked = s.title_locked;
