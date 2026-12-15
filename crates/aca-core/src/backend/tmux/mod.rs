@@ -479,9 +479,24 @@ fn parse_client_pids(out: &str) -> Vec<(u32, String)> {
 
 /// The words that attach a terminal to `target` on aca's tmux server (a pane: its window and pane become the session's
 /// current ones), for another program's terminal to run: aca's Tern plugin shows a session that runs in tmux in a Tern tab
-/// this way. tmux as [`bin`] finds it, on the server `ACA_TMUX_SOCKET` names
+/// this way. Prefers the absolute path of tmux found via [`bin`] and `PATH` (another shell may not share aca's `PATH`),
+/// on the server `ACA_TMUX_SOCKET` names
 pub fn attach_words(target: &str) -> Vec<String> {
-    attach_words_on(&bin().to_string_lossy(), std::env::var("ACA_TMUX_SOCKET").ok().as_deref(), target)
+    let tmux = attach_bin(bin(), std::env::var_os("PATH").as_deref());
+    attach_words_on(&tmux.to_string_lossy(), std::env::var("ACA_TMUX_SOCKET").ok().as_deref(), target)
+}
+
+/// Resolves [`bin`] to an absolute path for handing off to another shell: keeps an already-absolute path, else looks up
+/// the first absolute `tmux` on `path` in `PATH` order, falling back to `resolved`
+fn attach_bin(resolved: &std::path::Path, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    if resolved.is_absolute() {
+        return resolved.to_path_buf();
+    }
+    let Some(path) = path else {
+        return resolved.to_path_buf();
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    found(None, &dirs).filter(|p| p.is_absolute()).unwrap_or_else(|| resolved.to_path_buf())
 }
 
 fn attach_words_on(bin: &str, socket: Option<&str>, target: &str) -> Vec<String> {
@@ -860,6 +875,46 @@ mod tests {
         assert_eq!(attach_words_on("tmux", None, "%12"), ["tmux", "-u", "attach-session", "-t", "%12"]);
         assert_eq!(attach_words_on("/opt/homebrew/bin/tmux", Some(""), "%3"), ["/opt/homebrew/bin/tmux", "-u", "attach-session", "-t", "%3"]);
         assert_eq!(attach_words_on("tmux", Some("lab"), "%3"), ["tmux", "-u", "-Llab", "attach-session", "-t", "%3"]);
+    }
+
+    #[test]
+    fn attaching_from_another_terminal_prefers_absolute_tmux_from_path_in_order() {
+        let dir = std::env::temp_dir().join(format!("aca-tmux-attach-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (first, second, usual, empty) = (dir.join("first"), dir.join("second"), dir.join("usual"), dir.join("empty"));
+        for d in [&first, &second, &usual, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(first.join("tmux"), "").unwrap();
+        std::fs::write(second.join("tmux"), "").unwrap();
+        std::fs::write(usual.join("tmux"), "").unwrap();
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs.iter().map(|d| d.as_path())).unwrap();
+
+        // On PATH: bin()/found() keeps bare "tmux", while attach handoff resolves the first PATH hit's absolute path
+        let on_path = path(&[&empty, &first, &second]);
+        let resolved = found(Some(&on_path), std::slice::from_ref(&usual)).unwrap_or_else(|| "tmux".into());
+        assert_eq!(resolved, PathBuf::from("tmux"));
+        let tmux = attach_bin(&resolved, Some(&on_path));
+        assert_eq!(tmux, first.join("tmux"));
+        let want = first.join("tmux").to_string_lossy().into_owned();
+        assert_eq!(
+            attach_words_on(&tmux.to_string_lossy(), Some("lab"), "%7"),
+            [want.as_str(), "-u", "-Llab", "attach-session", "-t", "%7"]
+        );
+        let reversed = path(&[&second, &first]);
+        assert_eq!(attach_bin(&resolved, Some(&reversed)), second.join("tmux"));
+
+        // Missing from PATH: keeps the absolute fallback from usual
+        let off_path = path(&[&empty]);
+        let from_usual = found(Some(&off_path), std::slice::from_ref(&usual)).unwrap_or_else(|| "tmux".into());
+        assert_eq!(attach_bin(&from_usual, Some(&off_path)), usual.join("tmux"));
+
+        // Nowhere: falls back to bare "tmux"
+        let missing = found(Some(&off_path), std::slice::from_ref(&empty)).unwrap_or_else(|| "tmux".into());
+        assert_eq!(attach_bin(&missing, Some(&off_path)), PathBuf::from("tmux"));
+        assert_eq!(attach_bin(&missing, None), PathBuf::from("tmux"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
