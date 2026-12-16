@@ -1,9 +1,10 @@
 //! One Tern window's JSON Lines stream and long-lived host connection.
 
 use std::io::{self, BufRead, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,16 +12,18 @@ use aca_core::{backend::tern, paths, proc, tr};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::host::control::{ControlClient, EndpointKey, Message, Origin, Role};
+use crate::host::control::{ControlClient, EndpointKey, Message, Origin, Role, Wake};
 
-const RETRY_MS: [u64; 6] = [10, 25, 50, 100, 250, 500];
+const RETRY_MS: [u64; 8] = [10, 25, 50, 100, 250, 500, 1000, 2000];
 const RETURN_TTL: Duration = Duration::from_secs(15);
+const VISIT_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Input {
     Focus { active: bool },
     CtrlQ { origin: String, return_id: Option<String> },
+    Visit { pane: String },
     Refresh,
     Ping,
 }
@@ -41,31 +44,101 @@ struct State {
     focus: Option<bool>,
     ctrl_q: Option<Return>,
     refresh: bool,
+    reconnect_now: bool,
     pings: usize,
     eof: bool,
 }
 
 impl State {
-    fn push(&mut self, input: Input) {
+    fn push(&mut self, input: Input) -> Option<String> {
         match input {
-            Input::Focus { active } => self.focus = Some(active),
+            Input::Focus { active } => {
+                self.focus = Some(active);
+                self.reconnect_now = true;
+            }
             Input::CtrlQ { origin, return_id } => {
                 if origin.is_empty() || !origin.bytes().all(|b| b.is_ascii_digit()) {
-                    return;
+                    return None;
                 }
                 let id = return_id.filter(|s| !s.is_empty()).unwrap_or_else(paths::short_id);
                 self.focus = Some(true);
                 self.ctrl_q = Some(Return { pane: origin, id, expires: Instant::now() + RETURN_TTL });
+                self.reconnect_now = true;
             }
-            Input::Refresh => self.refresh = true,
+            Input::Visit { pane } => {
+                if !pane.is_empty() && pane.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(pane);
+                }
+            }
+            Input::Refresh => {
+                self.refresh = true;
+                self.reconnect_now = true;
+            }
             Input::Ping => self.pings += 1,
         }
+        None
     }
 
     // Focus has no receipt. Retain just the latest return for replay on a new connection.
     fn pending_return(&mut self, sent: Option<&str>) -> Option<Return> {
         self.ctrl_q.take_if(|r| r.expires <= Instant::now());
         self.ctrl_q.as_ref().filter(|r| Some(r.id.as_str()) != sent).cloned()
+    }
+}
+
+#[derive(Default)]
+struct VisitState {
+    pending: Option<(String, Instant)>,
+    eof: bool,
+}
+
+struct VisitQueue {
+    state: Mutex<VisitState>,
+    cvar: Condvar,
+    debounce: Duration,
+}
+
+impl VisitQueue {
+    fn new(debounce: Duration) -> Self {
+        Self { state: Mutex::default(), cvar: Condvar::new(), debounce }
+    }
+
+    fn schedule(&self, pane: String) {
+        let mut guard = self.state.lock().unwrap();
+        if !guard.eof {
+            guard.pending = Some((pane, Instant::now() + self.debounce));
+            self.cvar.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.eof = true;
+        guard.pending = None;
+        self.cvar.notify_one();
+    }
+
+    fn run(&self, mut visit: impl FnMut(&str)) {
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            if guard.eof {
+                return;
+            }
+            let Some((_, at)) = guard.pending.as_ref() else {
+                guard = self.cvar.wait(guard).unwrap();
+                continue;
+            };
+            let now = Instant::now();
+            if *at > now {
+                let wait = at.saturating_duration_since(now);
+                guard = self.cvar.wait_timeout(guard, wait).unwrap().0;
+                continue;
+            }
+            let Some((pane, _)) = guard.pending.take() else { continue };
+            drop(guard);
+            visit(&pane);
+            guard = self.state.lock().unwrap();
+        }
     }
 }
 
@@ -99,7 +172,7 @@ impl Link {
     }
 
     fn alive(&self, path: &Path) -> bool {
-        self.pid.is_none_or(proc::alive) && socket_id(path).ok() == Some(self.socket)
+        !self.client.peer_closed() && self.pid.is_none_or(proc::alive) && socket_id(path).ok() == Some(self.socket)
     }
 
     fn send(&mut self, focus: Option<bool>, ctrl_q: Option<Return>, refresh: bool) -> io::Result<()> {
@@ -124,21 +197,47 @@ impl Link {
     }
 }
 
-fn serve(key: EndpointKey, shared: &Mutex<State>, mut out: impl Write) -> io::Result<()> {
+fn wait_event(wake: &Wake, client: Option<&ControlClient>, timeout: Option<Duration>) {
+    let ms = timeout.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i32);
+    let mut fds = [
+        libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: client.map_or(-1, ControlClient::as_raw_fd), events: libc::POLLIN, revents: 0 },
+    ];
+    let count = if client.is_some() { 2 } else { 1 };
+    // SAFETY: wake and any active client stream stay open for the entire poll.
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), count, ms) };
+}
+
+fn write_line(out: &Mutex<impl Write>, line: &serde_json::Value) -> io::Result<()> {
+    let mut guard = out.lock().unwrap();
+    writeln!(*guard, "{line}")?;
+    guard.flush()
+}
+
+fn serve(key: EndpointKey, shared: &Mutex<State>, wake: &Wake, out: &Mutex<impl Write>) -> io::Result<()> {
     let path = key.socket_path()?;
     let mut link = None;
     let mut retry = Instant::now();
     let mut step = 0;
     loop {
-        if shared.lock().unwrap().eof {
-            return Ok(());
+        wake.drain();
+        let reconnect = {
+            let mut state = shared.lock().unwrap();
+            if state.eof {
+                return Ok(());
+            }
+            std::mem::take(&mut state.reconnect_now)
+        };
+        if link.is_none() && reconnect {
+            retry = Instant::now();
+            step = 0;
         }
         let due = Instant::now() >= retry;
         if link.is_none()
             && due
             && let Ok(new) = Link::connect(&key, &path)
         {
-            writeln!(out, "{}", json!({"op":"ready", "pane":new.client.pane, "instance":new.client.instance}))?;
+            write_line(out, &json!({"op":"ready", "pane":new.client.pane, "instance":new.client.instance}))?;
             link = Some(new);
             step = 0;
         }
@@ -152,33 +251,43 @@ fn serve(key: EndpointKey, shared: &Mutex<State>, mut out: impl Write) -> io::Re
         let ctrl_q = link.as_ref().and_then(|host| state.pending_return(host.returned.as_deref()));
         let refresh = link.is_some() && std::mem::take(&mut state.refresh);
         drop(state);
+        let was_offline = link.is_none();
         if let Some(host) = &mut link
             && (!host.alive(&path) || host.send(focus, ctrl_q, refresh).is_err())
         {
             shared.lock().unwrap().refresh |= refresh;
             link = None;
-            writeln!(out, "{}", json!({"op":"disconnected"}))?;
+            retry = Instant::now() + Duration::from_millis(RETRY_MS[0]);
+            step = 1;
+            write_line(out, &json!({"op":"disconnected"}))?;
         }
         for _ in 0..pings {
             let client = link.as_ref().map(|h| &h.client);
-            writeln!(
+            write_line(
                 out,
-                "{}",
-                json!({
+                &json!({
                     "op":"pong", "connected":client.is_some(),
                     "pane":client.map(|c| &c.pane), "instance":client.map(|c| &c.instance)
-                })
+                }),
             )?;
         }
-        if link.is_none() && due {
+        if was_offline && link.is_none() && due {
             retry = Instant::now() + Duration::from_millis(RETRY_MS[step]);
             step = (step + 1).min(RETRY_MS.len() - 1);
         }
-        thread::park_timeout(if link.is_some() { Duration::from_millis(250) } else { retry.saturating_duration_since(Instant::now()) });
+        // Block indefinitely while connected; the kernel wakes client_fd on server exit or SIGKILL.
+        let timeout = link.is_none().then(|| retry.saturating_duration_since(Instant::now()));
+        wait_event(wake, link.as_ref().map(|h| &h.client), timeout);
     }
 }
 
-fn read_input(mut input: impl BufRead, shared: &Mutex<State>, worker: &thread::JoinHandle<()>) -> io::Result<()> {
+fn read_input(
+    mut input: impl BufRead,
+    shared: &Mutex<State>,
+    wake: &Wake,
+    visits: &VisitQueue,
+    worker: &thread::JoinHandle<()>,
+) -> io::Result<()> {
     // Leave room for the v1 envelope and origin fields within the control socket's 16 KiB limit.
     const LIMIT: u64 = 15 * 1024;
     let mut line = Vec::new();
@@ -192,8 +301,11 @@ fn read_input(mut input: impl BufRead, shared: &Mutex<State>, worker: &thread::J
             continue;
         }
         if let Ok(event) = serde_json::from_slice(&line) {
-            shared.lock().unwrap().push(event);
-            worker.thread().unpark();
+            if let Some(pane) = shared.lock().unwrap().push(event) {
+                visits.schedule(pane);
+            } else {
+                wake.wake();
+            }
         }
     }
     Ok(())
@@ -202,15 +314,32 @@ fn read_input(mut input: impl BufRead, shared: &Mutex<State>, worker: &thread::J
 fn stream() -> io::Result<()> {
     let key = super::endpoint()?;
     let shared = Arc::new(Mutex::new(State::default()));
+    let wake = Arc::new(Wake::new()?);
+    let visits = Arc::new(VisitQueue::new(VISIT_DEBOUNCE));
+    let out = Arc::new(Mutex::new(io::stdout()));
     let state = shared.clone();
+    let worker_wake = wake.clone();
+    let worker_out = out.clone();
     let (tx, rx) = mpsc::channel();
     let worker = thread::Builder::new().name("tern-bridge".into()).spawn(move || {
-        let _ = tx.send(serve(key, &state, io::stdout()));
+        let _ = tx.send(serve(key, &state, &worker_wake, &worker_out));
     })?;
-    // The CLI exits on EOF even if the control handshake or a receipt is blocked for seconds.
-    let result = read_input(io::stdin().lock(), &shared, &worker);
+    let visit_queue = visits.clone();
+    let visit_out = out.clone();
+    let _visit_worker = thread::Builder::new().name("tern-visit".into()).spawn(move || {
+        visit_queue.run(|pane| {
+            if let Ok(v) = super::cli::visit_pane(pane)
+                && let (Some(id), Some(title)) = (v.id, v.title)
+            {
+                let _ = write_line(&visit_out, &json!({"op":"visited", "pane":pane, "id":id, "title":title}));
+            }
+        });
+    })?;
+    // The CLI exits on EOF even if the control handshake, a receipt, or a visit call is in flight.
+    let result = read_input(io::stdin().lock(), &shared, &wake, &visits, &worker);
     shared.lock().unwrap().eof = true;
-    worker.thread().unpark();
+    wake.wake();
+    visits.close();
     result?;
     match rx.recv_timeout(Duration::from_millis(20)) {
         Ok(result) => result,
@@ -400,6 +529,30 @@ mod tests {
         state.ctrl_q.as_mut().unwrap().expires = Instant::now();
         assert!(state.pending_return(None).is_none());
         assert_eq!(state.focus, Some(true));
+    }
+
+    #[test]
+    fn visit_queue_coalesces_rapid_switches_and_cancels_on_close() {
+        let queue = Arc::new(VisitQueue::new(Duration::from_millis(40)));
+        let (tx, rx) = mpsc::channel();
+        let worker_q = queue.clone();
+        let handle = thread::spawn(move || {
+            worker_q.run(|pane| {
+                let _ = tx.send(pane.to_owned());
+            });
+        });
+        queue.schedule("10".into());
+        thread::sleep(Duration::from_millis(10));
+        queue.schedule("20".into());
+        thread::sleep(Duration::from_millis(10));
+        queue.schedule("30".into());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "30");
+        assert!(rx.try_recv().is_err());
+        // Closing before debounce elapses drops the pending visit and exits promptly.
+        queue.schedule("40".into());
+        queue.close();
+        handle.join().unwrap();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

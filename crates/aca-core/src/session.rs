@@ -720,11 +720,15 @@ fn verify_tern_tmux_block_in(
 
 /// Verifies that Tern `block` is live and in front in this window and its live tmux client displays a live aca tmux pane.
 pub fn verify_tern_tmux_block(block: &str) -> Res<(String, TmuxTarget, Run)> {
+    // Skip Tern and extra tmux subprocesses on plain shell tabs when no tmux client is attached.
+    let clients = backend::tmux::try_live_clients()?;
+    if clients.is_empty() {
+        return Err(t!("没有正在连接的 tmux 客户端", "no live tmux clients").into());
+    }
     let world = backend::tern::try_world()?;
     check_front_tern_block(&world, block)?;
     let pids = backend::tern::block_pids(block)?;
     let tmux_server = backend::tmux::try_server()?;
-    let clients = backend::tmux::try_live_clients()?;
     let panes = backend::tmux::try_panes()?;
     let mut kids = None;
     verify_tern_tmux_block_in(block, &world, &tmux_server, &panes, &clients, |pid| client_in_block(pids, pid, &mut kids), runtime::try_load)

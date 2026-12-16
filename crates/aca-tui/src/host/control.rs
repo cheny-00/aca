@@ -359,6 +359,24 @@ impl ControlClient {
         }
         Ok(Some(receipt.status))
     }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.reader.get_ref().as_raw_fd()
+    }
+
+    /// True once the server has closed or aborted this connection, without consuming unread bytes.
+    pub fn peer_closed(&self) -> bool {
+        let mut byte = 0u8;
+        // SAFETY: byte points to 1 writable byte and fd belongs to the live client stream.
+        let n = unsafe { libc::recv(self.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        if n == 0 {
+            return true;
+        }
+        if n > 0 {
+            return false;
+        }
+        !matches!(io::Error::last_os_error().kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+    }
 }
 
 #[derive(Debug)]

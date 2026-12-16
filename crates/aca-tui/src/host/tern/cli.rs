@@ -462,6 +462,41 @@ fn visit_block(store: &Store, block: &str) -> String {
     if ok { id } else { String::new() }
 }
 
+#[derive(Default)]
+pub(super) struct Visited {
+    pub seen: String,
+    pub id: Option<String>,
+    pub title: Option<String>,
+}
+
+pub(super) fn visit_pane(block: &str) -> Res<Visited> {
+    if block.is_empty() || !block.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Visited::default());
+    }
+    let store = Store::open_scoped()?;
+    let seen = visit_block(&store, block);
+    if seen.is_empty() {
+        return Ok(Visited::default());
+    }
+    // Report native Tern session identity so the plugin can remember `in_block` for ⌥⌘T reopen without `aca tern jump`.
+    let native = tern::marks().iter().any(|(id, m)| id == &seen && m.pane == block);
+    let (id, title) = if native && let Ok(s) = store.get(&seen) {
+        (Some(s.id), Some(s.title))
+    } else {
+        (None, None)
+    };
+    Ok(Visited { seen, id, title })
+}
+
+fn visit_cmd(args: &[String]) -> Res<Value> {
+    let block = args.first().map(String::as_str).unwrap_or("");
+    let v = visit_pane(block)?;
+    Ok(match (v.id, v.title) {
+        (Some(id), Some(title)) => json!({ "seen": v.seen, "pane": block, "id": id, "title": title }),
+        _ => json!({ "seen": v.seen }),
+    })
+}
+
 fn jump_json(args: &[String]) -> Res<Value> {
     let store = Store::open_scoped()?;
     let visit = opt(args, "--visit").unwrap_or_default();
@@ -1678,7 +1713,7 @@ fn context_cmd(args: &[String]) -> Res<Value> {
 /// `aca tern <verb> …`: prints what the verb gives as one line of JSON; an error goes to standard error, status 1
 pub fn run(args: &[String]) -> i32 {
     let (verb, rest) = args.split_first().map(|(v, r)| (v.as_str(), r)).unwrap_or(("", &[]));
-    let worker = matches!(verb, "tui" | "bridge")
+    let worker = matches!(verb, "tui" | "bridge" | "visit")
         || (backend::get().kind() == tmux::Tmux.kind()
             && (matches!(verb, "info" | "diff" | "reply")
                 || (verb == "op" && matches!(rest.first().map(String::as_str), Some("stop" | "restart" | "rm")))));
@@ -1688,6 +1723,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     let out = match verb {
         "jump" => jump_json(rest),
+        "visit" => visit_cmd(rest),
         "next" => next(rest),
         "tui" => tui_home(rest),
         "bridge" => match bridge::run() {
@@ -1712,8 +1748,8 @@ pub fn run(args: &[String]) -> i32 {
         "op" => op(rest),
         "context" => context_cmd(rest),
         _ => Err(tr!(
-            "aca tern jump | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
-            "aca tern jump | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
+            "aca tern jump | visit <格子> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
+            "aca tern jump | visit <block> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
         )),
     };
     match out {
