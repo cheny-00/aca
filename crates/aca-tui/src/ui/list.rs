@@ -1109,9 +1109,32 @@ pub(super) fn preview_head(
         tail.push((format!("  {b}"), dim()));
     }
     tail.extend(stats);
+    // Keep the compact host/backend badge on the header line (above the preview divider rule) instead of emitting an extra body row.
+    // Omit "local" for local sessions; show "host:" only for non-local hosts.
+    if !s.host.is_empty() || s.backend.is_some() || s.last_backend.is_some() {
+        let remote = !s.host.is_empty() && s.host != "local";
+        let (b_val, b_style) = match (s.backend, s.last_backend) {
+            (Some(k), _) => (
+                k.as_str().to_string(),
+                if crate::host::adapter(k).accent_badge() { Style::new().fg(theme::pal().accent) } else { dim() },
+            ),
+            (None, Some(k)) => (k.as_str().to_string(), dim()),
+            (None, None) => (String::new(), dim()),
+        };
+        if remote || !b_val.is_empty() {
+            tail.push(("  · ".into(), dim()));
+            if remote {
+                let prefix = if b_val.is_empty() { s.host.clone() } else { format!("{}:", s.host) };
+                tail.push((prefix, dim()));
+            }
+            if !b_val.is_empty() {
+                tail.push((b_val, b_style));
+            }
+        }
+    }
     let width = |v: &[(String, Style)]| v.iter().map(|(t, _)| t.width()).sum::<usize>();
     // Once the rest fits, the directory gets the remaining room, cut from the left (the last level is the most useful: …/app), so the
-    // branch and the changes survive when narrow
+    // branch, changes and backend tag survive when narrow
     let room = w.saturating_sub(used + 3 + width(&tail));
     let mut pieces = vec![];
     if room >= 5 {
@@ -1121,19 +1144,6 @@ pub(super) fn preview_head(
     }
     pieces.extend(tail);
     let mut out = vec![fit_line([vec![(word, sty)], pieces].concat(), w)];
-    if !s.host.is_empty() || s.backend.is_some() || s.last_backend.is_some() {
-        let host = if s.host.is_empty() { "local" } else { s.host.as_str() };
-        let (b_label, b_val, b_style) = match (s.backend, s.last_backend) {
-            (Some(k), _) => (
-                t!("后端", "backend"),
-                k.as_str().to_string(),
-                if crate::host::adapter(k).accent_badge() { Style::new().fg(theme::pal().accent) } else { dim() },
-            ),
-            (None, Some(k)) => (t!("上次后端", "last backend"), k.as_str().to_string(), dim()),
-            (None, None) => (t!("后端", "backend"), t!("已停止", "stopped").to_string(), dim()),
-        };
-        out.push(fit_line(vec![(tr!("主机 {host} · {b_label} ", "host {host} · {b_label} "), dim()), (b_val, b_style)], w));
-    }
     if let Some(x) = &s.sub {
         let kind = if x.split { t!("拆分的窗格", "split pane") } else { t!("窗口", "window") };
         out.push(Line::styled(
@@ -1227,22 +1237,28 @@ fn note_lines(text: &str, editing: Pen, w: usize, room: usize, cap: usize) -> Ve
     out
 }
 
-/// The preview drops Claude's input box and bottom status bar, keeping only the conversation. Not cut while it waits for you: that box is
-/// exactly what to look at.
+/// Cleans captured ANSI screen lines for preview or copy: drops the bottom composer/status bar (unless `asking`) and terminal tips.
+pub(super) fn clean_screen(screen: &[String], agent: Agent, asking: bool) -> Vec<Styled> {
+    let lines = strip_prompt_for(ansi::parse_lines(screen), agent, asking);
+    quiet_preview(lines, agent)
+}
+
+/// The preview drops the agent's bottom input box and status bar, keeping only the conversation. Not cut while it waits for you: that
+/// box is exactly what to look at.
 pub(super) fn preview_lines(s: &Session) -> Vec<Styled> {
     // A subagent's "screen" is a few lines written from its record (see subagent.rs); there's no input box to cut
     if s.subagent.is_some() {
         return ansi::parse_lines(&s.screen);
     }
-    let lines = strip_prompt(ansi::parse_lines(&s.screen), s.state == State::Ask);
-    if s.agent == Agent::Claude { quiet_claude(lines) } else { lines }
+    clean_screen(&s.screen, s.agent, s.state == State::Ask)
 }
 
 /// Its agent isn't running and nothing of it is on screen: its pane is gone (stopped, the computer restarted, back from the trash)
 /// or kept no text. The preview then shows its last turn instead (see `turn_lines`); a pane that kept its last screen shows that
-/// screen as before, and one just starting (still blank) isn't shown an old turn
+/// screen as before, a pane whose screen hasn't been lazily captured yet waits for its capture, and one just starting (still blank)
+/// isn't shown an old turn
 pub(super) fn shows_turn(s: &Session) -> bool {
-    s.subagent.is_none() && starts(s) && s.screen.iter().all(|l| ansi::strip(l).trim().is_empty())
+    s.subagent.is_none() && starts(s) && !s.screen_stale && s.screen.iter().all(|l| ansi::strip(l).trim().is_empty())
 }
 
 /// The last turn, for a session with nothing on screen: what you said (after ❯, at most three lines) and its reply laid out from the
@@ -1279,34 +1295,41 @@ pub(super) fn turn_lines(t: &diff::Turn, w: usize, h: usize) -> Vec<Line<'static
     out
 }
 
-/// Lines on Claude's screen meant for its own terminal, useless in the preview, yet often taking the most visible last lines:
-/// hints like "(ctrl+o to expand)" that can't be pressed in the preview; the compacted-while-idle line ("Compacted while idle …",
-/// folded into two lines when narrow, the second holding only settings.json); files and skills listed as brought back after compaction
-/// ("⎿  Referenced file …"
-/// "⎿  Read <path> (12 lines)" "⎿  Skills restored (…)"; the file-reading tool's own result is "⎿  Read 12 lines", without path and
-/// parentheses, left alone);
-/// a hook's success line ("PostCompact […aca hook claude] completed successfully", mostly aca's own hook)
-fn quiet_claude(lines: Vec<Styled>) -> Vec<Styled> {
+/// Lines meant for the agent's own terminal, useless in the preview, yet often taking the most visible last lines:
+/// - hints like "(ctrl+o to expand)" that can't be pressed in the preview (Claude and Antigravity);
+/// - terminal tips ("⎿  Tip: …" in Claude, "└ Tip: …" in Antigravity);
+/// - Claude's compacted-while-idle note ("Compacted while idle …", folded into two lines when narrow, the second holding only
+///   settings.json), restored files/skills ("⎿  Referenced file …", "⎿  Read <path> (12 lines)", "⎿  Skills restored (…)"),
+///   and hook success chatter ("PostCompact […aca hook claude] completed successfully").
+fn quiet_preview(lines: Vec<Styled>, agent: Agent) -> Vec<Styled> {
+    if !matches!(agent, Agent::Claude | Agent::Agy) {
+        return lines;
+    }
     const HINTS: [&str; 3] = ["(ctrl+o to expand)", "(ctrl+r to expand)", "(ctrl+o to see full summary)"];
+    let claude = agent == Agent::Claude;
     let mut out: Vec<Styled> = Vec::with_capacity(lines.len());
     let mut idle_note = false;
     for mut l in lines {
         let text = ansi::plain(&l);
         let t = text.trim();
-        let attached = t.strip_prefix("⎿").map(str::trim_start).is_some_and(|r| {
-            r.starts_with("Referenced file ")
-                || r.starts_with("Skills restored (")
-                || (r.starts_with("Read ") && r.ends_with(" lines)") && r.contains(" ("))
-        });
-        let hook_ok = t.ends_with("] completed successfully") && t.contains(" [");
-        // "⎿  Tip: Run /install-github-app …": a tip for its own terminal, can't be acted on in the preview
-        let tip = t.strip_prefix("⎿").map(str::trim_start).is_some_and(|r| r.starts_with("Tip: "));
-        let tail_of_note = std::mem::take(&mut idle_note) && t.ends_with("settings.json") && !t.contains(' ');
-        if t.contains("Compacted while idle") {
-            idle_note = true;
-            continue;
+        let tip = t.strip_prefix(['⎿', '└']).map(str::trim_start).is_some_and(|r| r.starts_with("Tip: "));
+        if claude {
+            let attached = t.strip_prefix("⎿").map(str::trim_start).is_some_and(|r| {
+                r.starts_with("Referenced file ")
+                    || r.starts_with("Skills restored (")
+                    || (r.starts_with("Read ") && r.ends_with(" lines)") && r.contains(" ("))
+            });
+            let hook_ok = t.ends_with("] completed successfully") && t.contains(" [");
+            let tail_of_note = std::mem::take(&mut idle_note) && t.ends_with("settings.json") && !t.contains(' ');
+            if t.contains("Compacted while idle") {
+                idle_note = true;
+                continue;
+            }
+            if attached || hook_ok || tail_of_note {
+                continue;
+            }
         }
-        if attached || hook_ok || tail_of_note || tip {
+        if tip {
             continue;
         }
         for h in HINTS {
@@ -1332,26 +1355,105 @@ fn quiet_claude(lines: Vec<Styled>) -> Vec<Styled> {
     out
 }
 
-/// Drop the input box at the bottom and the status bar below it; not while it waits for you (that box is exactly what to look at)
-pub(super) fn strip_prompt(mut styled: Vec<Styled>, asking: bool) -> Vec<Styled> {
+/// Drop the input box at the bottom and the status bar below it; not while it waits for you (that box is exactly what to look at).
+/// Covers Claude (`❯` under a `─` bar), Antigravity CLI (`>` framed by top/bottom `─` bars above an `esc to cancel` / `? for shortcuts`
+/// footer, avoiding echoed `> user prompt` turns), and Codex (`›` above its status footer or bare/placeholder prompt at the tail).
+pub(super) fn strip_prompt_for(mut styled: Vec<Styled>, agent: Agent, asking: bool) -> Vec<Styled> {
     let lines: Vec<String> = styled.iter().map(ansi::plain).collect();
-    if !asking {
-        // Input box = separator line + "❯ …"; below it there may also be a status bar or a background task / agent list, so search up
-        // 20 lines
-        // The top border may have the session name embedded: "────── project-main-session ─"
+    if !asking && !lines.is_empty() {
+        // The top or bottom border may embed a session name or context badge:
+        // "────── project-main-session ─" or "────────────── ctx 23% ──"
         let is_bar = |l: &str| {
             let t = l.trim();
             t.starts_with("───") && t.chars().filter(|&c| c == '─').count() * 2 > t.chars().count()
         };
-        let from = lines.len().saturating_sub(20).max(1);
-        if let Some(p) = (from..lines.len()).rev().find(|&i| lines[i].trim_start().starts_with('❯') && is_bar(&lines[i - 1])) {
-            styled.truncate(p - 1);
+        let cut = find_claude_prompt(&lines, &is_bar)
+            .or_else(|| find_agy_prompt(&lines, &is_bar))
+            .or_else(|| find_codex_prompt(&lines, agent, &is_bar));
+        if let Some(at) = cut {
+            styled.truncate(at);
         }
     }
     while styled.last().is_some_and(|l| ansi::plain(l).trim().is_empty()) {
         styled.pop();
     }
     styled
+}
+
+/// Claude's bottom composer: separator line + "❯ …" within the last 20 lines.
+fn find_claude_prompt(lines: &[String], is_bar: &impl Fn(&str) -> bool) -> Option<usize> {
+    let from = lines.len().saturating_sub(20).max(1);
+    (from..lines.len()).rev().find(|&i| lines[i].trim_start().starts_with('❯') && is_bar(&lines[i - 1])).map(|p| p - 1)
+}
+
+/// Antigravity CLI's bottom composer: top bar + `>` prompt (possibly multiline) + bottom bar + `esc to cancel` / `? for shortcuts`
+/// footer. Requiring the closing bar and footer avoids mistaking an echoed `> user prompt` message under a short separator for the box.
+fn find_agy_prompt(lines: &[String], is_bar: &impl Fn(&str) -> bool) -> Option<usize> {
+    let is_prompt = |l: &str| {
+        let t = l.trim_start();
+        t == ">" || t.starts_with("> ") || t.starts_with(">\u{a0}")
+    };
+    let is_footer = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        low.contains("esc to cancel") || low.contains("? for shortcuts") || low.contains("esc to interrupt")
+    };
+    let tail_from = lines.len().saturating_sub(24);
+    let footer = (tail_from..lines.len())
+        .rev()
+        .filter(|&i| !lines[i].trim().is_empty())
+        .take(6)
+        .find(|&i| is_footer(&lines[i]))?;
+    let bot_from = footer.saturating_sub(5);
+    let bot = (bot_from..footer).rev().find(|&i| is_bar(&lines[i]))?;
+    let prompt_from = bot.saturating_sub(10).max(1);
+    let prompt = (prompt_from..bot).rev().find(|&i| is_prompt(&lines[i]) && is_bar(&lines[i - 1]))?;
+    // Ensure no unrelated horizontal bar sits between the prompt and the closing bottom bar.
+    if (prompt + 1..bot).any(|i| is_bar(&lines[i])) {
+        return None;
+    }
+    Some(prompt - 1)
+}
+
+/// Codex's bottom composer: `›` under a `─` bar, or `›` directly above a Codex status line (`% left` / `? for shortcuts` / queue
+/// hints), or a trailing bare/placeholder `› Ask Codex…` line with no conversation lines after it.
+fn find_codex_prompt(lines: &[String], agent: Agent, is_bar: &impl Fn(&str) -> bool) -> Option<usize> {
+    let is_prompt = |l: &str| {
+        let t = l.trim_start();
+        t == "›" || t.starts_with("› ") || t.starts_with("›\u{a0}")
+    };
+    let from = lines.len().saturating_sub(20).max(1);
+    if let Some(p) = (from..lines.len()).rev().find(|&i| is_prompt(&lines[i]) && is_bar(&lines[i - 1])) {
+        return Some(p - 1);
+    }
+    if !matches!(agent, Agent::Codex | Agent::None) {
+        return None;
+    }
+    let is_footer = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        low.contains("% left")
+            || low.contains("% context left")
+            || low.contains("? for shortcuts")
+            || low.contains("tab to queue")
+            || low.contains("shift+tab")
+    };
+    let last = (0..lines.len()).rev().find(|&i| !lines[i].trim().is_empty())?;
+    if is_footer(&lines[last]) {
+        let search_from = last.saturating_sub(8);
+        for i in (search_from..last).rev() {
+            let t = lines[i].trim_start();
+            if t.starts_with("• ") || t.starts_with("● ") {
+                break;
+            }
+            if is_prompt(&lines[i]) {
+                return Some(i);
+            }
+        }
+    }
+    let last_trimmed = lines[last].trim();
+    if is_prompt(&lines[last]) && (last_trimmed == "›" || last_trimmed.starts_with("› Ask Codex")) {
+        return Some(last);
+    }
+    None
 }
 
 impl App {
@@ -1419,7 +1521,7 @@ mod tests {
                 .split('\n')
                 .collect::<Vec<_>>(),
         );
-        let got: Vec<String> = quiet_claude(lines).iter().map(ansi::plain).collect();
+        let got: Vec<String> = quiet_preview(lines, Agent::Claude).iter().map(ansi::plain).collect();
         assert_eq!(
             got,
             [
@@ -1961,6 +2063,7 @@ mod tests {
             ran: 0,
             attached: false,
             screen: screen.iter().map(|s| s.to_string()).collect(),
+            screen_stale: false,
             pinned: false,
             noted: false,
             group_noted: false,
@@ -2033,6 +2136,111 @@ mod tests {
     fn preview_keeps_dialog_when_asking() {
         let screen = ["问题?", "❯ 1. 是", "  2. 否", "Enter to select"];
         assert_eq!(preview_lines(&sess(State::Ask, &screen)).len(), 4);
+    }
+
+    #[test]
+    fn agy_preview_strips_composer_and_terminal_tips_without_touching_echoed_user_prompts() {
+        let short_rule = "─".repeat(60);
+        let top_rule = "─".repeat(120);
+        let bot_rule = format!("{} ctx 23% ──", "─".repeat(109));
+        let screen = [
+            short_rule.as_str(),
+            "> 确立一下milestone, 以及合并时机, e2e方案",
+            "",
+            "○ Thought for 6.5s (Reviewing)",
+            "● Explored 1 file (core-local-accept.sh) (ctrl+o to expand)",
+            "❄ Targeting regression scripts... 46s",
+            "└ Tip: Use /settings to configure your environment.",
+            top_rule.as_str(),
+            ">",
+            bot_rule.as_str(),
+            "esc to cancel                                              auto · Gemini 4 Neon · xhigh · █ 70%(4d)",
+        ];
+        let mut s = sess(State::Running, &screen);
+        s.agent = Agent::Agy;
+        let got: Vec<String> = preview_lines(&s).iter().map(ansi::plain).collect();
+        assert_eq!(
+            got,
+            [
+                short_rule.as_str(),
+                "> 确立一下milestone, 以及合并时机, e2e方案",
+                "",
+                "○ Thought for 6.5s (Reviewing)",
+                "● Explored 1 file (core-local-accept.sh)",
+                "❄ Targeting regression scripts... 46s",
+            ]
+        );
+        // Idle composer (`? for shortcuts`) and multiline draft inside composer are stripped too
+        let idle = ["● 改好了", top_rule.as_str(), "> first draft line", "  second draft line", top_rule.as_str(), "? for shortcuts  auto"];
+        let mut s_idle = sess(State::Idle, &idle);
+        s_idle.agent = Agent::Agy;
+        assert_eq!(preview_lines(&s_idle).iter().map(ansi::plain).collect::<Vec<_>>(), ["● 改好了"]);
+        // Short turn with only an echoed user prompt under a separator and no closing bottom bar/footer: never stripped
+        let echoed_only = [short_rule.as_str(), "> 确立一下milestone", "● Thinking..."];
+        let mut s_echo = sess(State::Running, &echoed_only);
+        s_echo.agent = Agent::Agy;
+        assert_eq!(preview_lines(&s_echo).iter().map(ansi::plain).collect::<Vec<_>>(), echoed_only);
+        // Asking dialog is kept intact
+        let mut s_ask = sess(State::Ask, &screen);
+        s_ask.agent = Agent::Agy;
+        assert!(preview_lines(&s_ask).iter().map(ansi::plain).any(|l| l.contains("esc to cancel")));
+    }
+
+    #[test]
+    fn codex_preview_strips_composer_and_footer_without_touching_history() {
+        let with_footer = ["› 写一篇长文", "• ok", "  Worked for 5s • 2:35 AM", "› Ask Codex to do anything", "  Context 97% left"];
+        let mut s = sess(State::Idle, &with_footer);
+        s.agent = Agent::Codex;
+        assert_eq!(
+            preview_lines(&s).iter().map(ansi::plain).collect::<Vec<_>>(),
+            ["› 写一篇长文", "• ok", "  Worked for 5s • 2:35 AM"]
+        );
+        let trailing_placeholder = ["› 写一篇长文", "", "• Working (1m 05s • esc to interrupt)", "", "› Ask Codex to do anything"];
+        let mut s_run = sess(State::Running, &trailing_placeholder);
+        s_run.agent = Agent::Codex;
+        assert_eq!(
+            preview_lines(&s_run).iter().map(ansi::plain).collect::<Vec<_>>(),
+            ["› 写一篇长文", "", "• Working (1m 05s • esc to interrupt)"]
+        );
+        // A sent user message alone with no footer and not a placeholder is kept
+        let sent_only = ["› 写一篇长文"];
+        let mut s_sent = sess(State::Running, &sent_only);
+        s_sent.agent = Agent::Codex;
+        assert_eq!(preview_lines(&s_sent).iter().map(ansi::plain).collect::<Vec<_>>(), sent_only);
+    }
+
+    #[test]
+    fn preview_head_folds_host_and_backend_onto_the_header_line() {
+        let text = |l: &[Line]| l.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>();
+        let mut s = mk("闲", "work", State::Idle, 70);
+        s.dir = "/p/work".into();
+        s.info = "Path: /p/work\nBranch: feat".into();
+        s.host = "local".into();
+        s.backend = Some(aca_core::backend::Kind::Tern);
+        s.last_backend = Some(aca_core::backend::Kind::Tern);
+        let lines = preview_head(&s, None, None, false, 80, 10);
+        assert_eq!(text(&lines), ["空闲 · 1 分钟前   /p/work  feat  · tern", ""]);
+        assert_eq!(lines[0].spans.last().unwrap().style.fg, Some(theme::pal().accent));
+        // Stopped local session keeps a dim last-backend badge on the same header line
+        s.state = State::Stopped;
+        s.backend = None;
+        let stopped = preview_head(&s, None, None, false, 80, 10);
+        assert_eq!(text(&stopped), ["已停止   /p/work  feat  · tern", ""]);
+        assert_eq!(stopped[0].spans.last().unwrap().style, dim());
+        // Remote host includes host:backend on the header line
+        s.state = State::Idle;
+        s.host = "prod".into();
+        s.backend = Some(aca_core::backend::Kind::Tern);
+        assert_eq!(text(&preview_head(&s, None, None, false, 80, 10)), ["空闲 · 1 分钟前   /p/work  feat  · prod:tern", ""]);
+        // Side-by-side preview renders the backend tag above the header rule, never as a body row
+        s.host = "local".into();
+        s.screen = vec!["hello body".into()];
+        let mut app = App::new(String::new(), vec![s]);
+        let rows = reader_rows(&mut app, 130, 12);
+        let tern_row = rows.iter().position(|r| r.contains("· tern")).expect("header should show · tern");
+        let rule_row = rows.iter().position(|r| r.trim_end().ends_with("────────")).expect("header divider rule");
+        assert!(tern_row < rule_row, "backend badge should sit above the divider rule:\n{}", rows.join("\n"));
+        assert!(!rows.iter().any(|r| r.contains("主机 local")), "should not render a separate host row:\n{}", rows.join("\n"));
     }
 
     #[test]

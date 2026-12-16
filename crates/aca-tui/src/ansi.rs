@@ -236,28 +236,123 @@ pub fn plain(line: &Styled) -> String {
 
 /// Wrap by display width (Chinese takes two cells). English breaks at spaces where it can; a URL that fits on one line is
 /// moved whole to the next line rather than broken in the middle (on a phone you long-press a URL to open it, and a broken one
-/// isn't recognized whole)
+/// isn't recognized whole). Pure decorative horizontal rules are clipped instead of wrapping into short orphan stubs.
 pub fn wrap(lines: &[Styled], width: usize) -> Vec<Styled> {
     wrap_rows(lines, width).0
 }
 
+/// Preview-oriented wrap: in addition to `wrap`, preserves leading indentation on wrapped prose continuations and right-truncates
+/// pre-formatted tree/table lines (box-drawing junctions, `├─`/`└─` branches, multi-column `│` rows) with `…` so narrow preview
+/// panes don't shatter diagrams or double-wrapped paragraphs.
+pub fn wrap_preview(lines: &[Styled], width: usize) -> Vec<Styled> {
+    wrap_rows_opts(lines, width, true).0
+}
+
 /// Like `wrap`, also giving the wrapped row each original line starts at (for jumping by file in the diff)
 pub fn wrap_rows(lines: &[Styled], width: usize) -> (Vec<Styled>, Vec<usize>) {
+    wrap_rows_opts(lines, width, false)
+}
+
+fn is_rule_char(c: char) -> bool {
+    matches!(c, '─' | '━' | '═')
+}
+
+/// Decorative horizontal rule (`────…`, `════…`, `━━━━…`, including borders with an embedded short badge/title):
+/// starts with a rule glyph, has at least 8 rule glyphs, and rule glyphs make up more than half of non-whitespace characters.
+fn is_rule_line(cells: &[(char, &Seg)]) -> bool {
+    let mut non_ws = 0usize;
+    let mut rules = 0usize;
+    let mut first = None;
+    for &(c, _) in cells {
+        if c.is_whitespace() {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(c);
+        }
+        non_ws += 1;
+        if is_rule_char(c) {
+            rules += 1;
+        }
+    }
+    first.is_some_and(is_rule_char) && rules >= 8 && rules * 2 > non_ws
+}
+
+/// Pre-formatted ASCII tree, box border, or table row whose visual alignment breaks if wrapped back to column 0.
+/// Deliberately excludes a standalone `└ ` tip/note prefix so normal prose notes still wrap.
+fn is_structured_line(cells: &[(char, &Seg)]) -> bool {
+    let mut bars = 0usize;
+    for (i, &(c, _)) in cells.iter().enumerate() {
+        if matches!(
+            c,
+            '├' | '┤' | '┬' | '┴' | '┼' | '┌' | '┐' | '┘' | '╠' | '╣' | '╦' | '╩' | '╬' | '╔' | '╗' | '╝' | '┣' | '┫' | '┳' | '┻' | '╋' | '┏' | '┓' | '┛'
+        ) {
+            return true;
+        }
+        if matches!(c, '└' | '┗' | '╚') && cells.get(i + 1).is_some_and(|&(next, _)| is_rule_char(next)) {
+            return true;
+        }
+        if matches!(c, '│' | '┃' | '║') {
+            bars += 1;
+            if bars >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clip_cells(cells: &[(char, &Seg)], width: usize, ellipsis: bool) -> Styled {
+    let limit = if ellipsis { width.saturating_sub(1) } else { width };
+    let mut row: Vec<(char, &Seg)> = Vec::with_capacity(cells.len().min(width));
+    let mut w = 0usize;
+    for &(c, seg) in cells {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > limit {
+            break;
+        }
+        row.push((c, seg));
+        w += cw;
+    }
+    let mut out = collect(&row);
+    if ellipsis && width > 0 {
+        let st = State { style: Style::default().add_modifier(Modifier::DIM), link: None };
+        push(&mut out, '…', &st);
+    }
+    out
+}
+
+fn wrap_rows_opts(lines: &[Styled], width: usize, preview: bool) -> (Vec<Styled>, Vec<usize>) {
     let mut out = vec![];
     let mut starts = Vec::with_capacity(lines.len());
     if width == 0 {
         return (out, starts);
     }
+    let pad_seg = Seg { text: " ".into(), style: Style::default(), link: None };
+    let width_of = |r: &[(char, &Seg)]| r.iter().map(|(c, _)| c.width().unwrap_or(0)).sum::<usize>();
     for line in lines {
         starts.push(out.len());
         // Spread into single characters, so it's easy to back up to a break point
         let cells: Vec<(char, &Seg)> = line.iter().flat_map(|s| s.text.chars().map(move |c| (c, s))).collect();
+        let total_w = width_of(&cells);
+        if total_w > width {
+            if is_rule_line(&cells) {
+                out.push(clip_cells(&cells, width, false));
+                continue;
+            }
+            if preview && is_structured_line(&cells) {
+                out.push(clip_cells(&cells, width, true));
+                continue;
+            }
+        }
+        let indent = if preview { cells.iter().take_while(|&&(c, _)| c == ' ').count() } else { 0 };
+        let hang = if preview && indent > 0 && indent < cells.len() && width >= 8 { indent.min(width / 4) } else { 0 };
         let mut row: Vec<(char, &Seg)> = vec![];
-        let mut w = 0;
-        let width_of = |r: &[(char, &Seg)]| r.iter().map(|(c, _)| c.width().unwrap_or(0)).sum::<usize>();
+        let mut lead_len = 0usize;
+        let mut w = 0usize;
         for (i, &(c, seg)) in cells.iter().enumerate() {
             let cw = c.width().unwrap_or(0);
-            if w + cw > width && !row.is_empty() {
+            if w + cw > width && row.len() > lead_len {
                 // Only spaces left (Claude pads diff lines to the pane width with background-colored spaces): no new row just for them
                 if cells[i..].iter().all(|&(x, _)| x == ' ') {
                     break;
@@ -265,7 +360,17 @@ pub fn wrap_rows(lines: &[Styled], width: usize) -> (Vec<Styled>, Vec<usize>) {
                 if c == ' ' {
                     out.push(collect(&row));
                     row.clear();
+                    lead_len = 0;
                     w = 0;
+                    if hang > 0 {
+                        // Start the continuation row with unstyled indent spaces if more non-space text follows
+                        let next_w = cells.get(i + 1).map_or(0, |(x, _)| x.width().unwrap_or(0));
+                        if hang + next_w <= width {
+                            row.resize(hang, (' ', &pad_seg));
+                            lead_len = hang;
+                            w = hang;
+                        }
+                    }
                     continue;
                 }
                 // In the middle of a URL: where in this row it starts, and how wide it is in total
@@ -273,27 +378,46 @@ pub fn wrap_rows(lines: &[Styled], width: usize) -> (Vec<Styled>, Vec<usize>) {
                     let p = row.iter().rposition(|(_, s)| s.link.as_ref() != Some(u)).map_or(0, |p| p + 1);
                     let tail = cells[i..].iter().take_while(|(_, s)| s.link.as_ref() == Some(u));
                     let total = width_of(&row[p..]) + tail.map(|(c, _)| c.width().unwrap_or(0)).sum::<usize>();
-                    (p > 0 && total <= width).then_some(p)
+                    (p > lead_len && total <= width).then_some((p, total))
                 });
-                let space = row.iter().rposition(|&(x, _)| x == ' ').filter(|&p| p > 0 && p * 2 >= row.len());
-                let rest = match (link_start, space) {
-                    (Some(p), _) => {
+                let body_len = row.len() - lead_len;
+                let space = row
+                    .iter()
+                    .rposition(|&(x, _)| x == ' ')
+                    .filter(|&p| p > lead_len && (p - lead_len) * 2 >= body_len);
+                let (rest, link_total) = match (link_start, space) {
+                    (Some((p, total)), _) => {
                         let rest = row.split_off(p);
-                        while row.last().is_some_and(|(x, _)| *x == ' ') {
+                        while row.len() > lead_len && row.last().is_some_and(|(x, _)| *x == ' ') {
                             row.pop();
                         }
-                        rest
+                        (rest, Some(total))
                     }
                     (None, Some(p)) => {
                         let rest = row.split_off(p + 1);
                         row.pop();
-                        rest
+                        (rest, None)
                     }
-                    _ => vec![],
+                    _ => (vec![], None),
                 };
                 out.push(collect(&row));
-                row = rest;
-                w = width_of(&row);
+                let rest_w = width_of(&rest);
+                let fits_hang = hang > 0
+                    && match link_total {
+                        Some(total) => hang + total <= width,
+                        None => hang + rest_w + cw <= width,
+                    };
+                if fits_hang {
+                    row = Vec::with_capacity(hang + rest.len() + 1);
+                    row.resize(hang, (' ', &pad_seg));
+                    row.extend(rest);
+                    lead_len = hang;
+                    w = hang + rest_w;
+                } else {
+                    row = rest;
+                    lead_len = 0;
+                    w = rest_w;
+                }
             }
             row.push((c, seg));
             w += cw;
@@ -421,5 +545,43 @@ mod tests {
     #[test]
     fn strip_gives_plain_text() {
         assert_eq!(strip("\x1b[1m❯\x1b[0m \x1b]8;;u\x1b\\hi\x1b]8;;\x1b\\"), "❯ hi");
+    }
+
+    #[test]
+    fn rules_clip_instead_of_wrapping_into_orphan_stubs() {
+        let v = parse_lines(&[&"─".repeat(40), &format!("{} ctx 23% ──", "─".repeat(30))]);
+        let got: Vec<String> = wrap(&v, 20).iter().map(plain).collect();
+        assert_eq!(got, ["─".repeat(20), "─".repeat(20)]);
+        let got_prev: Vec<String> = wrap_preview(&v, 20).iter().map(plain).collect();
+        assert_eq!(got_prev, ["─".repeat(20), "─".repeat(20)]);
+    }
+
+    #[test]
+    fn preview_wrap_keeps_hanging_indent_and_truncates_trees_and_tables() {
+        use unicode_width::UnicodeWidthStr;
+        // Indented prose keeps its leading spaces on continuation rows without bleeding background color into the margin
+        let line = "  确认没问题的话，拉起 \x1b[48;2;220;225;236m../afr-v3-core-g1\x1b[49m";
+        let rows = wrap_preview(&parse_lines(&[line]), 28);
+        assert_eq!(rows.iter().map(plain).collect::<Vec<_>>(), ["  确认没问题的话，拉起", "  ../afr-v3-core-g1"]);
+        assert_eq!(rows[1][0].text, "  ");
+        assert_eq!(rows[1][0].style.bg, None);
+        assert_eq!(rows[1][1].style.bg, Some(Color::Rgb(220, 225, 236)));
+
+        // Pre-formatted ASCII trees and table rows truncate with `…` instead of shattering onto column 0
+        let tree = [
+            "  Wave 3 ├─ [Codex] G3 → [AGY] → 合入 G3",
+            "  Wave 4 └─ [AGY] G4 → [Codex] → 合入 G4",
+            "│ column one │ column two │ column three │",
+        ];
+        let got: Vec<String> = wrap_preview(&parse_lines(&tree), 26).iter().map(plain).collect();
+        assert_eq!(got.len(), 3, "{got:?}");
+        for row in &got {
+            assert!(row.ends_with('…') && row.width() <= 26, "{row:?} (w={})", row.width());
+        }
+
+        // Standalone `└ ` prose notes (not `└─` tree branches) still wrap normally
+        let note = ["  └ ordinary long note that should wrap cleanly"];
+        let wrapped: Vec<String> = wrap_preview(&parse_lines(&note), 24).iter().map(plain).collect();
+        assert!(wrapped.len() >= 2 && wrapped[1].starts_with("  "), "{wrapped:?}");
     }
 }

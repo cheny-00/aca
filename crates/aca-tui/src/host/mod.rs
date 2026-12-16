@@ -240,6 +240,11 @@ pub trait BackendAdapter: Sync {
     // --- Collection ---
     /// Collect live panes (after applying hidden and backend-internal filters) and attached session ids.
     fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> (Vec<Pane>, HashSet<String>);
+    /// Whether capturing every pane on every background refresh is expensive (e.g. one subprocess per pane)
+    /// and should be limited to panes that need screen inspection or are currently previewed.
+    fn lazy_screen_capture(&self) -> bool {
+        false
+    }
 
     // --- Unregistered Pane Operations ---
     /// Whether `r` can rename an unregistered row directly on this backend.

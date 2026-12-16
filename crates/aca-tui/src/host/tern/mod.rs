@@ -299,6 +299,10 @@ impl BackendAdapter for TernAdapter {
         (panes, HashSet::new())
     }
 
+    fn lazy_screen_capture(&self) -> bool {
+        true
+    }
+
     fn can_rename_unregistered(&self) -> bool {
         true
     }

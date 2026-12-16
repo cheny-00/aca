@@ -43,7 +43,7 @@ use crate::ansi::{self, Styled};
 use crate::book::Book;
 use crate::tickets::Tickets;
 use crate::create::{self, DirPick, DirRow, Draft, NewReq, Picked, Removal, Src};
-use crate::data::{DEEP, Fork, Session, State, Sub, Up, collect, hangs, sort_sessions};
+use crate::data::{DEEP, Fork, Session, State, Sub, Up, hangs, sort_sessions};
 use crate::diff::{self, Glance, Mode};
 use crate::follow::{Follow, Place};
 use crate::groups;
@@ -97,7 +97,7 @@ use jobs::{Vanish, target_of};
 use list::{
     AGENT_SEP, Boxed, HintMatch, Jump, Pen, TALLY_MARKS, agent_icon, agent_row, agents_line, group_letters, group_pane, hint_badge,
     jump_hints, jump_targets, list_rows_keyed, local_when, match_hint, menu_bar, menu_bar_in, page_bar, pinned_lines, preview_head,
-    preview_lines, preview_name, row_keys, session_icon, shows_turn, space_of, split_bar, starts, state_word, strip_prompt, turn_lines,
+    clean_screen, preview_lines, preview_name, row_keys, session_icon, shows_turn, space_of, split_bar, starts, state_word, strip_prompt_for, turn_lines,
 };
 use notes_page::{draw_notes, note_body, note_head, notes_bar, page_cells};
 use tasks_page::{draw_give, draw_tasks, task_block, task_head, tasks_bar};
@@ -1015,6 +1015,22 @@ impl App {
             } else if let Some(&at) = self.last_live.get(&s.name).filter(|&&at| at > s.active_at) {
                 s.active_at = at;
                 s.idle_for = epoch().saturating_sub(at);
+            }
+        }
+        // Preserve previously captured screens for lazy-backend panes whose screen was skipped on this refresh so switching
+        // back to a previously viewed session doesn't flash empty while the fresh on-demand capture runs.
+        let prev_screens: HashMap<(String, String), Vec<String>> = self
+            .all
+            .drain(..)
+            .filter(|s| !s.pane.is_empty() && !s.screen.is_empty())
+            .map(|s| ((s.name, s.pane), s.screen))
+            .collect();
+        for s in &mut v {
+            if s.screen_stale
+                && s.screen.is_empty()
+                && let Some(old) = prev_screens.get(&(s.name.clone(), s.pane.clone()))
+            {
+                s.screen = old.clone();
             }
         }
         self.all = v;
@@ -1943,7 +1959,17 @@ impl App {
         self.clip = Some(if last {
             // When unavailable (plain tmux session, no finished turn yet) use the text on screen
             let screen = preview_lines(s).iter().map(ansi::plain).collect::<Vec<_>>().join("\n");
-            Clip::Last { profile: s.profile.clone(), id: s.deck_id.clone(), title, screen }
+            Clip::Last {
+                profile: s.profile.clone(),
+                id: s.deck_id.clone(),
+                title,
+                screen,
+                agent: s.agent,
+                asking: s.state == State::Ask,
+                backend: s.backend,
+                pane: s.pane.clone(),
+                stale: s.screen_stale,
+            }
         } else {
             match crate::data::reference(s) {
                 Some(text) => Clip::Ref { title, text },
@@ -2054,6 +2080,7 @@ mod tests {
             ran: 0,
             attached: false,
             screen: vec![],
+            screen_stale: false,
             pinned: false,
             noted: false,
             group_noted: false,

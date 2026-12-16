@@ -38,6 +38,7 @@ pub fn letters(store: &Store) -> BTreeMap<String, char> {
         panes: vec![],
         pane_kinds: vec![],
         screens: vec![],
+        captured: vec![],
         attached: Default::default(),
         kids: Default::default(),
     };

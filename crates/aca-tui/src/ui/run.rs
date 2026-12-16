@@ -841,22 +841,29 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let mut saved = app.view_state();
     let mut lang = i18n::lang();
 
-    // The background rereads every 2 seconds; paused while attached
+    // The background rereads every 2 seconds; paused while attached. Track the active preview `(backend, pane)` so lazy-capture
+    // backends refresh the visible preview pane without spawning a capture subprocess for every background tab.
     let (tx, rx) = mpsc::channel::<Vec<Session>>();
     // Whether plugins have errors: reread along with the list (the ⚠ cell in the top bar)
     let (alert_tx, alert_rx) = mpsc::channel::<Vec<aca_core::plugin::health::Problem>>();
-    thread::spawn(move || {
-        let stamp = || std::fs::metadata(aca_core::paths::events_log()).and_then(|m| m.modified()).ok();
-        refresh_loop(req_rx, stamp, || {
-            if tx.send(collect()).is_err() {
-                return false;
-            }
-            wake();
-            let sent = alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_ok();
-            wake();
-            sent
+    let preview_target: Arc<std::sync::Mutex<Option<(aca_core::backend::Kind, String)>>> =
+        Arc::new(std::sync::Mutex::new(app.preview_target()));
+    {
+        let preview_target = preview_target.clone();
+        thread::spawn(move || {
+            let stamp = || std::fs::metadata(aca_core::paths::events_log()).and_then(|m| m.modified()).ok();
+            refresh_loop(req_rx, stamp, || {
+                let target = preview_target.lock().ok().and_then(|g| g.clone());
+                if tx.send(crate::data::collect_with_preview(target.as_ref())).is_err() {
+                    return false;
+                }
+                wake();
+                let sent = alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_ok();
+                wake();
+                sent
+            });
         });
-    });
+    }
 
     // Stop idle sessions when their time is up: its own thread, not paused with the refresh —
     // it keeps watch whichever session you're attached to
@@ -877,6 +884,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let mut diff_busy = false;
     let (glance_tx, glance_rx) = mpsc::channel::<(u64, String, Glance)>();
     let mut glance_busy = false;
+    // On-demand single-pane screen capture for lazy-capture backends when selection moves onto an uncaptured pane.
+    let (preview_cap_tx, preview_cap_rx) = mpsc::channel::<(String, String, Vec<String>)>();
+    let mut preview_cap_busy = false;
     // Session record: the first full read (the largest over a hundred MB, a fraction of a second) is in the background; later additions are
     // read in place on refresh
     let (trace_tx, trace_rx) = mpsc::channel::<(String, Result<crate::trace::Trace, String>)>();
@@ -1027,6 +1037,25 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     wake();
                 });
             }
+            while let Ok((name, pane, lines)) = preview_cap_rx.try_recv() {
+                preview_cap_busy = false;
+                app.set_preview_screen(&name, &pane, lines);
+            }
+            if let Ok(mut slot) = preview_target.lock() {
+                *slot = app.preview_target();
+            }
+            if activity.is_active()
+                && !preview_cap_busy
+                && let Some((name, kind, pane)) = app.preview_capture_request()
+            {
+                preview_cap_busy = true;
+                let tx = preview_cap_tx.clone();
+                thread::spawn(move || {
+                    let lines = crate::data::capture_screen_on(kind, &pane);
+                    let _ = tx.send((name, pane, lines));
+                    wake();
+                });
+            }
             while let Ok(r) = bill_rx.try_recv() {
                 app.set_bill(r);
             }
@@ -1133,9 +1162,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(job) = app.take_job() {
                 let tx = job_tx.clone();
+                let target = preview_target.lock().ok().and_then(|g| g.clone());
                 thread::spawn(move || {
                     let out = ops::run(&job);
-                    let _ = tx.send((job, out, collect()));
+                    let _ = tx.send((job, out, crate::data::collect_with_preview(target.as_ref())));
                     wake();
                 });
             }
@@ -1154,11 +1184,18 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(c) = app.clip.take() {
                 let (_, what, text) = match c {
-                    Clip::Last { id, title, screen, .. } => {
+                    Clip::Last { id, title, screen, agent, asking, backend, pane, stale, .. } => {
                         let got = (!id.is_empty()).then(|| create::last_response(&id)).flatten();
                         let what =
                             if got.is_some() { t!("最后一条回复", "the last reply") } else { t!("屏幕上的内容", "the screen") };
-                        (title, what, got.unwrap_or(screen))
+                        let fallback = if got.is_none() && stale && !pane.is_empty() {
+                            let kind = backend.unwrap_or_else(aca_core::backend::current_kind);
+                            let lines = crate::data::capture_screen_on(kind, &pane);
+                            clean_screen(&lines, agent, asking).iter().map(ansi::plain).collect::<Vec<_>>().join("\n")
+                        } else {
+                            screen
+                        };
+                        (title, what, got.unwrap_or(fallback))
                     }
                     Clip::Info { title, text } => (title, t!("会话信息", "session info"), text),
                     Clip::Ref { title, text } => (title, t!("引用", "the reference"), text),

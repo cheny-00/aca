@@ -838,7 +838,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
                     f.render_widget(Paragraph::new(turn_lines(t, body.width as usize, body.height as usize)), body);
                     (app.preview_for, app.preview_up, app.preview_max) = (s.name.clone(), 0, 0);
                 } else {
-                    let lines = ansi::wrap(&preview_lines(s), body.width as usize);
+                    let lines = ansi::wrap_preview(&preview_lines(s), body.width as usize);
                     let h = body.height as usize;
                     // Show the bottom of the screen (latest at the bottom), moved up by what the wheel scrolled back; a subagent that
                     // has reported back shows from the top (its report comes first)

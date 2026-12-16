@@ -84,6 +84,9 @@ pub struct Session {
     pub attached: bool,
     /// Screen content (trailing blank lines removed, with color / link escape sequences), for the preview
     pub screen: Vec<String>,
+    /// True when this pane's screen was intentionally skipped during a lazy background refresh and should be fetched on demand
+    /// when shown in the preview
+    pub screen_stale: bool,
     /// Pinned. Always false when collected; the UI marks it from the pins file
     pub pinned: bool,
     /// Has a note (written with `e`, filled into the input box on Enter). Always false when collected; the UI marks it from the notes file
@@ -592,6 +595,11 @@ fn trim_tail(out: String) -> Vec<String> {
     lines
 }
 
+/// Single-pane screen capture (with colors) on a specific backend, used for on-demand preview refreshes.
+pub fn capture_screen_on(kind: backend::Kind, pane: &str) -> Vec<String> {
+    trim_tail(backend::of(kind).capture(pane, Shot { ansi: true, ..Shot::default() }))
+}
+
 /// Full-screen history capture on a specific backend.
 pub fn capture_history_on(kind: backend::Kind, target: &str) -> Vec<String> {
     const HISTORY: u32 = 3000;
@@ -856,27 +864,83 @@ pub struct Inputs {
     pub pane_kinds: Vec<backend::Kind>,
     /// One per pane in panes: each pane's screen (with colors)
     pub screens: Vec<Vec<String>>,
+    /// Whether each entry in `screens` was actually captured (parallel to `panes`; empty means every pane was captured)
+    pub captured: Vec<bool>,
     /// tmux session ids someone is attached to
     pub attached: HashSet<String>,
     pub kids: Kids,
 }
 
+#[cfg(test)]
 pub fn collect() -> Vec<Session> {
-    gather(true, true)
+    gather(true, true, None)
+}
+
+/// Collect sessions, ensuring the currently previewed `(backend, pane)` is freshly captured even on lazy-capture backends.
+pub fn collect_with_preview(preview: Option<&(backend::Kind, String)>) -> Vec<Session> {
+    gather(true, true, preview)
 }
 
 /// The first screen when the UI opens: schedules aren't read (the first time every session's transcript is read, hundreds of MB
 /// taking a few tenths of a second); the refresh two seconds later fills them in
 pub fn collect_first() -> Vec<Session> {
-    gather(false, true)
+    gather(false, true, None)
 }
 
-fn gather(schedules: bool, reconcile: bool) -> Vec<Session> {
+fn gather(schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Vec<Session> {
     let Ok(st) = Store::open_scoped() else { return vec![] };
-    collect_for(&st, schedules, reconcile)
+    collect_for_preview(&st, schedules, reconcile, preview)
 }
 
 pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Session> {
+    collect_for_preview(store, schedules, reconcile, None)
+}
+
+/// Decides whether `pane` on a lazy-capture backend (where each capture spawns a subprocess) needs a screen capture during a
+/// background refresh. Always captures the currently previewed pane; skips dead panes, plain shells without a hand-started agent,
+/// and registered sessions whose live state is already authoritatively reported by OSC 7501, hooks, or Agy's title stream
+/// (except when waiting/blocked and needing screen text for approval dialogs, or running without an authoritative source).
+fn needs_lazy_capture(
+    cfg: &Config,
+    pane: &Pane,
+    reg: Option<&store::Session>,
+    run: Option<&Run>,
+    kids: &Kids,
+    is_preview: bool,
+) -> bool {
+    if is_preview {
+        return true;
+    }
+    if pane.dead {
+        return false;
+    }
+    let Some(s) = reg else {
+        return agent_in(kids, pane).is_some();
+    };
+    if agent_of_tool(cfg, &s.tool) == Agent::None {
+        return agent_in(kids, pane).is_some();
+    }
+    let Some(r) = run else {
+        return true;
+    };
+    let live_ps = r.ps.as_ref().filter(|ps| pane.pid != 0 && ps.pid == pane.pid && aca_core::relay::STATES.contains(&ps.state.as_str()));
+    if let Some(ps) = live_ps {
+        if ps.state == "blocked" {
+            return true;
+        }
+        return r.status == "running" && ps.state != "working" && ps.codex_turn.is_none();
+    }
+    if let Some(agy) = r.agy.as_ref() {
+        return r.status == "waiting" || agy.tool_confirmation_pending == Some(true) || agy.agent_state == "reviewing";
+    }
+    r.status.is_empty() || matches!(r.status.as_str(), "running" | "waiting")
+}
+
+fn was_captured(captured: &[bool], i: usize) -> bool {
+    captured.get(i).copied().unwrap_or(true)
+}
+
+fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Vec<Session> {
     let now = paths::now();
     let cfg = aca_core::config::load();
     let (sessions, groups, routers) = (
@@ -890,7 +954,8 @@ pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Sessi
         crate::host::HiddenFilter { visible, raw }
     });
     let managed = crate::host::current().managed_backends();
-    let per_backend: Vec<(backend::Kind, Vec<Pane>, HashSet<String>)> = thread::scope(|s| {
+    let (per_backend, kids) = thread::scope(|s| {
+        let kids_handle = s.spawn(proc::fg_kids);
         let handles: Vec<_> = managed
             .iter()
             .copied()
@@ -902,36 +967,68 @@ pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Sessi
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| (crate::host::DEFAULT_PANE_KIND, vec![], HashSet::new()))).collect()
+        let per: Vec<(backend::Kind, Vec<Pane>, HashSet<String>)> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| (crate::host::DEFAULT_PANE_KIND, vec![], HashSet::new())))
+            .collect();
+        (per, kids_handle.join().unwrap_or_default())
     });
-    let (screens_per_backend, kids) = thread::scope(|s| {
-        let kids_handle = s.spawn(proc::fg_kids);
+    let by_id: HashMap<&str, &store::Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    let screens_per_backend: Vec<(Vec<Vec<String>>, Vec<bool>)> = thread::scope(|s| {
         let cap_handles: Vec<_> = per_backend
             .iter()
             .map(|(kind, panes, _)| {
                 let kind = *kind;
+                let lazy = crate::host::adapter(kind).lazy_screen_capture();
+                let want: Vec<bool> = if !lazy {
+                    vec![true; panes.len()]
+                } else {
+                    panes
+                        .iter()
+                        .map(|p| {
+                            let is_preview = preview.is_some_and(|(pk, pp)| *pk == kind && pp == &p.pane);
+                            let reg = by_id.get(p.id.as_str()).copied();
+                            let run = reg.map(|rs| status::load(&rs.id));
+                            needs_lazy_capture(&cfg, p, reg, run.as_ref(), &kids, is_preview)
+                        })
+                        .collect()
+                };
                 s.spawn(move || {
-                    let ids: Vec<&str> = panes.iter().map(|p| p.pane.as_str()).collect();
-                    backend::of(kind)
+                    if !lazy {
+                        let ids: Vec<&str> = panes.iter().map(|p| p.pane.as_str()).collect();
+                        let got = backend::of(kind)
+                            .capture_many(&ids, Shot { ansi: true, ..Shot::default() })
+                            .into_iter()
+                            .map(trim_tail)
+                            .collect::<Vec<_>>();
+                        return (got, want);
+                    }
+                    let ids: Vec<&str> = panes.iter().zip(&want).filter_map(|(p, &w)| w.then_some(p.pane.as_str())).collect();
+                    let mut got = backend::of(kind)
                         .capture_many(&ids, Shot { ansi: true, ..Shot::default() })
                         .into_iter()
-                        .map(trim_tail)
-                        .collect::<Vec<_>>()
+                        .map(trim_tail);
+                    let mut out = Vec::with_capacity(panes.len());
+                    for &w in &want {
+                        out.push(if w { got.next().unwrap_or_default() } else { vec![] });
+                    }
+                    (out, want)
                 })
             })
             .collect();
-        let screens_per: Vec<Vec<Vec<String>>> = cap_handles.into_iter().map(|h| h.join().unwrap_or_default()).collect();
-        (screens_per, kids_handle.join().unwrap_or_default())
+        cap_handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
     let total: usize = per_backend.iter().map(|(_, p, _)| p.len()).sum();
     let mut panes = Vec::with_capacity(total);
     let mut pane_kinds = Vec::with_capacity(total);
     let mut screens = Vec::with_capacity(total);
+    let mut captured = Vec::with_capacity(total);
     let mut attached = HashSet::new();
-    for ((kind, b_panes, b_attached), b_screens) in per_backend.into_iter().zip(screens_per_backend) {
+    for ((kind, b_panes, b_attached), (b_screens, b_cap)) in per_backend.into_iter().zip(screens_per_backend) {
         pane_kinds.extend(std::iter::repeat_n(kind, b_panes.len()));
         panes.extend(b_panes);
         screens.extend(b_screens);
+        captured.extend(b_cap);
         attached.extend(b_attached);
     }
     // Record pane titles whose title changed first (so the state files read below are current); no need to relist when the
@@ -939,16 +1036,19 @@ pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Sessi
     if reconcile {
         status::follow_titles(&cfg, &sessions, &panes);
     }
-    // Fill in turn ends it didn't report (Codex errors, an untrusted Stop hook) first: so the state files read below are current
+    // Fill in turn ends it didn't report (Codex errors, an untrusted Stop hook) first: so the state files read below are current.
+    // Only settle panes whose screen was actually captured (passing an uncaptured empty screen would look Quiet to Claude/Codex).
     if reconcile {
-        status::settle(&cfg, &sessions, &panes, &|p| {
+        let cap_panes: Vec<Pane> =
+            panes.iter().enumerate().filter(|&(i, _)| was_captured(&captured, i)).map(|(_, p)| p.clone()).collect();
+        status::settle(&cfg, &sessions, &cap_panes, &|p| {
             let at = panes.iter().position(|q| q.pane == p.pane && q.sid == p.sid);
             at.map(|i| screens[i].iter().map(|l| crate::ansi::strip(l)).collect()).unwrap_or_default()
         });
     }
     let homes = homes_of(&panes, &kids);
     let home_of = |pid: u32, a: Agent| homes.get(&(pid, a)).cloned().flatten();
-    let mut out = build(Inputs { now, cfg, sessions, groups, panes, pane_kinds, screens, attached, kids }, &status::load, &home_of);
+    let mut out = build(Inputs { now, cfg, sessions, groups, panes, pane_kinds, screens, captured, attached, kids }, &status::load, &home_of);
     // Mark rows whose group is effectively private (directly or via a private ancestor)
     if let Ok(policy) = store.visibility_policy() {
         for s in &mut out {
@@ -1075,7 +1175,7 @@ pub fn first_sentence(text: &str) -> String {
 /// `run`: a session's runtime state (written by the hook); `home_of`: config dir in a process environment (to identify the
 /// account of an agent started by hand)
 pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent) -> Option<String>) -> Vec<Session> {
-    let Inputs { now, cfg, sessions, groups, panes, pane_kinds, screens, attached, kids } = inp;
+    let Inputs { now, cfg, sessions, groups, panes, pane_kinds, screens, captured, attached, kids } = inp;
     let by_id: HashMap<&str, &store::Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
     let group_name = |g: &str| if g.is_empty() { UNGROUPED.to_string() } else { g.to_string() };
     let mut order: HashMap<String, i64> = groups.iter().map(|g| (g.path.clone(), g.order)).collect();
@@ -1090,16 +1190,17 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
     // The same registered id recorded on two sessions (shouldn't happen): only the first one met counts, others are plain sessions
     let mut claimed: HashSet<&str> = HashSet::new();
     let mut out: Vec<Session> = vec![];
-    let mut subs: Vec<(backend::Kind, &Pane, Vec<String>)> = vec![];
+    let mut subs: Vec<(backend::Kind, &Pane, Vec<String>, bool)> = vec![];
     for ((i, p), screen) in panes.iter().enumerate().zip(screens) {
         let kind = kind_at(&pane_kinds, i);
+        let cap = was_captured(&captured, i);
         if mains.get(&(kind, p.sid.as_str())).is_none_or(|m| m.pane != p.pane) {
-            subs.push((kind, p, screen));
+            subs.push((kind, p, screen, cap));
             continue;
         }
-        let plain: Vec<String> = screen.iter().map(|l| crate::ansi::strip(l)).collect();
+        let plain: Vec<String> = if cap { screen.iter().map(|l| crate::ansi::strip(l)).collect() } else { vec![] };
         let running = agent_in(&kids, p).filter(|_| !p.dead);
-        let (scr, scr_q, scr_ran) = seen_state(running.map(|r| r.0), &plain);
+        let (scr, scr_q, scr_ran) = if cap { seen_state(running.map(|r| r.0), &plain) } else { (None, String::new(), 0) };
         let spinning = p.title.chars().next().is_some_and(|c| SPINNER.contains(c));
         let act = output_at(p, now);
         let reg = by_id.get(p.id.as_str()).copied().filter(|s| claimed.insert(s.id.as_str()));
@@ -1134,6 +1235,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
                 ran: scr_ran,
                 attached: adapter.tracks_attached() && attached.contains(&p.sid),
                 screen,
+                screen_stale: !cap && !p.pane.is_empty(),
                 pinned: false,
                 noted: false,
                 group_noted: false,
@@ -1176,7 +1278,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
         };
         let r = run(&s.id);
         let handle = aca_core::agent::of(&cfg, s).ok().map(|x| x.0);
-        let seen = handle.as_ref().filter(|_| !p.dead).map(|h| status::look(&s.id, &**h, &plain));
+        let seen = handle.as_ref().filter(|_| cap && !p.dead).map(|h| status::look(&s.id, &**h, &plain));
         let (st, question, ran) = status::merge(Some(p), &r, seen.as_ref(), now);
         let (mut state, mut question, mut ran) = (state_of(st), question, ran);
         let shell = agent_of_tool(&cfg, &s.tool) == Agent::None;
@@ -1224,6 +1326,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             ran,
             attached: crate::host::adapter(kind).tracks_attached() && attached.contains(&p.sid),
             screen,
+            screen_stale: !cap && !p.pane.is_empty(),
             pinned: false,
             noted: false,
             group_noted: false,
@@ -1266,11 +1369,11 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
     // their own agent detection.
     // Can't be restarted / renamed; d closes and D stops this pane
     let by_sid: HashMap<(Option<backend::Kind>, String), Session> = out.iter().map(|s| ((s.backend, s.tmux.clone()), s.clone())).collect();
-    for (kind, p, screen) in subs {
+    for (kind, p, screen, cap) in subs {
         let Some(parent) = by_sid.get(&(Some(kind), p.sid.clone())) else { continue };
-        let plain: Vec<String> = screen.iter().map(|l| crate::ansi::strip(l)).collect();
+        let plain: Vec<String> = if cap { screen.iter().map(|l| crate::ansi::strip(l)).collect() } else { vec![] };
         let running = agent_in(&kids, p).filter(|_| !p.dead);
-        let (scr, question, ran) = seen_state(running.map(|r| r.0), &plain);
+        let (scr, question, ran) = if cap { seen_state(running.map(|r| r.0), &plain) } else { (None, String::new(), 0) };
         let spinning = p.title.chars().next().is_some_and(|c| SPINNER.contains(c));
         let state = match scr {
             _ if p.dead => State::Dead,
@@ -1304,6 +1407,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             ran,
             attached: false,
             screen,
+            screen_stale: !cap && !p.pane.is_empty(),
             pinned: false,
             noted: false,
             group_noted: false,
@@ -1354,6 +1458,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             ran: 0,
             attached: false,
             screen: vec![],
+            screen_stale: false,
             pinned: false,
             noted: false,
             group_noted: false,
@@ -1425,6 +1530,7 @@ pub fn blank_row(group: &str, rank: usize) -> Session {
         ran: 0,
         attached: false,
         screen: vec![],
+        screen_stale: false,
         pinned: false,
         noted: false,
         group_noted: false,
@@ -1610,6 +1716,7 @@ pub(crate) mod tests {
             ran: 0,
             attached: false,
             screen: vec![],
+            screen_stale: false,
             pinned: false,
             noted: false,
             group_noted: false,
@@ -2113,7 +2220,7 @@ account = \"alt\"
             _ => Run::default(),
         };
         let home_of = |pid: u32, a: Agent| (pid == 201 && a == Agent::Codex).then(|| "/h/.dd".to_string());
-        let inp = Inputs { now: 1000, cfg, sessions, groups, panes, pane_kinds: vec![], screens, attached: ["$1".to_string()].into(), kids };
+        let inp = Inputs { now: 1000, cfg, sessions, groups, panes, pane_kinds: vec![], screens, captured: vec![], attached: ["$1".to_string()].into(), kids };
         build(inp, &run, &home_of)
     }
 
@@ -2127,7 +2234,7 @@ account = \"alt\"
         let sessions = vec![reg("aa11", "claude", "work", 1, 10), reg("bb22", "claude", "fun/app", 1, 20)];
         let panes =
             vec![Pane { pid: 300, cmd: "zsh".into(), path: "/tmp".into(), session: "scratch".into(), ..pane("$3", "", false, "%4", 0, 0) }];
-        let inp = Inputs { now: 1000, cfg, sessions, groups, panes, pane_kinds: vec![], screens: vec![vec![]], attached: HashSet::new(), kids: Kids::new() };
+        let inp = Inputs { now: 1000, cfg, sessions, groups, panes, pane_kinds: vec![], screens: vec![vec![]], captured: vec![], attached: HashSet::new(), kids: Kids::new() };
         let out = build(inp, &|_| Run::default(), &|_, _| None);
         let rows: Vec<(&str, bool)> = out.iter().map(|s| (s.group.as_str(), s.blank)).collect();
         // Empty groups sink to the very bottom (even plain tmux sessions are above them), among themselves by group order
@@ -2191,7 +2298,7 @@ account = \"alt\"
             "aa11" => Run { status: "ended".into(), ts: 300, ..Default::default() },
             _ => Run { status: "ended".into(), ts: 300, restored: 990, ..Default::default() },
         };
-        let inp = Inputs { now: 1000, cfg, sessions, groups: vec![], panes: vec![], pane_kinds: vec![], screens: vec![], attached: HashSet::new(), kids: Kids::new() };
+        let inp = Inputs { now: 1000, cfg, sessions, groups: vec![], panes: vec![], pane_kinds: vec![], screens: vec![], captured: vec![], attached: HashSet::new(), kids: Kids::new() };
         let out = build(inp, &run, &|_, _| None);
         let got: Vec<(&str, State, u64)> = out.iter().map(|s| (s.name.as_str(), s.state, s.active_at)).collect();
         assert_eq!(got, [("aa11", State::Stopped, 300), ("bb22", State::Stopped, 990)]);
@@ -2223,7 +2330,7 @@ account = \"alt\"
         };
         let ask = v(&[" Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " Esc to cancel · Tab to amend"]);
         let screens = vec![vec![], ask, vec![], v(&["✻ Pondering… (5m 0s · esc to interrupt)"])];
-        let inp = Inputs { now: 1000, cfg, sessions, groups: vec![], panes, pane_kinds: vec![], screens, attached: HashSet::new(), kids: Kids::new() };
+        let inp = Inputs { now: 1000, cfg, sessions, groups: vec![], panes, pane_kinds: vec![], screens, captured: vec![], attached: HashSet::new(), kids: Kids::new() };
         let out = build(inp, &run, &|_, _| None);
         let got: Vec<(&str, State, u64, u64)> = out.iter().map(|s| (s.name.as_str(), s.state, s.idle_for, s.active_at)).collect();
         assert_eq!(
@@ -2266,6 +2373,7 @@ account = \"alt\"
             panes,
             pane_kinds,
             screens: vec![vec![], vec![], vec![], vec![]],
+            captured: vec![],
             attached: HashSet::new(),
             kids: Kids::new(),
         };
@@ -2284,5 +2392,90 @@ account = \"alt\"
         let u2 = by("tern:202");
         assert_eq!((u2.group.as_str(), u2.backend, u2.pane.as_str()), ("-", Some(aca_core::backend::Kind::Tern), "202"));
         assert!(!u2.title.is_empty(), "unregistered Tern tab with empty title should receive a fallback title");
+    }
+
+    #[test]
+    fn lazy_capture_skips_authoritative_and_idle_panes_but_keeps_preview_and_asking() {
+        let cfg = aca_core::config::parse(CONFIG);
+        let claude = reg("c1", "claude", "work", 1, 10);
+        let agy = reg("a1", "agy", "work", 2, 20);
+        let shell = reg("sh", "shell", "work", 3, 30);
+        let live_pane = Pane { id: "c1".into(), pid: 42, pane: "101".into(), agent: true, ..Default::default() };
+        let dead_pane = Pane { dead: true, ..live_pane.clone() };
+        let kids_empty = Kids::new();
+        let kids_with_codex: Kids = [(42, vec![(43, "codex".to_string())])].into_iter().collect();
+
+        // Previewed pane is always captured, even when dead or idle
+        assert!(needs_lazy_capture(&cfg, &dead_pane, Some(&claude), Some(&Run::default()), &kids_empty, true));
+        // Dead non-previewed pane is skipped
+        assert!(!needs_lazy_capture(&cfg, &dead_pane, Some(&claude), Some(&Run::default()), &kids_empty, false));
+        // Unregistered plain shell is skipped; hand-started agent inside it is captured
+        assert!(!needs_lazy_capture(&cfg, &live_pane, None, None, &kids_empty, false));
+        assert!(needs_lazy_capture(&cfg, &live_pane, None, None, &kids_with_codex, false));
+        // Registered shell session follows the same rule
+        assert!(!needs_lazy_capture(&cfg, &live_pane, Some(&shell), Some(&Run::default()), &kids_empty, false));
+        assert!(needs_lazy_capture(&cfg, &live_pane, Some(&shell), Some(&Run::default()), &kids_with_codex, false));
+
+        // Live OSC 7501 working/done skips capture; blocked captures for dialog parsing
+        let ps_working = Run {
+            status: "running".into(),
+            ps: Some(aca_core::runtime::Program { pid: 42, state: "working".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(!needs_lazy_capture(&cfg, &live_pane, Some(&claude), Some(&ps_working), &kids_empty, false));
+        let ps_blocked = Run {
+            status: "waiting".into(),
+            ps: Some(aca_core::runtime::Program { pid: 42, state: "blocked".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(needs_lazy_capture(&cfg, &live_pane, Some(&claude), Some(&ps_blocked), &kids_empty, false));
+
+        // Live Agy title stream skips normal working/idle; captures pending confirmation or reviewing
+        let agy_working = Run {
+            status: "running".into(),
+            agy: Some(aca_core::runtime::AgyTitle { agent_state: "working".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(!needs_lazy_capture(&cfg, &live_pane, Some(&agy), Some(&agy_working), &kids_empty, false));
+        let agy_confirm = Run {
+            status: "waiting".into(),
+            agy: Some(aca_core::runtime::AgyTitle {
+                agent_state: "working".into(),
+                tool_confirmation_pending: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(needs_lazy_capture(&cfg, &live_pane, Some(&agy), Some(&agy_confirm), &kids_empty, false));
+
+        // Hook-only agent (no live 7501/Agy): idle/done skips; running/waiting/adopted captures
+        assert!(!needs_lazy_capture(&cfg, &live_pane, Some(&claude), Some(&Run { status: "done".into(), ..Default::default() }), &kids_empty, false));
+        assert!(!needs_lazy_capture(&cfg, &live_pane, Some(&claude), Some(&Run { status: "idle".into(), ..Default::default() }), &kids_empty, false));
+        assert!(needs_lazy_capture(&cfg, &live_pane, Some(&claude), Some(&Run { status: "running".into(), ..Default::default() }), &kids_empty, false));
+        assert!(needs_lazy_capture(&cfg, &live_pane, Some(&claude), Some(&Run { status: "waiting".into(), ..Default::default() }), &kids_empty, false));
+        assert!(needs_lazy_capture(&cfg, &live_pane, Some(&claude), Some(&Run::default()), &kids_empty, false));
+    }
+
+    #[test]
+    fn uncaptured_panes_keep_hook_state_and_mark_screen_stale() {
+        let cfg = aca_core::config::parse(CONFIG);
+        let sessions = vec![reg("aa11", "claude", "work", 1, 10)];
+        let panes = vec![Pane { id: "aa11".into(), sid: "tab:1".into(), pane: "101".into(), agent: true, ..Default::default() }];
+        let inp = Inputs {
+            now: 1000,
+            cfg,
+            sessions,
+            groups: vec![],
+            panes,
+            pane_kinds: vec![aca_core::backend::Kind::Tern],
+            screens: vec![vec![]],
+            captured: vec![false],
+            attached: HashSet::new(),
+            kids: Kids::new(),
+        };
+        // Even with turn older than 3s and an empty uncaptured screen, hook status "running" stays Running (not Quiet)
+        let run = |_: &str| Run { status: "running".into(), turn: 900, ..Default::default() };
+        let out = build(inp, &run, &|_, _| None);
+        assert_eq!((out[0].state, out[0].screen_stale), (State::Running, true));
     }
 }
