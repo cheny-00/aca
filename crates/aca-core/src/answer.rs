@@ -21,18 +21,20 @@
 //! sessions it delegated (whose parent is it, or further down). A person pressing in an interface ([`answer_for_you`]) isn't
 //! an agent, wherever the interface was opened: it's recorded as you.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use serde_json::json;
 
 use crate::agent::{self, Agent};
+use crate::backend::{self, Key, Pane};
 use crate::config::Config;
 use crate::i18n::Tr;
-use crate::paths::Res;
+use crate::paths::{self, Res};
 use crate::runtime::{self, Run};
-use crate::screen::{Gate, gate, gate_keys};
+use crate::screen::{Gate, Seen, gate, gate_keys};
 use crate::status::{self, State};
 use crate::store::{Session, Store};
-use crate::backend::{self, Key};
-use crate::{event, t, tr};
+use crate::{event, session, t, tr};
 
 /// What it's asking, as answering reads it: the hook's report (while it still waits on it), or a startup gate read off the
 /// screen when the hook reported no kind. What an interface shows, and what [`answer_for_you`] compares with before pressing
@@ -48,26 +50,72 @@ pub struct Asking {
     pub multi: bool,
     /// A gate: what was recognized on the screen (pressing walks from its highlight)
     pub gate: Option<Gate>,
+    pub run_gen: u64,
+    pub ask_seq: u64,
+    /// Turn, backend and prompt generation. Filling in an agy command can change the hook time.
+    pub stamp: u64,
+    /// Visible text also covers options and highlights missing from hook reports.
+    pub screen: u64,
+    /// Bound at display time, before a picker or a queued job can outlive its pane.
+    pub target: u64,
+}
+
+fn fingerprint(value: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+impl Asking {
+    pub fn at(mut self, s: &Session, pane: &Pane) -> Self {
+        let session = (&s.id, s.created, &s.tool, &s.account);
+        let owner = (&pane.id, pane.agent, &pane.pane, pane.pid);
+        self.target = fingerprint((session, owner));
+        self
+    }
+}
+
+fn agy_command(r: &Run, ask: &str) -> bool {
+    if ask.is_empty() || r.agy.as_ref().is_some_and(|a| a.tool_confirmation_pending == Some(false)) {
+        return false;
+    }
+    // The title can advance while the previous command is still on screen.
+    if r.ask.is_empty() {
+        return r.agy_previous_command != fingerprint(ask);
+    }
+    r.agy_previous_command == 0 || r.agy_previous_command == fingerprint(ask)
 }
 
 /// Use the current screen for startup gates and for agy confirmations, whose title feed omits the command.
 pub fn asking(r: &Run, screen: &[String]) -> Asking {
+    let backend = r.backend.as_ref().map(|b| (&b.kind, &b.server, &b.pane));
+    let generation = if r.agy.is_some() { r.agy_confirmation } else { r.ts };
+    let mut a = Asking {
+        run_gen: r.run_gen,
+        ask_seq: r.ask_seq,
+        stamp: fingerprint((backend, &r.status, &r.conv, r.turn, &r.prompt_id, r.agy.is_some(), generation)),
+        screen: fingerprint(screen.iter().map(|l| l.trim_end()).filter(|l| !l.is_empty()).collect::<Vec<_>>()),
+        ..Default::default()
+    };
     // The title feed signals a confirmation but only the command dialog has verified keys.
     if r.agy.is_some() {
-        return match agent::agy::Agy.screen(screen) {
-            crate::screen::Seen::Ask(ask) if r.status == "waiting" && r.ask_kind == "permission" => {
-                Asking { ask, kind: "permission".into(), ..Default::default() }
-            }
-            _ => Asking::default(),
-        };
+        if let Seen::Ask(ask) = agent::agy::Agy.screen(screen)
+            && r.status == "waiting"
+            && r.ask_kind == "permission"
+            && agy_command(r, &ask)
+        {
+            a.ask = ask;
+            a.kind = "permission".into();
+        }
+        return a;
     }
     if r.ask_kind.is_empty()
         && let Some(g) = gate(screen)
     {
-        return Asking { ask: g.title.clone(), kind: "gate".into(), opts: g.opts.clone(), multi: false, gate: Some(g) };
+        return Asking { ask: g.title.clone(), kind: "gate".into(), opts: g.opts.clone(), gate: Some(g), ..a };
     }
     let kind = if r.status == "waiting" { r.ask_kind.clone() } else { String::new() };
-    Asking { ask: r.ask.clone(), kind, opts: r.ask_opts.clone(), multi: r.ask_multi, gate: None }
+    Asking { ask: r.ask.clone(), kind, opts: r.ask_opts.clone(), multi: r.ask_multi, ..a }
 }
 
 /// The keys an interface can offer for it, by the same rules [`answer`] presses by
@@ -84,9 +132,10 @@ pub enum Offer {
 /// A single choice or a gate: by number (options listed, at most 9); a permission prompt: yes / no where this tool's keys are
 /// known (`agent` None = unknown tool); anything else is answered in its own screen
 pub fn offer(agent: Option<&dyn Agent>, a: &Asking) -> Offer {
+    let Some(agent) = agent.filter(|x| x.delivery() != agent::Delivery::Keep) else { return Offer::Nothing };
     match a.kind.as_str() {
         "choice" | "gate" if !a.multi && !a.opts.is_empty() => Offer::Number(a.opts.len().min(9)),
-        "permission" if agent.and_then(|x| x.permission_keys()).is_some() => Offer::YesNo,
+        "permission" if agent.permission_keys().is_some() => Offer::YesNo,
         _ => Offer::Nothing,
     }
 }
@@ -145,13 +194,18 @@ pub fn show(s: &Session, r: &Run, screen: &[String]) -> String {
 fn may_answer(store: &Store, me: &str, target: &Session) -> bool {
     let mut up = target.parent.clone();
     for _ in 0..32 {
-        if up.is_empty() {
+        if up == target.id || !runtime::safe_id(&up) {
+            return false;
+        }
+        // Store::get also accepts titles and prefixes. Delegation links must be exact.
+        let Ok(parent) = store.get(&up) else { return false };
+        if parent.id != up || parent.archived != 0 {
             return false;
         }
         if up == me {
             return true;
         }
-        up = store.get(&up).map(|s| s.parent).unwrap_or_default();
+        up = parent.parent;
     }
     false
 }
@@ -191,12 +245,12 @@ fn keys_for(agent: &dyn Agent, r: &Run, reply: &str) -> Res<(Key, String)> {
         "choice" => {
             let n: usize =
                 reply.parse().map_err(|_| t!("选择题请输入选项号:1、2 …", "a choice takes an option number: 1, 2 …").to_string())?;
-            let most = if r.ask_opts.is_empty() { 9 } else { r.ask_opts.len().min(9) };
+            let most = r.ask_opts.len().min(9);
             if n == 0 || n > most {
                 return Err(tr!("只有 {most} 个选项", "there are only {most} options"));
             }
             const DIGITS: [char; 9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
-            let label = r.ask_opts.get(n - 1).map(|o| format!("{n} {o}")).unwrap_or_else(|| n.to_string());
+            let label = format!("{n} {}", r.ask_opts[n - 1]);
             Ok((Key::Char(DIGITS[n - 1]), label))
         }
         "permission" => {
@@ -221,7 +275,19 @@ fn keys_for(agent: &dyn Agent, r: &Run, reply: &str) -> Res<(Key, String)> {
 /// Who is pressing: None from outside; from inside a session it's that session's id, and the target must be one it
 /// delegated (`what` is the action: "answer for" / "interrupt")
 fn caller(store: &Store, s: &Session, what: &str) -> Res<Option<String>> {
-    let me = std::env::var("ACA_SESSION_ID").ok().filter(|x| !x.is_empty());
+    let unknown = || t!("无法确认调用者身份", "can't verify the caller").to_string();
+    let me = match std::env::var("ACA_SESSION_ID") {
+        Ok(id) => (!id.is_empty()).then_some(id),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err(unknown()),
+    };
+    // A plugin's --session selects a row. Only agent invocations carry a delegated caller.
+    match std::env::var("ACA_INVOKED_BY").as_deref() {
+        Ok("agent") if me.is_some() => {}
+        Ok("cli" | "service" | "timer" | "menu") if me.is_none() => {}
+        Err(std::env::VarError::NotPresent) if std::env::var_os("ACA_PLUGIN_ID").is_none() => {}
+        _ => return Err(unknown()),
+    }
     if let Some(me) = &me {
         if *me == s.id {
             return Err(tr!("不能为自己{what}", "can't {what} yourself"));
@@ -233,6 +299,12 @@ fn caller(store: &Store, s: &Session, what: &str) -> Res<Option<String>> {
                 s.id
             ));
         }
+        let run = runtime::try_load(me)?;
+        if !runtime::SourceGen::from_env_for(me).matches(run.run_gen) || !run.current_shift() {
+            return Err(unknown());
+        }
+    } else if std::env::var_os("ACA_RUN_GEN").is_some() || std::env::var_os("ACA_ROUTER_SHIFT").is_some() {
+        return Err(unknown());
     }
     Ok(me)
 }
@@ -273,6 +345,7 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
                 return;
             }
             r.status = "idle".into();
+            r.event = "Interrupt".into();
             r.clear_ask();
         });
         if before.agy.is_none() || matches!(before.status.as_str(), "running" | "waiting") {
@@ -297,7 +370,7 @@ pub fn answer(store: &Store, cfg: &Config, key: &str, reply: &str) -> Res<String
 pub fn answer_checked(store: &Store, cfg: &Config, key: &str, reply: &str, shown: Option<&Asking>) -> Res<String> {
     let s = store.get(key)?;
     let me = caller(store, &s, t!("回答", "answer for"))?;
-    match press(cfg, &s, reply, me, shown) {
+    match press(store, cfg, &s, reply, me, shown) {
         Ok(said) => Ok(tr!("已代 {} 回答:{said}", "answered for {}: {said}", s.id)),
         Err(Unanswered::Changed) => Err(CHANGED.get().into()),
         Err(Unanswered::Failed(e)) => Err(e),
@@ -310,7 +383,7 @@ pub fn answer_checked(store: &Store, cfg: &Config, key: &str, reply: &str, shown
 /// (`2 B`, `yes`)
 pub fn answer_for_you(store: &Store, cfg: &Config, key: &str, reply: &str, saw: &Asking) -> Result<String, Unanswered> {
     let s = store.get(key).map_err(Unanswered::Failed)?;
-    press(cfg, &s, reply, None, Some(saw))
+    press(store, cfg, &s, reply, None, Some(saw))
 }
 
 /// Still asking what was shown
@@ -318,57 +391,132 @@ fn still(saw: &Asking, now: &Asking) -> Result<(), Unanswered> {
     if saw == now { Ok(()) } else { Err(Unanswered::Changed) }
 }
 
-/// Presses for `aca answer` (`saw` None) and for a person in an interface (`saw` = what they were shown); returns what was
-/// answered. `me` = the session pressing it, None = you
-fn press(cfg: &Config, s: &Session, reply: &str, me: Option<String>, saw: Option<&Asking>) -> Result<String, Unanswered> {
+fn live_pane(id: &str) -> Result<Pane, Unanswered> {
+    let pane = match session::local_kind() {
+        Some(kind) => session::locate_current(id, kind).map_err(Unanswered::Failed)?.filter(|p| p.pid != 0),
+        None => backend::find(id),
+    };
+    pane.filter(|p| p.agent && !p.dead && p.id == id && !p.pane.is_empty())
+        .ok_or_else(|| Unanswered::Failed(t!("会话未运行", "the session isn't running").into()))
+}
+
+fn waiting(agent: &dyn Agent, pane: &Pane, r: &Run, screen: &[String]) -> bool {
+    if screen.is_empty() || agent.delivery() == agent::Delivery::Keep || (agent.name() == "agy") != r.agy.is_some() {
+        return false;
+    }
+    let seen = agent.screen(screen);
+    if status::merge(Some(pane), r, Some(&seen), paths::now()).0 != State::Ask {
+        return false;
+    }
+    if r.ask_kind.is_empty() { matches!(seen, Seen::Ask(_)) } else { r.status == "waiting" }
+}
+
+/// The agy title opens a blank question before the command reader fills it in.
+fn same_wait(before: &Run, now: &Run) -> bool {
+    before.run_gen == now.run_gen
+        && before.backend == now.backend
+        && before.conv == now.conv
+        && before.turn == now.turn
+        && before.prompt_id == now.prompt_id
+        && before.status == now.status
+        && before.ask_seq == now.ask_seq
+        && before.ask_kind == now.ask_kind
+        && before.ask_opts == now.ask_opts
+        && before.ask_multi == now.ask_multi
+        && before.agy.is_some() == now.agy.is_some()
+        && if before.agy.is_some() {
+            before.agy_confirmation == now.agy_confirmation && (before.ask.is_empty() || before.ask == now.ask)
+        } else {
+            before.ask == now.ask && before.ts == now.ts
+        }
+}
+
+/// Keep the attempt even on a partial send. A lingering numbered box can look like a startup gate after clear_ask.
+fn reserve(r: &mut Run, screen: &[String]) -> bool {
+    let numbered = gate(screen).map(|g| fingerprint((r.run_gen, g.title, g.opts)));
+    let id = if r.ask_seq != 0 || r.agy.is_some() {
+        fingerprint((r.run_gen, r.ask_seq, r.agy_confirmation))
+    } else if r.ask_kind.is_empty() {
+        let Some(id) = numbered else { return false };
+        id
+    } else {
+        fingerprint((r.run_gen, r.ts, &r.ask_kind, &r.ask, &r.ask_opts, r.ask_multi))
+    };
+    if r.answer_attempt.is_some_and(|(last, box_id)| last == id || (r.ask_kind.is_empty() && box_id == Some(id))) {
+        return false;
+    }
+    r.answer_attempt = Some((id, numbered));
+    true
+}
+
+fn press(store: &Store, cfg: &Config, s: &Session, reply: &str, me: Option<String>, saw: Option<&Asking>) -> Result<String, Unanswered> {
     let fail = |e: &str| Unanswered::Failed(e.into());
     let (agent, _) = agent::of(cfg, s).map_err(Unanswered::Failed)?;
-    let pane = backend::find(&s.id).filter(|p| !p.dead).ok_or(fail(t!("会话未运行", "the session isn't running")))?;
-    if status::one(cfg, s, true).state != State::Ask {
+    // Even a CLI request without a picker must not follow the previous caller to the next question.
+    let r = runtime::try_load(&s.id).map_err(Unanswered::Failed)?;
+    let pane = live_pane(&s.id)?;
+    let screen = backend::capture(&pane.pane);
+    if !waiting(&*agent, &pane, &r, &screen) {
         return Err(match saw {
             Some(_) => Unanswered::Changed,
             None => fail(t!("它当前未在等待确认", "it isn't waiting for a confirmation")),
         });
     }
-    let r = runtime::load(&s.id);
-    let screen = if r.ask_kind.is_empty() || r.agy.is_some() { backend::capture(&pane.pane) } else { vec![] };
-    let asks = asking(&r, &screen);
+    let asks = asking(&r, &screen).at(s, &pane);
     if let Some(saw) = saw {
         still(saw, &asks)?;
     }
-    if let Some(g) = &asks.gate {
-        return answer_gate(s, &pane.pane, g, reply.trim(), me);
-    }
-    if r.agy.is_some() && asks.kind.is_empty() {
-        return Err(fail(t!("无法识别确认框类型:请在它的界面中回答", "can't tell what kind of prompt this is; answer in its own screen")));
-    }
-    let (key, said) = keys_for(&*agent, &r, reply.trim()).map_err(Unanswered::Failed)?;
-    // Look once more before pressing: still asking the same question (if someone pressed at the same time and the prompt has
-    // changed, don't press)
-    let now = runtime::load(&s.id);
-    // agy may have filled in the command since the first capture without changing the question.
-    let changed = if r.agy.is_some() { now.agy_confirmation != r.agy_confirmation } else { now.ask != r.ask };
-    if now.status != "waiting" || changed || now.ask_kind != r.ask_kind {
+    let reply = reply.trim();
+    let (keys, said) = if let Some(g) = &asks.gate {
+        answer_gate(g, reply)?
+    } else {
+        if r.agy.is_some() && asks.kind.is_empty() {
+            return Err(fail(t!(
+                "无法识别确认框类型:请在它的界面中回答",
+                "can't tell what kind of prompt this is; answer in its own screen"
+            )));
+        }
+        let (key, said) = keys_for(&*agent, &r, reply).map_err(Unanswered::Failed)?;
+        (vec![key], said)
+    };
+
+    let _guard = crate::router::lock_shift(&s.id).map_err(Unanswered::Failed)?;
+    let screen = backend::capture(&pane.pane);
+    let verified = live_pane(&s.id)?;
+    let current = store.get(&s.id).map_err(Unanswered::Failed)?;
+    if current.id != s.id || current.archived != 0 || verified.pane != pane.pane || verified.pid != pane.pid {
         return Err(Unanswered::Changed);
     }
-    if now.agy.is_some() {
-        still(&asks, &asking(&now, &backend::capture(&pane.pane)))?;
+    if me.is_some() && caller(store, &current, t!("回答", "answer for")).map_err(Unanswered::Failed)? != me {
+        return Err(Unanswered::Changed);
     }
-    backend::get().keys(&pane.pane, &[key]).map_err(Unanswered::Failed)?;
-    box_gone(&*agent, &pane.pane);
-    let refused = (r.ask_kind == "permission" && reply.trim().starts_with('n')) || reply.trim() == DISMISS;
-    runtime::update(&s.id, |r| {
-        // agy's next title update resumes or closes the turn, possibly before its box disappears.
-        if r.agy.is_some() {
-            return;
+    let (_, _, claimed) = runtime::try_update_with(&s.id, |now| {
+        Ok(same_wait(&r, now)
+            && waiting(&*agent, &verified, now, &screen)
+            && asking(now, &screen).at(&current, &verified) == asks
+            && reserve(now, &screen))
+    })
+    .map_err(Unanswered::Failed)?;
+    if !claimed {
+        return Err(Unanswered::Changed);
+    }
+    backend::get().keys(&pane.pane, &keys).map_err(Unanswered::Failed)?;
+    if asks.gate.is_none() {
+        box_gone(&*agent, &pane.pane);
+        // agy's next title update resumes or closes the turn. Claude may send no hook after a denial.
+        if r.agy.is_none() {
+            let refused = (r.ask_kind == "permission" && reply.starts_with('n')) || reply == DISMISS;
+            runtime::try_update(&s.id, |now| {
+                if same_wait(&r, now) {
+                    now.status = if refused { "idle".into() } else { "running".into() };
+                    now.clear_ask();
+                }
+            })
+            .map_err(Unanswered::Failed)?;
         }
-        // On a deny, or a question closed, Claude stops and waits for you to say something else, without a hook; otherwise
-        // it carries on and its own hooks report again
-        r.status = if refused { "idle".into() } else { "running".into() };
-        r.clear_ask();
-    });
+    }
     let by = me.unwrap_or_else(|| "you".into());
-    event::emit("ask.answered", &s.id, json!({ "by": by, "answer": said, "ask": asks.ask, "kind": r.ask_kind }));
+    event::emit("ask.answered", &s.id, json!({ "by": by, "answer": said, "ask": asks.ask, "kind": asks.kind }));
     Ok(said)
 }
 
@@ -384,24 +532,14 @@ fn box_gone(agent: &dyn Agent, pane: &str) {
     }
 }
 
-/// A startup gate: the state comes from the screen (no hook reports it), so runtime isn't changed after pressing; it
-/// changes by itself once past the gate
-fn answer_gate(s: &Session, pane: &str, g: &Gate, reply: &str, me: Option<String>) -> Result<String, Unanswered> {
+fn answer_gate(g: &Gate, reply: &str) -> Result<(Vec<Key>, String), Unanswered> {
     let n: usize = reply.parse().map_err(|_| {
         Unanswered::Failed(t!("这是启动时的确认框,请输入选项号:1、2 …", "this is a startup gate: give an option number: 1, 2 …").into())
     })?;
     if n == 0 || n > g.opts.len() {
         return Err(Unanswered::Failed(tr!("只有 {} 个选项", "there are only {} options", g.opts.len())));
     }
-    // Capture once more before pressing: if the prompt changed (someone pressed at the same time), don't press
-    if gate(&backend::capture(pane)).as_ref() != Some(g) {
-        return Err(Unanswered::Changed);
-    }
-    backend::get().keys(pane, &gate_keys(g, n)).map_err(Unanswered::Failed)?;
-    let said = format!("{n} {}", g.opts[n - 1]);
-    let by = me.unwrap_or_else(|| "you".into());
-    event::emit("ask.answered", &s.id, json!({ "by": by, "answer": said, "ask": g.title, "kind": "gate" }));
-    Ok(said)
+    Ok((gate_keys(g, n), format!("{n} {}", g.opts[n - 1])))
 }
 
 #[cfg(test)]
@@ -554,5 +692,69 @@ mod tests {
         let get = |id: &str| store.get(id).unwrap();
         assert!(may_answer(&store, "lead", &get("w1")) && may_answer(&store, "lead", &get("w1a")));
         assert!(!may_answer(&store, "w1", &get("lead")) && !may_answer(&store, "lead", &get("other")));
+    }
+
+    #[test]
+    fn delegation_requires_registered_ids_even_when_a_prefix_resolves() {
+        let store = Store::memory();
+        store.insert(&Session { id: "leader".into(), ..Default::default() }).unwrap();
+        let worker = Session { id: "worker".into(), parent: "lead".into(), ..Default::default() };
+        assert!(!may_answer(&store, "lead", &worker));
+    }
+
+    #[test]
+    fn a_hook_question_keeps_its_screen_and_can_only_be_claimed_once() {
+        let mut r = Run {
+            status: "waiting".into(),
+            ask_kind: "choice".into(),
+            ask: "Pick".into(),
+            ask_opts: vec!["A".into(), "B".into()],
+            run_gen: 1,
+            ask_seq: 2,
+            ..Default::default()
+        };
+        let first = lines("Pick\n› 1. A\n  2. B");
+        let moved = lines("Pick\n  1. A\n› 2. B");
+        let shown = asking(&r, &first);
+        assert_ne!(shown, asking(&r, &moved));
+        let s = Session { id: "worker".into(), ..Default::default() };
+        let pane = |pid| Pane { id: s.id.clone(), agent: true, pane: "%1".into(), pid, ..Default::default() };
+        assert_ne!(shown.clone().at(&s, &pane(1)), shown.clone().at(&s, &pane(2)));
+        assert!(reserve(&mut r, &first));
+        r = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(!reserve(&mut r, &moved));
+        let next = Run { ask_seq: 3, ..r.clone() };
+        assert_ne!(shown, asking(&next, &first));
+        assert!(!same_wait(&r, &next));
+        assert_ne!(shown, asking(&Run { run_gen: 2, ..r.clone() }, &first));
+        r.clear_ask();
+        assert!(!reserve(&mut r, &moved));
+        r.run_gen += 1;
+        assert!(reserve(&mut r, &moved));
+    }
+
+    #[test]
+    fn filling_agys_command_keeps_the_displayed_confirmation_but_not_the_next_one() {
+        let mut r = Run {
+            agy: Some(Default::default()),
+            agy_confirmation: 1,
+            ask_seq: 1,
+            status: "waiting".into(),
+            ask_kind: "permission".into(),
+            ..Default::default()
+        };
+        let screen = lines("Requesting permission for:\npwd\nRun this command?\n> 1. Yes, run command\n4. No, cancel\n↑/↓ Navigate");
+        let shown = asking(&r, &screen);
+        assert_eq!(shown.ask, "pwd");
+        let blank = r.clone();
+        r.ask = "pwd".into();
+        r.agy_previous_command = fingerprint("pwd");
+        r.ts += 1;
+        assert!(same_wait(&blank, &r));
+        assert_eq!(shown, asking(&r, &screen));
+        r.agy_confirmation += 1;
+        assert_ne!(shown, asking(&r, &screen));
+        r.ask.clear();
+        assert!(asking(&r, &screen).kind.is_empty());
     }
 }

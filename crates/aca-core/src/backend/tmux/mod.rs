@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 
 pub use keys::{PREFIX_KEY, hotkey_ok};
 pub use open::session_id_var;
+pub use visit::switch_origin;
 
 use super::{Backend, Client, Going, Here, Hotkey, Key, New, Open, Opened, Paste, PasteError, SessionInfo, Shot, Spawn, Target, Unmark, Viewer};
 use super::{Attention, Pane, agent_pane};
@@ -32,6 +33,10 @@ impl Backend for Tmux {
 
     fn panes(&self) -> Vec<Pane> {
         panes()
+    }
+
+    fn reachable(&self) -> Res<()> {
+        try_panes().map(drop)
     }
 
     fn server(&self) -> Option<String> {
@@ -73,7 +78,7 @@ impl Backend for Tmux {
     }
 
     fn create(&self, new: &New) -> Res<String> {
-        let mut taken: Vec<String> = panes().into_iter().map(|p| p.session).collect();
+        let mut taken: Vec<String> = try_panes()?.into_iter().map(|p| p.session).collect();
         taken.dedup();
         let name = unique_name(&safe_name(new.title), &taken);
         let target = format!("={name}:");
@@ -327,6 +332,50 @@ fn parse_clients(out: &str) -> Vec<Client> {
         .collect()
 }
 
+/// Strict parser for `list-clients -F CLIENT_FMT`: rejects malformed rows instead of silently dropping them.
+fn parse_clients_strict(out: &str) -> Res<Vec<Client>> {
+    let mut clients = Vec::new();
+    for l in out.lines() {
+        let f: Vec<&str> = l.splitn(8, '\t').collect();
+        let valid = f.len() == 8
+            && !f[0].trim().is_empty()
+            && matches!(f[4], "0" | "1")
+            && (f[4] == "1" || (!f[1].trim().is_empty() && !f[2].trim().is_empty()))
+            && (f[3].is_empty() || f[3].parse::<u64>().is_ok())
+            && (f[6].is_empty() || f[6].parse::<u32>().is_ok());
+        if !valid {
+            return Err(tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"));
+        }
+        clients.push(Client {
+            name: f[0].into(),
+            session: f[1].into(),
+            pane: f[2].into(),
+            activity: f[3].parse().unwrap_or(0),
+            control: f[4] == "1",
+            term: f[5].into(),
+            width: f[6].parse().unwrap_or(0),
+            last_session: f[7].into(),
+        });
+    }
+    Ok(clients)
+}
+
+/// Strict parser for `display-message -p "#{pid}:#{start_time}"`.
+fn parse_server_strict(out: &str) -> Res<String> {
+    let s = out.trim();
+    match s.split_once(':') {
+        Some((pid, start))
+            if !pid.is_empty()
+                && !start.is_empty()
+                && pid.chars().all(|c| c.is_ascii_digit())
+                && start.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Ok(s.to_string())
+        }
+        _ => Err(tr!("tmux 返回了无效的服务标识", "tmux returned an invalid server identity")),
+    }
+}
+
 /// `capture-pane` flags for a [`Shot`], after `-p`
 fn shot_flags(how: Shot) -> Vec<String> {
     let mut f = vec![];
@@ -464,36 +513,81 @@ fn arg(a: &str) -> String {
 
 const FMT: &str = "#{@aca_id}\t#{@aca_agent}\t#{session_id}\t#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{session_attached}\t#{session_last_attached}\t#{session_activity}\t#{window_index}\t#{pane_index}\t#{pane_current_path}\t#{window_activity}\t#{window_panes}\t#{window_name}\t#{@aca_pass}\t#{pane_title}";
 
+fn parse_pane_fields(f: &[&str], now: u64) -> Option<Pane> {
+    if f.len() != 19 {
+        return None;
+    }
+    let time = |s: &str| paths::not_future(s.parse().unwrap_or(0), now);
+    let raw_attached = time(f[9]);
+    let (last_attached, touched) = unpass(raw_attached, time(f[10]), f[17]);
+    let revisited = revisited_after_pass(raw_attached, f[17]);
+    Some(Pane {
+        id: f[0].into(),
+        agent: f[1] == "1",
+        sid: f[2].into(),
+        space: String::new(),
+        session: f[3].into(),
+        pane: f[4].into(),
+        pid: f[5].parse().unwrap_or(0),
+        cmd: f[6].into(),
+        dead: f[7] == "1",
+        window: f[11].parse().unwrap_or(0),
+        index: f[12].parse().unwrap_or(0),
+        path: f[13].into(),
+        win_panes: f[15].parse().unwrap_or(1),
+        win_name: f[16].into(),
+        title: f[18].into(),
+        seen: Attention { attached: f[8].parse().unwrap_or(0), last_attached, touched, output: time(f[14]), revisited },
+    })
+}
+
 fn parse_panes(out: &str) -> Vec<Pane> {
     // tmux keeps whatever its clock said: a time from a clock glitch would read as "just now" for decades
     let now = paths::now();
-    let time = |s: &str| paths::not_future(s.parse().unwrap_or(0), now);
     out.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.splitn(19, '\t').collect();
-            (f.len() == 19).then(|| {
-                let (last_attached, touched) = unpass(time(f[9]), time(f[10]), f[17]);
-                Pane {
-                    id: f[0].into(),
-                    agent: f[1] == "1",
-                    sid: f[2].into(),
-                    space: String::new(),
-                    session: f[3].into(),
-                    pane: f[4].into(),
-                    pid: f[5].parse().unwrap_or(0),
-                    cmd: f[6].into(),
-                    dead: f[7] == "1",
-                    window: f[11].parse().unwrap_or(0),
-                    index: f[12].parse().unwrap_or(0),
-                    path: f[13].into(),
-                    win_panes: f[15].parse().unwrap_or(1),
-                    win_name: f[16].into(),
-                    title: f[18].into(),
-                    seen: Attention { attached: f[8].parse().unwrap_or(0), last_attached, touched, output: time(f[14]) },
-                }
-            })
+            parse_pane_fields(&f, now)
         })
         .collect()
+}
+
+/// Strict parser for `list-panes -a -F FMT`: rejects malformed rows instead of silently dropping them.
+fn parse_panes_strict(out: &str) -> Res<Vec<Pane>> {
+    let now = paths::now();
+    let mut panes = Vec::new();
+    for l in out.lines() {
+        let f: Vec<&str> = l.splitn(19, '\t').collect();
+        let valid = f.len() == 19
+            && !f[2].trim().is_empty()
+            && !f[4].trim().is_empty()
+            && (f[5].is_empty() || f[5].parse::<u32>().is_ok())
+            && matches!(f[7], "0" | "1")
+            && f[8].parse::<u32>().is_ok()
+            && (f[9].is_empty() || f[9].parse::<u64>().is_ok())
+            && (f[10].is_empty() || f[10].parse::<u64>().is_ok())
+            && f[11].parse::<u32>().is_ok()
+            && f[12].parse::<u32>().is_ok()
+            && (f[14].is_empty() || f[14].parse::<u64>().is_ok())
+            && f[15].parse::<u32>().is_ok();
+        if !valid {
+            return Err(tr!("tmux 返回了无效的窗格数据", "tmux returned invalid pane data"));
+        }
+        let Some(pane) = parse_pane_fields(&f, now) else {
+            return Err(tr!("tmux 返回了无效的窗格数据", "tmux returned invalid pane data"));
+        };
+        panes.push(pane);
+    }
+    Ok(panes)
+}
+
+/// Whether a `list-panes` failure simply means no tmux server is running yet (first start or cold recovery).
+fn is_no_server(err: &str) -> bool {
+    let msg = err.trim().to_ascii_lowercase();
+    !msg.contains('\n')
+        && (msg.starts_with("no server running")
+            || ((msg.starts_with("error connecting to ") || msg.starts_with("failed to connect to server"))
+                && msg.contains("no such file or directory")))
 }
 
 /// Attach to `to` from outside, passing through `via` first (the one this terminal just left): that's how tmux remembers
@@ -523,9 +617,59 @@ fn unpass(last_attached: u64, activity: u64, pass: &str) -> (u64, u64) {
     }
 }
 
+/// Returns `last_attached` only when `@aca_pass` recorded a pass-through (`at > 0`) and tmux later observed a strictly
+/// newer attach (`last_attached > at`).
+fn revisited_after_pass(last_attached: u64, pass: &str) -> u64 {
+    let f: Vec<u64> = pass.split('/').map(|x| x.parse().unwrap_or(0)).collect();
+    match f[..] {
+        [_, _, at] if at > 0 && last_attached > at => last_attached,
+        _ => 0,
+    }
+}
+
 /// All panes; tmux server not running = empty
 fn panes() -> Vec<Pane> {
     run(&["list-panes", "-a", "-F", FMT]).map(|o| parse_panes(&o)).unwrap_or_default()
+}
+
+/// Strict `list-panes`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
+pub fn try_panes() -> Res<Vec<Pane>> {
+    match run(&["list-panes", "-a", "-F", FMT]) {
+        Ok(out) => parse_panes_strict(&out),
+        Err(err) if is_no_server(&err) => Ok(Vec::new()),
+        Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 窗格", "can't read tmux panes")),
+        Err(err) => Err(tr!("无法读取 tmux 窗格:{err}", "can't read tmux panes: {err}")),
+    }
+}
+
+/// Strict `list-clients`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
+pub(super) fn try_clients() -> Res<Vec<Client>> {
+    match run(&["list-clients", "-F", CLIENT_FMT]) {
+        Ok(out) => parse_clients_strict(&out),
+        Err(err) if is_no_server(&err) => Ok(Vec::new()),
+        Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 客户端", "can't read tmux clients")),
+        Err(err) => Err(tr!("无法读取 tmux 客户端:{err}", "can't read tmux clients: {err}")),
+    }
+}
+
+/// Strict tmux server identity (`#{pid}:#{start_time}`).
+pub(super) fn try_server() -> Res<String> {
+    let out = run(&["display-message", "-p", "#{pid}:#{start_time}"]).map_err(|err| {
+        if err.is_empty() {
+            tr!("无法确认 tmux 服务", "can't verify tmux server")
+        } else {
+            tr!("无法确认 tmux 服务:{err}", "can't verify tmux server: {err}")
+        }
+    })?;
+    parse_server_strict(&out)
+}
+
+/// Strict single-pane lookup (`display-message -p -t at FMT`).
+pub(super) fn try_pane(at: &str) -> Res<Pane> {
+    let out = run(&["display-message", "-p", "-t", at, FMT])
+        .map_err(|err| if err.is_empty() { tr!("找不到窗格 {at}", "pane {at} not found") } else { err })?;
+    let [pane]: [Pane; 1] = parse_panes_strict(&out)?.try_into().map_err(|_| tr!("找不到窗格 {at}", "pane {at} not found"))?;
+    Ok(pane)
 }
 
 /// Title → tmux session name: `.` and `:` mean something in tmux targets (`session:window.pane`), so replace them;
@@ -804,5 +948,21 @@ mod tests {
         assert_eq!(capture_with(&["%8", "%9"], Shot::default(), "CUT", |a| fake(&mut calls, a)), ["", ""]);
         assert_eq!(calls, [2, 1]);
         assert!(capture_with(&[], Shot::default(), "CUT", |_| panic!("起了 tmux")).is_empty());
+    }
+
+    #[test]
+    fn strict_client_and_server_parsers_reject_malformed_rows() {
+        let valid = "/dev/ttys003\t$1\t%2\t1700\t0\txterm-kitty\t180\tprev\n/dev/ttys004\t\t\t\t1\t\t\t\n";
+        let clients = parse_clients_strict(valid).unwrap();
+        assert_eq!(clients.len(), 2);
+        assert_eq!((clients[0].name.as_str(), clients[0].session.as_str(), clients[0].pane.as_str()), ("/dev/ttys003", "$1", "%2"));
+        assert!(clients[1].control);
+        assert!(parse_clients_strict("").unwrap().is_empty());
+        assert!(parse_clients_strict("broken\n").is_err());
+        assert!(parse_clients_strict("/dev/ttys003\t\t%2\t1700\t0\txterm\t80\t\n").is_err());
+        assert!(parse_clients_strict("/dev/ttys003\t$1\t%2\t1700\t2\txterm\t80\t\n").is_err());
+        assert_eq!(parse_server_strict("1234:1700000000\n").unwrap(), "1234:1700000000");
+        assert!(parse_server_strict(":").is_err());
+        assert!(parse_server_strict("abc:1700000000").is_err());
     }
 }

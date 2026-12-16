@@ -23,10 +23,24 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent::{self, Agent, Delivery, Events};
-use crate::runtime::{CodexTurn, Program, Run};
+use crate::runtime::{CodexTurn, Program, Run, SourceGen};
 use crate::store::{Session, Store};
 use crate::backend;
 use crate::{config, event, inbox, paths, proc, runtime};
+
+/// Atomically updates `id`'s runtime state under its lock, verifying `source_gen` and (optionally) router shift.
+///
+/// Returns `Ok(Some((before, after, out)))` only after durable persistence; `Ok(None)` when rejected as stale;
+/// `Err` on lock, corrupt-JSON, or write failure so callers never emit events, rename titles, or notify after a failed write.
+fn commit<T>(id: &str, source_gen: SourceGen, check_shift: bool, f: impl FnOnce(&mut Run) -> T) -> paths::Res<Option<(Run, Run, T)>> {
+    let (before, after, out) = runtime::try_update_with(id, |r| {
+        if !source_gen.matches(r.run_gen) || (check_shift && !r.current_shift()) {
+            return Ok(None);
+        }
+        Ok(Some(f(r)))
+    })?;
+    Ok(out.map(|v| (before, after, v)))
+}
 
 /// The turn is over (finished / interrupted): the title should be there by now, and check whether anyone is attached
 fn turn_ended(v: &Value) -> bool {
@@ -36,15 +50,20 @@ fn turn_ended(v: &Value) -> bool {
 /// Records the title the agent made up (`pick` says which one it is now); if the name isn't locked, renames the tmux
 /// session to match. Returns the updated run and the events to send
 pub(crate) fn retitle(id: &str, pick: impl FnOnce(&Run) -> Option<String>) -> (Run, Events) {
-    let mut title = None;
-    let (_, after) = runtime::update(id, |r| {
+    retitle_gen(id, SourceGen::Legacy, false, pick).unwrap_or_else(|| (runtime::load(id), vec![]))
+}
+
+fn retitle_gen(id: &str, source_gen: SourceGen, check_shift: bool, pick: impl FnOnce(&Run) -> Option<String>) -> Option<(Run, Events)> {
+    let (_, after, title) = commit(id, source_gen, check_shift, |r| {
         // A name set by a person is still recorded, just not used to rename the session (so it's ready the moment the lock is
         // released)
         if let Some(t) = pick(r).filter(|t| *t != r.auto_title) {
             r.auto_title = t.clone();
-            title = (!r.locked).then_some(t);
+            return (!r.locked).then_some(t);
         }
-    });
+        None
+    })
+    .ok()??;
     let events = match title {
         Some(t) => {
             let name = backend::get().rename(id, &t).unwrap_or_default();
@@ -52,7 +71,7 @@ pub(crate) fn retitle(id: &str, pick: impl FnOnce(&Run) -> Option<String>) -> (R
         }
         None => vec![],
     };
-    (after, events)
+    Some((after, events))
 }
 
 pub fn run(tool: &str) -> i32 {
@@ -88,6 +107,10 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let id = std::env::var("ACA_SESSION_ID").ok().filter(|s| !s.is_empty())?;
+    let source_gen = SourceGen::from_env_for(&id);
+    if source_gen == SourceGen::Invalid {
+        return None;
+    }
     // Claude's background sessions inherit the original pane's environment; they aren't this session itself
     if std::env::var_os("CLAUDE_JOB_DIR").is_some() {
         return None;
@@ -97,9 +120,12 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
         if tool != "agy" {
             return None;
         }
-        let r = runtime::load(&id);
+        let r = runtime::try_load(&id).ok()?;
+        if !source_gen.matches(r.run_gen) || !r.current_shift() {
+            return None;
+        }
         let (snapshot, changed) = redraw(&input, &r, |fingerprint, limits| {
-            runtime::update(&id, |r| {
+            let _ = commit(&id, source_gen, true, |r| {
                 if r.agy_quota != Some(fingerprint) && record(&id, limits) {
                     r.agy_quota = Some(fingerprint);
                 }
@@ -142,17 +168,13 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
     if agent.delivery() == Delivery::Queue && !pane.is_empty() && !local_codex {
         return None;
     }
-    let mut batch = vec![];
     // Claude hands every hook its own inbox socket (each session its own, never a parent's): kept so other sessions can be
     // told where to send to (`aca show --json`'s `peer`)
     let peer = std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok().filter(|p| !p.is_empty() && agent.name() == "claude");
-    let (before, after) = runtime::update(&id, |r| {
-        if !r.current_shift() {
-            return;
-        }
+    let Ok(Some((before, after, Some(mut batch)))) = commit(&id, source_gen, true, |r| {
         if agent.delivery() == Delivery::Queue {
             if std::env::var("ACA_QUEUE_LAUNCH").is_ok_and(|launch| launch != r.queue_launch) {
-                return;
+                return None;
             }
             let thread = v["session_id"].as_str().unwrap_or("");
             if v["hook_event_name"] == "SessionStart" {
@@ -163,7 +185,7 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
                 r.queue_binding = None;
             }
         }
-        batch = match snapshot {
+        let batch = match snapshot {
             Some(s) => {
                 if r.agy.is_none() {
                     r.named = Store::open().and_then(|st| st.get(&id)).map(|s| s.title).unwrap_or_default();
@@ -175,24 +197,26 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
                 vec![(v, events)]
             }
         };
-        if attached && batch.iter().any(|(v, _)| turn_ended(v)) {
+        // Migrated sessions never auto-mark new events read from PTY attachment; pre-migration legacy state keeps old behavior.
+        if !r.is_migrated() && attached && batch.iter().any(|(v, evs)| turn_ended(v) && !evs.is_empty()) {
             r.seen = now;
         }
         if let Some(p) = &peer {
             r.peer.clone_from(p);
         }
-    });
-    if !after.current_shift() {
+        Some(batch)
+    }) else {
         return None;
-    }
+    };
     if local_codex && after.queue_first_thread.is_empty() && after.queue_binding.is_some() && inbox::verified_pane(&id, &after).is_some() {
-        runtime::update(&id, |r| {
+        let _ = commit(&id, source_gen, true, |r| {
             if r.queue_first_thread.is_empty() && r.queue_launch == after.queue_launch && r.queue_binding == after.queue_binding {
                 r.queue_first_thread.clone_from(&after.conv);
             }
         });
     }
-    let (titled, title_events) = retitle(&id, |r| agent.title(r, &pane_title));
+    let (titled, title_events) =
+        retitle_gen(&id, source_gen, true, |r| agent.title(r, &pane_title)).unwrap_or_else(|| (after.clone(), vec![]));
     if let Some((_, events)) = batch.last_mut() {
         events.extend(title_events);
     } else {
@@ -200,10 +224,10 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
             event::emit(name, &id, data);
         }
     }
-    if batch.iter().any(|(v, _)| matches!(v["hook_event_name"].as_str(), Some("Stop" | "StopFailure"))) {
-        take_in(&id, agent, now);
+    if batch.iter().any(|(_, evs)| evs.iter().any(|(name, _)| matches!(*name, "turn.done" | "turn.failed"))) {
+        take_in(&id, source_gen, agent, now);
     }
-    let ended = batch.iter().any(|(v, _)| turn_ended(v));
+    let ended = batch.iter().any(|(v, evs)| turn_ended(v) && !evs.is_empty());
     // agy generates a title during the first turn, which can run for minutes without another redraw.
     let delay = if title && batch.iter().any(|(v, _)| v["hook_event_name"] == "UserPromptSubmit") {
         Some("8")
@@ -247,7 +271,7 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
             )
             .is_err()
         {
-            finish_agy_question(&id, token, None);
+            finish_agy_question(&id, source_gen, token, None);
         }
     }
     titled.agy.as_ref().map(|s| s.pane_title(&titled))
@@ -280,26 +304,29 @@ fn agy_question(r: &mut Run, token: u64, command: Option<&str>) -> Option<Value>
     })
 }
 
-fn finish_agy_question(id: &str, token: u64, command: Option<&str>) {
+fn finish_agy_question(id: &str, source_gen: SourceGen, token: u64, command: Option<&str>) {
     // Recheck under the run lock after capture: this box may already be answered or replaced.
-    feed_if(&config::load(), id, &agent::agy::Agy, |r| agy_question(r, token, command));
+    feed_if_gen(&config::load(), id, source_gen, &agent::agy::Agy, |r| agy_question(r, token, command));
 }
 
 /// agy can finish drawing the box after its title command exits. Only the detached reader waits for the screen.
 pub fn agy_question_later(id: &str, pane: &str, token: u64) -> i32 {
+    let source_gen = SourceGen::from_env_for(id);
+    if source_gen == SourceGen::Invalid {
+        return 0;
+    }
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut cleared = false;
-    loop {
-        let r = runtime::load(id);
-        if !pending_agy_question(&r, token) {
+    while let Ok(r) = runtime::try_load(id) {
+        if !source_gen.matches(r.run_gen) || !pending_agy_question(&r, token) {
             break;
         }
         if let Some(cmd) = drawn_agy_command(agent::agy::Agy.screen(&backend::capture(pane)), r.agy_previous_command, &mut cleared) {
-            finish_agy_question(id, token, Some(&cmd));
+            finish_agy_question(id, source_gen, token, Some(&cmd));
             break;
         }
         if Instant::now() >= deadline {
-            finish_agy_question(id, token, None);
+            finish_agy_question(id, source_gen, token, None);
             break;
         }
         std::thread::sleep(Duration::from_millis(75));
@@ -321,21 +348,29 @@ fn drawn_agy_command(seen: crate::screen::Seen, previous: u64, cleared: &mut boo
 /// through the agent's own channel go into its inbox as delivered; a turn opened by one of them or by a background task's
 /// notice gets what you last said back as `prompt`. The first look starts from the current turn (a little before it, for the
 /// message that opened it)
-fn take_in(id: &str, agent: &dyn Agent, now: u64) {
-    let r = runtime::load(id);
+fn take_in(id: &str, source_gen: SourceGen, agent: &dyn Agent, now: u64) {
+    let Ok(r) = runtime::try_load(id) else { return };
+    if !source_gen.matches(r.run_gen) {
+        return;
+    }
     let since = match (r.native_seen, r.turn) {
         (0, 0) => now,
         (0, turn) => turn.saturating_sub(5),
         (seen, _) => seen,
     };
     let turn = agent.turn_record(&r, since);
-    runtime::update(id, |r| {
+    if commit(id, source_gen, true, |r| {
         if let Some(said) = &turn.said {
             r.prompt = runtime::clip(said, 400);
         }
         r.native_seen = now;
-    });
-    inbox::native(id, turn.native);
+    })
+    .ok()
+    .flatten()
+    .is_some()
+    {
+        inbox::native(id, turn.native);
+    }
 }
 
 /// The second half of an event: inbox, event stream, notices
@@ -343,7 +378,8 @@ fn settle(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value, events: 
     // The receiving end: the text aca typed in is marked delivered; if the turn finished and there's still undelivered mail,
     // deliver it again
     let ev = v["hook_event_name"].as_str().unwrap_or("");
-    if !matches!(ev, "Stop" | "StopFailure") || events.iter().any(|(name, _)| matches!(*name, "turn.done" | "turn.failed")) {
+    let terminal_emitted = events.iter().any(|(name, _)| matches!(*name, "turn.done" | "turn.failed"));
+    if !matches!(ev, "Stop" | "StopFailure") || terminal_emitted {
         let thread = (agent.delivery() == Delivery::Queue).then(|| v["session_id"].as_str()).flatten();
         inbox::on_hook(id, ev, v["prompt"].as_str().unwrap_or(""), agent.delivery() == Delivery::Bell, thread);
     }
@@ -359,7 +395,7 @@ fn settle(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value, events: 
         inbox::notify(id, name, cfg);
     }
     // A compaction asked for while the turn ran
-    if matches!(ev, "Stop" | "StopFailure" | "Interrupt") {
+    if ev == "Interrupt" || terminal_emitted {
         crate::session::compact_after_turn(id);
     }
 }
@@ -373,40 +409,56 @@ pub fn feed(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value) {
 }
 
 pub(crate) fn feed_if(cfg: &config::Config, id: &str, agent: &dyn Agent, pick: impl FnOnce(&mut Run) -> Option<Value>) -> Run {
-    let mut turn = None;
-    let (_, after) = runtime::update(id, |r| {
-        if let Some(v) = pick(r) {
-            let events = agent.on_hook(r, &v, v["at"].as_u64().unwrap_or_else(paths::now));
-            if let Some(ps) = r.ps.as_mut().filter(|p| p.state.is_empty() && p.codex_turn.is_some()) {
-                ps.codex_turn = Some(if r.status == "done" { CodexTurn::Done } else { CodexTurn::Ready });
-            }
-            turn = Some((v, events));
+    feed_if_gen(cfg, id, SourceGen::Legacy, agent, pick)
+}
+
+fn feed_if_gen(
+    cfg: &config::Config,
+    id: &str,
+    source_gen: SourceGen,
+    agent: &dyn Agent,
+    pick: impl FnOnce(&mut Run) -> Option<Value>,
+) -> Run {
+    let Ok(Some((_, after, turn))) = commit(id, source_gen, false, |r| {
+        let v = pick(r)?;
+        let events = agent.on_hook(r, &v, v["at"].as_u64().unwrap_or_else(paths::now));
+        if let Some(ps) = r.ps.as_mut().filter(|p| p.state.is_empty() && p.codex_turn.is_some()) {
+            ps.codex_turn = Some(if r.status == "done" { CodexTurn::Done } else { CodexTurn::Ready });
         }
-    });
+        Some((v, events))
+    }) else {
+        return runtime::load(id);
+    };
     if let Some((v, events)) = turn {
         settle(cfg, id, agent, &v, events);
     }
     after
 }
 
-/// Records a root report and its local Codex turn under the same lock as hooks.
-pub(crate) fn record(id: &str, mut ps: Program) {
+/// Records a root report and its local Codex turn under the same lock as hooks, validating `source_gen` inside the lock.
+pub(crate) fn record_gen(id: &str, source_gen: SourceGen, mut ps: Program) {
+    if source_gen == SourceGen::Invalid {
+        return;
+    }
     let cfg = config::load();
     let s = Store::open().and_then(|st| st.get(id)).ok();
     let agent = s.as_ref().and_then(|s| agent::of(&cfg, s).ok().map(|(a, _)| a));
     let caged = s.as_ref().is_some_and(|s| crate::sandbox::cage_of_session(&cfg, s).is_some());
     let local = agent.as_deref().filter(|a| !caged && a.name() == "codex");
-    let mut turn = None;
-    let (before, after) = runtime::update(id, |r| {
+    let Ok(Some((before, after, turn))) = commit(id, source_gen, false, |r| {
+        let mut turn = None;
         if let Some(a) = local {
-            let Some(pane) = backend::find(id).filter(|p| !p.dead && p.pid == ps.pid) else { return };
+            let pane = backend::find(id).filter(|p| !p.dead && p.pid == ps.pid)?;
             turn = codex::report(a, r, &mut ps);
-            if pane.seen.attached > 0 && turn.as_ref().is_some_and(|(v, _)| turn_ended(v)) {
+            if !r.is_migrated() && pane.seen.attached > 0 && turn.as_ref().is_some_and(|(v, evs)| turn_ended(v) && !evs.is_empty()) {
                 r.seen = ps.at;
             }
         }
         r.ps = Some(ps);
-    });
+        turn
+    }) else {
+        return;
+    };
     if before.ps == after.ps {
         return;
     }
@@ -423,17 +475,17 @@ pub(crate) fn record(id: &str, mut ps: Program) {
     if let (Some(a), Some((v, events))) = (local, turn) {
         settle(&cfg, id, a, &v, events);
     } else if caged && let (Some(s), Some(a)) = (&s, &agent) {
-        sandbox_report(&cfg, s, &**a, &ps.state, &ps.kind, &ps.msg);
+        sandbox_report(&cfg, s, source_gen, &**a, &ps.state, &ps.kind, &ps.msg);
     } else if let Some(a) = agent.as_deref().filter(|a| !caged && a.asks_in_status()) {
-        dialog_report(&cfg, id, a, &ps.state, &ps.kind, &ps.msg);
+        dialog_report(&cfg, id, source_gen, a, &ps.state, &ps.kind, &ps.msg);
     }
 }
 
 /// An agent whose dialogs only its status report shows ([`Agent::asks_in_status`]): `blocked` is it asking (permission or a
 /// question), `working` right after is it going on. Its turns start and end through its hooks, so nothing else is filled in
-fn dialog_report(cfg: &config::Config, id: &str, agent: &dyn Agent, state: &str, kind: &str, msg: &str) {
+fn dialog_report(cfg: &config::Config, id: &str, source_gen: SourceGen, agent: &dyn Agent, state: &str, kind: &str, msg: &str) {
     if matches!(state, "blocked" | "working") {
-        feed_if(cfg, id, agent, |r| dialog_event(r, state, kind, msg));
+        feed_if_gen(cfg, id, source_gen, agent, |r| dialog_event(r, state, kind, msg));
     }
 }
 
@@ -448,18 +500,28 @@ fn dialog_event(r: &Run, state: &str, kind: &str, msg: &str) -> Option<Value> {
 
 /// Inside a sandbox, the relay also supplies the hook events that cannot leave it.
 pub fn reported(id: &str, state: &str, kind: &str, msg: &str) {
+    reported_gen(id, SourceGen::from_env_for(id), state, kind, msg);
+}
+
+pub(crate) fn reported_gen(id: &str, source_gen: SourceGen, state: &str, kind: &str, msg: &str) {
+    if source_gen == SourceGen::Invalid {
+        return;
+    }
     let cfg = config::load();
     let Ok(s) = Store::open().and_then(|st| st.get(id)) else { return };
     if crate::sandbox::cage_of_session(&cfg, &s).is_none() {
         return;
     }
     let Ok((agent, _)) = agent::of(&cfg, &s) else { return };
-    sandbox_report(&cfg, &s, &*agent, state, kind, msg);
+    sandbox_report(&cfg, &s, source_gen, &*agent, state, kind, msg);
 }
 
-fn sandbox_report(cfg: &config::Config, s: &Session, agent: &dyn Agent, state: &str, kind: &str, msg: &str) {
+fn sandbox_report(cfg: &config::Config, s: &Session, source_gen: SourceGen, agent: &dyn Agent, state: &str, kind: &str, msg: &str) {
     let id = &s.id;
-    let r = runtime::load(id);
+    let Ok(r) = runtime::try_load(id) else { return };
+    if !source_gen.matches(r.run_gen) {
+        return;
+    }
     let Some(v) = stands_for(&r, state, kind, msg) else { return };
     let v = match v["hook_event_name"].as_str() {
         // The reply is in the conversation record, which only it writes: found in the sandbox's config directory
@@ -469,7 +531,7 @@ fn sandbox_report(cfg: &config::Config, s: &Session, agent: &dyn Agent, state: &
         }
         _ => v,
     };
-    feed_if(cfg, id, agent, |r| stands_for(r, state, kind, msg).map(|_| v));
+    feed_if_gen(cfg, id, source_gen, agent, |r| stands_for(r, state, kind, msg).map(|_| v));
 }
 
 /// The hook event a report stands for, given the state the hook side has recorded so far ([`reported`]). Going by that state
@@ -498,11 +560,13 @@ fn stands_for(r: &Run, state: &str, kind: &str, msg: &str) -> Option<Value> {
 /// `aca retitle <session> <tool> <secs>`: the follow-up a hook leaves. Waits a few seconds, then looks at the title again
 pub fn retitle_later(id: &str, tool: &str, secs: u64) -> i32 {
     std::thread::sleep(std::time::Duration::from_secs(secs));
+    let source_gen = SourceGen::from_env_for(id);
     let (Ok((agent, _)), Some(p)) = (agent::resolve(&config::load(), tool), backend::find(id)) else { return 0 };
     // Ask with the state exactly as it was after that event: Claude's title checks whether the last event was "finished"
-    let (_, events) = retitle(id, |r| agent.title(r, &p.title));
-    for (name, data) in events {
-        event::emit(name, id, data);
+    if let Some((_, events)) = retitle_gen(id, source_gen, true, |r| agent.title(r, &p.title)) {
+        for (name, data) in events {
+            event::emit(name, id, data);
+        }
     }
     0
 }
@@ -519,6 +583,10 @@ pub fn name_cmd() -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let Some(id) = std::env::var("ACA_SESSION_ID").ok().filter(|s| !s.is_empty()) else { return 0 };
+    let source_gen = SourceGen::from_env_for(&id);
+    if source_gen == SourceGen::Invalid {
+        return 0;
+    }
     // Claude's background sessions inherit the original pane's environment; they aren't this session itself
     if std::env::var_os("CLAUDE_JOB_DIR").is_some() {
         return 0;
@@ -527,16 +595,16 @@ pub fn name_cmd() -> i32 {
     let Some(ev) = v["hook_event_name"].as_str().filter(|e| matches!(*e, "SessionStart" | "UserPromptSubmit")) else { return 0 };
     let Ok(s) = Store::open().and_then(|st| st.get(&id)) else { return 0 };
     let has = v["session_title"].as_str().unwrap_or("").trim();
-    let mut give = None;
-    runtime::update(&id, |r| {
-        give = name_for(&s, r, has);
+    let Ok(Some((_, _, Some(n)))) = commit(&id, source_gen, true, |r| {
+        let give = name_for(&s, r, has);
         if let Some(n) = &give {
             r.named = n.clone();
         }
-    });
-    if let Some(n) = give {
-        println!("{}", json!({ "hookSpecificOutput": { "hookEventName": ev, "sessionTitle": n } }));
-    }
+        give
+    }) else {
+        return 0;
+    };
+    println!("{}", json!({ "hookSpecificOutput": { "hookEventName": ev, "sessionTitle": n } }));
     0
 }
 

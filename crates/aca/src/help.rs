@@ -39,7 +39,10 @@ pub const GROUPS: &[(Tr, &[Cmd])] = &[
                     "the interface (plain aca); KEYWORD with one match enters it",
                 ),
                 usage: &[
-                    Tr::new("ui [关键词] [-l] [-n] [--client 客户端] [--follow]", "ui [KEYWORD] [-l] [-n] [--client CLIENT] [--follow]"),
+                    Tr::new(
+                        "ui [关键词] [-l] [--json] [-n] [--client 客户端] [--follow]",
+                        "ui [KEYWORD] [-l] [--json] [-n] [--client CLIENT] [--follow]",
+                    ),
                     Tr::same("ui --accounts"),
                     Tr::new("ui --ref [--pane 窗格] [--client 客户端]", "ui --ref [--pane PANE] [--client CLIENT]"),
                 ],
@@ -50,6 +53,7 @@ pub const GROUPS: &[(Tr, &[Cmd])] = &[
 
   关键词             只有一个匹配时直接进入,否则打开界面并按它筛选(只在上次所在的工作区里找)
   -l                 只打印列表,不打开界面(输出不是终端时也是这样)
+  --json             和 -l 一起用(输出不是终端时也可单独用):以 JSON 输出当前列表只读快照(selected、rows)
   -n                 只打印会进入哪个会话,不进入
   --accounts         直接管理账号。用 --accounts=ID 定位到指定会话的账号。关闭账号页时退出
   --client 客户端    在 tmux 弹窗里使用:回车把这个客户端切换过去,打开时高亮它当前所在的会话
@@ -67,6 +71,7 @@ Press ? inside for the keys; every key in detail: aca help keys
   KEYWORD            exactly one match: go straight in; otherwise open the interface filtered by it
                      (searching only the workspace you were last in)
   -l                 only print the list, don't open the interface (also what happens when output isn't a terminal)
+  --json             with -l (or when output isn't a terminal): print a read-only JSON snapshot of the list (selected, rows)
   -n                 only print which session it would enter
   --accounts         open account management. Use --accounts=ID to select a session's account. Exit when the page closes.
   --client CLIENT    inside a tmux popup: Enter switches this client over; opens with its current session highlighted

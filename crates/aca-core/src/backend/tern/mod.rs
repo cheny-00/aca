@@ -166,9 +166,14 @@ pub fn world() -> World {
 }
 
 /// Everything Tern has now, or why it can't be read
-fn try_world() -> Res<World> {
+pub fn try_world() -> Res<World> {
     let out = call(&["inspect", "--json"])?;
     serde_json::from_str(&out).map_err(|e| tr!("tern 给出的会话列表无法读取:{}", "can't read the sessions tern gave: {}", e))
+}
+
+/// Focuses `block` in Tern and returns any error from `tern focus`.
+pub fn try_focus(block: &str) -> Res<()> {
+    call(&["focus", block]).map(drop)
 }
 
 /// The Tern blocks aca sessions run in on this daemon, from their state files: (session id, where)
@@ -212,10 +217,18 @@ pub fn cwd_of(block: &str) -> Option<String> {
     dir("foreground").or_else(|| dir("child"))
 }
 
+/// The root (`child`) and foreground process pids of `block` (`tern process <block> --json`).
+pub fn block_pids(block: &str) -> Res<(Option<u32>, Option<u32>)> {
+    let out = call(&["process", block, "--json"])?;
+    let v: serde_json::Value =
+        serde_json::from_str(&out).map_err(|e| tr!("tern 给出的进程信息无法读取:{e}", "can't read the process info tern gave: {e}"))?;
+    let pid = |who: &str| v[who]["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0);
+    Ok((pid("child"), pid("foreground")))
+}
+
 /// The pid of the program `block` was opened with (`tern process`): its shell, or what it runs in place of one
 fn program_of_block(block: &str) -> Option<u32> {
-    let v: serde_json::Value = serde_json::from_str(&call(&["process", block, "--json"]).ok()?).ok()?;
-    v["child"]["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0)
+    block_pids(block).ok()?.0
 }
 
 /// The blocks an agent was adopted in ([`BackendState::agent_pid`]), from `marks`

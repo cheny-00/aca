@@ -183,6 +183,39 @@ fn unread(p: &Pane, r: &Run, done: u64) -> bool {
     p.seen.attached == 0 && done > r.seen.max(p.seen.last_attached) && done >= p.seen.touched
 }
 
+/// Confirmed legacy tmux revisit after an `@aca_pass` pass-through was superseded by a strictly later return and leave.
+///
+/// Never triggers while attached (`p.seen.attached > 0`), never overrides manual marks (`manual_unread` / `mark_rev > 0`),
+/// never swallows same-second or newer completions (`p.seen.revisited > done`), and never mutates `seen_seq`.
+fn confirmed_revisit(p: &Pane, r: &Run, done: u64) -> bool {
+    !r.manual_unread && r.mark_rev == 0 && done > 0 && p.seen.attached == 0 && p.seen.revisited > done
+}
+
+/// Unread/idle decision for migrated runtime state (`r.is_migrated()`):
+/// - honors `manual_unread` even on idle/interrupted sessions;
+/// - keeps an interrupted turn (`status == "idle" && event == "Interrupt"`) idle without forging `seen_seq`, while
+///   restarts (`SessionStart` / preserved delta) still surface `event_seq > seen_seq`;
+/// - tolerates legacy external `status == "done"` writes that never set sequence or manual-mark fields;
+/// - honors a confirmed post-pass-through tmux revisit strictly later than `done` after leaving.
+fn migrated_state(p: &Pane, r: &Run, done: u64, is_done: bool) -> State {
+    if r.manual_unread {
+        return State::Unread;
+    }
+    if r.event_seq > r.seen_seq {
+        if r.status == "idle" && r.event == "Interrupt" {
+            return State::Idle;
+        }
+        if is_done && confirmed_revisit(p, r, done) {
+            return State::Idle;
+        }
+        return State::Unread;
+    }
+    if is_done && r.event_seq == 0 && r.seen_seq == 0 && r.mark_rev == 0 && unread(p, r, done) {
+        return State::Unread;
+    }
+    State::Idle
+}
+
 /// The state, the question when it needs you, and seconds run. What the agent reports itself decides when there is a report
 /// ([`crate::relay`]); otherwise the screen decides (when it was read), and hooks fill in what the screen can't show
 pub fn merge(pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64) -> (State, String, u64) {
@@ -214,6 +247,7 @@ pub fn merge(pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64) -> (St
             "error" => (State::Error, String::new(), 0),
             // A failure the hook reported (with its kind, used for retrying) outlasts the agent's done / idle, until the next turn
             _ if r.status == "error" => (State::Error, String::new(), 0),
+            _ if r.is_migrated() => (migrated_state(p, r, done, ps.state == "done" && done > 0), String::new(), 0),
             "done" if unread(p, r, done) => (State::Unread, String::new(), 0),
             _ => (State::Idle, String::new(), 0),
         };
@@ -243,6 +277,7 @@ pub fn merge(pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64) -> (St
         // doesn't count as quiet
         "running" if seen.is_none() || now.saturating_sub(r.turn) < 3 || seen == Some(&Seen::Moving) => State::Running,
         "error" => State::Error,
+        _ if r.is_migrated() => migrated_state(p, r, r.done, r.status == "done" && r.done > 0),
         // Read: marked by hand / someone attached the moment it finished (recorded by the hook), attached after it finished, or
         // pressed a key inside after it finished (stayed attached watching it finish, then switched away)
         "done" if unread(p, r, r.done) => State::Unread,
@@ -253,6 +288,11 @@ pub fn merge(pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64) -> (St
         State::Running => (state, String::new(), since_turn),
         _ => (state, String::new(), 0),
     }
+}
+
+/// Pure read-only snapshot of one session row: no file writes, no locks, no backfill of unreported turn ends.
+pub fn snapshot(s: &Session, pane: Option<&Pane>, seen: Option<&Seen>) -> Row {
+    row(s, pane, &load(&s.id), seen, paths::now())
 }
 
 fn row(s: &Session, pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64) -> Row {
@@ -369,7 +409,7 @@ pub fn collect_placed(store: &Store, cfg: &Config, read_screen: bool) -> Res<(Ve
         .zip(&picked)
         .zip(&seen)
         .zip(&agents)
-        .map(|(((s, p), sn), a)| row(s, *p, &settled(cfg, s, *p, a.as_deref(), sn.as_ref()), sn.as_ref(), now))
+        .map(|(((s, p), sn), a)| row(s, *p, &reconcile(cfg, s, *p, a.as_deref(), sn.as_ref()), sn.as_ref(), now))
         .collect();
     rows.sort_by(|a, b| {
         let key = |r: &Row| (rank.get(&r.group).copied().unwrap_or(i64::MAX), r.group.clone(), r.order, r.created);
@@ -380,20 +420,18 @@ pub fn collect_placed(store: &Store, cfg: &Config, read_screen: bool) -> Res<(Ve
 
 /// The rows of the sessions with a live pane among `panes`, another backend's (tmux's, [`backend::tmux_agents`], seen from
 /// Tern): from the backend in use they have none and [`collect_placed`] lists them as stopped, though a turn may be on
-/// there. What the hooks last reported, read like a list that reads no screens
+/// there. Pure read-only snapshot without screens or backfill.
 pub fn placed_in(store: &Store, panes: &[Pane]) -> Res<Vec<Row>> {
-    let now = paths::now();
     let sessions = store.sessions(false)?;
     let placed = sessions.iter().filter_map(|s| backend::agent_pane(panes, &s.id).filter(|p| !p.dead).map(|p| (s, p)));
-    Ok(placed.map(|(s, p)| row(s, Some(p), &load(&s.id), None, now)).collect())
+    Ok(placed.map(|(s, p)| snapshot(s, Some(p), None)).collect())
 }
 
 /// A read-only look at all sessions: no screens, no filling in unreported turn ends, no following renames. For callers that
 /// keep asking, like the tmux status bar (`aca tmux-status`), which shouldn't change anything each time they ask
 pub fn peek(store: &Store) -> Res<Vec<Row>> {
     let panes = backend::get().panes();
-    let now = paths::now();
-    Ok(store.sessions(false)?.iter().map(|s| row(s, backend::agent_pane(&panes, &s.id), &load(&s.id), None, now)).collect())
+    Ok(store.sessions(false)?.iter().map(|s| snapshot(s, backend::agent_pane(&panes, &s.id), None)).collect())
 }
 
 /// A session as it is now (`show`, waiting for it to go idle before sending a message)
@@ -402,20 +440,40 @@ pub fn one(cfg: &Config, s: &Session, read_screen: bool) -> Row {
     row(s, pane.as_ref(), &r, seen.as_ref(), paths::now())
 }
 
+/// Judge readiness from the frame the sender compared, even if a gate closes during the check.
+pub(crate) fn state_on_screen(cfg: &Config, s: &Session, pane: &Pane, screen: &[String]) -> State {
+    let agent = agent_of(cfg, s);
+    let seen = agent.as_deref().map(|a| look(&s.id, a, screen));
+    let r = reconcile(cfg, s, Some(pane), agent.as_deref(), seen.as_ref());
+    merge(Some(pane), &r, seen.as_ref(), paths::now()).0
+}
+
+/// A session observed on an explicit backend and verified pane without consulting [`backend::get`].
+pub(crate) fn one_in(cfg: &Config, s: &Session, back: &dyn backend::Backend, pane: Option<&Pane>, read_screen: bool) -> Row {
+    let (r, seen) = observe_in(cfg, s, back, pane, read_screen);
+    row(s, pane, &r, seen.as_ref(), paths::now())
+}
+
 pub(crate) fn observe(cfg: &Config, s: &Session, read_screen: bool) -> (Option<Pane>, Run, Option<Seen>) {
     let pane = backend::find(&s.id);
-    let agent = agent_of(cfg, s);
-    let seen = pane.as_ref().filter(|p| read_screen && !p.dead).and_then(|p| Some(look(&s.id, agent.as_deref()?, &backend::capture(&p.pane))));
-    let r = settled(cfg, s, pane.as_ref(), agent.as_deref(), seen.as_ref());
+    let (r, seen) = observe_in(cfg, s, backend::get(), pane.as_ref(), read_screen);
     (pane, r, seen)
 }
 
-/// The runtime state, after first filling in a turn end it didn't report: if the hook says running but the screen has
-/// stopped, ask this tool whether the turn already ended without a hook (a Codex error, an untrusted Stop hook; see
-/// [`Agent::unreported_end`]). If so, fill in that event for it, recording the state, emitting `turn.done` /
-/// `turn.failed` and notifying the session that delegated it, just like a real hook. There's no resident process: it's
-/// only noticed when someone looks (`aca ls`, an interface refresh, `aca wait`)
-fn settled(cfg: &Config, s: &Session, pane: Option<&Pane>, agent: Option<&dyn Agent>, seen: Option<&Seen>) -> Run {
+fn observe_in(cfg: &Config, s: &Session, back: &dyn backend::Backend, pane: Option<&Pane>, read_screen: bool) -> (Run, Option<Seen>) {
+    let agent = agent_of(cfg, s);
+    let seen = pane
+        .filter(|p| read_screen && !p.dead)
+        .and_then(|p| Some(look(&s.id, agent.as_deref()?, &backend::plain_lines(&back.capture(&p.pane, Shot::default())))));
+    let r = reconcile(cfg, s, pane, agent.as_deref(), seen.as_ref());
+    (r, seen)
+}
+
+/// Explicit backfill of a turn end the agent didn't report: if the hook says running but the screen has stopped, ask this
+/// tool whether the turn already ended without a hook (a Codex error, an untrusted Stop hook; see [`Agent::unreported_end`]).
+/// If so, fill in that event for it under the runtime lock, verifying `run_gen`, `turn`, `conv`, and `prompt_id` so
+/// concurrent hooks, restarts, or repeated calls never emit duplicates. Separated from pure reads ([`snapshot`]).
+fn reconcile(cfg: &Config, s: &Session, pane: Option<&Pane>, agent: Option<&dyn Agent>, seen: Option<&Seen>) -> Run {
     let r = load(&s.id);
     let open = |r: &Run| r.status == "running" && pane.and_then(|p| reported(p, r)).and_then(|p| p.codex_turn).is_none();
     let Some(agent) = agent.filter(|_| seen == Some(&Seen::Quiet) && open(&r)) else {
@@ -423,11 +481,17 @@ fn settled(cfg: &Config, s: &Session, pane: Option<&Pane>, agent: Option<&dyn Ag
     };
     let Some(end) = agent.unreported_end(&r) else { return r };
     hook::feed_if(cfg, &s.id, agent, |current| {
-        (open(current) && current.turn == r.turn && current.conv == r.conv && current.prompt_id == r.prompt_id).then_some(end)
+        (open(current)
+            && current.run_gen == r.run_gen
+            && current.event_seq == r.event_seq
+            && current.turn == r.turn
+            && current.conv == r.conv
+            && current.prompt_id == r.prompt_id)
+            .then_some(end)
     })
 }
 
-/// [`settled`] for the side that reads screens and builds the list itself (the interface): asks each session the hook says
+/// [`reconcile`] for the side that reads screens and builds the list itself (the interface): asks each session the hook says
 /// is running, and anything filled in shows up in the state file it reads next. `screen` = this pane's current screen
 /// (text without colors)
 pub fn settle(cfg: &Config, sessions: &[Session], panes: &[Pane], screen: &dyn Fn(&Pane) -> Vec<String>) {
@@ -437,7 +501,7 @@ pub fn settle(cfg: &Config, sessions: &[Session], panes: &[Pane], screen: &dyn F
         }
         let Some(p) = backend::agent_pane(panes, &s.id).filter(|p| !p.dead) else { continue };
         let Some(agent) = agent_of(cfg, s) else { continue };
-        settled(cfg, s, Some(p), Some(&*agent), Some(&look(&s.id, &*agent, &screen(p))));
+        reconcile(cfg, s, Some(p), Some(&*agent), Some(&look(&s.id, &*agent, &screen(p))));
     }
 }
 

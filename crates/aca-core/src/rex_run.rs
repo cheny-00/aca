@@ -113,25 +113,27 @@ fn go(id: &str) -> Res<i32> {
     report(&mut out);
     let term = Term::open(Mode::Pass).retouched(Box::new(lettered(&s, &mut out)));
     let cfg = config::load();
-    let status = loop {
-        let cmd = match rex::take_spawn(&s.id) {
-            Some(sp) => command(&sp),
+    let (status, last_gen) = loop {
+        let sp = match rex::take_spawn(&s.id) {
+            Some(sp) => sp,
             None => {
                 let (now, l) = crate::session::relaunch(&cfg, &store.get(id)?)?;
-                command(&Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv })
+                Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv }
             }
         };
-        let ran = term.run(cmd, &s.id, Some(&AGAIN));
+        let run_gen =
+            runtime::SourceGen::from_pairs(sp.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap_or(runtime::SourceGen::Legacy);
+        let ran = term.run(command(&sp), &s.id, Some(&AGAIN));
         if AGAIN.swap(false, Ordering::Relaxed) {
             let _ = out.write_all(RESET.as_bytes());
             // Paused for a change in between (another account): wait here for the next command, or end as stopped
             if !rex::again::wait_here(&s.id, &block, me) {
-                break ran;
+                break (ran, run_gen);
             }
             report(&mut out);
             continue;
         }
-        break ran;
+        break (ran, run_gen);
     };
     drop(term);
     // Ended by the person (/exit, aca stop): nothing to bring back after a restart. Hung up with the terminal (Rex stopping),
@@ -153,7 +155,7 @@ fn go(id: &str) -> Res<i32> {
         Ran::Broken => return Err(tr!("无法把新的终端交给 agent", "couldn't hand the new terminal to the agent")),
     };
     // A session inside a sandbox has no hook to say it ended
-    crate::hook::reported(&s.id, "exited", "", "");
+    crate::hook::reported_gen(&s.id, last_gen, "exited", "", "");
     Ok(status)
 }
 

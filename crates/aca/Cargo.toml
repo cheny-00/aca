@@ -13,6 +13,7 @@ aca-tui.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+aca-records = { workspace = true, features = ["fixtures"] }
 rusqlite.workspace = true
 
 [lints]

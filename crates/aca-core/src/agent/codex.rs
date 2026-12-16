@@ -36,22 +36,8 @@ use crate::tr;
 
 pub struct Codex;
 
-/// Hooked events. Of tool events only `request_user_input` (it's asking you; only in Plan mode; the same shape as Claude's
-/// AskUserQuestion), and matcher is a regex: not all of them, as that would start one more process for every command run.
-/// `request_user_input_async` isn't hooked: it returns right after asking and carries on, the question stays on screen,
-/// and reading the screen catches it
-const EVENTS: &[(&str, Option<&str>)] = &[
-    ("SessionStart", None),
-    ("UserPromptSubmit", None),
-    ("Stop", None),
-    ("Interrupt", None),
-    ("PermissionRequest", None),
-    ("PreCompact", None),
-    ("PostCompact", None),
-    ("SessionEnd", None),
-    ("PreToolUse", Some("^request_user_input$")),
-    ("PostToolUse", Some("^request_user_input$")),
-];
+#[cfg(test)]
+const EVENTS: &[(&str, Option<&str>)] = aca_harness::codex::HOOK_EVENTS;
 
 /// The startup gates (update, trusting the folder, reviewing hooks), plus confirmation prompts and questions to you while
 /// running
@@ -66,62 +52,53 @@ static QUESTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Question \d+/\
 static ACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[ \S \] Action Required(?: \| |$)").unwrap());
 const SPINNER: &str = "⠁⠂⠄⡀⢀⠠⠐⠈⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
-/// One event's `-c` value: one hook written in TOML, `hooks.Stop=[{ hooks = [{ type = "command", command = "…" }] }]`,
-/// with an extra `matcher` for tool events
-fn hook_flag(event: &str, matcher: Option<&str>, aca: &str) -> String {
-    let mut handler = toml::Table::new();
-    handler.insert("type".into(), "command".into());
-    handler.insert("command".into(), format!("{} hook codex", super::sh_quote(aca)).into());
-    let mut group = toml::Table::new();
-    if let Some(m) = matcher {
-        group.insert("matcher".into(), m.into());
-    }
-    group.insert("hooks".into(), toml::Value::Array(vec![handler.into()]));
-    format!("hooks.{event}={}", toml::Value::Array(vec![group.into()]))
+fn hook_command(aca: &str) -> String {
+    format!("{} hook codex", super::sh_quote(aca))
 }
 
+#[cfg(test)]
+fn hook_flag(event: &str, matcher: Option<&str>, aca: &str) -> String {
+    aca_harness::codex::hook_flag(event, matcher, &hook_command(aca))
+}
+
+const TERN_VARS: [&str; 3] = ["TERN_PANE", "TERN_WINDOW_KEY", "TERN_DAEMON_SOCKET"];
+
 fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
-    let mut argv = super::base(tool, "codex");
-    match how {
-        How::Fresh => {}
-        How::Resume(conv) => argv.extend(["resume".to_string(), conv.clone()]),
-        How::Fork(from) => argv.extend(["fork".to_string(), from.clone()]),
-    }
-    // Inside a sandbox: only its own arguments, none of what follows is there (see crate::sandbox)
-    if tool.bare {
-        argv.extend(super::model::launch_args("codex", &tool.args, &s.args));
-        return argv;
-    }
-    for (ev, matcher) in EVENTS {
-        argv.extend(["-c".to_string(), hook_flag(ev, *matcher, aca)]);
-    }
-    if tool.hook_trust == "bypass" {
-        argv.push("--dangerously-bypass-hook-trust".into());
-    }
+    let base = super::base(tool, "codex");
+    let mode = match how {
+        How::Fresh => aca_harness::codex::StartMode::Fresh,
+        How::Resume(conv) => aca_harness::codex::StartMode::Resume(conv),
+        How::Fork(from) => aca_harness::codex::StartMode::Fork(from),
+    };
+    let extra_args = super::model::launch_args("codex", &tool.args, &s.args);
     // What enabled plugins give it: the plugin copies aca prepared (MCP servers included); only MCP servers that can't be
     // copied go through -c mcp_servers (Codex gives MCP child processes an allowlisted environment only, so the session id is
     // written into env)
-    let mut env =
-        vec![("ACA_SESSION_ID".to_string(), s.id.clone()), ("ACA_TOOL".into(), s.tool.clone()), ("ACA_BIN".into(), aca.to_string())];
-    for k in ["ACA_HOME", "ACA_TMUX_SOCKET"] {
-        if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
-            env.push((k.to_string(), v));
+    let env = if tool.bare {
+        vec![]
+    } else {
+        let mut env =
+            vec![("ACA_SESSION_ID".to_string(), s.id.clone()), ("ACA_TOOL".into(), s.tool.clone()), ("ACA_BIN".into(), aca.to_string())];
+        for k in ["ACA_HOME", "ACA_TMUX_SOCKET"] {
+            if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
+                env.push((k.to_string(), v));
+            }
         }
-    }
-    // The commands it runs need these too (`aca msg --in` and `aca new` find the session by them): a config that inherits only a
-    // few basic variables, like `shell_environment_policy.inherit = "core"`, won't pass them on from the launch environment, so
-    // set them directly (verified 2026-10-29)
-    for (k, v) in &env {
-        argv.extend(["-c".to_string(), format!("shell_environment_policy.set.{k}={}", toml::Value::String(v.clone()))]);
-    }
-    for (name, args) in &tool.mcp {
-        argv.extend(["-c".to_string(), codex_mcp_flag(name, aca, args, &env)]);
-    }
-    for p in &tool.codex_plugins {
-        argv.extend(["-c".to_string(), format!("plugins.{p}@aca.enabled=true")]);
-    }
-    argv.extend(super::model::launch_args("codex", &tool.args, &s.args));
-    argv
+        env
+    };
+    let hook_cmd = if tool.bare { String::new() } else { hook_command(aca) };
+    aca_harness::codex::launch_argv(&aca_harness::codex::LaunchPlan {
+        base: &base,
+        mode,
+        bare: tool.bare,
+        hook_command: &hook_cmd,
+        bypass_hook_trust: tool.hook_trust == "bypass",
+        aca_bin: aca,
+        env: &env,
+        mcp: &tool.mcp,
+        plugins: &tool.codex_plugins,
+        extra_args: &extra_args,
+    })
 }
 
 /// Whether this value after `-c` was passed by aca (hooks, plugins, plugins' MCP servers, the session variables for commands)
@@ -130,6 +107,7 @@ fn ours(v: &str) -> bool {
         || (v.starts_with("plugins.") && v.contains("@aca."))
         || v.starts_with("mcp_servers.aca")
         || v.starts_with("shell_environment_policy.set.ACA_")
+        || v.strip_prefix("shell_environment_policy.set.").and_then(|s| s.split_once('=')).is_some_and(|(k, _)| TERN_VARS.contains(&k))
 }
 
 /// Not carried over when adopting: a leading subcommand saying which conversation to resume (`resume <id>` / `fork <id>`),
@@ -250,64 +228,14 @@ pub(super) fn defaults(home: &Path, args: &[String]) -> Defaults {
     }
 }
 
-/// If the record's last turn has already ended: the event to fill in for it, with the end time `at`. Still running or
-/// interrupted is None.
-/// - Ended with `error`: `StopFailure` (the raw text and its kind)
-/// - Ended normally: `Stop` (the last reply). Not filled in without an end time: can't tell it isn't the previous turn's
-///
-/// `since` = when the hook recorded this turn starting: anything that ended earlier is the previous turn's (the new turn
-/// just started and isn't in the record yet), and doesn't count
 /// The reply that comes with the record's last finished turn (`last_agent_message` of `task_complete`)
 fn last_reply(text: &str) -> Option<String> {
-    text.lines().rev().filter(|l| l.contains("\"task_complete\"")).find_map(|l| {
-        let v: serde_json::Value = serde_json::from_str(l).ok()?;
-        let reply = v["payload"]["last_agent_message"].as_str()?;
-        (!reply.trim().is_empty()).then(|| reply.to_string())
-    })
+    aca_harness::codex::last_reply(text)
 }
 
+/// If the record's last turn has already ended: the event to fill in for it, with the end time `at`.
 fn last_turn_end(text: &str, since: u64) -> Option<serde_json::Value> {
-    let ends = |l: &&str| ["\"task_started\"", "\"task_complete\"", "\"turn_aborted\""].iter().any(|k| l.contains(k));
-    let last: serde_json::Value = text.lines().rev().filter(ends).find_map(|l| serde_json::from_str(l).ok())?;
-    let p = &last["payload"];
-    let at = p["completed_at"].as_u64();
-    if p["type"] != "task_complete" || at.is_some_and(|t| t < since) {
-        return None;
-    }
-    if p["error"].is_null() {
-        let reply = p["last_agent_message"].as_str().unwrap_or("");
-        return Some(serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": reply, "at": at?, "turn_id": p["turn_id"] }));
-    }
-    let message = p["error"]["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or("本轮出错");
-    // Kind: without data it's a string ("server_overloaded"), with data an object with a single key
-    // ({"http_connection_failed": {…}})
-    let info = &p["error"]["codex_error_info"];
-    let key = info.as_str().map(str::to_string).or_else(|| info.as_object()?.keys().next().cloned()).unwrap_or_default();
-    // The connection and stream error kinds carry an HTTP status code: go by the code (a misspelled model name is 404, and
-    // retrying won't change that)
-    let status = info[key.as_str()]["http_status_code"].as_u64();
-    let kind = match (key.as_str(), status) {
-        (_, Some(401 | 403)) => "account",
-        (_, Some(408 | 429)) => "transient",
-        (_, Some(400..=499)) => "fatal",
-        (
-            "rate_limit_exceeded"
-            | "server_overloaded"
-            | "flex_unavailable"
-            | "http_connection_failed"
-            | "response_stream_connection_failed"
-            | "response_stream_disconnected"
-            | "response_too_many_failed_attempts"
-            | "internal_server_error",
-            _,
-        ) => "transient",
-        ("usage_limit_exceeded" | "unauthorized" | "session_budget_exceeded", _) => "account",
-        ("" | "other", _) => super::lifecycle::error_kind(message),
-        _ => "fatal",
-    };
-    Some(
-        serde_json::json!({ "hook_event_name": "StopFailure", "error": message, "error_kind": kind, "codex_error": key, "at": at, "turn_id": p["turn_id"] }),
-    )
+    aca_harness::codex::last_turn_end(text, since, super::lifecycle::error_kind)
 }
 
 /// Which conversation a running Codex is on now: (conversation id, record, title). It leaves no "which conversation this
@@ -445,6 +373,18 @@ impl Agent for Codex {
         Ok(plan(tool, s, how, aca))
     }
 
+    fn tern_argv(&self, argv: &mut Vec<String>, env: &dyn Fn(&str) -> Option<String>) {
+        // Insert beside our flags, before any prompt. Bare sandbox commands have no session flags.
+        let Some(i) = argv.windows(2).position(|a| a[0] == "-c" && a[1].starts_with("shell_environment_policy.set.ACA_SESSION_ID=")) else {
+            return;
+        };
+        let flags = TERN_VARS.into_iter().filter_map(|k| {
+            let v = env(k).filter(|v| !v.is_empty())?;
+            Some(["-c".to_string(), format!("shell_environment_policy.set.{k}={}", toml::Value::String(v))])
+        });
+        argv.splice(i..i, flags.flatten());
+    }
+
     /// Resume if the conversation id is known (the hook only reports the id once the first message is sent; a session never
     /// talked to starts fresh)
     fn resume(&self, conv: &str, _r: &Run) -> How {
@@ -580,13 +520,9 @@ impl Agent for Codex {
 
 /// The `-c` value for one MCP server on the Codex side: `mcp_servers.<name>={ command = …, args = […], env = {…} }`.
 /// Used only when the copy can't be made (conversation titles will fail, see [`crate::plugin::mount::codex_mcp_copy`])
+#[cfg(test)]
 pub fn codex_mcp_flag(name: &str, aca: &str, args: &[String], env: &[(String, String)]) -> String {
-    let mut t = toml::Table::new();
-    t.insert("command".into(), aca.into());
-    t.insert("args".into(), toml::Value::Array(args.iter().map(|a| a.clone().into()).collect()));
-    let vars: toml::Table = env.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
-    t.insert("env".into(), toml::Value::Table(vars));
-    format!("mcp_servers.{name}={}", toml::Value::Table(t))
+    aca_harness::codex::mcp_flag(name, aca, args, env)
 }
 
 #[cfg(test)]
@@ -721,6 +657,34 @@ mod tests {
     }
 
     #[test]
+    fn tern_shell_flags_follow_the_destination_block() {
+        let env = |k: &str| match k {
+            "TERN_PANE" => Some("42".into()),
+            "TERN_WINDOW_KEY" => Some(String::new()),
+            "TERN_DAEMON_SOCKET" => Some("/tmp/a b.sock".into()),
+            _ => panic!("{k}"),
+        };
+        for how in [How::Fresh, How::Resume("th".into()), How::Fork("th".into())] {
+            let mut argv = plan(&Tool::default(), &Session::default(), &how, "aca");
+            argv.extend(["--".into(), "prompt".into()]);
+            Codex.tern_argv(&mut argv, &env);
+            assert_eq!(&argv[argv.len() - 2..], ["--", "prompt"]);
+            let flags: Vec<_> = argv
+                .windows(2)
+                .filter(|a| a[0] == "-c" && a[1].starts_with("shell_environment_policy.set.TERN_"))
+                .map(|a| a[1].as_str())
+                .collect();
+            assert_eq!(
+                flags,
+                [r#"shell_environment_policy.set.TERN_PANE="42""#, r#"shell_environment_policy.set.TERN_DAEMON_SOCKET="/tmp/a b.sock""#,]
+            );
+        }
+        let mut bare = plan(&Tool { bare: true, ..Default::default() }, &Session::default(), &How::Fresh, "aca");
+        Codex.tern_argv(&mut bare, &env);
+        assert_eq!(bare, ["codex"]);
+    }
+
+    #[test]
     fn it_resumes_by_thread_id_and_only_bypasses_trust_when_told_to() {
         let s = Session { id: "s1".into(), args: vec!["--search".into()], ..Default::default() };
         let argv = plan(&Tool::default(), &s, &How::Resume("th-1".into()), "aca");
@@ -829,6 +793,8 @@ mod tests {
             "hooks.Stop=[{}]",
             "-c",
             "shell_environment_policy.set.ACA_SESSION_ID=\"s1\"",
+            "-c",
+            r#"shell_environment_policy.set.TERN_PANE="17""#,
             "-c",
             "model=o3",
             "--dangerously-bypass-hook-trust",

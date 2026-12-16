@@ -160,6 +160,9 @@ pub trait Agent: Sync {
     /// call back into
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>>;
 
+    /// The destination block is only known inside the Tern runner, after argv was prepared.
+    fn tern_argv(&self, _argv: &mut Vec<String>, _env: &dyn Fn(&str) -> Option<String>) {}
+
     /// Extra environment at startup (for tools whose hooks / extensions must come in through environment variables, such as
     /// opencode's `OPENCODE_CONFIG_CONTENT`). `set` is what the tool and account layers already set (on a name clash what's
     /// returned here wins: merge it yourself if it needs merging)
@@ -576,9 +579,9 @@ pub const FOREIGN: &[&str] = &[
     "CODEX_THREAD_ID",
 ];
 
-/// What [`crate::launch::direct`] removes on top: when run inside an aca session, these two would make its forwarder report to
+/// What [`crate::launch::direct`] removes on top: when run inside an aca session, these would make its forwarder report to
 /// that session
-pub(crate) const OURS: &[&str] = &["ACA_SESSION_ID", "ACA_TOOL"];
+pub(crate) const OURS: &[&str] = &["ACA_SESSION_ID", "ACA_RUN_GEN", "ACA_TOOL"];
 
 /// Prefix an env that removes these variables (except ones the tool / account sets itself: you meant those). env execs the
 /// command, same process

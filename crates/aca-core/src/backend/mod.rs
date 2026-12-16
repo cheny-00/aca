@@ -9,6 +9,7 @@
 
 pub mod again;
 pub mod rex;
+pub mod route;
 pub mod tern;
 pub mod tmux;
 
@@ -62,6 +63,8 @@ pub struct Attention {
     pub touched: u64,
     /// When this pane's window last had output (`touched` is when someone last touched the session, not output)
     pub output: u64,
+    /// Confirmed revisit timestamp after a tmux `@aca_pass` pass-through was superseded by a strictly later attach (`0` = none)
+    pub revisited: u64,
 }
 
 /// How to capture a pane's screen
@@ -486,6 +489,25 @@ pub enum Kind {
     Tern,
 }
 
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Tmux => "tmux",
+            Kind::Rex => "rex",
+            Kind::Tern => "tern",
+        }
+    }
+}
+
+/// Returns the static backend implementation for `kind` without reading or mutating process state.
+pub fn of(kind: Kind) -> &'static dyn Backend {
+    match kind {
+        Kind::Tmux => &tmux::Tmux,
+        Kind::Rex => &rex::Rex,
+        Kind::Tern => &tern::Tern,
+    }
+}
+
 /// Which backend: `env` (`ACA_BACKEND`) if set, else `[backend] kind` in the config file's `text`, else tmux. A value that
 /// names no backend is an error with that value in it (case and spaces around don't matter)
 pub fn chosen(env: Option<&str>, text: Option<&str>) -> Result<Kind, String> {
@@ -521,11 +543,7 @@ pub fn get() -> &'static dyn Backend {
             Kind::Tmux
         })
     });
-    match kind {
-        Kind::Tmux => &tmux::Tmux,
-        Kind::Rex => &rex::Rex,
-        Kind::Tern => &tern::Tern,
-    }
+    of(kind)
 }
 
 /// Where session `id` runs when that isn't the backend in use (its kind), None when nowhere else. The registry is shared by

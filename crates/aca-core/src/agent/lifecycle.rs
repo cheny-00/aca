@@ -26,6 +26,8 @@ fn tool_brief(v: &Value) -> String {
 /// [`Run::ask_kind`])
 fn waiting(r: &mut Run, ask: String, kind: &str, out: &mut Events) {
     let already = r.status == "waiting" && r.ask == ask;
+    // Filling in the command text for an already-open blank confirmation box keeps its existing ask_seq and event_seq.
+    let filling_blank = r.status == "waiting" && r.ask.is_empty() && !ask.is_empty() && r.ask_seq > 0;
     r.status = "waiting".into();
     r.ask = ask;
     if r.ask_kind != kind {
@@ -34,6 +36,10 @@ fn waiting(r: &mut Run, ask: String, kind: &str, out: &mut Events) {
         r.ask_multi = false;
     }
     if !already {
+        if !filling_blank {
+            r.event_seq = r.event_seq.saturating_add(1);
+            r.ask_seq = r.event_seq;
+        }
         out.push(("agent.waiting", json!({ "ask": r.ask, "kind": r.ask_kind, "options": r.ask_opts })));
     }
 }
@@ -133,7 +139,11 @@ pub(crate) fn metadata(r: &mut Run, v: &Value) -> Events {
 /// One event → how the state changes and which events to emit. A pure function
 pub fn apply(r: &mut Run, v: &Value, now: u64) -> Events {
     if v["hook_event_name"] == "Stop" {
-        reply(r, v);
+        let duplicate = matches!(r.status.as_str(), "done" | "error");
+        let has_reply = !v["last_assistant_message"].as_str().unwrap_or("").is_empty();
+        if !duplicate || (r.status == "done" && (has_reply || r.last.is_empty())) {
+            reply(r, v);
+        }
     }
     apply_state(r, v, now)
 }
@@ -147,6 +157,9 @@ pub(crate) fn apply_state(r: &mut Run, v: &Value, now: u64) -> Events {
     let s = |k: &str| v[k].as_str().unwrap_or("");
     let ev = s("hook_event_name");
     let mut out = metadata(r, v);
+    if ev == "Stop" && matches!(r.status.as_str(), "done" | "error") {
+        return out;
+    }
     r.event = ev.to_string();
     r.ts = now;
     // Compaction finished (including the SessionStart that carries on after it), turn ended, exited: no longer compacting.
@@ -209,10 +222,12 @@ pub(crate) fn apply_state(r: &mut Run, v: &Value, now: u64) -> Events {
             r.status = "done".into();
             r.done = now;
             r.clear_ask();
+            r.event_seq = r.event_seq.saturating_add(1);
             let secs = if r.turn == 0 { 0 } else { now.saturating_sub(r.turn) };
             out.push(("turn.done", json!({ "last": r.last, "bg": r.bg, "secs": secs })));
         }
         "StopFailure" => {
+            let already = r.status == "error";
             r.status = "error".into();
             r.done = now;
             // The exact words are in last_assistant_message (Claude); error is just the type
@@ -224,7 +239,10 @@ pub(crate) fn apply_state(r: &mut Run, v: &Value, now: u64) -> Events {
                 Some(k) => k.to_string(),
                 None => said.and_then(|t| claude_kind(kind, t)).unwrap_or_else(|| error_kind(&r.error)).to_string(),
             };
-            out.push(("turn.failed", json!({ "error": r.error, "kind": r.error_kind })));
+            if !already {
+                r.event_seq = r.event_seq.saturating_add(1);
+                out.push(("turn.failed", json!({ "error": r.error, "kind": r.error_kind })));
+            }
         }
         // You interrupted it with Esc (Codex reports this, Claude doesn't): you're right there, so it's not "unread"
         "Interrupt" => {

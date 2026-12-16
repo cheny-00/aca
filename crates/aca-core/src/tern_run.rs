@@ -179,7 +179,8 @@ fn go(id: &str) -> Res<i32> {
     tern::again::note_waits(&s.id, me);
     let cfg = config::load();
     // The tool's word before the agent's titles, for Tern to show its icon on the tab (see [`tern::tag`])
-    let word = crate::agent::of(&cfg, &s).ok().and_then(|(a, _)| tern::tag::word(a.name()));
+    let agent = crate::agent::of(&cfg, &s).ok().map(|(a, _)| a);
+    let word = agent.as_ref().and_then(|a| tern::tag::word(a.name()));
     let mut term = Term::open(Mode::Pass);
     if let Some(w) = word {
         let tagged = tern::tag::Tagged::new(w);
@@ -188,21 +189,26 @@ fn go(id: &str) -> Res<i32> {
     }
     // Paused for a change in between and nothing came in time: ends as stopped
     let mut let_go = false;
-    let status = loop {
-        let cmd = match tern::take_spawn(&s.id) {
-            Some(sp) => command(&sp),
+    let (status, last_gen) = loop {
+        let mut sp = match tern::take_spawn(&s.id) {
+            Some(sp) => sp,
             None => {
                 let (now, l) = crate::session::relaunch(&cfg, &store.get(id)?)?;
-                command(&Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv })
+                Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv }
             }
         };
-        let ran = term.run(cmd, &s.id, Some(&AGAIN));
+        let run_gen =
+            runtime::SourceGen::from_pairs(sp.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap_or(runtime::SourceGen::Legacy);
+        if let Some(a) = &agent {
+            a.tern_argv(&mut sp.argv, &|k| std::env::var(k).ok());
+        }
+        let ran = term.run(command(&sp), &s.id, Some(&AGAIN));
         if AGAIN.swap(false, Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
             let _ = out.write_all(RESET.as_bytes());
             // Paused for a change in between (another account): wait here for the next command, or end as stopped
             if !tern::again::wait_here(&s.id, &block, me) {
                 let_go = true;
-                break ran;
+                break (ran, run_gen);
             }
             if let Some(w) = word {
                 let _ = out.write_all(&tern::tag::osc(w));
@@ -210,7 +216,7 @@ fn go(id: &str) -> Res<i32> {
             report(&mut out);
             continue;
         }
-        break ran;
+        break (ran, run_gen);
     };
     drop(term);
     // Ended by the person (/exit, aca stop): nothing to bring back after a restart. Hung up with the terminal (Tern
@@ -233,7 +239,7 @@ fn go(id: &str) -> Res<i32> {
         Ran::Broken => return Err(tr!("无法把新的终端交给 agent", "couldn't hand the new terminal to the agent")),
     };
     // A session inside a sandbox has no hook to say it ended
-    crate::hook::reported(&s.id, "exited", "", "");
+    crate::hook::reported_gen(&s.id, last_gen, "exited", "", "");
     Ok(exit_status(status, STOP.load(Ordering::Relaxed) || let_go))
 }
 
