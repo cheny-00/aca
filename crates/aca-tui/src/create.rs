@@ -93,7 +93,12 @@ impl Draft {
         self.router = true;
         self.shell = false;
         let cfg = aca_core::config::load();
-        if !self.tool.is_empty() && !aca_core::agent::tool(&cfg, &self.tool).is_some_and(|t| matches!(t.kind.as_str(), "claude" | "codex"))
+        if let Some((tool, account)) = aca_core::router::configured_tool(&cfg) {
+            self.label = if account.is_empty() { tool.clone() } else { format!("{tool}:{account}") };
+            self.tool = tool;
+            self.account = account;
+        } else if !self.tool.is_empty()
+            && !aca_core::agent::tool(&cfg, &self.tool).is_some_and(|t| matches!(t.kind.as_str(), "claude" | "codex" | "agy"))
         {
             (self.tool, self.account, self.label) = Default::default();
         }
@@ -196,9 +201,20 @@ impl Draft {
     }
 
     fn check_router_account(&self, cfg: &aca_core::config::Config) -> Result<(), String> {
-        let tool = if self.tool.is_empty() { "claude" } else { self.tool.as_str() };
+        let configured = aca_core::router::configured_tool(cfg);
+        let (tool, account_default) = if self.tool.is_empty() {
+            configured.as_ref().map_or(("claude", ""), |(t, a)| (t.as_str(), a.as_str()))
+        } else {
+            (self.tool.as_str(), "")
+        };
         if let Some(def) = aca_core::agent::tool(cfg, tool) {
-            let account = if self.account.is_empty() { &def.account } else { &self.account };
+            let account = if !self.account.is_empty() {
+                self.account.as_str()
+            } else if !account_default.is_empty() {
+                account_default
+            } else {
+                def.account.as_str()
+            };
             aca_core::router::check_account(cfg, &def.kind, account)?;
         }
         Ok(())
@@ -863,10 +879,15 @@ pub struct Created {
 /// Register + start
 pub fn create(req: &NewReq) -> Result<Created, String> {
     let cfg = aca_core::config::load();
+    let router_spec = if req.router && req.tool.is_empty() {
+        aca_core::router::configured_tool(&cfg).map(|(t, a)| crate::tools::spec(&t, &a)).unwrap_or_else(|| req.spec())
+    } else {
+        req.spec()
+    };
     let router = if req.router {
-        let p = aca_core::agent::pick(&cfg, &req.spec())?;
-        if !matches!(p.agent.name(), "claude" | "codex") {
-            return Err(t!("router 需要 Claude 或 Codex", "a router needs Claude or Codex").into());
+        let p = aca_core::agent::pick(&cfg, &router_spec)?;
+        if !matches!(p.agent.name(), "claude" | "codex" | "agy") {
+            return Err(t!("router 需要 Claude、Codex 或 Antigravity (agy)", "a router needs Claude, Codex, or Antigravity (agy)").into());
         }
         aca_core::router::check_account(&cfg, p.agent.name(), &p.account)?;
         Some(p.agent)
@@ -887,7 +908,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
         let desk = scratch == req.group;
         let title = if desk { aca_core::router::desk_title() } else { aca_core::router::title(&req.group) };
         let n = session::New {
-            tool: req.spec(),
+            tool: router_spec,
             dir: req.dir.clone(),
             title,
             group: req.group.clone(),

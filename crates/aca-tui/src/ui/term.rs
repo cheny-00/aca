@@ -117,6 +117,75 @@ impl App {
         self.set_sessions(all);
     }
 
+    /// Resident Tern `aca-tui`: lands the highlight on the session/tab corresponding to the Tern block `Ctrl+Q` came from
+    /// (a registered Tern session, an unregistered `tern:<pane>` tab, or a tmux session viewed through that Tern block).
+    pub fn focus_tern_origin(&mut self, block: &str) -> bool {
+        if block.is_empty() || self.typing() || self.confirm.is_some() || !self.overlays.is_empty() {
+            return false;
+        }
+        let idx = self
+            .all
+            .iter()
+            .position(|s| {
+                s.sub.is_none()
+                    && s.subagent.is_none()
+                    && !s.blank
+                    && s.backend == Some(aca_core::backend::Kind::Tern)
+                    && s.pane == block
+            })
+            .or_else(|| {
+                self.all.iter().position(|s| {
+                    s.subagent.is_none() && !s.blank && s.backend == Some(aca_core::backend::Kind::Tern) && s.pane == block
+                })
+            })
+            .or_else(|| {
+                let (sid, pane) = crate::ternui::tmux_session_in_tern_block(block)?;
+                self.all
+                    .iter()
+                    .position(|s| {
+                        s.sub.is_none()
+                            && s.subagent.is_none()
+                            && !s.blank
+                            && s.backend == Some(aca_core::backend::Kind::Tmux)
+                            && !pane.is_empty()
+                            && s.pane == pane
+                    })
+                    .or_else(|| {
+                        self.all.iter().position(|s| {
+                            s.sub.is_none()
+                                && s.subagent.is_none()
+                                && !s.blank
+                                && s.backend == Some(aca_core::backend::Kind::Tmux)
+                                && s.tmux == sid
+                        })
+                    })
+            });
+        let Some(idx) = idx else { return false };
+        let name = self.all[idx].name.clone();
+        let space = self.all[idx].space;
+        let group = self.all[idx].group.clone();
+        let backend = self.all[idx].backend;
+        self.rail = None;
+        self.head = None;
+        self.selected = Some(name);
+        if self.space != space {
+            self.space = space;
+        }
+        if self.group.as_deref().is_some_and(|g| g != group) {
+            self.group = None;
+        }
+        if self.backend_filter.is_some_and(|bf| backend != Some(bf)) {
+            self.backend_filter = None;
+        }
+        self.rebuild();
+        if !self.view.contains(&idx) {
+            self.status = None;
+            self.filter.clear();
+            self.rebuild();
+        }
+        true
+    }
+
     /// Start following (see follow.rs): session / pane is where this client is now. `highlight_here` first; whichever row the highlight
     /// lands on is taken as "the original one"
     pub fn follow_from(&mut self, session: &str, pane: &str) {

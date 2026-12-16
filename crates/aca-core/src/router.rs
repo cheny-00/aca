@@ -72,6 +72,17 @@ pub fn brief(group: &str, scratch: &str) -> String {
     )
 }
 
+/// Returns the configured default router `(tool, account)` from `[router] tool` when it names a supported router agent.
+pub fn configured_tool(cfg: &crate::config::Config) -> Option<(String, String)> {
+    let raw = cfg.router.tool()?;
+    let (tool, account) = raw.split_once(':').map_or((raw, ""), |(t, a)| (t, a));
+    let def = crate::agent::tool(cfg, tool)?;
+    if !matches!(def.kind.as_str(), "claude" | "codex" | "agy") {
+        return None;
+    }
+    Some((tool.to_string(), account.to_string()))
+}
+
 /// The directory and tool that starting a session on this group uses.
 pub fn defaults(group: &crate::store::Group, rows: &[crate::status::Row], fallback_dir: &str) -> (String, String) {
     let latest = rows.iter().filter(|r| r.group == group.path).min_by_key(|r| (std::cmp::Reverse(r.active), r.order));

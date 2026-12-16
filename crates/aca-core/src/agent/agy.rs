@@ -231,6 +231,38 @@ const VALUED: &[&str] = &[
     "--output-format",
 ];
 
+fn strip_valued_flag(args: &mut Vec<String>, flag: &str) {
+    let prefix = format!("{flag}=");
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            i += if i + 1 < args.len() && !args[i + 1].starts_with('-') { 2 } else { 1 };
+            continue;
+        }
+        if args[i].starts_with(&prefix) {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    *args = out;
+}
+
+/// Applies `[router]` model and effort overrides for an Antigravity (`agy`) router session,
+/// replacing any worker-level `--model` / `--effort` inherited from `[tools.agy]`.
+pub(crate) fn configure_router(tool: &mut Tool, cfg: &crate::config::Router) {
+    if let Some(model) = cfg.raw_model() {
+        strip_valued_flag(&mut tool.args, "--model");
+        tool.args.extend(["--model".into(), model.to_string()]);
+    }
+    if let Some(effort) = cfg.raw_effort() {
+        strip_valued_flag(&mut tool.args, "--effort");
+        tool.args.extend(["--effort".into(), effort.to_string()]);
+    }
+}
+
 impl Agent for Agy {
     fn name(&self) -> &str {
         "agy"
@@ -464,6 +496,18 @@ mod tests {
         let args = Agy.argv(&tool, &s, &Agy.resume("c1", &Run::default()), "/it's aca").unwrap();
         assert_eq!(args[..5], ["wrapper", "agy", "--conversation", "c1", "--settings"]);
         assert_eq!(args[6..], ["--model", "Gemini", "--foo"]);
+
+        // Router overrides replace inherited worker model/effort without dropping other tool flags.
+        let mut rtool = Tool {
+            args: strings(&["--dangerously-skip-permissions", "--effort", "xhigh", "--model=old"]),
+            ..Default::default()
+        };
+        let rcfg = crate::config::parse("[router]\ntool='agy'\nmodel='gemini-4-hydrogen-high'\neffort='high'").router;
+        configure_router(&mut rtool, &rcfg);
+        assert_eq!(
+            rtool.args,
+            strings(&["--dangerously-skip-permissions", "--model", "gemini-4-hydrogen-high", "--effort", "high"])
+        );
         let settings: Value = serde_json::from_str(&args[5]).unwrap();
         assert_eq!(
             settings,

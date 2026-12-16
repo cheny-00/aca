@@ -810,9 +810,37 @@ pub(crate) fn show_unregistered_tmux_in_tern(sid: &str, pane: Option<&str>, from
     Ok(block)
 }
 
+/// Returns `(tmux_session_id, tmux_pane_id)` if Tern block `block` currently hosts a live tmux client.
+pub(crate) fn tmux_session_in_tern_block(block: &str) -> Option<(String, String)> {
+    if block.is_empty() {
+        return None;
+    }
+    let ours = tern::server();
+    for c in tmux::try_live_clients().ok()? {
+        let Some(im) = aca_core::proc::image(c.pid) else { continue };
+        let Some(b) = im.var("TERN_PANE").filter(|v| !v.is_empty()) else { continue };
+        if b != block {
+            continue;
+        }
+        let im_server = im.var("TERN_DAEMON_SOCKET").filter(|v| !v.is_empty());
+        let server_ok = match (im_server, ours.as_deref()) {
+            (Some(a), Some(s)) => a == s || paths::real(a) == paths::real(s),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if server_ok && !c.session.is_empty() {
+            return Some((c.session, c.pane));
+        }
+    }
+    None
+}
+
 /// Focuses this Tern window's live resident `aca-tui` tab if present, or opens a new tab named `ACA` in Tern's `home`
 /// session (creating `home` if missing) and focuses it.
-fn tui_home() -> Res<Value> {
+fn tui_home(args: &[String]) -> Res<Value> {
+    if let Some(from) = opt(args, "--from").filter(|f| !f.is_empty()) {
+        tern::write_tui_origin(&from);
+    }
     let world = tern::try_world()?;
     if let Some(home) = tern::live_tui_home(&world) {
         tern::try_focus(&home.pane).map_err(|e| tr!("无法切到 ACA 格子 {}: {}", "couldn't focus ACA block {}: {}", home.pane, e))?;
@@ -1606,7 +1634,7 @@ pub fn run(args: &[String]) -> i32 {
     let out = match verb {
         "jump" => jump_json(rest),
         "next" => next(rest),
-        "tui" => tui_home(),
+        "tui" => tui_home(rest),
         "trash" => trash_list(),
         "info" | "reply" | "diff" => inspect(verb, rest),
         "go" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| go(id, &opt(rest, "--from").unwrap_or_default())),

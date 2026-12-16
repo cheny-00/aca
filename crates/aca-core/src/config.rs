@@ -249,6 +249,7 @@ pub struct Sandbox {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Router {
+    tool: Option<toml::Value>,
     model: Option<toml::Value>,
     effort: Option<toml::Value>,
     idle: Option<toml::Value>,
@@ -259,12 +260,28 @@ pub struct Router {
 const COMPACT_AT: u64 = 50;
 
 impl Router {
+    fn valid_tool(&self) -> Option<&str> {
+        self.tool.as_ref()?.as_str().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-') && !s.contains(char::is_whitespace))
+    }
+
     fn valid_model(&self) -> Option<&str> {
         self.model.as_ref()?.as_str().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-') && !s.contains(char::is_whitespace))
     }
 
     fn valid_effort(&self) -> Option<&str> {
         self.effort.as_ref()?.as_str().filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh" | "max"))
+    }
+
+    pub fn tool(&self) -> Option<&str> {
+        self.valid_tool()
+    }
+
+    pub fn raw_model(&self) -> Option<&str> {
+        self.valid_model()
+    }
+
+    pub fn raw_effort(&self) -> Option<&str> {
+        self.valid_effort()
     }
 
     pub fn model(&self) -> &str {
@@ -307,6 +324,7 @@ impl Router {
 pub fn router_problem_in(text: &str) -> Option<String> {
     let (key, default) = match toml::from_str::<toml::Value>(text).ok()?.get("router")?.clone().try_into::<Router>() {
         Err(_) => return Some(crate::tr!("router 设置格式有误,已使用默认值", "Invalid router settings, using defaults")),
+        Ok(r) if r.tool.is_some() && r.valid_tool().is_none() => ("tool", "claude"),
         Ok(r) if r.model.is_some() && r.valid_model().is_none() => ("model", "sonnet"),
         Ok(r) if r.effort.is_some() && r.valid_effort().is_none() => ("effort", "high"),
         Ok(r) if r.idle_limit().is_err() => ("idle", "1h"),
@@ -640,6 +658,9 @@ mod tests {
         }
         assert!(router_problem_in("router=6").is_some());
         assert_eq!(router_problem_in("[router]\nidle='never'"), None);
+        let agy_cfg = parse("[router]\ntool='agy'\nmodel='gemini-4-hydrogen-high'\neffort='high'").router;
+        assert_eq!((agy_cfg.tool(), agy_cfg.raw_model(), agy_cfg.raw_effort()), (Some("agy"), Some("gemini-4-hydrogen-high"), Some("high")));
+        assert!(router_problem_in("[router]\ntool='bad space'").unwrap().contains("tool"));
     }
 
     #[test]

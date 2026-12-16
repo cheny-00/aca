@@ -57,6 +57,8 @@ pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backen
         crate::agent::configure_router(&mut tool, &cfg.router, role, dir.into(), home);
         handoff_mail = mail;
         opening = Some(text);
+    } else if role.is_some() && agent.name() == "agy" {
+        crate::agent::configure_agy_router(&mut tool, &cfg.router);
     }
     let say = say.filter(|_| opening.is_none());
     // The config's first, aca's own after: on a name clash the later one wins

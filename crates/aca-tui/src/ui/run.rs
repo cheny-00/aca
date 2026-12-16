@@ -700,6 +700,12 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     } else if let Some(m) = crate::exitlog::take_notice() {
         app.flash_for(&m, NOTICE);
     }
+    let mut pending_origin: Option<String> = if tern_pane.is_some() { aca_core::backend::tern::take_tui_origin() } else { None };
+    if let Some(orig) = pending_origin.as_deref()
+        && app.focus_tern_origin(orig)
+    {
+        pending_origin = None;
+    }
     let mut saved = app.view_state();
     let mut lang = i18n::lang();
 
@@ -811,6 +817,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(v) = pending.take_if(|_| !app.just_moved()) {
                 app.set_sessions(v);
+                if let Some(orig) = pending_origin.take() {
+                    let _ = app.focus_tern_origin(&orig);
+                }
                 refreshed = true;
             }
             while let Ok(a) = alert_rx.try_recv() {
@@ -989,6 +998,11 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                         Event::FocusGained => {
                             focused = true;
                             if tern_pane.is_some() {
+                                if let Some(orig) = aca_core::backend::tern::take_tui_origin()
+                                    && !app.focus_tern_origin(&orig)
+                                {
+                                    pending_origin = Some(orig);
+                                }
                                 paused.store(false, Ordering::Relaxed);
                                 let _ = req_tx.send(());
                             }

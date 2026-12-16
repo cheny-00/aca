@@ -578,6 +578,52 @@ pub fn tui_home_path(window: &str) -> PathBuf {
     paths::state_dir().join("tern-tui").join(format!("win-{}.json", tui_home_name(window)))
 }
 
+/// Source Tern block recorded right before `Ctrl+Q` switches back to `aca-tui`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TuiOrigin {
+    pub pane: String,
+    pub window: String,
+    pub ts: u64,
+}
+
+/// Maximum age (seconds) for a `Ctrl+Q` origin handoff to still move the `aca-tui` cursor.
+const TUI_ORIGIN_MAX_AGE: u64 = 15;
+
+/// Path to the per-window `Ctrl+Q` source-pane handoff file.
+pub fn tui_origin_path(window: &str) -> PathBuf {
+    paths::state_dir().join("tern-tui").join(format!("from-{}.json", tui_home_name(window)))
+}
+
+/// Records the Tern block `Ctrl+Q` was pressed from so `aca-tui` can highlight that tab/session.
+pub fn write_tui_origin(pane: &str) {
+    if pane.is_empty() {
+        return;
+    }
+    let win = window().unwrap_or_default();
+    let rec = TuiOrigin { pane: pane.to_string(), window: win.clone(), ts: paths::now() };
+    let _ = paths::write_private(&tui_origin_path(&win), &serde_json::to_string(&rec).unwrap_or_default());
+}
+
+/// Consumes and returns the recent `Ctrl+Q` source Tern block for this window, if any.
+pub fn take_tui_origin() -> Option<String> {
+    let win = window().unwrap_or_default();
+    take_tui_origin_at(&tui_origin_path(&win), &win, paths::now())
+}
+
+fn take_tui_origin_at(path: &std::path::Path, win: &str, now: u64) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    let rec: TuiOrigin = serde_json::from_str(&text).ok()?;
+    if rec.pane.is_empty() || rec.window != win {
+        return None;
+    }
+    if rec.ts > 0 && now.saturating_sub(rec.ts) > TUI_ORIGIN_MAX_AGE {
+        return None;
+    }
+    Some(rec.pane)
+}
+
 /// Records the current process as the resident `aca-tui` pane for this Tern window.
 pub fn register_tui_home(pane: &str) -> Res<PathBuf> {
     let win = window().unwrap_or_default();
@@ -866,8 +912,33 @@ impl Backend for Tern {
     }
 
     fn capture_many(&self, panes: &[&str], how: Shot) -> Vec<String> {
+        if panes.is_empty() {
+            return vec![];
+        }
         let rows = rows_of(panes, how);
-        panes.iter().zip(rows).map(|(p, r)| screen(p, how, r)).collect()
+        if panes.len() == 1 {
+            return vec![screen(panes[0], how, rows[0])];
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out: Vec<std::sync::Mutex<String>> = (0..panes.len()).map(|_| std::sync::Mutex::new(String::new())).collect();
+        let workers = panes.len().min(8);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= panes.len() {
+                            break;
+                        }
+                        let cap = screen(panes[i], how, rows[i]);
+                        if let Ok(mut slot) = out[i].lock() {
+                            *slot = cap;
+                        }
+                    }
+                });
+            }
+        });
+        out.into_iter().map(|m| m.into_inner().unwrap_or_default()).collect()
     }
 
     /// A tab whose program is `aca tern-run <id>`: the runner starts the agent the session layer prepared (left for it in a
@@ -1394,6 +1465,18 @@ mod tests {
         // Unknown block returns None.
         write(&TuiHome { pane: "999999".into(), ..rec });
         assert_eq!(live_tui_home_in(&w, &path, "", None, &|p| p == 4242), None);
+
+        // Origin handoff consumes fresh matching window entries and rejects stale or mismatched windows.
+        assert!(tui_origin_path("").ends_with("tern-tui/from-main.json"));
+        assert!(tui_origin_path("w2").ends_with("tern-tui/from-w2.json"));
+        let opath = dir.join("from-main.json");
+        std::fs::write(&opath, serde_json::to_string(&TuiOrigin { pane: "3".into(), window: String::new(), ts: 500 }).unwrap()).unwrap();
+        assert_eq!(take_tui_origin_at(&opath, "", 505), Some("3".into()));
+        assert!(!opath.exists(), "origin marker must be consumed once");
+        std::fs::write(&opath, serde_json::to_string(&TuiOrigin { pane: "3".into(), window: String::new(), ts: 500 }).unwrap()).unwrap();
+        assert_eq!(take_tui_origin_at(&opath, "", 530), None);
+        std::fs::write(&opath, serde_json::to_string(&TuiOrigin { pane: "3".into(), window: "w2".into(), ts: 500 }).unwrap()).unwrap();
+        assert_eq!(take_tui_origin_at(&opath, "", 505), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
