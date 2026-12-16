@@ -516,7 +516,13 @@ mod tests {
 
     /// The notebook owns the text. Undo restores by id without rewriting it.
     #[test]
-    fn a_deleted_note_skips_the_trash_page_and_ctrl_z_brings_it_back() {
+    fn a_deleted_note_skips_the_history_page_and_ctrl_z_brings_it_back() {
+        let finish_history = |app: &mut App| {
+            let req = app.history.pending.take().unwrap();
+            assert!(req.id.is_none() && app.history.loading);
+            assert!(app.book.store().history_sessions().unwrap().is_empty());
+            app.history_done(req, Ok(history::Data::Cards(vec![])));
+        };
         let mut app = on_notes();
         keys(&mut app, "jj");
         let id = app.note_cur().unwrap().id.clone();
@@ -524,8 +530,9 @@ mod tests {
         shows(&reader_rows(&mut app, 150, 40), &["删除笔记？", "本次界面关闭前可按 ^Z 撤销"]);
         keys(&mut app, "yb");
         assert!(app.modal_open());
-        shows(&reader_rows(&mut app, 150, 40), &["回收站为空"]);
-        shows(&reader_rows(&mut app, 46, 30), &["回收站为空"]);
+        finish_history(&mut app);
+        shows(&reader_rows(&mut app, 150, 40), &["暂无历史会话"]);
+        shows(&reader_rows(&mut app, 46, 30), &["暂无历史会话"]);
         press(&mut app, KeyCode::Esc);
         assert!(!app.modal_open());
         assert_eq!(app.undo.last(), Some(&Undo::NoteDelete { id: id.clone(), name: "回放数据".into(), group: "work".into() }));
@@ -535,7 +542,8 @@ mod tests {
         assert_eq!(app.note_cur().unwrap().id, id);
         assert_eq!((names(&app).len(), cur(&app).as_str(), said(&app)), (3, "回放数据", "已恢复笔记「回放数据」"));
         keys(&mut app, "b");
-        shows(&reader_rows(&mut app, 150, 40), &["回收站为空"]);
+        finish_history(&mut app);
+        shows(&reader_rows(&mut app, 150, 40), &["暂无历史会话"]);
     }
 
     #[test]

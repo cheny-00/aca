@@ -13,7 +13,6 @@
 //!   ([`offered`]).
 //! - `aca tern info <id>` and `diff <id>`: the inspector and working tree. `reply <id> <token> <number>` answers a
 //!   displayed offer, `reply <id>` reads ordinary text from stdin. Run on the row's backend, as for `output`.
-//! - `aca tern trash`: legacy page listing. New operations return their own undo tokens.
 //! - `aca tern next [--from PANE]`: visit the next waiting session across both backends.
 //! - `aca tern go <id> [--from PANE]`: starts it when it isn't running, has Tern show it, and counts it as seen. One that
 //!   runs in tmux is shown as it runs there, nothing restarted: the block that runs a tmux client (`--from`, the one you
@@ -1110,15 +1109,6 @@ fn group_home(w: &World, g: &str) -> Option<String> {
     w.rows.iter().filter(|r| r.group == g && !r.dir.is_empty()).max_by_key(|r| r.active).map(|r| r.dir.clone())
 }
 
-fn trash_list() -> Res<Value> {
-    use crate::trash::Trash;
-    let store = Store::open_scoped()?;
-    let mut trash = Trash::open(Trash::default_path());
-    trash.retain_visible(&store)?;
-    let items = trash.items(paths::now());
-    Ok(Value::Array(items.iter().map(|i| json!({ "id": i.id, "label": i.name(), "at": i.at, "count": i.taken() })).collect()))
-}
-
 fn pin(args: &[String]) -> Res<Value> {
     let w = load()?;
     let row = here_row(&w, args)?;
@@ -1466,8 +1456,6 @@ fn op(args: &[String]) -> Res<Value> {
             }
             Ok(json!({ "msg": msg, "undo": format!("group:{}", snapshot.undo_key) }))
         }
-        #[cfg(test)]
-        Outcome::Binned { .. } => unreachable!(),
         Outcome::Failed(e) => Err(e),
         Outcome::Many(_) => Ok(json!({ "msg": "" })),
     }
@@ -1761,7 +1749,6 @@ pub fn run(args: &[String]) -> i32 {
             Ok(()) => return 0,
             Err(e) => Err(e),
         },
-        "trash" => trash_list(),
         "info" | "reply" | "diff" => inspect(verb, rest),
         "go" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| go(id, &opt(rest, "--from").unwrap_or_default())),
         "hop" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| hop(id)),
@@ -1779,8 +1766,8 @@ pub fn run(args: &[String]) -> i32 {
         "op" => op(rest),
         "context" => context_cmd(rest),
         _ => Err(tr!(
-            "aca tern jump | visit <格子> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
-            "aca tern jump | visit <block> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
+            "aca tern jump | visit <格子> | next | tui | bridge | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
+            "aca tern jump | visit <block> | next | tui | bridge | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
         )),
     };
     match out {

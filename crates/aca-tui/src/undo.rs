@@ -24,9 +24,6 @@ pub enum Undo {
         name: String,
         group: String,
     },
-    /// Only used by the legacy page fixtures.
-    #[cfg(test)]
-    Bin { id: String, label: String, start: Vec<String> },
     /// A pane closed / plain tmux session deleted with d: can't be undone
     Gone { title: String },
     /// Stopped with D: undo = start again

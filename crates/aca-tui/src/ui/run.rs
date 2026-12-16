@@ -695,6 +695,15 @@ impl Controls {
             }
             ControlEvent::HostDisconnected => return self.update(|a| a.host_focused = None),
             ControlEvent::Refresh => return self.refresh(),
+            ControlEvent::OpenHistory { reply } => {
+                let status = if app.modal_open() || app.typing() || app.insert_to.is_some() {
+                    NavigateResult::Busy
+                } else {
+                    app.open_history();
+                    NavigateResult::Applied
+                };
+                (reply, status)
+            }
             ControlEvent::SelectSession { session, reply } => (reply, app.select_session_by_id(&session)),
             ControlEvent::SelectGroup { group, reply } => (reply, app.select_group_by_name(&group)),
         };
@@ -765,27 +774,23 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let view_key = tui_home.view_key();
     let view_file = if accounts.is_some() || !owner { None } else { view_file(view_key.as_deref()) };
     let restore = filter.is_empty();
-    let crate::data::Snapshot { sessions, healthy } = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    let crate::data::Snapshot { sessions, healthy, history } = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     let mut pins = Pins::open(Pins::default_path());
     let mut notes = Notes::open(Notes::default_path());
     notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
     let mut reads = Reads::open(Reads::default_path());
     let mut spaces = Spaces::open(Spaces::default_path());
-    let mut trash = Trash::open(Trash::default_path());
-    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
     if !owner {
         pins = pins.detached();
         notes = notes.detached();
         reads = reads.detached();
         spaces = spaces.detached();
-        trash = trash.detached();
     }
     let mut app = App::new(filter, sessions)
         .with_pins(pins)
         .with_notes(notes)
         .with_book(crate::book::Book::open_scoped().map_err(anyhow::Error::msg)?)
         .with_marks(reads, spaces)
-        .with_trash(trash)
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
@@ -831,6 +836,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         app.ref_keys = list_keys(&k, &prefix);
     }
     app.healthy = healthy;
+    app.observe_history(history);
     // config.toml is broken: treat accounts and tools as unset; the settings page's Problems says where
     app.sync_failed = aca_core::config::problem().into_iter().collect();
     let (req_tx, req_rx) = mpsc::channel();
@@ -899,6 +905,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let mut preview_cap_busy = false;
     // Session record: the first full read (the largest over a hundred MB, a fraction of a second) is in the background; later additions are
     // read in place on refresh
+    let (history_tx, history_rx) = mpsc::channel();
+    let mut history_busy = false;
     let (trace_tx, trace_rx) = mpsc::channel::<(String, Result<crate::trace::Trace, String>)>();
     // Billing panel: the child process aca ui --cost-json does the reading (it needs a hundred-odd MB of memory while reading, returned
     // when the child exits); this thread waits for its result
@@ -950,7 +958,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             let mut refreshed = false;
             // Just moved: hold it and swap in once you stop: a full redraw in the middle of a slide is a stutter on a phone
-            while let Ok(v) = rx.try_recv() {
+            while let Ok(mut v) = rx.try_recv() {
+                // Invalidate private cards even while scrolling delays a list redraw.
+                app.observe_history(v.history.take());
                 pending = Some(v);
             }
             if let Some(v) = pending.take_if(|_| !app.just_moved()) {
@@ -972,6 +982,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             while let Ok((job, out, fresh)) = job_rx.try_recv() {
                 app.healthy = fresh.healthy;
+                app.observe_history(fresh.history);
                 app.job_done(&job, out, fresh.sessions);
                 refreshed = true;
             }
@@ -1014,8 +1025,23 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     wake();
                 });
             }
+            while let Ok((req, data)) = history_rx.try_recv() {
+                history_busy = false;
+                app.history_done(req, data);
+            }
+            if !history_busy && let Some(req) = app.history.pending.take() {
+                history_busy = true;
+                let tx = history_tx.clone();
+                thread::spawn(move || {
+                    let data = req.run();
+                    let _ = tx.send((req, data));
+                    wake();
+                });
+            }
             while let Ok((name, r)) = trace_rx.try_recv() {
-                app.set_trace(&name, r);
+                if app.trace.as_ref().is_some_and(|v| v.history.is_none()) {
+                    app.set_trace(&name, r);
+                }
             }
             if let Some(s) = app.trace_request() {
                 let tx = trace_tx.clone();
@@ -1509,8 +1535,6 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let mut notes = Notes::open(Notes::default_path()).detached();
     notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
-    let mut trash = Trash::open(Trash::default_path()).detached();
-    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
     // Shows the real pinned ones, but p only changes memory, doesn't write the file
     let mut app = App::new(String::new(), crate::data::collect_for(&store, true, store.is_owner()))
         .with_pins(Pins::open(Pins::default_path()).detached())
@@ -1518,7 +1542,6 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         // The notebooks as they are, copied: writing a note here changes memory only
         .with_book(crate::book::Book::copy_from(&store))
         .with_marks(Reads::open(Reads::default_path()).detached(), Spaces::open(Spaces::default_path()).detached())
-        .with_trash(trash)
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
@@ -1530,6 +1553,7 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         .with_handoff(crate::handoff::source)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true)
         .with_plugin_menu(aca_core::plugin::menu);
+    app.observe_history(history::Stamp::read(&store).ok());
     let mut t = Terminal::new(TestBackend::new(w, h))?;
     // The top of the preview is read in the background in the interface; here on the spot, before each frame
     let glance = |app: &mut App| {
@@ -1554,6 +1578,15 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
             c => KeyCode::Char(c),
         };
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        if let Some(req) = app.history.pending.take() {
+            let (req, data) = thread::spawn(move || {
+                let data = req.run();
+                (req, data)
+            })
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            app.history_done(req, data);
+        }
         // Read in the background in the interface; here it's read on the spot, so the following keys (n / o / →) land on the record
         if let Some(s) = app.trace_request() {
             app.set_trace(&s.name, crate::trace::load(&s));
@@ -1693,6 +1726,24 @@ mod tests {
         assert!(matches!(ops::run(&job), Outcome::Done(_)));
         assert_eq!(store.get("old").unwrap().history, 0);
         assert!(!paths::state_dir().join("ui/deleted").exists());
+    }
+
+    #[test]
+    fn open_history_command_has_a_navigation_receipt_and_respects_busy_ui() {
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Controls::new(tx);
+        let mut app = fixture();
+        let (reply, results) = mpsc::channel();
+        let reply = Arc::new(reply);
+        let event = || ControlEvent::OpenHistory { reply: reply.clone() };
+        app.filtering = true;
+        c.control(&mut app, event());
+        assert_eq!(results.recv().unwrap(), Status::Busy);
+        assert!(app.history.page.is_none());
+        app.filtering = false;
+        c.control(&mut app, event());
+        assert_eq!(results.recv().unwrap(), Status::Applied);
+        assert!(app.history.page.is_some() && app.history.loading);
     }
 
     fn focus(active: bool) -> ControlEvent {

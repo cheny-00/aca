@@ -552,7 +552,7 @@ mod tests {
         let out = Outcome::Historied { msg: "已将「跑」等 3 个移入历史 · ^Z 撤销".into(), moved: moved.to_vec() };
         app.job_done(&job, out, sessions().into_iter().filter(|s| s.group != "work").collect());
         assert_eq!(said(&app), "已将「跑」等 3 个移入历史 · ^Z 撤销");
-        assert!(app.trash.items.is_empty());
+        assert!(matches!(app.undo.last(), Some(Undo::ToHistory { entries }) if entries == &moved));
         ctrl(&mut app, 'z');
         let entries = ["跑", "闲", "错"].into_iter().map(|t| (crate::ui::tests::target(t), true, format!("token-{t}"))).collect();
         assert_eq!(app.take_job(), Some(Job::FromHistory { entries }));

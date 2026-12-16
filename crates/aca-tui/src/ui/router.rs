@@ -43,7 +43,7 @@ impl App {
     }
 
     /// The group whose router the row under the cursor stands for: a group's own on its row (see `group_row`); on the rail's
-    /// row for all groups the scratch group, whose router is the desk. None = on a session or the Trash, or on the row for
+    /// row for all groups the scratch group, whose router is the desk. None = on a session or History, or on the row for
     /// all groups with no scratch group set up
     pub(super) fn route_group(&self) -> Option<&str> {
         if self.on_all_row() { self.scratch.as_deref() } else { self.group_row() }
@@ -74,7 +74,7 @@ impl App {
         let row = self.on_route_row();
         let group = match row {
             true => self.route_group().map(String::from),
-            // The Trash stands for no group
+            // History stands for no group
             false if self.on_rail() => return,
             // A group's tasks or notes page: that group's
             false if self.off_list() => self.group.clone(),
@@ -858,7 +858,7 @@ mod tests {
         let sheet = reader_rows(&mut app, 150, 60);
         shows(&sheet, &["打开 / 新建 router"]);
         assert!(!sheet.iter().any(|r| r.contains("新建总台")), "{sheet:#?}");
-        // The Trash is no place for either key
+        // History is no place for either key
         let mut app = with_scratch(Some(State::Running));
         keys(&mut app, "hGo");
         assert!(app.attach.is_none() && app.new_draft.is_none());

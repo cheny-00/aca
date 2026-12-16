@@ -885,6 +885,7 @@ pub struct Inputs {
 pub struct Snapshot {
     pub sessions: Vec<Session>,
     pub healthy: bool,
+    pub history: Option<crate::history::Stamp>,
 }
 
 #[cfg(test)]
@@ -905,7 +906,9 @@ pub fn collect_first() -> Snapshot {
 
 fn gather(schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Snapshot {
     let Ok(st) = Store::open_scoped() else { return Snapshot::default() };
-    collect_for_preview(&st, schedules, reconcile, preview)
+    let mut snapshot = collect_for_preview(&st, schedules, reconcile, preview);
+    snapshot.history = crate::history::Stamp::read(&st).ok();
+    snapshot
 }
 
 pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Session> {
@@ -1103,7 +1106,7 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
             s.thread = threads.of(&s.deck_id).to_vec();
         }
     }
-    Snapshot { sessions: out, healthy }
+    Snapshot { sessions: out, healthy, history: None }
 }
 
 static THREADS: LazyLock<std::sync::Mutex<aca_core::thread::Threads>> = LazyLock::new(Default::default);
@@ -2299,7 +2302,7 @@ account = \"alt\"
 
     #[test]
     fn a_stopped_one_counts_from_when_it_was_brought_back() {
-        // Both stopped, not in tmux; the second was just restored from the trash
+        // Both stopped, not in tmux; the second was just restored from History
         let cfg = aca_core::config::parse(CONFIG);
         let sessions = vec![reg("aa11", "claude", "", 1, 10), reg("bb22", "claude", "", 2, 20)];
         let run = |id: &str| match id {

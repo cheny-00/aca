@@ -110,7 +110,7 @@ pub const ACTS: &[Act] = &[
     act(3, "M", "MCP", "MCP", S),
     act(3, "d", "删除", "delete", SG),
     act(3, "^Z", "撤销", "undo", &[]),
-    act(3, "b", "回收站", "trash", &[]),
+    act(3, "b", "历史", "History", &[]),
     act(3, "c", "复制", "copy", S),
     act(3, "@", "上下文暂存篮", "context basket", &[]),
     act(4, "$", "计费", "billing", &[]),

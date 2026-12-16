@@ -2,7 +2,7 @@
 //! through what `aca` hands in at its start ([`held`], given to `keys::on_groups`). They're the interface's own
 //! ([`crate::ui::App::rex_group_letters`]: ⇧ and the same letter go to the same group there), worked out from the registry
 //! alone: an interface made in memory on the registered sessions, none of them looked for in the backend or read from a
-//! screen, with the workspaces, the trash and the scratch group as the interface has them. Nothing is written.
+//! screen, with the workspaces and the scratch group as the interface has them. Nothing is written.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +14,6 @@ use aca_core::t;
 use crate::data::{self, Inputs};
 use crate::reads::Reads;
 use crate::spaces::Spaces;
-use crate::trash::Trash;
 use crate::ui::App;
 
 /// The groups held in Rex sessions, with the interface's letters for them when asked for (`with_keys`)
@@ -45,7 +44,6 @@ pub fn letters(store: &Store) -> BTreeMap<String, char> {
     let sessions = data::build(inputs, &|_| Run::default(), &|_, _| None);
     let mut app = App::new(String::new(), sessions)
         .with_marks(Reads::open(Reads::default_path()).detached(), Spaces::open(Spaces::default_path()).detached())
-        .with_trash(Trash::open(Trash::default_path()).detached())
         .with_scratch(crate::config::scratch_dir, |_| Err(t!("这里不建分组", "no group is made here").into()));
     app.rex_group_letters()
 }

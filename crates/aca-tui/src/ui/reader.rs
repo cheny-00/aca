@@ -45,9 +45,18 @@ pub(super) struct Reader {
     pub(super) diff: Option<DiffView>,
     /// Showing a plugin's output (a view, or a finished capability run): `r` reruns it
     pub(super) plugin: Option<crate::caps::Req>,
+    pub(super) history: bool,
 }
 
 impl Reader {
+    fn keys(&self) -> Vec<Key> {
+        let mut keys = reader_keys(self.plugin.is_some() || self.history, self.diff.as_ref().map(|d| d.mode));
+        if self.history {
+            keys.retain(|k| k.key != "^R");
+        }
+        keys
+    }
+
     /// Which wrapped row is at the very top when a screen holds h rows (correct even if a key changed scroll before the redraw)
     fn top(&self, h: usize) -> usize {
         let total = self.wrapped.len();
@@ -104,7 +113,18 @@ impl App {
         let Some(s) = self.current() else { return };
         let (name, lines) = (s.name.clone(), preview_lines(s));
         self.trace = None;
-        self.reader = Some(Reader { name, lines, scroll: 0, wrapped: vec![], wrap_w: 0, dirty: true, view_h: 0, diff: None, plugin: None });
+        self.reader = Some(Reader {
+            name,
+            lines,
+            scroll: 0,
+            wrapped: vec![],
+            wrap_w: 0,
+            dirty: true,
+            view_h: 0,
+            diff: None,
+            plugin: None,
+            history: false,
+        });
         self.reader_load = true;
     }
 
@@ -140,6 +160,7 @@ impl App {
             view_h: 0,
             diff: Some(diff),
             plugin: None,
+            history: false,
         });
     }
 
@@ -179,7 +200,7 @@ impl App {
     /// Not read while the preview is off or a full-screen view is open.
     /// The third value is the id whose last turn to show if nothing else is on screen (see `shows_turn`).
     pub fn glance_request(&mut self, refreshed: bool) -> Option<(String, Where, Option<String>)> {
-        if self.reader.is_some() || self.trace.is_some() || self.mode() == Preview::Off {
+        if self.reader.is_some() || self.trace.is_some() || self.history.page.is_some() || self.mode() == Preview::Off {
             return None;
         }
         if refreshed {
@@ -227,7 +248,7 @@ impl App {
 
     /// Session currently targeted by the preview pane (excluding subagents and sessions without a live/dead pane).
     fn preview_pane_session(&self) -> Option<&Session> {
-        if self.reader.is_some() || self.trace.is_some() || self.mode() == Preview::Off || self.on_notes() {
+        if self.reader.is_some() || self.trace.is_some() || self.history.page.is_some() || self.mode() == Preview::Off || self.on_notes() {
             return None;
         }
         let s = if self.on_tasks() {
@@ -352,7 +373,7 @@ impl App {
     /// The cell the full-screen reader is showing (the run loop fetches history from
     /// it): the pane id, or the session name for a stopped session without one
     pub fn reader_target(&self) -> Option<String> {
-        let r = self.reader.as_ref().filter(|r| r.diff.is_none() && r.plugin.is_none())?;
+        let r = self.reader.as_ref().filter(|r| r.diff.is_none() && r.plugin.is_none() && !r.history)?;
         let pane = self.all.iter().find(|s| s.name == r.name).map(|s| s.pane.clone()).filter(|p| !p.is_empty());
         Some(pane.unwrap_or_else(|| format!("={}:", r.name)))
     }
@@ -368,7 +389,7 @@ impl App {
 
     /// History fetched back. While scrolled up, new content growing at the bottom doesn't push the view away
     pub fn set_reader_lines(&mut self, lines: Vec<String>) {
-        let Some(r) = self.reader.as_mut().filter(|r| r.diff.is_none() && r.plugin.is_none()) else { return };
+        let Some(r) = self.reader.as_mut().filter(|r| r.diff.is_none() && r.plugin.is_none() && !r.history) else { return };
         let (agent, asking) =
             self.all.iter().find(|s| s.name == r.name).map_or((Agent::None, false), |s| (s.agent, s.state == State::Ask));
         r.lines = strip_prompt_for(ansi::parse_lines(&lines), agent, asking);
@@ -385,7 +406,7 @@ impl App {
         let diff = r.diff.is_some();
         // ?: this page's keys (the same list the bottom bar names them from)
         if k.code == KeyCode::Char('?') && !k.modifiers.contains(KeyModifiers::CONTROL) {
-            let keys = reader_keys(r.plugin.is_some(), r.diff.as_ref().map(|d| d.mode));
+            let keys = r.keys();
             return self.open_sheet(&keys);
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -402,8 +423,8 @@ impl App {
             }
             return;
         }
-        if r.plugin.is_some() {
-            // Plugin output: can page, copy, ^R reruns; it's not a session, so you can't go in or switch to another session
+        if r.plugin.is_some() || r.history {
+            // Static output: can page, copy, ^R reruns; it's not a session, so you can't go in or switch to another session
             match k.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.reader = None,
                 KeyCode::Char('c') => {
@@ -567,11 +588,11 @@ pub(super) fn draw_reader(f: &mut Frame, app: &mut App) {
         (d.mode, format!("{mode}{at}"))
     });
 
-    let s = app.all.iter().find(|s| s.name == name);
+    let s = app.all.iter().find(|s| !r.history && s.name == name);
     let ic = s.map_or(("·", dim()), session_icon);
     let where_ = if scroll == 0 { t!("最新", "latest").to_string() } else { tr!("↑{scroll} 行", "↑{scroll} lines") };
     let title = s.map_or(name.as_str(), |s| s.title.as_str());
-    let plugin = r.plugin.is_some();
+    let plugin = r.plugin.is_some() || r.history;
     let (title, right) = match &diff {
         Some((_, label)) => (tr!("改动 · {title}", "Diff · {title}"), label.clone()),
         // A plugin's output isn't a session: no "which session number"
@@ -589,7 +610,7 @@ pub(super) fn draw_reader(f: &mut Frame, app: &mut App) {
         _ if app.pending == Some(Pending::Copy) => super::screen::copy_bar(w),
         Some((m, t)) if t.elapsed() < app.msg_ttl => Line::styled(m.clone(), theme::warn()).centered(),
         _ => {
-            let keys = reader_keys(plugin, diff.as_ref().map(|d| d.0));
+            let keys = r.keys();
             let space = t!("空格 b", "Space b");
             match diff {
                 // On a phone drop 「滚动」 ("scroll") first (everyone knows it), keep n p and m
@@ -598,6 +619,7 @@ pub(super) fn draw_reader(f: &mut Frame, app: &mut App) {
                     &[&[("↑↓", 2), ("n p", 0), ("m", 1), ("J K", 5)], &[("⏎", 0), ("e", 4), ("y", 6), ("Tab", 3)], &[("Esc", 0)]],
                     w,
                 ),
+                None if r.history => bar(&keys, &[&[("↑↓", 0), (space, 2)], &[("c", 1)], &[("Esc", 0)]], w),
                 None if plugin => bar(&keys, &[&[("↑↓", 0), (space, 2)], &[("^R", 0), ("c", 1)], &[("Esc", 0)]], w),
                 None => bar(&keys, &[&[("↑↓", 0), (space, 2), ("J K", 1)], &[("⏎", 0), ("c", 3), ("Tab", 4)], &[("Esc", 0)]], w),
             }
@@ -784,7 +806,7 @@ mod tests {
         press(&mut app, KeyCode::Char('j'));
         assert_ne!(at(&app), "跑");
         app.insert_to = None;
-        // Ctrl+B (tmux's prefix key, pressed where no tmux is in between) and Ctrl+Alt+B aren't b in the list either: no trash
+        // Ctrl+B (tmux's prefix key, pressed where no tmux is in between) and Ctrl+Alt+B aren't b in the list either: no History
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL | KeyModifiers::ALT));
         assert!(!app.modal_open());

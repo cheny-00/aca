@@ -1,5 +1,5 @@
 //! The rail down the left of a wide screen: where you can go. One row for everything, then the pinned ones, the groups as a
-//! tree, plain tmux sessions and the Trash. Each row says what going there would list: how many sessions and how many of them
+//! tree, plain tmux sessions and History. Each row says what going there would list: how many sessions and how many of them
 //! are in each of the states the top bar counts. A narrower screen keeps none: `h` lays it over the left while the cursor is
 //! on it.
 
@@ -24,13 +24,13 @@ pub(super) enum RailKind {
     /// A level of a group's path that is no group itself: only says what the rows under it share
     Label,
     Gap,
-    Trash,
+    History,
 }
 
 impl RailKind {
     /// Whether the rail's cursor can stop on a row of this kind
     fn stop(&self) -> bool {
-        matches!(self, RailKind::All | RailKind::Group(_) | RailKind::Trash)
+        matches!(self, RailKind::All | RailKind::Group(_) | RailKind::History)
     }
 }
 
@@ -39,7 +39,7 @@ impl RailKind {
 pub(super) enum RailAt {
     /// On the row of the place the list shows (every group, or the group viewed)
     Here,
-    Trash,
+    History,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,7 +143,7 @@ impl App {
             push(&mut rows, g, 0);
         }
         rows.push(RailRow::plain(RailKind::Gap, ""));
-        rows.push(RailRow::plain(RailKind::Trash, t!("回收站", "Trash")));
+        rows.push(RailRow { n: self.history.count(), ..RailRow::plain(RailKind::History, t!("历史", "History")) });
         rows
     }
 
@@ -156,10 +156,10 @@ impl App {
         })
     }
 
-    /// The rail row the bar is drawn on: the Trash while the cursor is on it, otherwise where the list is
+    /// The rail row the bar is drawn on: History while the cursor is on it, otherwise where the list is
     fn rail_cursor(&self, rows: &[RailRow]) -> Option<usize> {
         match self.rail {
-            Some(RailAt::Trash) => rows.iter().position(|r| r.kind == RailKind::Trash),
+            Some(RailAt::History) => rows.iter().position(|r| r.kind == RailKind::History),
             _ => self.rail_at(rows),
         }
     }
@@ -200,8 +200,8 @@ impl App {
         true
     }
 
-    /// The cursor moves d stops along the rail (every group, each group, the Trash). The list shows the place it lands on at
-    /// once; on the Trash the list stays as it was
+    /// The cursor moves d stops along the rail (All, each group, History). The list shows the place it lands on at
+    /// once; on History the list stays as it was
     pub(super) fn rail_step(&mut self, d: isize) {
         let rows = self.rail_rows();
         let stops: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].kind.stop()).collect();
@@ -224,16 +224,15 @@ impl App {
                 self.rail = Some(RailAt::Here);
                 self.set_group(Some(g.clone()));
             }
-            RailKind::Trash => self.rail = Some(RailAt::Trash),
+            RailKind::History => self.rail = Some(RailAt::History),
             RailKind::Pinned | RailKind::Label | RailKind::Gap => {}
         }
     }
 
-    /// ⏎ / l / → on the rail: into the place, the cursor on the row it was on when the place was left (see `set_group`); on the
-    /// Trash its page opens. A place that lists nothing has no row to go to
+    /// Enter the selected place at its last row (see `set_group`) or open the History page.
     fn rail_enter(&mut self) {
         match self.rail {
-            Some(RailAt::Trash) => self.open_trash(),
+            Some(RailAt::History) => self.open_history(),
             // Its notes page and its tasks page have somewhere to be even with nothing on them yet: where n makes the first
             _ if self.view.is_empty() && !self.off_list() => {}
             _ => self.rail = None,
@@ -360,13 +359,13 @@ fn rail_line(r: &RailRow, here: bool, lit: bool, key: Option<char>, w: usize) ->
     }
     let mut right = mark_spans(&r.marks);
     // The number has its own 4 columns at the edge, so numbers line up down the rail whatever the marks
-    let count = if r.n > 0 { format!("{:>4}", r.n) } else { " ".repeat(4) };
+    let count = if r.n > 0 || r.kind == RailKind::History { format!("{:>4}", r.n) } else { " ".repeat(4) };
     right.push(Span::styled(count, dim()));
     let right_w: usize = right.iter().map(|s| s.content.width()).sum();
     let name_st = match r.kind {
         RailKind::Label => theme::faint(),
         _ if here => Style::new().add_modifier(Modifier::BOLD),
-        RailKind::Trash => dim(),
+        RailKind::History => dim(),
         RailKind::Group(_) | RailKind::All if r.n == 0 => dim(),
         _ => Style::new(),
     };
@@ -519,7 +518,7 @@ mod tests {
         let mut app = App::new(String::new(), v);
         // 「lab」 is no group itself: a label over its two subgroups, written once. An empty group is a row without a number,
         // plain tmux sessions come last
-        let want = ["全部 7", "", "fun 1", "  probe 1", "lab", "  x 1", "  y 1", "work 2", "空", "其他 tmux 会话 1", "", "回收站"];
+        let want = ["全部 7", "", "fun 1", "  probe 1", "lab", "  x 1", "  y 1", "work 2", "空", "其他 tmux 会话 1", "", "历史"];
         assert_eq!(shape(&app), want);
         let rows = app.rail_rows();
         assert_eq!(rows.iter().filter(|r| r.kind == RailKind::Label).count(), 1);
@@ -565,7 +564,7 @@ mod tests {
         };
         // No scratch directory set: a group like any other, where the registry puts it
         let mut plain = App::new(String::new(), v()).with_group_hints(scratch_hints);
-        assert_eq!(shape(&plain), ["全部 5", "", "fun 1", "work 1", "随手问 1", "  rss 1", "其他 tmux 会话 1", "", "回收站"]);
+        assert_eq!(shape(&plain), ["全部 5", "", "fun 1", "work 1", "随手问 1", "  rss 1", "其他 tmux 会话 1", "", "历史"]);
         assert_eq!(order(&plain), ["问", "跑", "查", "订", "壳"]);
         select(&mut plain, "壳");
         press(&mut plain, KeyCode::Char('N'));
@@ -578,7 +577,7 @@ mod tests {
         reader_rows(&mut app, 150, 40);
         pin(&mut app, "跑");
         // A blank row on either side of the scratch group
-        assert_eq!(shape(&app), ["全部 5", "", "随手问 1", "  rss 1", "", "置顶 1", "fun 1", "work 1", "其他 tmux 会话 1", "", "回收站"]);
+        assert_eq!(shape(&app), ["全部 5", "", "随手问 1", "  rss 1", "", "置顶 1", "fun 1", "work 1", "其他 tmux 会话 1", "", "历史"]);
         assert_eq!(order(&app), ["查", "订", "跑", "问", "壳"]);
         // N with no project under the cursor (a plain tmux session, the rail's row for all groups): in its directory, into it
         let started = |app: &mut App| app.new_draft.take().map(|d| (d.text.clone(), d.group().0)).unwrap();
@@ -619,7 +618,7 @@ mod tests {
     /// The rail row the cursor is on (None = the cursor is in the list)
     fn rail_on(app: &App) -> Option<String> {
         app.rail.map(|r| match r {
-            RailAt::Trash => "回收站".to_string(),
+            RailAt::History => "历史".to_string(),
             RailAt::Here => app.group.clone().unwrap_or_else(|| "全部".into()),
         })
     }
@@ -668,10 +667,10 @@ mod tests {
         keys(&mut app, "hj");
         assert_eq!(rail_on(&app).as_deref(), Some("fun"));
         let rows = reader_rows(&mut app, 120, 30);
-        assert!(app.on_rail() && rows.iter().any(|r| r.contains("▌   fun")) && rows.iter().any(|r| r.contains("回收站")), "{rows:#?}");
+        assert!(app.on_rail() && rows.iter().any(|r| r.contains("▌   fun")) && rows.iter().any(|r| r.contains("历史")), "{rows:#?}");
         press(&mut app, KeyCode::Char('h'));
         assert_eq!((app.on_rail(), app.group.as_deref()), (false, Some("fun")));
-        assert!(!reader_rows(&mut app, 120, 30).iter().any(|r| r.contains("回收站")));
+        assert!(!reader_rows(&mut app, 120, 30).iter().any(|r| r.contains("历史")));
     }
 
     #[test]
@@ -707,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_stops_on_places_only_and_the_trash_opens_its_page() {
+    fn the_rail_stops_on_places_only_and_history_opens_its_page() {
         let mut app = wide();
         pin(&mut app, "跑");
         press(&mut app, KeyCode::Char('h'));
@@ -717,11 +716,11 @@ mod tests {
             press(&mut app, KeyCode::Char('j'));
         }
         // Not on the pinned block's row or the blank lines; at the last one it stays
-        assert_eq!(seen, ["全部", "fun", "work", "回收站", "回收站"]);
-        // On the Trash the list still shows the place before it
+        assert_eq!(seen, ["全部", "fun", "work", "历史", "历史"]);
+        // On History the list still shows the place before it
         assert_eq!(app.group.as_deref(), Some("work"));
         press(&mut app, KeyCode::Enter);
-        assert!(!app.overlays.is_empty());
+        assert!(app.history.page.is_some());
     }
 
     #[test]
@@ -1334,13 +1333,13 @@ mod tests {
         assert!(rail.iter().any(|r| r.contains("▌   全部") && r.ends_with("   5│")), "{rail:#?}");
         assert!(rail.iter().any(|r| r.contains("fun") && r.contains("◆")), "{rail:#?}");
         assert!(rail.iter().any(|r| r.contains("work") && r.contains("●")), "{rail:#?}");
-        assert!(rail.iter().any(|r| r.contains("回收站")), "{rail:#?}");
+        assert!(rail.iter().any(|r| r.contains("历史")), "{rail:#?}");
         // The list and its top bar start right of the rail
         assert!(wide[1].contains("未停止 5"), "{}", wide[1]);
         assert!(!wide[1].starts_with("    全部分组"), "{}", wide[1]);
         // Under the width the rail needs, nothing of it
         let narrow = reader_rows(&mut app, 120, 30);
-        assert!(!narrow.iter().any(|r| r.contains("回收站")), "{narrow:#?}");
+        assert!(!narrow.iter().any(|r| r.contains("历史")), "{narrow:#?}");
         assert!(narrow[1].starts_with("    全部分组") && narrow[3].starts_with("      fun"), "{narrow:#?}");
     }
 

@@ -18,11 +18,6 @@ impl Vanish {
     fn hides(&self, s: &Session) -> bool {
         hides(&self.job, s)
     }
-
-    /// This one was undone (the item in the Trash): no need to keep hiding it
-    fn undone_by(&self, item: &crate::trash::Item) -> bool {
-        undone_by(&self.job, item)
-    }
 }
 
 fn hides(job: &Job, s: &Session) -> bool {
@@ -32,15 +27,6 @@ fn hides(job: &Job, s: &Session) -> bool {
         Job::AutoHistory { ts, .. } => ts.iter().any(|t| s.family() == t.name),
         Job::Group(a) => a.covers(&s.profile, &s.group),
         Job::Many(jobs) => jobs.iter().any(|j| hides(j, s)),
-        _ => false,
-    }
-}
-
-fn undone_by(job: &Job, item: &crate::trash::Item) -> bool {
-    match job {
-        Job::ToHistory { t, .. } | Job::Remove { t, pane: None } => item.group.is_empty() && item.sessions.iter().any(|g| g.id == t.id),
-        Job::Group(groups::Act::Delete { group, .. }) => *group == item.group,
-        Job::Many(jobs) => jobs.iter().any(|j| undone_by(j, item)),
         _ => false,
     }
 }
@@ -158,8 +144,6 @@ impl App {
                         v.job = Job::Many(moved.iter().map(|(t, ..)| Batch::Remove.job(t.clone())).collect());
                         self.vanish.push(v);
                     }
-                    #[cfg(test)]
-                    Outcome::Binned { .. } => self.vanish.push(v),
                     Outcome::Done(_) | Outcome::GroupDeleted { .. } => self.vanish.push(v),
                     _ => {}
                 }
@@ -190,12 +174,6 @@ impl App {
             .find(|s| s.sub.is_none() && job.target().is_some_and(|t| s.deck_id == t.id && s.profile == t.profile))
             .is_none_or(|s| s.locked);
         let out = match out {
-            #[cfg(test)]
-            Outcome::Binned { msg, item } => {
-                self.remember(Undo::Bin { id: item.id.clone(), label: item.name(), start: vec![] });
-                self.trash.items.push(*item);
-                Outcome::Done(msg)
-            }
             Outcome::Historied { msg, moved } => {
                 if !moved.is_empty() {
                     self.remember(Undo::ToHistory { entries: moved });
@@ -212,20 +190,12 @@ impl App {
             }
             other => other,
         };
-        // An entry in the trash was brought back / deleted for real
-        match (job, &out) {
-            (Job::Restore { item, .. }, Outcome::Done(m)) => return self.restored(item, fresh, m),
-            (Job::Purge { item }, Outcome::Done(_)) => drop(self.trash.forget(&item.id)),
-            _ => {}
-        }
         if let Outcome::Done(_) = &out
             && let Some(u) = undo_of(job, locked)
         {
             self.remember(u);
         }
-        // Done together: the ones that succeeded become one step, undone together by ^Z. Brought back from the trash together:
-        // the highlight goes to the first one
-        let mut landed = None;
+        // Successful operations in a batch are undone together.
         if let (Job::Many(jobs), Outcome::Many(outs)) = (job, &out) {
             let done = || jobs.iter().zip(outs).filter(|(_, o)| matches!(o, Outcome::Done(_))).map(|(j, _)| j);
             let us: Vec<Undo> = done().filter_map(|j| undo_of(j, true)).collect();
@@ -233,21 +203,9 @@ impl App {
                 self.remember(Undo::Many(us));
             }
             for j in done() {
-                match j {
-                    Job::Restart { t, .. } => {
-                        let follow = self.selected.as_deref() == Some(t.name.as_str());
-                        self.restarted(t, &fresh, follow);
-                    }
-                    Job::Restore { item, .. } if item.note.is_some() => item.note.iter().for_each(|n| self.note_back(n)),
-                    Job::Restore { item, .. } => {
-                        self.unbin(item);
-                        if landed.is_none() {
-                            self.land(item, &fresh);
-                            landed = Some(item);
-                        }
-                    }
-                    Job::Purge { item } => drop(self.trash.forget(&item.id)),
-                    _ => {}
+                if let Job::Restart { t, .. } = j {
+                    let follow = self.selected.as_deref() == Some(t.name.as_str());
+                    self.restarted(t, &fresh, follow);
                 }
             }
         }
@@ -265,9 +223,16 @@ impl App {
         if let (Job::Handoff { note: Some(key), .. }, Outcome::Made { .. } | Outcome::Handed { .. }) = (job, &out) {
             self.note_filled(key);
         }
+        if matches!(out, Outcome::Done(_))
+            && let Job::Start { id, .. } | Job::PutBack { id, .. } | Job::DropHistory { id, .. } = job
+        {
+            self.history.removed(id);
+            self.vanish.retain(|v| !fresh.iter().any(|s| s.deck_id == *id && v.hides(s)));
+            self.refresh = true;
+        }
         self.set_sessions(fresh);
-        if let Some(item) = landed {
-            self.land_on_group(item);
+        if let (Job::Start { id, .. }, Outcome::Done(_)) = (job, &out) {
+            self.select_session_by_id(id);
         }
         // A group made with ^N is still empty: the highlight goes to its heading
         // (even while the new session box is open, so Esc lands here)
@@ -281,8 +246,6 @@ impl App {
         match out {
             Outcome::Done(m) | Outcome::Failed(m) if !m.is_empty() => self.flash(&m),
             Outcome::Done(_) | Outcome::Failed(_) => {}
-            #[cfg(test)]
-            Outcome::Binned { .. } => unreachable!(),
             Outcome::Historied { .. } | Outcome::GroupDeleted { .. } => unreachable!(),
             Outcome::Many(outs) => {
                 if let Job::Many(jobs) = job {
@@ -326,77 +289,6 @@ impl App {
     /// Record a step ^Z can undo
     pub(super) fn remember(&mut self, u: Undo) {
         undo::push(&mut self.undo, u);
-    }
-
-    /// An entry in the trash was brought back (⏎ on b's page, ^Z): the group's recorded workspace as before, no longer hidden,
-    /// the highlight on it (a group: on its heading)
-    fn restored(&mut self, item: &crate::trash::Item, fresh: Vec<Session>, msg: &str) {
-        // A note: back in its notebook
-        if let Some(n) = &item.note {
-            self.note_back(n);
-            self.set_sessions(fresh);
-            self.reload_overlays();
-            return self.flash(msg);
-        }
-        self.unbin(item);
-        self.land(item, &fresh);
-        let want = self.selected.clone();
-        self.set_sessions(fresh);
-        self.land_on_group(item);
-        self.reload_overlays();
-        // Brought back stopped: listing only open ones it isn't there, so say which key shows it (bringing it back counts as
-        // activity, so the last 7 days have it). Not when it's in another workspace or group, where w wouldn't show it either
-        let ours = |s: &Session| match item.group.as_str() {
-            "" => want.as_ref() == Some(&s.name),
-            g => s.group == g,
-        };
-        let shown = |s: &Session| self.view.iter().any(|&i| self.all[i].name == s.name);
-        let waiting = self.all.iter().any(|s| {
-            ours(s) && s.space == self.space && self.group.as_ref().is_none_or(|g| &s.group == g) && in_scope(Scope::Week, s) && !shown(s)
-        });
-        let m = if self.scope == Scope::Open && self.status.is_none() && !self.all.iter().any(|s| ours(s) && shown(s)) && waiting {
-            tr!("{msg} · w 近 7 天", "{msg} · w 7 days")
-        } else {
-            msg.to_string()
-        };
-        self.flash(&m);
-    }
-
-    /// A note deleted on its own was brought back: in the group being looked at, the notes page's cursor goes to it
-    fn note_back(&mut self, n: &crate::trash::GoneNote) {
-        if self.group.as_deref() == Some(n.group.as_str()) {
-            self.note_at = Some(n.id.clone());
-        }
-    }
-
-    /// An entry brought back: removed from the trash, the group's recorded workspace as before, no longer hidden (its notes came
-    /// back in the registry, see `ops::restore`)
-    fn unbin(&mut self, item: &crate::trash::Item) {
-        let _ = self.trash.forget(&item.id);
-        let spaces: Vec<(spaces::Group, Option<char>)> =
-            item.groups.iter().filter(|g| g.space.is_some()).map(|g| ((item.profile.clone(), g.path.clone()), g.space)).collect();
-        if !spaces.is_empty() {
-            let keep = self.keep_marks();
-            let _ = self.spaces.assign(&[], &spaces, &keep);
-        }
-        self.vanish.retain(|v| !v.undone_by(item));
-    }
-
-    /// A session was brought back (several deleted together: the first): after the list is replaced, the highlight goes to it
-    fn land(&mut self, item: &crate::trash::Item, fresh: &[Session]) {
-        let one = item.sessions.first().filter(|_| item.group.is_empty());
-        if let Some(s) = one.and_then(|g| fresh.iter().find(|s| s.sub.is_none() && s.deck_id == g.id && s.profile == item.profile)) {
-            self.selected = Some(s.name.clone());
-        }
-    }
-
-    /// A group was brought back: the highlight goes to its heading (after the list is replaced)
-    fn land_on_group(&mut self, item: &crate::trash::Item) {
-        if !item.group.is_empty()
-            && let Some(p) = self.head_pos(&item.group)
-        {
-            self.select_head(p);
-        }
     }
 
     /// The session undo looks for: the one still listed (its tmux name may have changed with a restart). If gone, say so, return None
@@ -530,14 +422,6 @@ impl App {
             },
             Undo::ToHistory { entries } => self.revert(Job::FromHistory { entries }, u, None),
             Undo::GroupDelete(snapshot) => self.revert(Job::GroupRestore(snapshot), u, None),
-            #[cfg(test)]
-            Undo::Bin { id, label, start } => {
-                self.trash.reload();
-                let Some(item) = self.trash.get(&id).cloned() else {
-                    return self.flash(&tr!("回收站中已没有{label}", "{label} is no longer in the trash"));
-                };
-                self.revert(Job::Restore { item: Box::new(item), start }, u, None);
-            }
             Undo::Park { t, p } => {
                 if !self.all.iter().any(|s| s.pane == p.id && s.state == State::Dead) {
                     return self.flash(&tr!("「{}」已不是停止状态", "“{}” isn't stopped any more", short(&p.label)));
@@ -667,9 +551,6 @@ impl App {
     fn reverted(&mut self, job: &Job, u: Undo, msg: Option<String>, out: Outcome, fresh: Vec<Session>) {
         let m = match out {
             Outcome::Done(m) => {
-                if let Job::Restore { item, .. } = job {
-                    return self.restored(item, fresh, &msg.unwrap_or(m));
-                }
                 if let Job::GroupRestore(snapshot) = job {
                     self.vanish.retain(|v| !matches!(&v.job, Job::Group(groups::Act::Delete { group, .. }) if *group == snapshot.group));
                     let keep = self.keep_marks();
@@ -713,8 +594,6 @@ impl App {
                     _ => ops::many_msg(jobs, &outs),
                 }
             }
-            #[cfg(test)]
-            Outcome::Binned { msg, .. } => msg,
             Outcome::Made { msg, .. }
             | Outcome::Handed { msg, .. }
             | Outcome::GroupDeleted { msg, .. }

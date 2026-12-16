@@ -451,6 +451,16 @@ pub fn command(name: &str, args: &[String]) -> Option<i32> {
 /// Exercise real registry, file locks and CLI probes without touching the user's backends.
 #[cfg(test)]
 pub(crate) fn isolated_history() -> bool {
+    history_fixture("tern")
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_history_start() -> bool {
+    history_fixture("tmux")
+}
+
+#[cfg(test)]
+fn history_fixture(backend: &str) -> bool {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
     if std::env::var_os("ACA_TUI_HISTORY_FIXTURE").is_some() {
         aca_core::paths::keep_in(aca_core::paths::home());
@@ -463,6 +473,7 @@ pub(crate) fn isolated_history() -> bool {
             "tmux",
             r#"#!/bin/sh
 if test -f "$ACA_HOME/offline"; then echo offline >&2; exit 1; fi
+if test "$3" = new-session; then touch "$ACA_HOME/spawned"; fi
 if test -f "$ACA_HOME/live" && test "$3" = list-panes; then cat "$ACA_HOME/live"; fi
 if test "$3" = if-shell || test "$3" = kill-pane; then touch "$ACA_HOME/killed"; fi
 exit 0
@@ -485,7 +496,7 @@ echo '{"sessions":[]}'
         .env("ACA_TUI_HISTORY_FIXTURE", "1")
         .env("HOME", &dir)
         .env("ACA_HOME", &dir)
-        .env("ACA_BACKEND", "tern")
+        .env("ACA_BACKEND", backend)
         .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
         .env("TERN_EXE", dir.join("tern"))
         .env_remove("TERN_DAEMON_SOCKET")

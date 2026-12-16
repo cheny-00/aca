@@ -152,7 +152,7 @@ impl App {
     }
 
     fn navigation_busy(&self) -> bool {
-        self.typing() || self.confirm.is_some() || !self.overlays.is_empty()
+        self.typing() || self.confirm.is_some() || !self.overlays.is_empty() || self.history.page.is_some()
     }
 
     fn navigate(&mut self, find: impl FnOnce(&[Session]) -> Option<usize>) -> NavigateResult {

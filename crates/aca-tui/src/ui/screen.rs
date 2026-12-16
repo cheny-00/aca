@@ -385,8 +385,8 @@ fn list_items(app: &App, width: usize, desk: bool, jump: Option<(&str, &[Jump])>
             }
         }
     }
-    let drawn = rows.iter().map(|r| (r.pos, r.head, r.lines.len() as u16)).collect();
-    let items = rows
+    let mut drawn: Vec<Drawn> = rows.iter().map(|r| (r.pos, r.head, r.lines.len() as u16)).collect();
+    let mut items: Vec<_> = rows
         .into_iter()
         .zip(ticked)
         .map(|(r, on)| {
@@ -396,6 +396,10 @@ fn list_items(app: &App, width: usize, desk: bool, jump: Option<(&str, &[Jump])>
             if on { item.style(Style::new().bg(theme::pal().pick)) } else { item }
         })
         .collect();
+    for (i, hit) in app.history.hits.iter().enumerate() {
+        drawn.push((Some(app.view.len() + i), None, 1));
+        items.push(ListItem::new(history::row(hit, width, true)));
+    }
     (drawn, items)
 }
 
@@ -410,6 +414,14 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     }
     if app.reader.is_some() {
         return draw_reader(f, app);
+    }
+    if let Some(page) = &app.history.page {
+        let msg = app.msg.as_ref().filter(|(_, t)| t.elapsed() < app.msg_ttl).map(|(m, _)| m.clone()).or_else(|| app.doing());
+        history::draw(f, &app.history, msg);
+        if let Some((_, title)) = &page.armed {
+            modal(f, 70, theme::pal().amber, |w| history::confirmation(title, w));
+        }
+        return;
     }
     let roomy = roomy(full);
     // The ground: under the rail, the list, the bars and the margins round them. The column beside the list is set back on
@@ -428,8 +440,8 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     // A group's rail row has its directory and pinned notes to show even when none of its sessions is listed; the row for all
     // groups has the desk's thread, once there is a desk
     let on_group = app.on_rail() && (app.on_group_row() || app.row_router().is_some());
-    let side =
-        preview_side(app.mode(), full.width, full.height).filter(|_| !app.view.is_empty() || app.off_list() || note_side || on_group);
+    let side = preview_side(app.mode(), full.width, full.height)
+        .filter(|_| !app.view.is_empty() || !app.history.hits.is_empty() || app.off_list() || note_side || on_group);
     // List only: keep one line at the bottom saying what the highlighted one is doing
     let summary = side.is_none() && app.mode() == Preview::Off && !app.view.is_empty() && !app.off_list();
     // Note / reply being written in the preview (with cursor): the bottom bar doesn't repeat its content, only the keys
@@ -532,7 +544,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         if let Some(rows) = draw_tasks(f, app, list_area, roomy) {
             cursor_row(f, rows, reach);
         }
-    } else if app.view.is_empty() {
+    } else if app.view.is_empty() && app.history.hits.is_empty() {
         let msg = if !app.filter.is_empty() {
             tr!(" 没有匹配「{}」的会话", " nothing matches “{}”", app.filter)
         } else if let Some(p) = app.status {
@@ -555,7 +567,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(msg).style(dim()), list_area);
         app.on_screen = Some((app.view_mark(), vec![]));
     } else {
-        let sel = app.list.selected();
+        let sel = app.result_pos();
         let sel_row = match app.head {
             Some(_) => app.drawn.iter().position(|d| d.1.is_some() && d.1 == sel),
             None => app.drawn.iter().position(|d| d.0.is_some() && d.0 == sel),
@@ -601,7 +613,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
                 room = room.saturating_sub(d.2);
                 fits
             })
-            .filter_map(|d| d.0.filter(|_| d.1.is_none()).map(Jump::Row))
+            .filter_map(|d| d.0.filter(|&p| p < app.view.len() && d.1.is_none()).map(Jump::Row))
             .collect();
         if let Some(typed) = app.jump.clone() {
             let (_, items) = list_items(app, list_area.width as usize, roomy, Some((&typed, &stops)));
@@ -647,10 +659,12 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     let router_at = app.row_router().map(|r| r.name.clone()).and_then(|n| app.all.iter().position(|s| s.name == n));
     let beside = app.on_group_row() || router_at.is_some();
     let spot = if shown.is_none() && beside { app.spot() } else { None };
-    // The cursor on a rail row that is no group (all groups without a desk, the Trash): nothing to draw beside. Nor on a
+    // The cursor on a rail row that is no group (all groups without a desk, History): nothing to draw beside. Nor on a
     // notes page with no note on it yet
     let no_note = (note_side && writing.is_none() && app.note_cur().is_none()) || (task_side && app.task_cur().is_none());
-    if let Some(pa) = prev_area.filter(|_| !no_note && (note_side || !app.on_rail() || beside)) {
+    if let (Some(pa), Some(entry)) = (prev_area, app.history.hit().filter(|_| !app.on_rail() && !app.off_list())) {
+        history::preview(f, pa, entry, 0);
+    } else if let Some(pa) = prev_area.filter(|_| !no_note && (note_side || !app.on_rail() || beside)) {
         let at = Span::styled(format!("{}/{}", app.list.selected().map_or(0, |p| p + 1), app.view.len()), dim());
         let (label_width, overhead) = match side {
             Some(Side::Right) => (usize::from(pa.width.saturating_sub(4)), 4),
@@ -901,8 +915,18 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         _ if term_area.is_some() => menu_bar(&[vec![("Esc", t!("收起", "hide"), 0), ("exit", t!("关闭", "close"), 0)]], w),
         _ if layout_strip.is_some() => layout_strip.unwrap_or_default(),
         // Multi-selecting: more urgent than background work (the keys pressed are all here)
+        _ if app.history.hit().is_some() && !app.filtering && !app.on_rail() && !app.off_list() => menu_bar(
+            &[
+                vec![("⏎", t!("恢复启动", "start"), 0), ("r", t!("放回", "restore"), 1), ("Z", t!("只读", "read"), 2)],
+                vec![("b", t!("历史", "History"), 3), ("Esc", t!("清除", "clear"), 0)],
+            ],
+            w,
+        ),
         _ if app.picking() && !app.filtering => pick_bar(app, w),
         _ if doing.is_some() => Line::styled(doing.clone().unwrap_or_default(), theme::warn()).centered(),
+        _ if app.history.loading && (app.filtering || !app.filter.is_empty()) => {
+            Line::styled(t!("正在搜索历史…", "Searching History…"), dim()).centered()
+        }
         _ if app.filtering => {
             menu_bar(&[vec![("⏎", t!("确定", "ok"), 0), ("↑↓", t!("选择", "select"), 0), ("Esc", t!("清除", "clear"), 0)]], w)
         }
@@ -1148,7 +1172,7 @@ fn list_bar(app: &App, w: usize) -> Line<'static> {
     // A group's row: N and r come last, and are the first to go as the bar narrows
     let mut last: Vec<(&str, &str)> = vec![];
     match app.group_row() {
-        _ if app.rail == Some(RailAt::Trash) => left.push(("⏎", t!("打开", "open"))),
+        _ if app.rail == Some(RailAt::History) => left.push(("⏎", t!("打开", "open"))),
         Some(g) => {
             left.push(("⏎", t!("进入", "go in")));
             left.extend(route_keys(app, Some(g)));

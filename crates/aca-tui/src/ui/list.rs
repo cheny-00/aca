@@ -1253,7 +1253,7 @@ pub(super) fn preview_lines(s: &Session) -> Vec<Styled> {
     clean_screen(&s.screen, s.agent, s.state == State::Ask)
 }
 
-/// Its agent isn't running and nothing of it is on screen: its pane is gone (stopped, the computer restarted, back from the trash)
+/// Its agent isn't running and nothing of it is on screen: its pane is gone (stopped, the computer restarted, back from History)
 /// or kept no text. The preview then shows its last turn instead (see `turn_lines`); a pane that kept its last screen shows that
 /// screen as before, a pane whose screen hasn't been lazily captured yet waits for its capture, and one just starting (still blank)
 /// isn't shown an old turn

@@ -253,6 +253,9 @@ pub enum Message {
     Refresh {
         id: String,
     },
+    OpenHistory {
+        id: String,
+    },
     SelectSession {
         id: String,
         session: String,
@@ -349,7 +352,9 @@ impl ControlClient {
         let id = match message {
             Message::Hello { .. } | Message::Ready { .. } => return Err(ErrorKind::InvalidInput.into()),
             Message::Focus { .. } => None,
-            Message::Refresh { id } | Message::SelectSession { id, .. } | Message::SelectGroup { id, .. } => Some(id),
+            Message::Refresh { id } | Message::OpenHistory { id } | Message::SelectSession { id, .. } | Message::SelectGroup { id, .. } => {
+                Some(id)
+            }
         };
         send(self.reader.get_ref(), message)?;
         let Some(id) = id else { return Ok(None) };
@@ -383,6 +388,7 @@ impl ControlClient {
 pub enum ControlEvent {
     Focus { seq: u64, active: bool, origin: Option<ReturnOrigin>, return_id: Option<String> },
     Refresh,
+    OpenHistory { reply: Arc<mpsc::Sender<Status>> },
     SelectSession { session: String, reply: Arc<mpsc::Sender<Status>> },
     SelectGroup { group: String, reply: Arc<mpsc::Sender<Status>> },
     HostDisconnected,
@@ -463,6 +469,7 @@ impl Inbox {
                     self.push(ControlEvent::Refresh)?;
                     (id, Status::Accepted)
                 }
+                Message::OpenHistory { id } => (id, self.select(|reply| ControlEvent::OpenHistory { reply })?),
                 Message::SelectSession { id, session } => (id, self.select(|reply| ControlEvent::SelectSession { session, reply })?),
                 Message::SelectGroup { id, group } => (id, self.select(|reply| ControlEvent::SelectGroup { group, reply })?),
                 _ => return Err(ErrorKind::InvalidData.into()),
@@ -480,9 +487,9 @@ impl Inbox {
         }
         // Never apply a timed-out navigation when the UI resumes after an external program.
         self.queue.lock().unwrap().events.retain(|event| match event {
-            ControlEvent::SelectSession { reply: pending, .. } | ControlEvent::SelectGroup { reply: pending, .. } => {
-                !Arc::ptr_eq(&reply, pending)
-            }
+            ControlEvent::OpenHistory { reply: pending }
+            | ControlEvent::SelectSession { reply: pending, .. }
+            | ControlEvent::SelectGroup { reply: pending, .. } => !Arc::ptr_eq(&reply, pending),
             _ => true,
         });
         Ok(Status::Busy)
@@ -904,6 +911,21 @@ mod tests {
             reply.send(status).unwrap();
         }
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn open_history_uses_the_v1_navigation_channel() {
+        let lab = Lab::new();
+        let server = lab.start().unwrap();
+        let mut ctl = lab.client(Role::Ctl);
+        let request = Message::OpenHistory { id: "h".into() };
+        assert_eq!(serde_json::to_value(&request).unwrap(), serde_json::json!({"op": "open_history", "id": "h"}));
+        let worker = thread::spawn(move || ctl.send(&request).unwrap());
+        assert!(readable(server.wake_fd(), 2000));
+        let events = server.drain_events();
+        let [ControlEvent::OpenHistory { reply }] = &events[..] else { panic!("{events:?}") };
+        reply.send(Status::Applied).unwrap();
+        assert_eq!(worker.join().unwrap(), Some(Status::Applied));
     }
 
     #[test]
