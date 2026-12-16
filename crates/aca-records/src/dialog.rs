@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,6 +20,7 @@ use aca_core::store;
 use aca_core::{t, tr};
 
 use crate::agent::Agent;
+use crate::transcript::{is_plain_name, verify_file_within};
 use crate::workdir::Where;
 
 /// How long text versions are kept
@@ -108,15 +110,21 @@ fn parse_dialog(log: &Path, agent: Agent, scan_subagents: bool) -> Result<Dialog
         each_line(log, |v| claude_line(v, &mut d, &mut agents))?;
         if scan_subagents {
             // Subagents' own records are under <conversation id>/subagents/; only look at which files they changed
-            let subs = log.with_extension("").join("subagents");
-            for f in std::fs::read_dir(subs)
+            let subs = log.canonicalize().unwrap_or_else(|_| log.to_owned()).with_extension("").join("subagents");
+            for f in subs
+                .canonicalize()
+                .ok()
+                .filter(|p| p == &subs)
+                .and_then(|p| std::fs::read_dir(p).ok())
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
             {
-                let _ = each_line(&f, |v| claude_edits(v, &mut d));
+                if let Ok(path) = verify_file_within(&f, &subs) {
+                    let _ = each_line(&path, |v| claude_edits(v, &mut d));
+                }
             }
         }
     }
@@ -128,12 +136,84 @@ fn parse_dialog(log: &Path, agent: Agent, scan_subagents: bool) -> Result<Dialog
 }
 
 fn each_line(p: &Path, mut f: impl FnMut(&Value)) -> Result<(), String> {
-    let file = std::fs::File::open(p).map_err(|e| tr!("无法读取对话记录({e})", "can't read the conversation record ({e})"))?;
+    scan_lines(p, false, |v| {
+        f(v);
+        ControlFlow::Continue(())
+    })
+    .map(drop)
+}
+
+fn scan_lines(p: &Path, strict: bool, mut f: impl FnMut(&Value) -> ControlFlow<()>) -> Result<ControlFlow<()>, String> {
+    let read_error = |e| tr!("无法读取对话记录({e})", "can't read the conversation record ({e})");
+    let file = std::fs::File::open(p).map_err(read_error)?;
     for line in BufReader::new(file).split(b'\n') {
-        let Ok(line) = line else { break };
-        if let Ok(v) = serde_json::from_slice::<Value>(&line) {
-            f(&v);
+        let line = match line {
+            Ok(line) => line,
+            Err(e) if strict => return Err(read_error(e)),
+            Err(_) => break,
+        };
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(v) if f(&v).is_break() => return Ok(ControlFlow::Break(())),
+            Ok(_) => {}
+            Err(_) if strict && !line.iter().all(u8::is_ascii_whitespace) => {
+                return Err(t!("对话记录损坏", "invalid conversation record").into());
+            }
+            Err(_) => {}
         }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// A single turn of user and assistant text. Peer messages and timers start turns but are not user text.
+#[derive(Default)]
+pub(crate) struct Turn {
+    pub number: usize,
+    pub prompt: String,
+    pub reply: String,
+    pub files: Vec<String>,
+}
+
+/// Keep one turn and one decoded line. Never follow subagent logs for history.
+pub(crate) fn stream_turns(log: &Path, agent: Agent, mut on_turn: impl FnMut(&Turn) -> ControlFlow<()>) -> Result<(), String> {
+    let mut agents = HashMap::new();
+    let mut agy = AgyRead::new(log);
+    let mut line = Dialog::default();
+    let mut turn = Turn::default();
+    let mut last_user = false;
+    let flow = scan_lines(log, true, |v| {
+        match agent {
+            Agent::Claude => claude_line(v, &mut line, &mut agents),
+            Agent::Codex => codex_line(v, &mut line),
+            Agent::Agy => agy_line(v, &mut line, &mut agy),
+            _ => return ControlFlow::Break(()),
+        }
+        for s in line.said.drain(..) {
+            let user = s.who == Who::User;
+            if starts_turn(&s) && !(user && last_user) {
+                if turn.number > 0 {
+                    on_turn(&turn)?;
+                    turn.prompt.clear();
+                    turn.reply.clear();
+                    turn.files.clear();
+                }
+                turn.number += 1;
+            }
+            last_user = user;
+            let text = match s.who {
+                Who::User => &mut turn.prompt,
+                Who::Agent => &mut turn.reply,
+                _ => continue,
+            };
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&s.text);
+        }
+        turn.files.extend(line.files.drain(..).map(|f| f.path));
+        ControlFlow::Continue(())
+    })?;
+    if flow.is_continue() && turn.number > 0 {
+        let _ = on_turn(&turn);
     }
     Ok(())
 }
@@ -305,17 +385,21 @@ enum AgyCall {
     Other,
 }
 
-/// Antigravity, as seen on 1.5.16: the record, then which files its subagents changed (their records sit beside it under
-/// brain/, named by the conversation ids their creation returned)
+impl AgyRead {
+    fn new(log: &Path) -> Self {
+        let own = log.ancestors().nth(3).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Self { own, ..Default::default() }
+    }
+}
+
+/// Also collect edits in the subagents' records under the same brain directory.
 fn agy_dialog(log: &Path, d: &mut Dialog) -> Result<(), String> {
-    let conv_dir = |p: &Path| p.ancestors().nth(3).map(Path::to_path_buf);
-    let own = conv_dir(log).and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-    let mut st = AgyRead { own, ..Default::default() };
+    let mut st = AgyRead::new(log);
     each_line(log, |v| agy_line(v, d, &mut st))?;
-    let brain = conv_dir(log).and_then(|c| c.parent().map(Path::to_path_buf));
-    for (sub, path) in
-        brain.iter().flat_map(|b| st.subs.keys().map(move |id| (id, b.join(id).join(".system_generated/logs/transcript_full.jsonl"))))
-    {
+    let Some(brain) = log.ancestors().nth(4).and_then(|b| b.canonicalize().ok()) else { return Ok(()) };
+    for sub in st.subs.keys().filter(|s| is_plain_name(s)) {
+        let dir = brain.join(sub);
+        let Ok(path) = verify_file_within(&dir.join(".system_generated/logs/transcript_full.jsonl"), &dir) else { continue };
         let (mut theirs, mut sst) = (Dialog::default(), AgyRead { own: sub.clone(), ..Default::default() });
         let _ = each_line(&path, |v| agy_line(v, &mut theirs, &mut sst));
         for f in theirs.files {
@@ -447,8 +531,12 @@ fn passage(o: &mut String, s: &Said, agent: Agent, off: i64, body: &str) {
     let _ = write!(o, "\n=== {who} · {} ===\n\n{body}\n", stamp(s.at, off));
 }
 
+fn starts_turn(s: &Said) -> bool {
+    matches!(s.who, Who::User | Who::Peer(_) | Who::Timer)
+}
+
 fn turn_starts(d: &Dialog) -> Vec<usize> {
-    d.said.iter().enumerate().filter(|(_, s)| matches!(s.who, Who::User | Who::Peer(_) | Who::Timer)).map(|(i, _)| i).collect()
+    d.said.iter().enumerate().filter(|(_, s)| starts_turn(s)).map(|(i, _)| i).collect()
 }
 
 /// Where the last n turns start in `said`, and how many turns there are. A turn starts with something said to it (by the
@@ -499,7 +587,7 @@ pub fn unix_now() -> i64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// A registered session's current conversation record and which vendor wrote it: what the hook last reported
+/// For `aca output` only: the current record and vendor, using what the hook last reported
 /// (`run.transcript`, follows /clear and account switches), else looked up from the conversation id the way `H` does.
 /// Only Claude's, Codex's and Antigravity's records can be read
 fn record(cfg: &Config, s: &store::Session) -> Result<(Agent, PathBuf, String), String> {

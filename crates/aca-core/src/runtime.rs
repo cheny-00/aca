@@ -463,7 +463,7 @@ pub(crate) fn safe_id(id: &str) -> bool {
         && !id.chars().any(|c| matches!(c, '/' | '\\' | '@' | '\0') || c.is_whitespace() || c.is_control())
 }
 
-pub(crate) fn check_id(id: &str) -> paths::Res<()> {
+pub fn check_id(id: &str) -> paths::Res<()> {
     if safe_id(id) { Ok(()) } else { Err(crate::tr!("会话 id 无效:{id}", "invalid session id: {id}")) }
 }
 
