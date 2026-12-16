@@ -559,6 +559,9 @@ pub fn blocks(world: &World) -> Vec<String> {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TuiHome {
+    pub v: u32,
+    pub instance: String,
+    pub phase: String,
     pub pid: u32,
     pub pane: String,
     pub window: String,
@@ -573,9 +576,29 @@ fn tui_home_name(window: &str) -> String {
     window.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
 }
 
+fn tui_path_for(prefix: &str, server: Option<&str>, window: Option<&str>) -> PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let win = window.unwrap_or_default();
+    let name = tui_home_name(win);
+    let mut root = paths::state_dir();
+    // Keep unambiguous plugin filenames for the default daemon, including on case-insensitive filesystems.
+    let simple = win == name && win != "main" && win.len() <= 200 && !win.bytes().any(|b| b.is_ascii_uppercase());
+    if server.is_some() || window.is_none() || (!win.is_empty() && !simple) {
+        let scope = serde_json::to_vec(&(server.map(paths::real), window)).unwrap();
+        let hash = format!("{:x}", Sha256::digest(scope));
+        root = root.join("tern").join(&hash[..32]);
+    }
+    root.join("tern-tui").join(format!("{prefix}-{}.json", &name[..name.len().min(200)]))
+}
+
+pub fn tui_home_path_for(server: Option<&str>, window: Option<&str>) -> PathBuf {
+    tui_path_for("win", server, window)
+}
+
 /// Path to the per-window marker file for a resident `aca-tui` pane.
 pub fn tui_home_path(window: &str) -> PathBuf {
-    paths::state_dir().join("tern-tui").join(format!("win-{}.json", tui_home_name(window)))
+    tui_home_path_for(server().as_deref(), Some(window))
 }
 
 /// Source Tern block recorded right before `Ctrl+Q` switches back to `aca-tui`.
@@ -590,9 +613,13 @@ pub struct TuiOrigin {
 /// Maximum age (seconds) for a `Ctrl+Q` origin handoff to still move the `aca-tui` cursor.
 const TUI_ORIGIN_MAX_AGE: u64 = 15;
 
+pub fn tui_origin_path_for(server: Option<&str>, window: Option<&str>) -> PathBuf {
+    tui_path_for("from", server, window)
+}
+
 /// Path to the per-window `Ctrl+Q` source-pane handoff file.
 pub fn tui_origin_path(window: &str) -> PathBuf {
-    paths::state_dir().join("tern-tui").join(format!("from-{}.json", tui_home_name(window)))
+    tui_origin_path_for(server().as_deref(), Some(window))
 }
 
 /// Records the Tern block `Ctrl+Q` was pressed from so `aca-tui` can highlight that tab/session.
@@ -600,15 +627,17 @@ pub fn write_tui_origin(pane: &str) {
     if pane.is_empty() {
         return;
     }
-    let win = window().unwrap_or_default();
-    let rec = TuiOrigin { pane: pane.to_string(), window: win.clone(), ts: paths::now() };
-    let _ = paths::write_private(&tui_origin_path(&win), &serde_json::to_string(&rec).unwrap_or_default());
+    let win = window();
+    let path = tui_origin_path_for(server().as_deref(), win.as_deref());
+    let rec = TuiOrigin { pane: pane.to_string(), window: win.unwrap_or_default(), ts: paths::now() };
+    let _ = paths::write_private(&path, &serde_json::to_string(&rec).unwrap_or_default());
 }
 
 /// Consumes and returns the recent `Ctrl+Q` source Tern block for this window, if any.
 pub fn take_tui_origin() -> Option<String> {
-    let win = window().unwrap_or_default();
-    take_tui_origin_at(&tui_origin_path(&win), &win, paths::now())
+    let win = window();
+    let path = tui_origin_path_for(server().as_deref(), win.as_deref());
+    take_tui_origin_at(&path, win.as_deref().unwrap_or_default(), paths::now())
 }
 
 fn take_tui_origin_at(path: &std::path::Path, win: &str, now: u64) -> Option<String> {
@@ -627,36 +656,23 @@ fn take_tui_origin_at(path: &std::path::Path, win: &str, now: u64) -> Option<Str
     Some(rec.pane)
 }
 
-/// Records the current process as the resident `aca-tui` pane for this Tern window.
-pub fn register_tui_home(pane: &str) -> Res<PathBuf> {
-    let win = window().unwrap_or_default();
-    let path = tui_home_path(&win);
-    let rec = TuiHome { pid: std::process::id(), pane: pane.to_string(), window: win, server: server(), ts: paths::now() };
-    paths::write_private(&path, &serde_json::to_string(&rec).unwrap_or_default()).map_err(|e| e.to_string())?;
-    Ok(path)
-}
-
-/// Removes the per-window resident `aca-tui` marker only if it still points to this process and pane.
-pub fn unregister_tui_home(pane: &str) {
-    let win = window().unwrap_or_default();
-    let path = tui_home_path(&win);
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
-    let Ok(rec) = serde_json::from_str::<TuiHome>(&text) else { return };
-    if rec.pid == std::process::id() && rec.pane == pane {
-        let _ = std::fs::remove_file(&path);
-    }
-}
-
 /// Returns the live resident `aca-tui` pane for the current Tern window if both its process and Tern block are alive.
 pub fn live_tui_home(world: &World) -> Option<TuiHome> {
-    let win = window().unwrap_or_default();
-    live_tui_home_in(world, &tui_home_path(&win), &win, server().as_deref(), &alive)
+    let (srv, win) = (server(), window());
+    let path = tui_home_path_for(srv.as_deref(), win.as_deref());
+    let win = win.as_deref().unwrap_or_default();
+    let read = |p: &std::path::Path| live_tui_home_in(world, p, win, srv.as_deref(), &alive);
+    read(&path).or_else(|| {
+        // Old markers carry the daemon and window in the record only. Never use a different v1 scope.
+        let old = paths::state_dir().join("tern-tui").join(format!("win-{}.json", tui_home_name(win)));
+        if path == old { None } else { read(&old).filter(|rec| rec.v == 0) }
+    })
 }
 
 fn live_tui_home_in(world: &World, path: &std::path::Path, win: &str, srv: Option<&str>, is_alive: &dyn Fn(u32) -> bool) -> Option<TuiHome> {
     let text = std::fs::read_to_string(path).ok()?;
     let rec: TuiHome = serde_json::from_str(&text).ok()?;
-    if rec.pane.is_empty() || rec.window != win || rec.server.as_deref() != srv || !is_alive(rec.pid) {
+    if rec.pane.is_empty() || rec.window != win || rec.server.as_deref().map(paths::real) != srv.map(paths::real) || !is_alive(rec.pid) {
         return None;
     }
     let live = world
@@ -1448,6 +1464,23 @@ mod tests {
     }
 
     #[test]
+    fn tui_paths_scope_daemons_and_windows_and_keep_legacy_json_readable() {
+        let old: TuiHome = serde_json::from_str(r#"{"pid":4242,"pane":"3","window":"","server":null,"ts":100}"#).unwrap();
+        assert_eq!((old.v, old.instance.as_str(), old.phase.as_str()), (0, "", ""));
+        assert_eq!(old.pane, "3");
+        let mut seen = std::collections::HashSet::new();
+        for server in [None, Some("/tmp/a.sock"), Some("/tmp/b.sock")] {
+            for window in [None, Some(""), Some("main"), Some("w2"), Some("W2"), Some("a/b"), Some("a:b"), Some("a_b")] {
+                assert!(seen.insert(tui_home_path_for(server, window)));
+                assert!(seen.insert(tui_origin_path_for(server, window)));
+            }
+        }
+        assert_eq!(tui_home_path_for(None, Some("")), paths::state_dir().join("tern-tui/win-main.json"));
+        assert_eq!(tui_origin_path_for(None, Some("")), paths::state_dir().join("tern-tui/from-main.json"));
+        assert_eq!(tui_home_path_for(Some("/tmp/."), None), tui_home_path_for(Some("/tmp"), None));
+    }
+
+    #[test]
     fn tui_home_tracks_live_block_per_window_and_rejects_stale_or_exited() {
         let main_path = tui_home_path("");
         let w2_path = tui_home_path("w2");
@@ -1463,7 +1496,7 @@ mod tests {
         let write = |rec: &TuiHome| std::fs::write(&path, serde_json::to_string(rec).unwrap()).unwrap();
 
         // Live block 3 on matching window and daemon succeeds.
-        let rec = TuiHome { pid: 4242, pane: "3".into(), window: String::new(), server: None, ts: 100 };
+        let rec = TuiHome { pid: 4242, pane: "3".into(), window: String::new(), server: None, ts: 100, ..Default::default() };
         write(&rec);
         assert_eq!(live_tui_home_in(&w, &path, "", None, &|p| p == 4242), Some(rec.clone()));
         // Dead pid or wrong window or wrong daemon server returns None.

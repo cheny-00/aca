@@ -11,6 +11,7 @@
 //!
 //! Adding full TUI support for a new backend means adding one submodule under `src/host/` and registering it here.
 
+pub mod control;
 pub mod plain;
 pub mod rex;
 pub mod tern;
@@ -52,30 +53,37 @@ pub struct ReturnOrigin {
 
 /// RAII guard for a host's resident TUI home registration. Dropping it cleans up the registration.
 pub struct HomeGuard {
-    resident: bool,
-    on_drop: Option<fn()>,
+    server: Option<control::ControlServer>,
 }
 
 impl HomeGuard {
     pub fn non_resident() -> Self {
-        Self { resident: false, on_drop: None }
+        Self { server: None }
     }
 
-    pub fn resident(on_drop: fn()) -> Self {
-        Self { resident: true, on_drop: Some(on_drop) }
+    pub fn resident(server: control::ControlServer) -> Self {
+        server.activate();
+        Self { server: Some(server) }
     }
 
     /// True when `aca-tui` is running in resident host mode (never exits on Enter; pauses refresh on FocusLost).
     pub fn is_resident(&self) -> bool {
-        self.resident
+        self.server.as_ref().is_some_and(control::ControlServer::is_resident)
     }
-}
 
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        if let Some(f) = self.on_drop.take() {
-            f();
+    pub fn drain_events(&self) -> Vec<control::ControlEvent> {
+        self.server.as_ref().map_or_else(Vec::new, control::ControlServer::drain_events)
+    }
+
+    pub fn wake_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.server.as_ref().map(control::ControlServer::wake_fd)
+    }
+
+    pub fn prepare_relaunch(&self) -> std::io::Result<()> {
+        if let Some(server) = &self.server {
+            server.prepare_relaunch()?;
         }
+        Ok(())
     }
 }
 
@@ -319,12 +327,12 @@ pub fn current() -> &'static dyn HostSurface {
 
 /// True when `aca-tui` is currently running in resident mode inside a host tab/panel.
 pub fn is_resident() -> bool {
-    tern::is_resident()
+    control::is_resident()
 }
 
 /// Emergency resident-home cleanup called when releasing the terminal on error/panic.
 pub fn release_home() {
-    tern::release_home();
+    control::release_home();
 }
 
 /// Backends shown in the `F` only-menu for the given session list and current backend filter.

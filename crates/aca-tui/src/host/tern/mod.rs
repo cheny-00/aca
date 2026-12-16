@@ -3,7 +3,6 @@
 pub mod cli;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use aca_core::backend::{self, Kind, Pane};
@@ -12,17 +11,14 @@ use aca_core::store::Store;
 use aca_core::{paths, proc, t, tr};
 
 use crate::data::Session;
+use crate::host::control::{ControlServer, EndpointKey};
 use crate::host::{
     BackendAdapter, DirectOpen, HiddenFilter, HomeGuard, HostSurface, OpenEffects, OpenOutcome, OpenRequest, ReturnOrigin,
-    filter_hidden_panes,
+    filter_hidden_panes, is_resident,
 };
 
 pub struct TernHost;
 pub struct TernAdapter;
-
-/// True when `aca-tui` is running in Tern resident mode (focus events stay enabled so background refresh pauses
-/// while you work in another Tern tab and resumes immediately when Ctrl+Q brings you back).
-static RESIDENT: AtomicBool = AtomicBool::new(false);
 
 /// True when running inside a Tern terminal pane (excluding tmux popups).
 pub fn in_tern_pane() -> bool {
@@ -35,19 +31,25 @@ pub fn is_active() -> bool {
     backend::current_kind() == Kind::Tern || (backend::current_kind() == Kind::Tmux && in_tern_pane())
 }
 
-/// True when `aca-tui` currently holds a resident Tern home tab.
-pub fn is_resident() -> bool {
-    RESIDENT.load(Ordering::Relaxed)
-}
-
-/// Unregisters the per-window resident `aca-tui` marker (used on drop and emergency terminal release).
-pub fn release_home() {
-    if RESIDENT.swap(false, Ordering::Relaxed)
-        && let Ok(pane) = std::env::var("TERN_PANE")
-        && !pane.is_empty()
-    {
-        backend::tern::unregister_tui_home(&pane);
-    }
+fn register_home(pane: &str) -> std::io::Result<Option<ControlServer>> {
+    // Resolve the same canonical state root as later clients even on a fresh ACA_HOME.
+    std::fs::create_dir_all(paths::state_dir())?;
+    let key = EndpointKey::new(Kind::Tern, backend::tern::server().as_deref(), backend::tern::window());
+    ControlServer::bind(&key, pane, |instance| {
+        let path = backend::tern::tui_home_path_for(key.server.as_deref(), key.surface.as_deref());
+        let record = backend::tern::TuiHome {
+            v: 1,
+            instance: instance.into(),
+            phase: "ready".into(),
+            pid: std::process::id(),
+            pane: pane.into(),
+            window: key.surface.clone().unwrap_or_default(),
+            server: key.server.clone(),
+            ts: paths::now(),
+        };
+        paths::write_private(&path, &serde_json::to_string(&record)?)?;
+        Ok(path)
+    })
 }
 
 /// Tern block ids currently running an interactive tmux client on the active Tern daemon.
@@ -105,13 +107,15 @@ impl HostSurface for TernHost {
         let pane = (!accounts_mode && in_tern_pane())
             .then(|| std::env::var("TERN_PANE").ok().filter(|v| !v.is_empty()))
             .flatten();
-        let Some(pane) = pane else {
-            RESIDENT.store(false, Ordering::Relaxed);
-            return HomeGuard::non_resident();
-        };
-        RESIDENT.store(true, Ordering::Relaxed);
-        let _ = backend::tern::register_tui_home(&pane);
-        HomeGuard::resident(release_home)
+        let Some(pane) = pane else { return HomeGuard::non_resident() };
+        match register_home(&pane) {
+            Ok(Some(server)) => HomeGuard::resident(server),
+            Ok(None) => HomeGuard::non_resident(),
+            Err(e) => {
+                eprintln!("{}", tr!("无法登记常驻界面:{e}", "couldn't register resident TUI: {e}"));
+                HomeGuard::non_resident()
+            }
+        }
     }
 
     fn take_return_origin(&self) -> Option<ReturnOrigin> {
