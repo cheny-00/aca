@@ -26,7 +26,11 @@ pub use crate::store::references::Action as ReferenceAction;
 
 /// Notify synchronously after the transaction. A failed wake cannot undo a published revision.
 pub fn reference(store: &Store, cfg: &Config, n: i64, rev: i64, action: ReferenceAction<'_>) -> Res<Value> {
-    let id = std::env::var("ACA_SESSION_ID").map_err(|_| "reference unavailable for this session or project")?;
+    let id = match store.caller_id() {
+        Some(id) => id.to_owned(),
+        None if !store.is_owner() => return Err("reference unavailable for this session or project".into()),
+        None => std::env::var("ACA_SESSION_ID").map_err(|_| "reference unavailable for this session or project")?,
+    };
     let crate::store::references::Applied { mut info, changed, wake } = store.reference(&id, n, rev, action)?;
     if let Some(name) = changed {
         event::emit(
@@ -94,7 +98,13 @@ enum Out {
 
 /// The session this command runs in (None = outside any: you)
 pub fn me(store: &Store) -> Option<Session> {
-    std::env::var("ACA_SESSION_ID").ok().filter(|x| !x.is_empty()).and_then(|x| store.get(&x).ok())
+    if let Some(s) = store.caller_session() {
+        return Some(s);
+    }
+    if !store.is_owner() {
+        return None;
+    }
+    std::env::var("ACA_SESSION_ID").ok().filter(|x| !x.is_empty()).and_then(|x| store.raw_get_exact(&x).ok().flatten())
 }
 
 /// A ticket's number as typed: `9` or `#9`
@@ -377,7 +387,18 @@ fn done_in(store: &Store, me: Option<&Session>, n: Option<i64>, result: &str) ->
 }
 
 pub(crate) fn recipient(store: &Store, t: &Task) -> Option<String> {
-    router_of(store, &t.group, None).or_else(|| store.get(&t.given_by).ok().filter(|s| s.archived == 0).map(|s| s.id))
+    let policy = store.visibility_policy().ok()?;
+    let worker_group = if t.session.is_empty() { None } else { Some(store.raw_get_exact(&t.session).ok()??.group) };
+    let visible_to = |id: &str| -> bool {
+        let Some(dest) = store.raw_get_exact(id).ok().flatten() else { return false };
+        if dest.archived != 0 || !policy.can_deliver_notice(&dest.group, &t.group) {
+            return false;
+        }
+        worker_group.as_deref().is_none_or(|wg| policy.can_deliver_notice(&dest.group, wg))
+    };
+    router_of(store, &t.group, None)
+        .filter(|id| visible_to(id))
+        .or_else(|| (!t.given_by.is_empty() && visible_to(&t.given_by)).then(|| t.given_by.clone()))
 }
 
 #[derive(Default)]

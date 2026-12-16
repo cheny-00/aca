@@ -8082,6 +8082,93 @@ fn a_message_already_in_the_inbox_is_held_not_failed_when_delivering_it_fails() 
     assert_eq!(sb.json(&["inbox", &id, "--json"]).as_array().unwrap().len(), 1);
 }
 
+/// Moving a restricted `aca events -f` caller out of a private group immediately revokes
+/// subsequent private events while keeping public events flowing; removing the caller closes
+/// the restricted stream without falling back to owner.
+#[test]
+fn v03_a1_follow_revocation() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let Some(sb) = Sandbox::new("a1-follow-revocation") else { return };
+    sb.aca(&["group", "create", "A"]);
+    sb.aca(&["group", "create", "B"]);
+    sb.aca(&["group", "visibility", "B", "private"]);
+
+    let a = sb.aca(&["new", "shell", &sb.proj(), "-g", "A"]);
+    let b = sb.aca(&["new", "shell", &sb.proj(), "-g", "B"]);
+    let h = sb.aca(&["new", "shell", &sb.proj(), "-g", "B"]);
+    sb.aca(&["msg", &h, "READY-IN-B"]);
+
+    struct Follower(std::process::Child);
+    impl Drop for Follower {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut follower = Follower(
+        sb.cmd()
+            .env("ACA_SESSION_ID", &b)
+            .args(["events", "-f", "-n", "1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (out, lines) = (follower.0.stdout.take().unwrap(), seen.clone());
+    let reader = std::thread::spawn(move || {
+        BufReader::new(out).lines().map_while(Result::ok).for_each(|l| lines.lock().unwrap().push(l));
+    });
+
+    // Readiness sync: follower is live and receiving B-internal events while b is in B.
+    assert!(sb.until(|| seen.lock().unwrap().iter().any(|l| l.contains("READY-IN-B"))), "{:?}", seen.lock().unwrap());
+
+    // Owner moves b from private B into shared A; fresh ls as b must no longer see h.
+    sb.aca(&["move", &b, "A"]);
+    let ls = sb.cmd().env("ACA_SESSION_ID", &b).args(["ls", "--json"]).output().unwrap();
+    assert!(ls.status.success(), "{}", String::from_utf8_lossy(&ls.stderr));
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(!ls_out.contains(&h), "moved caller still sees private session in ls: {ls_out}");
+
+    // Emit private B event first, then public A event; arrival of the public event proves
+    // the follower already scanned past the private one.
+    sb.aca(&["msg", &h, "PRIVATE-AFTER-MOVE"]);
+    sb.aca(&["msg", &a, "PUBLIC-AFTER-MOVE"]);
+    assert!(
+        sb.until(|| seen.lock().unwrap().iter().any(|l| l.contains("PUBLIC-AFTER-MOVE"))),
+        "public event not delivered: {:?}",
+        seen.lock().unwrap()
+    );
+
+    let after_move = seen.lock().unwrap().clone();
+    assert!(after_move.iter().any(|l| l.contains("READY-IN-B")), "{after_move:?}");
+    assert!(after_move.iter().any(|l| l.contains("PUBLIC-AFTER-MOVE")), "{after_move:?}");
+    assert!(!after_move.iter().any(|l| l.contains("PRIVATE-AFTER-MOVE")), "leaked private event after move: {after_move:?}");
+
+    // Deleting the caller identity must close the restricted follower without falling back to owner.
+    sb.aca(&["rm", &b]);
+    sb.aca(&["msg", &h, "PRIVATE-AFTER-RM"]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let exit = loop {
+        if let Some(st) = follower.0.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < deadline, "follower stayed alive after caller removal");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!exit.success(), "follower must fail closed when caller disappears: {exit}");
+    reader.join().unwrap();
+
+    let final_seen = seen.lock().unwrap().clone();
+    assert!(!final_seen.iter().any(|l| l.contains("PRIVATE-AFTER-MOVE")), "{final_seen:?}");
+    assert!(!final_seen.iter().any(|l| l.contains("PRIVATE-AFTER-RM")), "{final_seen:?}");
+}
+
 /// `aca events -f` while the log rotates: the lines that went into the old file after it last looked, and those already in
 /// the new one when it notices, are each printed once and in order. It's stopped (SIGSTOP) across the rotation so it can't
 /// look in between, as if its 100 ms nap had fallen right there
@@ -10507,4 +10594,461 @@ fn lifecycle_approved_history_pins_the_project_and_ancestors() {
 #[test]
 fn lifecycle_legacy_directory_recovery_checks_all_versions_and_rolls_back() {
     lifecycle_scenario("history-repair");
+}
+
+fn v03_a1_call(sb: &Sandbox, caller: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = sb.cmd();
+    cmd.args(args);
+    if let Some(id) = caller {
+        cmd.env("ACA_SESSION_ID", id);
+    }
+    cmd.output().unwrap()
+}
+
+fn v03_a1_ok(sb: &Sandbox, caller: Option<&str>, args: &[&str]) -> String {
+    let out = v03_a1_call(sb, caller, args);
+    assert!(
+        out.status.success(),
+        "caller={caller:?} args={args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn v03_a1_json(sb: &Sandbox, caller: Option<&str>, args: &[&str]) -> Value {
+    let out = v03_a1_ok(sb, caller, args);
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid json for caller={caller:?} args={args:?}: {e}: {out}"))
+}
+
+fn v03_a1_set(items: &[&str]) -> std::collections::BTreeSet<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn v03_a1_id_set(rows: &Value, field: &str) -> std::collections::BTreeSet<String> {
+    rows.as_array()
+        .unwrap_or_else(|| panic!("expected json array, got: {rows}"))
+        .iter()
+        .map(|row| row[field].as_str().unwrap_or_else(|| panic!("missing string field {field:?} in {row}")).to_string())
+        .collect()
+}
+
+fn v03_a1_complete_values(out: &str, kind: &str) -> std::collections::BTreeSet<String> {
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let col_kind = parts.next()?;
+            let col_val = parts.next()?;
+            (col_kind == kind).then(|| col_val.to_string())
+        })
+        .collect()
+}
+
+fn v03_a1_strip_dynamic(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(v03_a1_strip_dynamic).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "age" | "ago" | "at" | "elapsed" | "idle" | "idle_for" | "idle_secs"
+                            | "last_active" | "now" | "seen_at" | "since" | "time" | "timestamp"
+                            | "ts" | "updated" | "updated_at" | "uptime"
+                    )
+                })
+                .map(|(k, v)| (k.clone(), v03_a1_strip_dynamic(v)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+type V03A1Probe = (Option<i32>, String, String);
+
+fn v03_a1_probe(sb: &Sandbox, caller: Option<&str>, args: &[&str]) -> V03A1Probe {
+    let out = v03_a1_call(sb, caller, args);
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn v03_a1_eq_table<T: PartialEq + std::fmt::Debug>(kind: &str, before: &[(&str, T)], after: &[(&str, T)]) {
+    assert_eq!(before.len(), after.len(), "{kind} length mismatch");
+    for ((l1, a), (l2, b)) in before.iter().zip(after) {
+        assert_eq!(l1, l2);
+        assert_eq!(a, b, "outsider {kind} {l1:?} differed between hidden and missing");
+    }
+}
+
+#[test]
+fn v03_a1_group_visibility() {
+    let sb = Sandbox::new("a1-vis").expect("tmux required");
+    let dir = sb.proj();
+
+    // Pre-existing groups (created implicitly via `new -g` and explicitly via `group create`) default to `share`.
+    let a1 = sb.aca(&["new", "fake", &dir, "-g", "a", "-t", "alpha-1", "--hold"]);
+    for group in ["b", "c"] {
+        sb.aca(&["group", "create", group]);
+    }
+    let b1 = sb.aca(&["new", "fake", &dir, "-g", "b", "-t", "beta-1", "--hold"]);
+    let b2 = sb.aca(&["new", "fake", &dir, "-g", "b", "-t", "beta-2", "--hold"]);
+    let c1 = sb.aca(&["new", "fake", &dir, "-g", "c", "-t", "gamma-1", "--hold"]);
+    let (a1s, b1s, b2s, c1s) = (a1.as_str(), b1.as_str(), b2.as_str(), c1.as_str());
+
+    let check_view = |caller: Option<&str>, sessions: &[&str], groups: &[&str], hidden: &[&str]| {
+        assert_eq!(
+            v03_a1_id_set(&v03_a1_json(&sb, caller, &["ls", "--json", "--no-screen"]), "id"),
+            v03_a1_set(sessions),
+            "ls mismatch for caller={caller:?}",
+        );
+        assert_eq!(
+            v03_a1_id_set(&v03_a1_json(&sb, caller, &["group", "ls", "--json"]), "path"),
+            v03_a1_set(groups),
+            "group ls mismatch for caller={caller:?}",
+        );
+        for id in sessions {
+            assert_eq!(v03_a1_json(&sb, caller, &["show", id, "--json"])["id"], *id);
+        }
+        for id in hidden {
+            assert!(!v03_a1_call(&sb, caller, &["show", id, "--json"]).status.success(), "caller={caller:?} saw {id}");
+        }
+    };
+
+    for group in ["a", "b", "c"] {
+        assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", group]), "share");
+    }
+    for caller in [None, Some(a1s), Some(b1s), Some(b2s), Some(c1s)] {
+        check_view(caller, &[a1s, b1s, b2s, c1s], &["a", "b", "c"], &[]);
+    }
+
+    // Owner marks B and C private while keeping A shared; invalid values are rejected; new groups still default to share.
+    for group in ["b", "c"] {
+        v03_a1_ok(&sb, None, &["group", "visibility", group, "private"]);
+    }
+    for (group, want) in [("a", "share"), ("b", "private"), ("c", "private")] {
+        assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", group]), want);
+    }
+    assert!(!v03_a1_call(&sb, None, &["group", "visibility", "a", "public"]).status.success());
+    assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", "a"]), "share");
+
+    sb.aca(&["group", "create", "fresh"]);
+    assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", "fresh"]), "share");
+    for caller in [b1s, c1s] {
+        assert!(v03_a1_id_set(&v03_a1_json(&sb, Some(caller), &["group", "ls", "--json"]), "path").contains("fresh"));
+    }
+    sb.aca(&["group", "rm", "fresh"]);
+
+    // Visibility matrix: B peers see each other and A; A and C cannot see B; owner sees all.
+    type VisibilityCase<'a> = (Option<&'a str>, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+    type DeniedOp<'a> = (Option<&'a str>, &'a [&'a str]);
+
+    let matrix: &[VisibilityCase<'_>] = &[
+        (None, &[a1s, b1s, b2s, c1s], &["a", "b", "c"], &[]),
+        (Some(b1s), &[a1s, b1s, b2s], &["a", "b"], &[c1s]),
+        (Some(b2s), &[a1s, b1s, b2s], &["a", "b"], &[c1s]),
+        (Some(a1s), &[a1s], &["a"], &[b1s, b2s, c1s]),
+        (Some(c1s), &[a1s, c1s], &["a", "c"], &[b1s, b2s]),
+    ];
+    for &(caller, sessions, groups, hidden) in matrix {
+        check_view(caller, sessions, groups, hidden);
+    }
+
+    // Ordinary members and an outside router cannot change policy or move into B to escalate privilege.
+    let denied_ops: &[DeniedOp<'_>] = &[
+        (Some(b1s), &["group", "visibility", "b", "share"]),
+        (Some(a1s), &["group", "visibility", "b", "share"]),
+        (Some(a1s), &["group", "visibility", "a", "private"]),
+        (Some(c1s), &["group", "visibility", "c", "share"]),
+        (Some(a1s), &["move", a1s, "b"]),
+        (Some(c1s), &["move", c1s, "b"]),
+        (Some(b1s), &["move", a1s, "b"]),
+    ];
+    for &(caller, args) in denied_ops {
+        assert!(!v03_a1_call(&sb, caller, args).status.success(), "caller={caller:?} args={args:?}");
+    }
+    sb.aca(&["group", "router", "a", a1s]);
+    let router_denied: &[&[&str]] = &[
+        &["group", "visibility", "a", "private"],
+        &["group", "visibility", "b", "share"],
+        &["move", a1s, "b"],
+    ];
+    for &args in router_denied {
+        assert!(!v03_a1_call(&sb, Some(a1s), args).status.success(), "router args={args:?}");
+    }
+    sb.aca(&["group", "router", "a", ""]);
+    for (group, want) in [("a", "share"), ("b", "private"), ("c", "private")] {
+        assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", group]), want);
+    }
+    assert_eq!(
+        (sb.json(&["show", a1s, "--json"])["group"].as_str(), sb.json(&["show", c1s, "--json"])["group"].as_str()),
+        (Some("a"), Some("c")),
+    );
+
+    // Owner moves a1 into B, then b2 out to A, then returns B to share: visibility follows each change.
+    sb.aca(&["move", a1s, "b"]);
+    assert_eq!(sb.json(&["show", a1s, "--json"])["group"], "b");
+    check_view(Some(a1s), &[a1s, b1s, b2s], &["a", "b"], &[c1s]);
+    check_view(Some(c1s), &[c1s], &["a", "c"], &[a1s, b1s, b2s]);
+
+    sb.aca(&["move", b2s, "a"]);
+    assert_eq!(sb.json(&["show", b2s, "--json"])["group"], "a");
+    check_view(Some(b2s), &[b2s], &["a"], &[a1s, b1s, c1s]);
+    check_view(Some(c1s), &[b2s, c1s], &["a", "c"], &[a1s, b1s]);
+    check_view(Some(b1s), &[a1s, b1s, b2s], &["a", "b"], &[c1s]);
+
+    v03_a1_ok(&sb, None, &["group", "visibility", "b", "share"]);
+    assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", "b"]), "share");
+    check_view(Some(b2s), &[a1s, b1s, b2s], &["a", "b"], &[c1s]);
+    check_view(Some(c1s), &[a1s, b1s, b2s, c1s], &["a", "b", "c"], &[]);
+}
+
+#[test]
+fn v03_a1_private_hidden() {
+    let sb = Sandbox::new("a1-hidden").expect("tmux required");
+    let dir = sb.proj();
+    let secret_dir_path = sb.home.join("secret-dir");
+    std::fs::create_dir_all(&secret_dir_path).unwrap();
+    let secret_dir = secret_dir_path.canonicalize().unwrap().to_string_lossy().into_owned();
+
+    sb.aca(&["group", "create", "pub"]);
+    sb.aca(&["group", "create", "secret", &secret_dir]);
+    // Running fake sessions cover active UI (`ui -l`, `ui --snapshot`), `ref`, and duplicate-title resolution;
+    // `priv_held` stays `--hold` to verify rejected outsider ops neither start, deliver to, nor delete it.
+    let outsider = sb.aca(&["new", "fake", &dir, "-g", "pub", "-t", "shared-observer"]);
+    let shared_twin = sb.aca(&["new", "fake", &dir, "-g", "pub", "-t", "TwinAlpha"]);
+    let priv_twin = sb.aca(&["new", "fake", &dir, "-g", "secret", "-t", "TwinAlpha"]);
+    let priv_peer = sb.aca(&["new", "fake", &dir, "-g", "secret", "-t", "SecretPeer"]);
+    let priv_held = sb.aca(&["new", "fake", &dir, "-g", "secret", "-t", "TwinAlphaSecret", "--hold"]);
+    let (outsider_s, shared_s, priv_twin_s, priv_peer_s, priv_held_s) =
+        (outsider.as_str(), shared_twin.as_str(), priv_twin.as_str(), priv_peer.as_str(), priv_held.as_str());
+    let live_ids = [outsider_s, shared_s, priv_twin_s, priv_peer_s];
+    let all_ids = [outsider_s, shared_s, priv_twin_s, priv_peer_s, priv_held_s];
+    let secret_ids = [priv_twin_s, priv_peer_s, priv_held_s];
+    let pub_ids = [outsider_s, shared_s];
+
+    for id in live_ids {
+        assert!(sb.wait_screen(&sb.pane(id), "fake agent up").contains("fake agent up"));
+    }
+    sb.aca(&["group", "router", "secret", priv_peer_s]);
+    v03_a1_ok(&sb, None, &["group", "visibility", "secret", "private"]);
+    assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", "secret"]), "private");
+
+    let live_tmux = || -> std::collections::BTreeSet<String> {
+        sb.tmux(&["list-sessions", "-F", "#{@aca_id}"])
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let orig_tmux = live_tmux();
+    assert_eq!(orig_tmux, v03_a1_set(&live_ids));
+
+    let unique_prefix = |target: &'static str, id: &str, others: &[&str]| -> String {
+        (4..=id.len())
+            .map(|n| &id[..n])
+            .find(|p| others.iter().all(|o| !o.starts_with(p)))
+            .unwrap_or_else(|| panic!("no unique prefix for {target}"))
+            .to_string()
+    };
+    let priv_prefix = unique_prefix("priv_held", priv_held_s, &live_ids);
+    let shared_prefix = unique_prefix("shared_twin", shared_s, &[outsider_s, priv_twin_s, priv_peer_s, priv_held_s]);
+
+    // Positive proof: owner and private member `priv_peer` see `secret`, its live & held sessions,
+    // `ref`, active UI rows/snapshot, completions, and hit duplicate-title ambiguity on `TwinAlpha`.
+    for caller in [None, Some(priv_peer_s)] {
+        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["group", "ls", "--json"]), "path"), v03_a1_set(&["pub", "secret"]));
+        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["ls", "--json", "--no-screen"]), "id"), v03_a1_set(&all_ids));
+        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["ls", "-g", "secret", "--json", "--no-screen"]), "id"), v03_a1_set(&secret_ids));
+        assert_eq!(v03_a1_ok(&sb, caller, &["group", "dir", "secret"]), secret_dir);
+        assert_eq!(v03_a1_ok(&sb, caller, &["group", "router", "secret"]), priv_peer_s);
+        for (query, want_id) in [(priv_held_s, priv_held_s), (priv_prefix.as_str(), priv_held_s), ("TwinAlphaSecret", priv_held_s), (priv_peer_s, priv_peer_s)] {
+            assert_eq!(v03_a1_json(&sb, caller, &["show", query, "--json"])["id"], want_id);
+        }
+        assert!(v03_a1_ok(&sb, caller, &["ref", priv_peer_s]).contains(priv_peer_s));
+        assert!(v03_a1_ok(&sb, caller, &["ref", priv_held_s]).contains(priv_held_s));
+        assert!(!v03_a1_call(&sb, caller, &["show", "TwinAlpha", "--json"]).status.success(), "caller={caller:?} must see TwinAlpha ambiguity");
+        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["ui", "-l", "--json"])["rows"], "id"), v03_a1_set(&live_ids));
+        // Keyword search in `ui -l` also includes stopped/held sessions (e.g., `priv_held_s` = `TwinAlphaSecret`).
+        assert_eq!(
+            v03_a1_id_set(&v03_a1_json(&sb, caller, &["ui", "-l", "--json", "TwinAlpha"])["rows"], "id"),
+            v03_a1_set(&[shared_s, priv_twin_s, priv_held_s]),
+        );
+        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["ui", "-l", "--json", "TwinAlphaSecret"])["rows"], "id"), v03_a1_set(&[priv_held_s]));
+        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["ui", "-l", "--json", "SecretPeer"])["rows"], "id"), v03_a1_set(&[priv_peer_s]));
+        let tui = v03_a1_ok(&sb, caller, &["ui", "--snapshot", "150x34"]);
+        assert!(tui.contains("SecretPeer") && tui.contains("TwinAlpha"), "{tui}");
+        assert_eq!(v03_a1_complete_values(&v03_a1_ok(&sb, caller, &["__complete", "--", "show", ""]), "session"), v03_a1_set(&all_ids));
+        assert_eq!(v03_a1_complete_values(&v03_a1_ok(&sb, caller, &["__complete", "--", "ls", "-g", ""]), "group"), v03_a1_set(&["pub", "secret"]));
+        assert_eq!(v03_a1_complete_values(&v03_a1_ok(&sb, caller, &["__complete", "--", "group", "dir", ""]), "group"), v03_a1_set(&["pub", "secret"]));
+    }
+
+    let assert_no_leak = |label: &str, text: &str| {
+        for needle in ["secret", "secret-dir", "TwinAlphaSecret", "SecretPeer", priv_twin_s, priv_peer_s, priv_held_s] {
+            assert!(!text.contains(needle), "{label} leaked {needle:?}:\n{text}");
+        }
+    };
+
+    type OutsiderSnapshot = (Vec<(&'static str, Value)>, Vec<(&'static str, String)>, Vec<(&'static str, V03A1Probe)>);
+    type NamedArgs<'a> = (&'static str, &'a [&'a str]);
+    type UiCase<'a> = (&'static str, &'a [&'a str], &'a [&'a str]);
+    type StaticTextCase<'a> = (&'static str, &'a [&'a str], &'static str, Option<&'a [&'a str]>);
+    type EmptyOrErrCase<'a> = (&'static str, &'a [&'a str], Option<&'static str>);
+
+    let capture_outsider = || -> OutsiderSnapshot {
+        let who = Some(outsider_s);
+        let mut jsons = Vec::new();
+        let mut texts = Vec::new();
+        let mut probes = Vec::new();
+
+        let group_ls_json = v03_a1_json(&sb, who, &["group", "ls", "--json"]);
+        assert_eq!(v03_a1_id_set(&group_ls_json, "path"), v03_a1_set(&["pub"]));
+        jsons.push(("group ls --json", v03_a1_strip_dynamic(&group_ls_json)));
+
+        let ls_json = v03_a1_json(&sb, who, &["ls", "--json", "--no-screen"]);
+        assert_eq!(v03_a1_id_set(&ls_json, "id"), v03_a1_set(&pub_ids));
+        jsons.push(("ls --json", v03_a1_strip_dynamic(&ls_json)));
+
+        let show_cases: &[NamedArgs<'_>] = &[
+            ("show TwinAlpha", &["show", "TwinAlpha", "--json"]),
+            ("show shared prefix", &["show", shared_prefix.as_str(), "--json"]),
+        ];
+        for &(label, args) in show_cases {
+            let row = v03_a1_json(&sb, who, args);
+            assert_eq!(row["id"], shared_s);
+            jsons.push((label, v03_a1_strip_dynamic(&row)));
+        }
+
+        let ui_cases: &[UiCase<'_>] = &[
+            ("ui -l --json", &["ui", "-l", "--json"], &pub_ids),
+            ("ui -l --json TwinAlpha", &["ui", "-l", "--json", "TwinAlpha"], &[shared_s]),
+        ];
+        for &(label, args, want) in ui_cases {
+            let page = v03_a1_json(&sb, who, args);
+            assert_eq!(v03_a1_id_set(&page["rows"], "id"), v03_a1_set(want));
+            jsons.push((label, v03_a1_strip_dynamic(&page)));
+        }
+
+        // Exact static text surfaces: group ls, ref, and shell completions.
+        let static_text_cases: &[StaticTextCase<'_>] = &[
+            ("group ls", &["group", "ls"], "", None),
+            ("ref TwinAlpha", &["ref", "TwinAlpha"], "", None),
+            ("__complete show", &["__complete", "--", "show", ""], "session", Some(&pub_ids)),
+            ("__complete ls -g", &["__complete", "--", "ls", "-g", ""], "group", Some(&["pub"])),
+            ("__complete group dir", &["__complete", "--", "group", "dir", ""], "group", Some(&["pub"])),
+        ];
+        for &(label, args, kind, want_vals) in static_text_cases {
+            let out = v03_a1_ok(&sb, who, args);
+            assert_no_leak(label, &out);
+            if label == "ref TwinAlpha" {
+                assert!(out.contains(shared_s), "{out}");
+            }
+            if let Some(vals) = want_vals {
+                assert_eq!(v03_a1_complete_values(&out, kind), v03_a1_set(vals), "{label}");
+            }
+            texts.push((label, out));
+        }
+
+        // Rendered text surfaces may include ticking age counters; assert no leak, visible items, and stable line counts.
+        let rendered_cases: &[NamedArgs<'_>] = &[
+            ("ls text", &["ls", "--no-screen"]),
+            ("ui -l text", &["ui", "-l"]),
+            ("ui --snapshot", &["ui", "--snapshot", "150x34"]),
+        ];
+        for &(label, args) in rendered_cases {
+            let out = v03_a1_ok(&sb, who, args);
+            assert_no_leak(label, &out);
+            if label == "ui --snapshot" {
+                assert!(out.contains("shared-observer") && out.contains("TwinAlpha"), "{out}");
+            }
+            texts.push((label, out.lines().count().to_string()));
+        }
+
+        // Empty-or-error queries (must return empty if exit 0 and match missing-resource behavior identically).
+        let empty_or_err_cases: &[EmptyOrErrCase<'_>] = &[
+            ("ui -l SecretPeer", &["ui", "-l", "--json", "SecretPeer"], Some("rows")),
+            ("ui -l TwinAlphaSecret", &["ui", "-l", "--json", "TwinAlphaSecret"], Some("rows")),
+            ("ls -g secret json", &["ls", "-g", "secret", "--json", "--no-screen"], Some("")),
+            ("ls -g secret text", &["ls", "-g", "secret", "--no-screen"], None),
+        ];
+        for &(label, args, rows_field) in empty_or_err_cases {
+            let mut res = v03_a1_probe(&sb, who, args);
+            assert_no_leak(label, &res.1);
+            if res.0 == Some(0) && let Some(field) = rows_field {
+                let parsed: Value = serde_json::from_str(&res.1).unwrap();
+                let list = if field.is_empty() { &parsed } else { &parsed[field] };
+                assert!(v03_a1_id_set(list, "id").is_empty(), "{label}: {parsed}");
+                res.1 = v03_a1_strip_dynamic(&parsed).to_string();
+            }
+            probes.push((label, res));
+        }
+
+        // Direct ID/prefix/title lookups, ref, and mutating/messaging/lifecycle commands must all fail identically.
+        let denied: &[NamedArgs<'_>] = &[
+            ("show held id", &["show", priv_held_s]),
+            ("show held id json", &["show", priv_held_s, "--json"]),
+            ("show peer id json", &["show", priv_peer_s, "--json"]),
+            ("show held prefix json", &["show", priv_prefix.as_str(), "--json"]),
+            ("show held title json", &["show", "TwinAlphaSecret", "--json"]),
+            ("ref held id", &["ref", priv_held_s]),
+            ("ref peer id", &["ref", priv_peer_s]),
+            ("group dir", &["group", "dir", "secret"]),
+            ("group router", &["group", "router", "secret"]),
+            ("rm held", &["rm", priv_held_s]),
+            ("rm multi", &["rm", priv_held_s, priv_twin_s]),
+            ("msg held", &["msg", priv_held_s, "probe-secret"]),
+            ("msg live", &["msg", priv_twin_s, "probe-secret"]),
+            ("start held", &["start", priv_held_s]),
+            ("stop peer", &["stop", priv_peer_s]),
+            ("stop held", &["stop", priv_held_s]),
+            ("rename held", &["rename", priv_held_s, "hijacked"]),
+            ("move held", &["move", priv_held_s, "pub"]),
+            ("group rm", &["group", "rm", "secret"]),
+            ("group rename", &["group", "rename", "secret", "leaked"]),
+            ("group dir set", &["group", "dir", "secret", dir.as_str()]),
+            ("group visibility read", &["group", "visibility", "secret"]),
+            ("group visibility set", &["group", "visibility", "secret", "share"]),
+        ];
+        for &(label, args) in denied {
+            let res = v03_a1_probe(&sb, who, args);
+            assert_ne!(res.0, Some(0), "outsider probe {label:?} unexpectedly succeeded: {res:?}");
+            probes.push((label, res));
+        }
+
+        (jsons, texts, probes)
+    };
+
+    // Capture outsider view while `secret` exists, then verify no deletion, no delivery, and no start/stop occurred.
+    let with_private = capture_outsider();
+    assert_eq!(live_tmux(), orig_tmux, "rejected outsider ops must not start or kill any tmux session");
+    assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, None, &["ls", "--json", "--no-screen"]), "id"), v03_a1_set(&all_ids));
+    assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, None, &["group", "ls", "--json"]), "path"), v03_a1_set(&["pub", "secret"]));
+    let held_row = v03_a1_json(&sb, None, &["show", priv_held_s, "--json"]);
+    assert_eq!(
+        (held_row["title"].as_str(), held_row["group"].as_str(), held_row["state"].as_str()),
+        (Some("TwinAlphaSecret"), Some("secret"), Some("stopped")),
+    );
+    assert!(held_row.get("pane").and_then(Value::as_str).unwrap_or("").is_empty(), "{held_row}");
+    assert_eq!(v03_a1_ok(&sb, None, &["group", "visibility", "secret"]), "private");
+    assert_eq!(v03_a1_ok(&sb, None, &["group", "dir", "secret"]), secret_dir);
+    assert_eq!(v03_a1_ok(&sb, None, &["group", "router", "secret"]), priv_peer_s);
+    for id in secret_ids {
+        assert_eq!(v03_a1_json(&sb, None, &["inbox", id, "--json"]), serde_json::json!([]));
+    }
+    assert!(!v03_a1_ok(&sb, None, &["events", "-n", "100"]).contains("probe-secret"));
+
+    // Owner deletes all private sessions and `secret`; outsider observations must match missing-resource results.
+    sb.aca(&["rm", priv_twin_s, priv_peer_s, priv_held_s]);
+    sb.aca(&["group", "rm", "secret"]);
+    assert_eq!(live_tmux(), v03_a1_set(&pub_ids));
+    assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, None, &["ls", "--json", "--no-screen"]), "id"), v03_a1_set(&pub_ids));
+    assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, None, &["group", "ls", "--json"]), "path"), v03_a1_set(&["pub"]));
+    assert!(!v03_a1_call(&sb, None, &["show", priv_held_s, "--json"]).status.success());
+
+    let without_private = capture_outsider();
+    v03_a1_eq_table("json", &with_private.0, &without_private.0);
+    v03_a1_eq_table("text", &with_private.1, &without_private.1);
+    v03_a1_eq_table("probe", &with_private.2, &without_private.2);
 }

@@ -59,25 +59,47 @@ impl Req {
     }
 }
 
-/// The context for this session (dir, its tmux session id and pane); empty without a session
-pub fn context(session: &str) -> plugin::Context {
-    let mut ctx = plugin::Context { session: session.to_string(), source: "menu".into(), ..Default::default() };
-    if session.is_empty() {
-        return ctx;
+/// The context for this session (dir, its tmux session id and pane); non-owners never elevate to owner.
+fn context_for(store: &aca_core::store::Store, session: &str) -> Result<plugin::Context, String> {
+    let owner = store.is_owner();
+    let effective = if session.is_empty() && !owner { store.caller_id().unwrap_or_default() } else { session };
+    let mut ctx = plugin::Context {
+        session: effective.to_string(),
+        source: if owner { "menu" } else { "agent" }.into(),
+        ..Default::default()
+    };
+    if effective.is_empty() {
+        return Ok(ctx);
     }
-    if let Ok(s) = aca_core::store::Store::open().and_then(|st| st.get(session)) {
+    if owner {
+        if let Ok(s) = store.get(effective) {
+            (ctx.dir, ctx.parent) = (s.dir, s.parent);
+        }
+        if let Some(p) = aca_core::backend::find(effective) {
+            (ctx.tmux, ctx.pane) = (p.sid, p.pane);
+        }
+    } else {
+        let s = store.get(effective)?;
+        ctx.session = s.id.clone();
         (ctx.dir, ctx.parent) = (s.dir, s.parent);
+        if let Some(p) = aca_core::backend::find(&s.id) {
+            (ctx.tmux, ctx.pane) = (p.sid, p.pane);
+        }
     }
-    if let Some(p) = aca_core::backend::find(session) {
-        (ctx.tmux, ctx.pane) = (p.sid, p.pane);
-    }
-    ctx
+    Ok(ctx)
 }
 
 /// Run one: commands and views capture the output; a pane is opened (returns once the popup closes). Called on a background
 /// thread; for a pane while the interface isn't in tmux, called from where the terminal is given up
 pub fn run(req: &Req) -> (bool, String) {
-    let ctx = context(&req.session);
+    let store = match aca_core::store::Store::open_scoped() {
+        Ok(s) => s,
+        Err(e) => return (false, e),
+    };
+    let ctx = match context_for(&store, &req.session) {
+        Ok(c) => c,
+        Err(e) => return (false, e),
+    };
     match req.item.kind {
         ItemKind::Pane => match plugin::open_pane(&req.item.plugin, &req.item.id, None, None, &ctx) {
             Ok(0) => (true, String::new()),
@@ -691,5 +713,28 @@ mod tests {
         // A failed run: shown in the warning color, the list keeps the previous copy
         l.feed(false, "tailscale didn't answer");
         assert!(text(&l, 80).contains("tailscale didn't answer") && l.list.rows.len() == 1);
+    }
+
+    #[test]
+    fn v03_a1_caps_context_never_elevates_non_owner() {
+        use aca_core::acl::{Actor, Visibility};
+        use aca_core::store::{Session, Store};
+
+        let store = Store::memory();
+        store.group_create("A", "").unwrap();
+        store.group_create("B", "").unwrap();
+        store.group_set_visibility("B", Visibility::Private).unwrap();
+        store.insert(&Session { id: "a1".into(), group: "A".into(), dir: "/tmp/a".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+        store.insert(&Session { id: "b1".into(), group: "B".into(), dir: "/tmp/b".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+
+        // Owner preserves menu source and empty session on global/group rows.
+        let owner_ctx = context_for(&store, "").unwrap();
+        assert_eq!((owner_ctx.session.as_str(), owner_ctx.source.as_str()), ("", "menu"));
+
+        // Identified session in TUI never elevates to owner on empty session and cannot target hidden private sessions.
+        let st_a = store.with_actor(Actor::session("a1", "A"));
+        let agent_ctx = context_for(&st_a, "").unwrap();
+        assert_eq!((agent_ctx.session.as_str(), agent_ctx.source.as_str(), agent_ctx.dir.as_str()), ("a1", "agent", "/tmp/a"));
+        assert!(context_for(&st_a, "b1").is_err());
     }
 }

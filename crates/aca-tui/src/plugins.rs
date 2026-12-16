@@ -126,7 +126,8 @@ fn called(id: &str, item: Option<&str>) -> String {
 pub fn load() -> Vec<Row> {
     // aca was just upgraded: swap the bundled ones for the new ones first, so this page lists what's current
     plugin::first_party::refresh();
-    let (problems, now) = (plugin::health::problems(), aca_core::paths::now());
+    let owner = aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner());
+    let (problems, now) = (if owner { plugin::health::problems() } else { vec![] }, aca_core::paths::now());
     plugin::registry()
         .into_iter()
         .map(|e| {
@@ -139,7 +140,7 @@ pub fn load() -> Vec<Row> {
             let mut r = Row { id: e.id.clone(), enabled: e.enabled, from, path: e.path.clone(), ..Default::default() };
             match plugin::read_manifest(Path::new(&e.path)) {
                 Ok((m, _)) => {
-                    if e.id == aca_core::gateway::PLUGIN {
+                    if owner && e.id == aca_core::gateway::PLUGIN {
                         r.live = gateway_live(e.enabled);
                     }
                     r.lacks = m.missing();
@@ -334,6 +335,10 @@ pub fn back_from(ed: Edited, fx: &mut Fx) {
 
 /// l: show its log (event hook output); name is what the status bar calls it when there's no log
 pub fn show_log(id: &str, name: &str, fx: &mut Fx) {
+    if !aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner()) {
+        fx.say(t!("只有所有者可以查看插件日志", "only the owner can view plugin logs"));
+        return;
+    }
     let log = plugin::log_file(id);
     if log.exists() {
         fx.external = Some(crate::view::External::View { path: log.to_string_lossy().into_owned(), line: 1, temp: false });
@@ -382,7 +387,8 @@ pub struct Page {
 
 /// Open sessions that started with something different from now (titles)
 pub fn stale() -> Vec<String> {
-    plugin::mount::stale().into_iter().map(|(_, title)| title).collect()
+    let Ok(store) = aca_core::store::Store::open_scoped() else { return vec![] };
+    plugin::mount::stale_in(&store).into_iter().map(|(_, title)| title).collect()
 }
 
 /// What the list and the right-side title call it: the manifest's name; your own one is 「你自己的」 ("Your own")

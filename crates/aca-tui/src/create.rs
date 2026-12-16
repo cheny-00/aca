@@ -774,7 +774,7 @@ pub fn remove(t: &Target, pane: Option<&str>) -> Result<Removed, String> {
         let b = aca_core::backend::get();
         return b.kill_session(&b.session_named(&t.name)).map(|()| Removed::Gone).map_err(|e| first_line(e.as_bytes()));
     }
-    let store = Store::open()?;
+    let store = Store::open_scoped()?;
     let (was, group) = store.get(&t.id).map(|s| (s.archived > 0, s.group)).unwrap_or_default();
     session::archive(&store, &t.id, true)?;
     Ok(Removed::Archived { was, group })
@@ -844,7 +844,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
     if req.create_dir {
         std::fs::create_dir_all(&req.dir).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", tilde(&req.dir)))?;
     }
-    let store = Store::open()?;
+    let store = Store::open_scoped()?;
     if let Some(agent) = router {
         let scratch = crate::groups::scratch(&store).unwrap_or_default();
         // The scratch group's router is the desk: it has a name and a brief of its own
@@ -856,7 +856,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
             title,
             group: req.group.clone(),
             parent: "-".into(),
-            by_you: true,
+            by_you: store.is_owner(),
             router: true,
             ..Default::default()
         };
@@ -880,7 +880,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
         group,
         args: req.args.clone(),
         parent: "-".into(),
-        by_you: true,
+        by_you: store.is_owner(),
         ..Default::default()
     };
     let s = session::create(&store, &cfg, n)?;
@@ -894,7 +894,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
 
 /// Start a registered session (⏎ after stopping it with D): if the pane is still there, start in place, continuing the old conversation
 pub fn start(id: &str) -> Result<(), String> {
-    session::start(&Store::open()?, &aca_core::config::load(), id).map(drop)
+    session::start(&Store::open_scoped()?, &aca_core::config::load(), id).map(drop)
 }
 
 #[cfg(test)]

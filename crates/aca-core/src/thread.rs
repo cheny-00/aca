@@ -64,6 +64,32 @@ pub struct Entry {
     pub via: String,
 }
 
+/// Drops entries referencing sessions or groups hidden from `actor` under the live group visibility policy.
+pub fn filter_entries(store: &crate::store::Store, actor: &crate::acl::Actor, entries: Vec<Entry>) -> crate::paths::Res<Vec<Entry>> {
+    let policy = store.visibility_policy()?;
+    if actor.is_owner() {
+        return Ok(entries);
+    }
+    let groups: HashMap<String, String> = store.raw_sessions(true)?.into_iter().map(|s| (s.id, s.group)).collect();
+    Ok(entries
+        .into_iter()
+        .filter(|e| {
+            if !e.who.is_empty() && !groups.get(&e.who).is_some_and(|g| policy.can_see_session(actor, g)) {
+                return false;
+            }
+            if e.kind == Kind::Pulled {
+                if !e.text.is_empty() && !policy.can_see_group(actor, &e.text) {
+                    return false;
+                }
+                if !e.aux.is_empty() && !policy.can_see_group(actor, &e.aux) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect())
+}
+
 /// A thread keeps its latest this many entries
 const KEEP: usize = 200;
 /// How much of an entry's words is kept, in characters

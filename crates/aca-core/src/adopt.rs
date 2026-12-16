@@ -275,9 +275,31 @@ fn draft(
     (s, notes)
 }
 
+fn visible_panes(store: &Store, panes: &[Pane]) -> Res<Vec<Pane>> {
+    if store.is_owner() {
+        return Ok(panes.to_vec());
+    }
+    let visible: std::collections::HashSet<String> = store.sessions(true)?.into_iter().map(|s| s.id).collect();
+    let raw = store.raw_session_ids(true)?;
+    let hidden_sids: std::collections::HashSet<&str> = panes
+        .iter()
+        .filter(|p| !p.id.is_empty() && raw.contains(&p.id) && !visible.contains(&p.id))
+        .map(|p| p.sid.as_str())
+        .collect();
+    Ok(panes
+        .iter()
+        .filter(|p| !hidden_sids.contains(p.sid.as_str()) && (p.id.is_empty() || !raw.contains(&p.id) || visible.contains(&p.id)))
+        .cloned()
+        .collect())
+}
+
 fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) -> Res<Plan> {
-    let (sid, named) = locate(&w.panes, target)?;
-    let all = panes_of(&w.panes, sid);
+    if let Some(g) = opts.group.as_deref().map(|g| g.trim_matches('/')).filter(|g| !g.is_empty() && *g != session::BY_DIR) {
+        store.can_create_in_group(g)?;
+    }
+    let panes = visible_panes(store, &w.panes)?;
+    let (sid, named) = locate(&panes, target)?;
+    let all = panes_of(&panes, sid);
     if let Some(p) = all.iter().find(|p| !p.id.is_empty() && registered(store, &p.id).is_some()) {
         return Err(tr!("「{}」已是 aca 会话({})", "“{}” is already an aca session ({})", p.session, p.id));
     }
@@ -371,9 +393,12 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
         s = Session { tool: s.tool, account: s.account, conv: s.conv, args: s.args, archived: 0, ..o.clone() };
     } else {
         s.id = hooked.clone().or_else(|| record.as_ref().map(|r| r.s.id.clone())).unwrap_or_else(|| session::fresh_id(store));
-        if rows.iter().any(|o| o.id == s.id) {
+        if rows.iter().any(|o| o.id == s.id) || store.raw_session_exists(&s.id)? {
             return Err(conflict());
         }
+    }
+    if !s.group.is_empty() && s.group != session::BY_DIR {
+        store.can_create_in_group(&s.group)?;
     }
     if w.panes.iter().any(|p| p.id == s.id) || s.id.is_empty() || s.id.contains('/') || session::elsewhere(&s.id).is_some() {
         return Err(conflict());
@@ -450,7 +475,7 @@ pub fn offer(store: &Store, cfg: &Config, pane: &str) -> Option<Plan> {
 /// adopt those, name them
 pub fn candidates(store: &Store, cfg: &Config) -> Res<(Vec<Plan>, Vec<String>)> {
     let w = World::read();
-    let mine: Vec<String> = store.sessions(true)?.into_iter().map(|s| s.id).collect();
+    let mine = store.raw_session_ids(true)?;
     let mut sids: Vec<&str> = w.panes.iter().map(|p| p.sid.as_str()).collect();
     sids.dedup();
     let (mut plans, mut others) = (vec![], vec![]);
@@ -496,7 +521,7 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     if current.is_none_or(|v| proc::agent_at(&world.kids, v.pid).map_or(v.pid, |r| r.1) != p.pid)
         || world.panes.iter().any(|v| v.id == s.id || v.sid == p.sid && !v.id.is_empty())
         || session::elsewhere(&s.id).is_some()
-        || store.sessions(true)?.iter().find(|o| o.id == s.id) != p.previous.as_ref()
+        || store.raw_get_exact(&s.id)?.as_ref() != p.previous.as_ref()
     {
         return Err(t!("接管目标已改变", "adoption target changed").into());
     }

@@ -116,7 +116,7 @@ pub fn run_within(from: &Source, req: &NewReq, _to: Agent, by: Option<Instant>) 
 const SEND_WAIT: Duration = Duration::from_secs(60);
 
 fn send(id: &str, text: &str, wait: Duration) -> Result<(), String> {
-    let store = aca_core::store::Store::open()?;
+    let store = aca_core::store::Store::open_scoped()?;
     aca_core::session::send_fresh(&store, &aca_core::config::load(), id, text, wait)
 }
 

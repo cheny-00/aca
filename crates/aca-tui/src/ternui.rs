@@ -323,7 +323,7 @@ struct World {
 
 fn load() -> Res<World> {
     let cfg = aca_core::config::load();
-    let store = Store::open()?;
+    let store = Store::open_scoped()?;
     let (rows, panes) = status::collect_placed(&store, &cfg, false)?;
     Ok(World { store, cfg, rows, panes })
 }
@@ -384,22 +384,23 @@ fn jump_json(args: &[String]) -> Res<Value> {
     let mut reads = Reads::open(Reads::default_path());
     let visit = opt(args, "--visit").unwrap_or_default();
     let seen = session_at(&w.panes, &visit);
-    if !seen.is_empty() {
+    if !seen.is_empty() && (w.store.is_owner() || w.store.get(&seen).is_ok()) {
         let _ = reads.mark_read(&seen, paths::now(), &|_| true);
         let _ = session::seen(&w.store, &seen);
     }
     // `here`: the session in the block the page is opened over (`--from`) or the sidebar beside (`--here`), else the one
     // just gone to
     let from = opt(args, "--from");
-    let here = match from.clone().or_else(|| opt(args, "--here")) {
+    let raw_here = match from.clone().or_else(|| opt(args, "--here")) {
         Some(block) => session_at(&w.panes, &block),
         None => seen,
     };
+    let here = if raw_here.is_empty() || w.store.is_owner() || w.store.get(&raw_here).is_ok() { raw_here } else { String::new() };
     let pins = Pins::open(Pins::default_path());
     let before = load_letters();
     let (rows, away) = with_tmux(&w);
     let keys = letters(&before, &entries(&rows, &w.panes, &pins, &reads, &away));
-    if keys != before {
+    if w.store.is_owner() && keys != before {
         save_letters(&keys);
     }
     let mut out = page(&rows, &w.panes, &pins, &reads, &keys, &here, &away);
@@ -438,7 +439,7 @@ fn prompt(a: &aca_core::answer::Asking, offer: aca_core::answer::Offer, ts: u64)
 fn inspect(verb: &str, args: &[String]) -> Res<Value> {
     use aca_core::{agent, answer, runtime};
     use aca_records::workdir;
-    let store = Store::open()?;
+    let store = Store::open_scoped()?;
     let cfg = aca_core::config::load();
     let id = args.first().ok_or(t!("需要会话 id", "needs a session id"))?;
     let s = store.get(id)?;
@@ -526,7 +527,7 @@ fn offered(p: &adopt::Plan) -> Value {
 /// know: no hooks until a restart, a conversation not recognized…)
 fn adopt_here(args: &[String]) -> Res<Value> {
     let from = opt(args, "--from").unwrap_or_default();
-    let store = Store::open()?;
+    let store = Store::open_scoped()?;
     let cfg = aca_core::config::load();
     let Some(p) = adopt::offer(&store, &cfg, &from) else {
         return Err(tr!(
@@ -809,10 +810,13 @@ fn group_home(w: &World, g: &str) -> Option<String> {
     w.rows.iter().filter(|r| r.group == g && !r.dir.is_empty()).max_by_key(|r| r.active).map(|r| r.dir.clone())
 }
 
-fn trash_list() -> Value {
+fn trash_list() -> Res<Value> {
     use crate::trash::Trash;
-    let items = Trash::open(Trash::default_path()).items(paths::now());
-    Value::Array(items.iter().map(|i| json!({ "id": i.id, "label": i.name(), "at": i.at, "count": i.taken() })).collect())
+    let store = Store::open_scoped()?;
+    let mut trash = Trash::open(Trash::default_path());
+    trash.retain_visible(&store)?;
+    let items = trash.items(paths::now());
+    Ok(Value::Array(items.iter().map(|i| json!({ "id": i.id, "label": i.name(), "at": i.at, "count": i.taken() })).collect()))
 }
 
 fn pin(args: &[String]) -> Res<Value> {
@@ -912,7 +916,7 @@ fn reference(args: &[String]) -> Res<Value> {
 fn cite(args: &[String]) -> Res<Value> {
     let id = args.first().filter(|a| !a.starts_with('-')).ok_or_else(|| tr!("需要会话 id", "needs a session id"))?;
     let into = opt(args, "--into").ok_or_else(|| tr!("需要 --into 格子", "needs --into BLOCK"))?;
-    let s = Store::open()?.get(id)?;
+    let s = Store::open_scoped()?.get(id)?;
     let text = crate::reference_of(&s.id)
         .ok_or_else(|| tr!("{} 不是登记的 agent 会话,没有引用", "{} isn't a registered agent session: no reference", s.id))?;
     crate::data::paste_into(&into, &text).map_err(String::from)?;
@@ -947,7 +951,7 @@ fn handoff(args: &[String]) -> Res<Value> {
     }
     let mut v: Value = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
     v["from"] = json!(r.id);
-    v["title"] = json!(Store::open()?.get(v["id"].as_str().unwrap_or_default()).map(|s| s.title).unwrap_or_default());
+    v["title"] = json!(Store::open_scoped()?.get(v["id"].as_str().unwrap_or_default()).map(|s| s.title).unwrap_or_default());
     Ok(v)
 }
 
@@ -986,13 +990,14 @@ fn op(args: &[String]) -> Res<Value> {
     use crate::groups::Act;
     use crate::ops::{Job, Outcome, Target};
     use crate::trash::Trash;
+    let store = Store::open_scoped()?;
     let (verb, rest) = args.split_first().map(|(v, r)| (v.as_str(), r)).unwrap_or(("", &[]));
     let need = |name: &str| opt(rest, name).ok_or_else(|| tr!("需要 {name}", "needs {name}"));
     let after = rest.iter().any(|a| a == "--after");
     let profile = crate::data::REGISTERED.to_string();
     // Older sidebar callers do not pass an owner. Resolve again before stopping or archiving.
     if matches!(verb, "stop" | "restart" | "rm") && backend::get().kind() == tern::KIND {
-        let id = Store::open()?.get(&need("--id")?)?.id;
+        let id = store.get(&need("--id")?)?.id;
         let away = backend::in_tmux().contains(&id);
         let owner = if away { tmux::Tmux.kind() } else { tern::KIND };
         if opt(rest, "--at").is_some_and(|at| at != owner) {
@@ -1026,10 +1031,13 @@ fn op(args: &[String]) -> Res<Value> {
         "rename" => Job::Rename { t: target()?, to: need("--to")?, unlock: false },
         "move" => {
             let t = target()?;
-            let store = Store::open()?;
             let from = store.get(&t.id)?.group;
+            let to = need("--to")?;
+            if from != to {
+                store.can_move_session(&from, &to)?;
+            }
             let groups = store.groups().unwrap_or_default().into_iter().map(|g| g.path).collect();
-            Job::Move { t, from, to: need("--to")?, groups, home: String::new() }
+            Job::Move { t, from, to, groups, home: String::new() }
         }
         "stop" => {
             let t = target()?;
@@ -1040,31 +1048,62 @@ fn op(args: &[String]) -> Res<Value> {
         }
         "restart" => Job::Restart { t: target()?, force: false },
         "rm" => Job::Remove { t: target()?, pane: None },
-        "order" => Job::Order { t: target()?, by: need("--by")?, after },
-        "group-new" => Job::Group(Act::Create { group: need("--group")? }),
+        "order" => {
+            let t = target()?;
+            let by = need("--by")?;
+            store.get(&by)?;
+            Job::Order { t, by, after }
+        }
+        "group-new" => {
+            let group = need("--group")?;
+            store.can_create_in_group(&group)?;
+            Job::Group(Act::Create { group })
+        }
         "group-edit" => {
             let group = need("--group")?;
-            let groups = Store::open()?.groups()?;
+            let groups = store.groups()?;
+            if !groups.iter().any(|g| g.path == group) {
+                return Err(tr!("没有分组 {group}", "no group {group}"));
+            }
+            let to = need("--to")?;
+            store.check_group_rename(&group, &to)?;
             let was = groups.iter().find(|g| g.path == group).map(|g| g.default_path.clone()).unwrap_or_default();
             let dir = match rest.iter().any(|a| a == "--dir") {
                 true => Some((was.clone(), home_given(&groups, &group, &was, &opt(rest, "--dir").unwrap_or_default())?)),
                 false => None,
             };
-            Job::Group(Act::Edit { profile: profile.clone(), group, to: need("--to")?, dir })
+            if let Some((_, ref d)) = dir {
+                store.check_dir_free(&group, d)?;
+            }
+            Job::Group(Act::Edit { profile: profile.clone(), group, to, dir })
         }
         "group-rm" => {
             let group = need("--group")?;
+            store.check_group_remove(&group)?;
             // Refuse before touching any sibling if this window cannot archive the whole group.
             let away = backend::in_tmux();
-            if Store::open()?.sessions(false)?.iter().any(|s| crate::groups::within(&s.group, &group) && away.contains(&s.id)) {
+            if store.sessions(false)?.iter().any(|s| crate::groups::within(&s.group, &group) && away.contains(&s.id)) {
                 return Err(t!("请先停止这个分组里的 tmux 对话", "stop this group's tmux sessions first").into());
             }
             Job::Group(Act::Delete { profile: profile.clone(), group })
         }
-        "group-order" => Job::GroupOrder { group: need("--group")?, by: need("--by")?, after },
+        "group-order" => {
+            let group = need("--group")?;
+            let by = need("--by")?;
+            let groups = store.groups()?;
+            if !groups.iter().any(|g| g.path == group) {
+                return Err(tr!("没有分组 {group}", "no group {group}"));
+            }
+            if !groups.iter().any(|g| g.path == by) {
+                return Err(tr!("没有分组 {by}", "no group {by}"));
+            }
+            Job::GroupOrder { group, by, after }
+        }
         "undo" => {
             let id = need("--item")?;
-            let item = Trash::open(Trash::default_path())
+            let mut trash = Trash::open(Trash::default_path());
+            trash.retain_visible(&store)?;
+            let item = trash
                 .get(&id)
                 .filter(|item| !item.expired(paths::now()))
                 .cloned()
@@ -1109,7 +1148,7 @@ pub fn run(args: &[String]) -> i32 {
     let out = match verb {
         "jump" => jump_json(rest),
         "next" => next(rest),
-        "trash" => Ok(trash_list()),
+        "trash" => trash_list(),
         "info" | "reply" | "diff" => inspect(verb, rest),
         "go" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| go(id, &opt(rest, "--from").unwrap_or_default())),
         "hop" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| hop(id)),

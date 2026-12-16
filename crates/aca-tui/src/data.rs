@@ -753,7 +753,7 @@ pub struct GroupHints {
 }
 
 pub fn group_hints() -> GroupHints {
-    let groups = Store::open().and_then(|s| s.groups()).unwrap_or_default();
+    let groups = Store::open_scoped().and_then(|s| s.groups()).unwrap_or_default();
     // The default dir is normalized first, like `aca new -g .` (that's what store::group_by_dir compares)
     GroupHints { groups: groups.into_iter().map(|g| (g.path, paths::real(&g.default_path))).collect() }
 }
@@ -761,7 +761,7 @@ pub fn group_hints() -> GroupHints {
 /// group's siblings (those under the same parent, itself included), in list order; None = no such group.
 /// ⇧↑ ⇧↓ moving a group counts positions by this
 pub fn group_siblings(group: &str) -> Option<Vec<String>> {
-    let groups = Store::open().and_then(|s| s.groups()).ok()?;
+    let groups = Store::open_scoped().and_then(|s| s.groups()).ok()?;
     let rows: Vec<(String, i64)> = groups.into_iter().map(|g| (g.path, g.order)).collect();
     siblings(&rows, group)
 }
@@ -784,7 +784,7 @@ fn expand(d: &str) -> String {
 
 /// Registered project dirs (archived ones too), newest registered first (candidates when picking a dir in `N`)
 pub fn project_dirs() -> Vec<String> {
-    let Ok(store) = Store::open() else { return vec![] };
+    let Ok(store) = Store::open_scoped() else { return vec![] };
     let mut rows: Vec<(u64, String)> =
         store.sessions(true).unwrap_or_default().into_iter().filter(|s| !s.dir.is_empty()).map(|s| (s.created, s.dir)).collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -849,20 +849,31 @@ pub fn collect_first() -> Vec<Session> {
     gather(false, true)
 }
 
-/// Read-only snapshot collection for `aca ui -l --json`: skips title syncing, turn-end reconciliation, and schedule scans
-/// so listing never mutates session titles, runtime status, read marks, or events.
-pub(crate) fn collect_readonly() -> Vec<Session> {
-    gather(false, false)
+fn gather(schedules: bool, reconcile: bool) -> Vec<Session> {
+    let Ok(st) = Store::open_scoped() else { return vec![] };
+    collect_for(&st, schedules, reconcile)
 }
 
-fn gather(schedules: bool, reconcile: bool) -> Vec<Session> {
+pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Session> {
     let now = paths::now();
     let cfg = aca_core::config::load();
-    let (sessions, groups, routers) = match Store::open() {
-        Ok(st) => (st.sessions(false).unwrap_or_default(), st.groups().unwrap_or_default(), st.routers().unwrap_or_default()),
-        Err(_) => (vec![], vec![], vec![]),
-    };
-    let panes = backend::get().panes();
+    let (sessions, groups, routers) = (
+        store.sessions(false).unwrap_or_default(),
+        store.groups().unwrap_or_default(),
+        store.routers().unwrap_or_default(),
+    );
+    let mut panes = backend::get().panes();
+    // Drop panes belonging to hidden registered sessions before capture and build so they never surface as plain tmux sessions.
+    if !store.is_owner() {
+        let visible: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let raw = store.raw_session_ids(true).unwrap_or_default();
+        let hidden_sids: HashSet<String> = panes
+            .iter()
+            .filter(|p| !p.id.is_empty() && raw.contains(&p.id) && !visible.contains(p.id.as_str()))
+            .map(|p| p.sid.clone())
+            .collect();
+        panes.retain(|p| !hidden_sids.contains(&p.sid) && (p.id.is_empty() || !raw.contains(&p.id) || visible.contains(p.id.as_str())));
+    }
     // Record pane titles whose title changed first (so the state files read below are current); no need to relist when the
     // session name follows, since registered sessions aren't identified by session name
     if reconcile {
@@ -905,13 +916,24 @@ fn gather(schedules: bool, reconcile: bool) -> Vec<Session> {
     // The groups' routers, each with its thread. The threads are read off the event stream: all of it the first time (so not
     // for the first screen), then only what was appended
     let ids: Vec<String> = routers.into_iter().map(|(_, id)| id).collect();
-    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
-    if schedules {
-        threads.refresh(&ids);
-    }
-    for s in out.iter_mut().filter(|s| s.sub.is_none() && ids.contains(&s.deck_id)) {
-        s.router = true;
-        s.thread = threads.of(&s.deck_id).to_vec();
+    if !store.is_owner() {
+        let mut threads = aca_core::thread::Threads::new();
+        if schedules {
+            threads.refresh(&ids);
+        }
+        for s in out.iter_mut().filter(|s| s.sub.is_none() && ids.contains(&s.deck_id)) {
+            s.router = true;
+            s.thread = aca_core::thread::filter_entries(store, store.actor(), threads.of(&s.deck_id).to_vec()).unwrap_or_default();
+        }
+    } else {
+        let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        if schedules {
+            threads.refresh(&ids);
+        }
+        for s in out.iter_mut().filter(|s| s.sub.is_none() && ids.contains(&s.deck_id)) {
+            s.router = true;
+            s.thread = threads.of(&s.deck_id).to_vec();
+        }
     }
     out
 }

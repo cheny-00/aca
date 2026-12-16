@@ -61,8 +61,9 @@ pub struct Info {
 
 /// Read: the catalog (what should be mounted), the status the running one reports, call records, config.toml's `[mcps.*]`
 pub fn load() -> Info {
-    let status = gateway::ctl(json!({ "cmd": "status" })).ok();
-    let usage = gateway::usage();
+    let owner = aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner());
+    let status = owner.then(|| gateway::ctl(json!({ "cmd": "status" })).ok()).flatten();
+    let usage = if owner { gateway::usage() } else { HashMap::new() };
     let cfg: toml::Table =
         std::fs::read_to_string(aca_core::paths::config_dir().join("config.toml")).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
     let mcps: Vec<(String, String, bool)> = cfg
@@ -294,7 +295,9 @@ impl Overlay for Page {
                 self.reload();
             }
             KeyCode::Char('z') => {
-                if let Some(r) = self.cur() {
+                if !aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner()) {
+                    fx.say(t!("只有所有者可以查看 gateway 日志", "only the owner can view gateway logs"));
+                } else if let Some(r) = self.cur() {
                     let log = gateway::log_of(&aca_core::plugin::mount::safe(&r.name));
                     if log.exists() {
                         fx.external = Some(crate::view::External::View { path: log.to_string_lossy().into_owned(), line: 1, temp: false });

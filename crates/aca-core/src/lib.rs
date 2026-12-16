@@ -26,6 +26,7 @@
 //! the interface: that's the job of the `aca` (CLI), `aca-records` and `aca-tui` (interface) crates, which
 //! sit above it.
 
+pub mod acl;
 pub mod adopt;
 pub mod agent;
 pub mod answer;

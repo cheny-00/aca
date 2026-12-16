@@ -302,6 +302,60 @@ pub fn list(id: &str) -> Res<Vec<(Msg, Stage)>> {
         .collect())
 }
 
+/// All messages visible for `target`, hiding blocked pending mail and blocked notices under live group visibility.
+pub fn list_for(store: &Store, target: &Session) -> Res<Vec<(Msg, Stage)>> {
+    let policy = store.visibility_policy()?;
+    let mut items = list(&target.id)?;
+    if !store.is_owner() {
+        items.retain(|(m, st)| {
+            if *st != Stage::Got || m.kind == "notice" || m.what == "task.done" {
+                is_deliverable(store, &policy, target, m)
+            } else {
+                true
+            }
+        });
+    }
+    Ok(items)
+}
+
+fn is_deliverable(store: &Store, policy: &crate::acl::GroupPolicy, target: &Session, m: &Msg) -> bool {
+    if m.from == "you" || m.from == target.id {
+        return true;
+    }
+    let src = store.raw_get_exact(&m.from).ok().flatten();
+    if m.kind == "notice" || m.what == "task.done" {
+        return src.is_some_and(|s| policy.can_deliver_notice(&target.group, &s.group));
+    }
+    match src {
+        Some(s) => policy.can_deliver_message(Some(&s.group), &target.group),
+        None => policy.effective_visibility(&target.group) == crate::acl::Visibility::Share,
+    }
+}
+
+fn filter_deliverable(store: &Store, target: &Session, msgs: &mut Vec<Msg>) -> Res<()> {
+    let policy = store.visibility_policy()?;
+    msgs.retain(|m| is_deliverable(store, &policy, target, m));
+    Ok(())
+}
+
+fn pending_deliverable(store: &Store, target: &Session) -> Res<Vec<Msg>> {
+    let mut mail = try_pending(&target.id)?;
+    filter_deliverable(store, target, &mut mail)?;
+    Ok(mail)
+}
+
+fn visible_parent(store: &Store, s: &Session) -> String {
+    if s.parent.is_empty() {
+        return String::new();
+    }
+    let Ok(policy) = store.visibility_policy() else { return String::new() };
+    let actor = crate::acl::Actor::session(&s.id, &s.group);
+    match store.raw_get_exact(&s.parent).ok().flatten() {
+        Some(p) if policy.can_see_session(&actor, &p.group) => s.parent.clone(),
+        _ => String::new(),
+    }
+}
+
 /// Not delivered yet: hasn't reached the other side and isn't queued; a scheduled one counts only once it's due
 pub fn pending(id: &str) -> Vec<Msg> {
     local_pending(id).unwrap_or_default()
@@ -310,15 +364,18 @@ pub fn pending(id: &str) -> Vec<Msg> {
 /// Queue mail is never released via bell, handoff or typing. Only wait may acknowledge a matching pending notice.
 /// Empty legacy targets cannot be retroactively associated with a Queue launch.
 fn local_pending(id: &str) -> Res<Vec<Msg>> {
-    let s = Store::open()?.get(id)?;
-    if s.id != id || !matches!(agent::of(&crate::config::load(), &s)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
+    let store = Store::open()?;
+    let Some(s) = store.raw_get_exact(id)? else {
+        return Err(tr!("没有会话 {id}", "no session {id}"));
+    };
+    if !matches!(agent::of(&crate::config::load(), &s)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
         return Ok(vec![]);
     }
-    eligible(&s, None)
+    eligible_with(&store, &s, None)
 }
 
-fn eligible(s: &Session, queue: Option<&Run>) -> Res<Vec<Msg>> {
-    let mut mail = try_pending(&s.id)?;
+fn eligible_with(store: &Store, s: &Session, queue: Option<&Run>) -> Res<Vec<Msg>> {
+    let mut mail = pending_deliverable(store, s)?;
     mail.retain(|m| {
         m.to == s.id
             && match queue {
@@ -337,6 +394,14 @@ fn try_pending(id: &str) -> Res<Vec<Msg>> {
 /// Scheduled and not due yet, the earliest first (marked ◷ in the list; a session that has any isn't stopped while idle)
 pub fn scheduled(id: &str) -> Vec<Msg> {
     let mut v: Vec<Msg> = list(id).unwrap_or_default().into_iter().filter(|(_, s)| *s == Stage::Scheduled).map(|(m, _)| m).collect();
+    if !v.is_empty() {
+        let Ok(store) = Store::open() else { return vec![] };
+        let Ok(policy) = store.visibility_policy() else { return vec![] };
+        match store.raw_get_exact(id).ok().flatten() {
+            Some(target) => v.retain(|m| is_deliverable(&store, &policy, &target, m)),
+            None => return vec![],
+        }
+    }
     v.sort_by_key(|m| m.at);
     v
 }
@@ -351,7 +416,9 @@ pub fn scheduled_as_due(id: &str) -> Vec<Due> {
 
 /// Whether there's anything to wake it for
 pub fn wants_wake(id: &str) -> bool {
-    try_pending(id).is_ok_and(|mail| mail.iter().any(|m| m.wake))
+    let Ok(store) = Store::open() else { return false };
+    let Ok(Some(s)) = store.raw_get_exact(id) else { return false };
+    pending_deliverable(&store, &s).is_ok_and(|mail| mail.iter().any(|m| m.wake))
 }
 
 /// Puts a message into `m.to`'s inbox, filling in the id and time; if the same sender said too much within 10 minutes,
@@ -415,7 +482,7 @@ pub fn native(to: &str, got: Vec<agent::Native>) {
     if got.is_empty() {
         return;
     }
-    let senders = with_socket();
+    let senders = with_socket(to);
     let Ok(_l) = lock(to) else { return };
     let Ok(msgs) = all(to) else { return };
     let mut new: Vec<Msg> = vec![];
@@ -452,12 +519,19 @@ pub fn native(to: &str, got: Vec<agent::Native>) {
 
 /// The sessions whose Claude has told aca its inbox socket, the most recently active first (a socket's name is a process id,
 /// and one can be reused by a later process)
-fn with_socket() -> Vec<(Session, Run)> {
+fn with_socket(to: &str) -> Vec<(Session, Run)> {
     let Ok(store) = Store::open() else { return vec![] };
+    let Ok(policy) = store.visibility_policy() else { return vec![] };
+    let target = store.raw_get_exact(to).ok().flatten();
     let mut v: Vec<(Session, Run)> = store
-        .sessions(false)
+        .raw_sessions(false)
         .unwrap_or_default()
         .into_iter()
+        .filter(|s| {
+            target
+                .as_ref()
+                .is_some_and(|t| policy.can_see_session(&crate::acl::Actor::session(&t.id, &t.group), &s.group))
+        })
         .map(|s| {
             let r = runtime::load(&s.id);
             (s, r)
@@ -818,6 +892,7 @@ fn notice_text(id: &str, ev: &str, r: &Run) -> String {
 
 /// A hook's notices, one per watched ticket and at most one ordinary parent notice.
 fn notices(store: &Store, s: &Session, r: &Run, ev: &str, short: &str, cfg: &Config) -> Vec<Msg> {
+    let Ok(policy) = store.visibility_policy() else { return vec![] };
     let notice = |to: String, what: &str, text| Msg {
         from: s.id.clone(),
         who: who(s, r),
@@ -831,7 +906,12 @@ fn notices(store: &Store, s: &Session, r: &Run, ev: &str, short: &str, cfg: &Con
     let mut out = vec![];
     for t in store.watched_by_worker(&s.id).unwrap_or_default() {
         let Some(to) = crate::task::recipient(store, &t) else { continue };
-        if to == s.id || store.get(&to).is_ok_and(|p| crate::sandbox::cage_of_session(cfg, &p).is_some()) {
+        let Some(dest) = store.raw_get_exact(&to).ok().flatten() else { continue };
+        if to == s.id
+            || !policy.can_deliver_notice(&dest.group, &s.group)
+            || !policy.can_deliver_notice(&dest.group, &t.group)
+            || crate::sandbox::cage_of_session(cfg, &dest).is_some()
+        {
             continue;
         }
         let state = match ev {
@@ -848,8 +928,9 @@ fn notices(store: &Store, s: &Session, r: &Run, ev: &str, short: &str, cfg: &Con
         out.push(notice(to, &format!("task.{ev}"), text));
     }
     if wanted(&r.notify, &cfg.inbox.notify, short)
-        && let Ok(parent) = store.get(&s.parent)
+        && let Some(parent) = store.raw_get_exact(&s.parent).ok().flatten()
         && parent.id != s.id
+        && policy.can_deliver_notice(&parent.group, &s.group)
         && !out.iter().any(|m| m.to == parent.id)
         && (ev == "agent.exited" || !store.task_routers(&s.id, None).is_ok_and(|routers| routers.contains(&parent.id)))
         && crate::sandbox::cage_of_session(cfg, &parent).is_none()
@@ -868,9 +949,9 @@ pub fn notify(id: &str, ev: &str, cfg: &Config) {
         _ => return,
     };
     let Ok(store) = Store::open() else { return };
-    let Ok(s) = store.get(id) else { return };
+    let Ok(Some(s)) = store.raw_get_exact(id) else { return };
     for mut msg in notices(&store, &s, &runtime::load(id), ev, short, cfg) {
-        let Ok(to) = store.get(&msg.to) else { continue };
+        let Ok(Some(to)) = store.raw_get_exact(&msg.to) else { continue };
         if bind_target(cfg, &to, &mut msg).is_err() {
             continue;
         }
@@ -1123,7 +1204,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     let shift = crate::router::shift_lock(store, cfg, &s)?;
     let slot = backend::find(&s.id);
     let pane = slot.as_ref().filter(|p| !p.dead);
-    let mut msgs = try_pending(&s.id)?;
+    let mut msgs = pending_deliverable(store, &s)?;
     if !msgs.iter().any(|m| m.wake) {
         return Ok(Sent::Nothing);
     }
@@ -1137,7 +1218,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
         if runtime::load(&s.id).opening_mail.is_some() {
             return Ok(Sent::Held(t!("等新一班接收交接", "waiting for the new shift to receive its handoff").into()));
         }
-        msgs = try_pending(&s.id)?;
+        msgs = pending_deliverable(store, &s)?;
         if !msgs.iter().any(|m| m.wake) {
             return Ok(Sent::Nothing);
         }
@@ -1149,6 +1230,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     {
         return held(&why);
     }
+    let parent = visible_parent(store, &s);
     match agent.delivery() {
         Delivery::Keep => {
             held(t!("它是 shell,不会输入到其中;可在 aca inbox 中查看", "it's a shell, nothing is typed into it; see aca inbox"))
@@ -1157,7 +1239,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
         Delivery::Bell if r.bell => {
             // A concurrent sender or FileChanged hook may have taken the first snapshot.
             let _mail = lock(&s.id)?;
-            let mut msgs = eligible(&s, None)?;
+            let mut msgs = eligible_with(store, &s, None)?;
             let ids: Vec<String> = msgs.iter().filter(|m| m.wake).map(|m| m.id.clone()).collect();
             if ids.is_empty() {
                 return Ok(Sent::Nothing);
@@ -1165,7 +1247,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
             msgs.retain(Msg::carries_user_words);
             // A connected bell may take over only before a paste is attempted.
             if !msgs.is_empty()
-                && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) = type_in_locked(cfg, &s, &*agent, pane.unwrap(), &msgs, true)
+                && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) = type_in_locked(cfg, &s, &parent, &*agent, pane.unwrap(), &msgs, true)
             {
                 return Ok(sent);
             }
@@ -1209,11 +1291,11 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
                 if current.conv != r.conv || !pane.is_some_and(|p| queue_target(&s, &current, &p.pane)) {
                     return held(t!("目标对话已改变", "target thread changed"));
                 }
-                msgs = eligible(&s, Some(&current))?;
+                msgs = eligible_with(store, &s, Some(&current))?;
                 if !msgs.iter().any(|m| m.wake) {
                     return held(t!("没有匹配此对话的消息", "no pending message for this thread"));
                 }
-                reserve_queue(&s.id, &r.conv, &msgs, &render_as_input(&msgs, paths::now(), &s.parent))?
+                reserve_queue(&s.id, &r.conv, &msgs, &render_as_input(&msgs, paths::now(), &parent))?
             };
             if enqueue(cfg, &s, &*agent, &r.conv, &wire).is_err() {
                 return Ok(Sent::Unconfirmed);
@@ -1226,11 +1308,11 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
             // fresh batch, type it and mark it under the lock, as the doorbell does, so each goes in once
             Some(p) => {
                 let _mail = lock(&s.id)?;
-                let msgs = eligible(&s, None)?;
+                let msgs = eligible_with(store, &s, None)?;
                 if !msgs.iter().any(|m| m.wake) {
                     return Ok(Sent::Nothing);
                 }
-                type_in_locked(cfg, &s, &*agent, p, &msgs, retry)
+                type_in_locked(cfg, &s, &parent, &*agent, p, &msgs, retry)
             }
         },
     }
@@ -1293,7 +1375,7 @@ pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, owner: &dyn backend:
 
 /// Delivers by typing: only types when it's idle, you aren't typing in that pane, and the input box has no unsent text of
 /// yours; otherwise look again after a while
-fn type_in_locked(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
+fn type_in_locked(cfg: &Config, s: &Session, parent: &str, agent: &dyn Agent, pane: &backend::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
     let why = match status::one(cfg, s, true).state {
         State::Running => return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn")),
         State::Ask => {
@@ -1313,7 +1395,7 @@ fn type_in_locked(cfg: &Config, s: &Session, agent: &dyn Agent, pane: &backend::
         }
         return Ok(Sent::Held(why.into()));
     }
-    let input = render_as_input(msgs, paths::now(), &s.parent);
+    let input = render_as_input(msgs, paths::now(), parent);
     // Callers hold the inbox lock across this reservation and the terminal side effect.
     // A backend error may follow a partial paste. Never try another transport.
     let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
@@ -1350,7 +1432,13 @@ fn bind_target(cfg: &Config, to: &Session, msg: &mut Msg) -> Res<()> {
 /// moment, and it may be sent to yourself (to wake yourself up later). `via`: the channel your words came in through,
 /// named by whatever relays them (empty = none); only what is sent from outside a session can name one
 pub fn send(store: &Store, cfg: &Config, to: &str, text: &str, at: u64, via: &str) -> Res<(Msg, Sent)> {
-    let me = std::env::var("ACA_SESSION_ID").ok().filter(|x| !x.is_empty()).and_then(|x| store.get(&x).ok());
+    let me = if let Some(s) = store.caller_session() {
+        Some(s)
+    } else if !store.is_owner() {
+        None
+    } else {
+        std::env::var("ACA_SESSION_ID").ok().filter(|x| !x.is_empty()).and_then(|x| store.raw_get_exact(&x).ok().flatten())
+    };
     send_as(store, cfg, me, to, text, at, via)
 }
 
@@ -1360,7 +1448,7 @@ pub fn send_as(store: &Store, cfg: &Config, me: Option<Session>, to: &str, text:
     send_message(store, cfg, me, to, Msg { text: text.into(), at, via: via.into(), ..Default::default() })
 }
 
-pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to: &str, mut msg: Msg) -> Res<(Msg, Sent)> {
+pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_key: &str, mut msg: Msg) -> Res<(Msg, Sent)> {
     let (via, at) = (msg.via.as_str(), msg.at);
     if !via.is_empty() {
         // A session's own messages say who sent them already; a channel is where the user's words came from
@@ -1369,7 +1457,8 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to:
         }
         crate::plugin::Channel::check_name(via)?;
     }
-    let to = match to {
+    let policy = store.visibility_policy()?;
+    let to = match to_key {
         "parent" => {
             let me = me.as_ref().ok_or(t!(
                 "parent 指派出当前会话的那个会话:只能在会话中使用",
@@ -1381,6 +1470,17 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to:
         }
         key => store.get(key)?,
     };
+    if let Some(m) = &me {
+        let allowed = policy.can_see_session(&crate::acl::Actor::session(&m.id, &m.group), &to.group)
+            && (msg.what != "task.done" || policy.can_deliver_notice(&to.group, &m.group));
+        if !allowed {
+            return if to_key == "parent" {
+                Err(t!("当前会话没有 parent(不是被派出的会话)", "this session has no parent (it wasn't dispatched)").into())
+            } else {
+                Err(tr!("没有会话 {to_key}", "no session {to_key}"))
+            };
+        }
+    }
     // A cage is closed (see crate::sandbox): you can talk to its sessions, other sessions can't (unless it takes work in)
     if let (Some(m), Some((name, _))) = (&me, crate::sandbox::cage_of_session(cfg, &to).filter(|(_, b)| !b.delegate))
         && m.id != to.id
@@ -1474,10 +1574,9 @@ pub fn take_cmd() -> i32 {
 
 fn take_bell(id: &str) -> Res<Option<String>> {
     let store = Store::open()?;
-    let me = store.get(id)?;
-    if me.id != id {
+    let Some(me) = store.raw_get_exact(id)? else {
         return Err(t!("收件箱需要完整会话 id", "inbox requires the full session id").into());
-    }
+    };
     let _shift = crate::router::shift_lock(&store, &crate::config::load(), &me)?;
     let r = runtime::load(id);
     if !r.current_shift() {
@@ -1503,7 +1602,9 @@ fn take_bell(id: &str) -> Res<Option<String>> {
             r.bell_via = Some(r.turn_via.clone());
         }
     });
-    Ok(Some(render_bell(&got, paths::now(), &me.parent, hears_done(&crate::config::load(), &me), router)))
+    let parent = visible_parent(&store, &me);
+    let hears = !parent.is_empty() && hears_done(&crate::config::load(), &me);
+    Ok(Some(render_bell(&got, paths::now(), &parent, hears, router)))
 }
 
 /// `aca inbox watch`: the extra one run on Claude's SessionStart and CwdChanged. Replies with `watchPaths` so it watches
@@ -1596,7 +1697,7 @@ impl Outcome {
 /// Whether a session counts as "done waiting" right now. `since` = when waiting started: in the first few seconds, a
 /// finish has to come after waiting started (a prompt just sent hasn't become "running" yet, so it still looks like the
 /// last turn's "finished"); with messages still undelivered, it hasn't started yet
-fn outcome(cfg: &Config, s: &Session, since: u64, now: u64) -> Option<Outcome> {
+fn outcome(store: &Store, cfg: &Config, s: &Session, since: u64, now: u64) -> Option<Outcome> {
     // Read the screen: Claude sends no hook when interrupted with Esc, so going by hooks alone it would be "running" forever
     let (pane, r, seen) = status::observe(cfg, s, true);
     let (state, _, _) = status::merge(pane.as_ref(), &r, seen.as_ref(), now);
@@ -1612,13 +1713,16 @@ fn outcome(cfg: &Config, s: &Session, since: u64, now: u64) -> Option<Outcome> {
             if pane.and_then(|p| r.codex_turn(p.pid)).is_some_and(|t| t != runtime::CodexTurn::Done) {
                 return None;
             }
+            let Ok(policy) = store.visibility_policy() else { return Some(Outcome::Failed) };
             let Ok(items) = list(&s.id) else { return Some(Outcome::Failed) };
             // An uncertain paste cannot make progress on its own. A later turn can still finish
             // normally without changing the older message's delivery record.
             if items.iter().any(|(m, st)| m.wake && *st == Stage::Unconfirmed && m.ts >= r.turn) {
                 return Some(Outcome::Failed);
             }
-            let busy = items.iter().any(|(m, st)| m.wake && !matches!(st, Stage::Got | Stage::Unconfirmed));
+            let busy = items
+                .iter()
+                .any(|(m, st)| m.wake && !matches!(st, Stage::Got | Stage::Unconfirmed) && is_deliverable(store, &policy, s, m));
             let never = r.turn == 0 && r.done == 0;
             let early = now.saturating_sub(since) < 3 && r.done < since;
             // Ended the turn with background tasks still running (Claude): it's woken for a new turn when they end, so it
@@ -1637,18 +1741,25 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
     if sessions.is_empty() {
         return Err(t!("需要会话", "needs a session").into());
     }
-    let caller = std::env::var("ACA_SESSION_ID")
-        .ok()
-        .and_then(|id| store.get(&id).ok().filter(|s| s.id == id))
+    let caller = store
+        .caller_session()
+        .or_else(|| {
+            store.is_owner().then(|| {
+                std::env::var("ACA_SESSION_ID").ok().and_then(|id| store.raw_get_exact(&id).ok().flatten())
+            }).flatten()
+        })
         .map(|s| (runtime::load(&s.id), s));
     let since = paths::now();
     let t = Instant::now();
     let mut done: Vec<Option<Outcome>> = vec![None; sessions.len()];
     loop {
         let now = paths::now();
-        for (s, d) in sessions.iter().zip(done.iter_mut()) {
+        for ((key, s), d) in keys.iter().zip(sessions.iter()).zip(done.iter_mut()) {
+            if !store.is_owner() && !store.can_see_session_live(&s.id)? {
+                return Err(tr!("没有会话 {key}", "no session {key}"));
+            }
             if d.is_none() {
-                *d = outcome(cfg, s, since, now);
+                *d = outcome(store, cfg, s, since, now);
             }
         }
         let finished = done.iter().filter(|d| d.is_some()).count();
@@ -1667,6 +1778,12 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
     if let Some((before, me)) = caller {
         // Give the worker hook time to post, then check eligibility and acknowledge under the same lock.
         std::thread::sleep(Duration::from_millis(600));
+        let Some(me) = store.raw_get_exact(&me.id)? else {
+            if !store.is_owner() {
+                return Err(t!("无法确认调用者身份", "can't verify the caller").into());
+            }
+            return Ok(out);
+        };
         let _mail = lock(&me.id)?;
         let mail = if agent::of(cfg, &me)?.0.delivery() == Delivery::Queue {
             let r = runtime::load(&me.id);
@@ -1679,9 +1796,9 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             {
                 return Ok(out);
             }
-            eligible(&me, Some(&r))?
+            eligible_with(store, &me, Some(&r))?
         } else {
-            local_pending(&me.id)?
+            eligible_with(store, &me, None)?
         };
         let mut ids = vec![];
         for (worker, outcome) in &out {
@@ -2129,5 +2246,62 @@ mod tests {
         assert!(sgr_dim("2", false) && sgr_dim("1;2", false) && !sgr_dim("0", true) && !sgr_dim("22", true) && !sgr_dim("", true));
         assert!(!sgr_dim("38;5;2", false) && sgr_dim("38;5;8;2", false));
         assert_eq!(plain("\x1b[1m›\x1b[0m hi"), "› hi");
+    }
+
+    #[test]
+    fn v03_a1_notices_and_deliverability_respect_live_group_visibility() {
+        let store = Store::memory();
+        store.group_create("A", "").unwrap();
+        store.group_create("B", "").unwrap();
+        store.group_create("C", "").unwrap();
+        store.group_set_visibility("B", crate::acl::Visibility::Private).unwrap();
+        store.group_set_visibility("C", crate::acl::Visibility::Private).unwrap();
+
+        let mk = |id: &str, group: &str, parent: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: group.into(),
+            tool: "shell".into(),
+            parent: parent.into(),
+            ..Session::default()
+        };
+        let a1 = mk("a1", "A", "");
+        let b1 = mk("b1", "B", "a1");
+        let b2 = mk("b2", "B", "b1");
+        let a_child = mk("a2", "A", "b1");
+        let c1 = mk("c1", "C", "b1");
+        for s in [&a1, &b1, &b2, &a_child, &c1] {
+            store.insert(s).unwrap();
+        }
+        let cfg = Config::default();
+        let r = Run { notify: "all".into(), last: "done".into(), ..Run::default() };
+
+        // Private worker b1 MUST NOT send parent notices to share parent a1.
+        assert!(notices(&store, &b1, &r, "turn.done", "done", &cfg).is_empty());
+        // Intra-group private b2 -> b1 notice IS allowed.
+        assert_eq!(notices(&store, &b2, &r, "turn.done", "done", &cfg).len(), 1);
+        // One-way: share child a2 -> private parent b1 notice IS allowed (B can see A).
+        assert_eq!(notices(&store, &a_child, &r, "turn.done", "done", &cfg).len(), 1);
+        // Cross-private: C worker c1 -> B parent b1 MUST NOT send notice.
+        assert!(notices(&store, &c1, &r, "turn.done", "done", &cfg).is_empty());
+
+        // Live deliverability check after group turned private (stale pending mail / late replies).
+        let policy = store.visibility_policy().unwrap();
+        let from_a_to_b = Msg { from: "a1".into(), to: "b1".into(), kind: "msg".into(), wake: true, ..Msg::default() };
+        assert!(!is_deliverable(&store, &policy, &b1, &from_a_to_b));
+        let late_notice_b_to_a = Msg { from: "b1".into(), to: "a1".into(), kind: "notice".into(), wake: true, ..Msg::default() };
+        assert!(!is_deliverable(&store, &policy, &a1, &late_notice_b_to_a));
+        let late_task_done_b_to_a =
+            Msg { from: "b1".into(), to: "a1".into(), kind: "msg".into(), what: "task.done".into(), wake: true, ..Msg::default() };
+        assert!(!is_deliverable(&store, &policy, &a1, &late_task_done_b_to_a));
+        // Allowed: Owner -> private, self-scheduled, intra-group private, one-way private -> share msg.
+        let from_owner = Msg { from: "you".into(), to: "b1".into(), kind: "msg".into(), wake: true, ..Msg::default() };
+        let self_sched = Msg { from: "b1".into(), to: "b1".into(), kind: "msg".into(), wake: true, ..Msg::default() };
+        let intra = Msg { from: "b2".into(), to: "b1".into(), kind: "msg".into(), wake: true, ..Msg::default() };
+        let one_way = Msg { from: "b1".into(), to: "a1".into(), kind: "msg".into(), wake: true, ..Msg::default() };
+        assert!(is_deliverable(&store, &policy, &b1, &from_owner));
+        assert!(is_deliverable(&store, &policy, &b1, &self_sched));
+        assert!(is_deliverable(&store, &policy, &b1, &intra));
+        assert!(is_deliverable(&store, &policy, &a1, &one_way));
     }
 }

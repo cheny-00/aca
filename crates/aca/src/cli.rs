@@ -144,7 +144,9 @@ fn print_rows_zh(rows: &[Row]) {
 
 fn context(store: &Store, key: Option<String>, source: &str) -> Res<Context> {
     // When not given, it's "the session I'm in now": called by an agent itself, or from a window you opened in its tmux session
-    let key = key.or_else(|| std::env::var("ACA_SESSION_ID").ok().filter(|s| !s.is_empty())).or_else(here);
+    let key = key
+        .or_else(|| store.caller_id().map(str::to_string))
+        .or_else(|| store.is_owner().then(here).flatten());
     let Some(key) = key else { return Ok(Context { source: source.into(), ..Default::default() }) };
     let s = store.get(&key)?;
     let (tmux, pane) = backend::find(&s.id).map(|p| (p.sid, p.pane)).unwrap_or_default();
@@ -223,11 +225,13 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                 println!("⚠ {n}");
             }
             // Hooks or timers that failed to run last time, gateway services that stopped
-            let now = paths::now();
-            for p in plugin::health::problems() {
-                println!("⚠ {}:{}(aca plugin log {})", p.plugin, p.text(now), p.plugin);
+            if store.is_owner() {
+                let now = paths::now();
+                for p in plugin::health::problems() {
+                    println!("⚠ {}:{}(aca plugin log {})", p.plugin, p.text(now), p.plugin);
+                }
             }
-            let stale = plugin::mount::stale();
+            let stale = plugin::mount::stale_in(store);
             if !stale.is_empty() {
                 let names: Vec<String> = stale.iter().map(|(id, t)| format!("「{t}」({})", &id[..id.len().min(8)])).collect();
                 println!(
@@ -535,7 +539,12 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             return Ok(if ok { 0 } else { 1 });
         }
         "gateway" => match a.maybe().as_deref().unwrap_or("status") {
-            "status" => println!("{}", gateway::status_text()),
+            "status" => {
+                if !store.is_owner() {
+                    return Err(t!("只有所有者可以查看 gateway 状态", "only the owner can view gateway status").into());
+                }
+                println!("{}", gateway::status_text());
+            }
             "stop" => {
                 gateway::ctl(json!({ "cmd": "stop" }))?;
                 println!(
@@ -555,6 +564,9 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                 );
             }
             "log" => {
+                if !store.is_owner() {
+                    return Err(t!("只有所有者可以查看 gateway 日志", "only the owner can view gateway logs").into());
+                }
                 let name = a.next(Tr::new("服务名", "a server name"))?;
                 print!("{}", std::fs::read_to_string(gateway::log_of(&name)).unwrap_or_default());
             }
@@ -663,7 +675,12 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             }
             return plugin::open_pane(&p, &pane, placement.as_deref(), client.as_deref(), &context(store, session, "cli")?);
         }
-        "log" => print!("{}", std::fs::read_to_string(plugin::log_file(&a.next(PLUGIN_ID)?)).unwrap_or_default()),
+        "log" => {
+            if !store.is_owner() {
+                return Err(t!("只有所有者可以查看插件日志", "only the owner can view plugin logs").into());
+            }
+            print!("{}", std::fs::read_to_string(plugin::log_file(&a.next(PLUGIN_ID)?)).unwrap_or_default());
+        }
         other => {
             SHORT.store(true, Ordering::Relaxed);
             return Err(tr!("aca plugin 没有子命令 {other}", "aca plugin has no {other}"));
@@ -672,15 +689,78 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
     Ok(0)
 }
 
+fn event_visible(
+    store: &Store,
+    policy: &aca_core::acl::GroupPolicy,
+    visible_ids: &std::collections::HashSet<String>,
+    line: &str,
+) -> bool {
+    if store.is_owner() {
+        return true;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+    let actor = store.actor();
+    let check_id = |id: &str| id.is_empty() || id == "you" || visible_ids.contains(id);
+    if let Some(sid) = v.get("session").and_then(|x| x.as_str())
+        && !sid.is_empty()
+        && !visible_ids.contains(sid)
+    {
+        return false;
+    }
+    if let Some(group) = v.get("group").and_then(|x| x.as_str())
+        && !group.is_empty()
+        && !policy.can_see_group(actor, group)
+    {
+        return false;
+    }
+    let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+    if let Some(from) = v.get("from").and_then(|x| x.as_str())
+        && !from.is_empty()
+    {
+        if ev == "session.moved" {
+            if !policy.can_see_group(actor, from) {
+                return false;
+            }
+        } else if !check_id(from) {
+            return false;
+        }
+    }
+    for key in ["parent", "fork_of", "by", "assignee", "reviewer"] {
+        if let Some(id) = v.get(key).and_then(|x| x.as_str())
+            && !check_id(id)
+        {
+            return false;
+        }
+    }
+    if let Some(routers) = v.get("routers").and_then(|x| x.as_array())
+        && routers.iter().any(|r| r.as_str().is_some_and(|id| !check_id(id)))
+    {
+        return false;
+    }
+    true
+}
+
+fn events_filter_state(store: &Store) -> Res<(aca_core::acl::GroupPolicy, std::collections::HashSet<String>)> {
+    let policy = store.visibility_policy()?;
+    let ids = if store.is_owner() {
+        std::collections::HashSet::new()
+    } else {
+        store.sessions(true)?.into_iter().map(|s| s.id).collect()
+    };
+    Ok((policy, ids))
+}
+
 fn events(mut a: Args) -> Res<i32> {
+    let mut store = Store::open_scoped()?;
     let follow = a.flag("-f");
     let n: usize = a.opt("-n")?.and_then(|n| n.parse().ok()).unwrap_or(if follow { 0 } else { 20 });
     let path = paths::events_log();
     if follow {
-        return follow_events(&path, n);
+        return follow_events(&mut store, &path, n);
     }
+    let (policy, visible_ids) = events_filter_state(&store)?;
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.lines().filter(|l| event_visible(&store, &policy, &visible_ids, l)).collect();
     lines[lines.len().saturating_sub(n)..].iter().for_each(|l| println!("{l}"));
     Ok(0)
 }
@@ -691,7 +771,7 @@ fn events(mut a: Args) -> Res<i32> {
 /// `events.jsonl` is another file, what's left of the one being read (now `events.jsonl.1`) is read to its end first,
 /// then the new one from its start. Nothing more can land in the old one by then: appends and the rename take turns on
 /// `events.lock`. Only whole lines are printed; one still being written waits for the next look
-fn follow_events(path: &Path, n: usize) -> Res<i32> {
+fn follow_events(store: &mut Store, path: &Path, n: usize) -> Res<i32> {
     use std::os::unix::fs::MetadataExt;
     let same = |a: &std::fs::Metadata, b: &std::fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
     let mut cur = std::fs::File::open(path).ok();
@@ -700,12 +780,19 @@ fn follow_events(path: &Path, n: usize) -> Res<i32> {
         let mut buf = vec![];
         f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
         at = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if !store.is_owner() {
+            store.refresh_viewer()?;
+        }
+        let (policy, visible_ids) = events_filter_state(store)?;
         let text = String::from_utf8_lossy(&buf[..at]);
-        let lines: Vec<&str> = text.lines().collect();
+        let lines: Vec<&str> = text.lines().filter(|l| event_visible(store, &policy, &visible_ids, l)).collect();
         lines[lines.len().saturating_sub(n)..].iter().for_each(|l| println!("{l}"));
     }
     let mut at = at as u64;
     loop {
+        if !store.is_owner() {
+            store.refresh_viewer()?;
+        }
         let live = std::fs::metadata(path).ok();
         let open = cur.as_ref().map(|f| f.metadata());
         match (&open, &live) {
@@ -720,7 +807,7 @@ fn follow_events(path: &Path, n: usize) -> Res<i32> {
             }
             _ => {
                 if let Some(old) = &mut cur
-                    && !whole_lines(old, &mut at)
+                    && !whole_lines(store, old, &mut at)?
                 {
                     return Ok(0);
                 }
@@ -729,7 +816,7 @@ fn follow_events(path: &Path, n: usize) -> Res<i32> {
             }
         }
         if let Some(f) = &mut cur
-            && !whole_lines(f, &mut at)
+            && !whole_lines(store, f, &mut at)?
         {
             return Ok(0);
         }
@@ -737,20 +824,36 @@ fn follow_events(path: &Path, n: usize) -> Res<i32> {
     }
 }
 
-/// Prints the whole lines of `f` from `at` on and moves `at` past them. false = stdout is gone (whoever read it quit)
-fn whole_lines(f: &mut std::fs::File, at: &mut u64) -> bool {
+/// Prints the whole lines of `f` from `at` on and moves `at` past them.
+/// Returns `Ok(false)` when stdout is gone (whoever read it quit), or `Err` when a restricted
+/// caller's live identity or visibility policy can no longer be verified.
+fn whole_lines(store: &mut Store, f: &mut std::fs::File, at: &mut u64) -> Res<bool> {
     use std::io::Write;
     let mut buf = vec![];
     if f.seek(SeekFrom::Start(*at)).is_err() || f.read_to_end(&mut buf).is_err() {
-        return true;
+        return Ok(true);
     }
-    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return true };
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return Ok(true) };
     let mut out = std::io::stdout().lock();
-    if out.write_all(&buf[..=end]).and_then(|()| out.flush()).is_err() {
-        return false;
+    if store.is_owner() {
+        if out.write_all(&buf[..=end]).and_then(|()| out.flush()).is_err() {
+            return Ok(false);
+        }
+    } else {
+        store.refresh_viewer()?;
+        let (policy, visible_ids) = events_filter_state(store)?;
+        let text = String::from_utf8_lossy(&buf[..=end]);
+        for line in text.lines().filter(|l| event_visible(store, &policy, &visible_ids, l)) {
+            if writeln!(out, "{line}").is_err() {
+                return Ok(false);
+            }
+        }
+        if out.flush().is_err() {
+            return Ok(false);
+        }
     }
     *at += end as u64 + 1;
-    true
+    Ok(true)
 }
 
 /// A directory given on the command line: expand ~, resolve to a real path, and it must be an existing directory
@@ -817,9 +920,13 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
         "create" => {
             let path = a.next(GROUP_PATH)?;
             let path = path.trim_matches('/');
+            let dir = a.maybe().filter(|d| !d.is_empty()).map(|d| paths::expand(&d));
+            if let Some(d) = &dir {
+                store.check_dir_free(path, d)?;
+            }
             store.group_create(path, "")?;
             // A directory is the default directory of only one group
-            if let Some(d) = a.maybe().filter(|d| !d.is_empty()).map(|d| paths::expand(&d)) {
+            if let Some(d) = dir {
                 store.group_set_dir(path, &d)?;
             }
         }
@@ -865,6 +972,28 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
             let path = a.next(GROUP_PATH)?;
             store.group_order(&path, a.next(POS)?.parse().map_err(|_| tr!("位置应为数字", "the position must be a number"))?)?;
         }
+        "visibility" => {
+            let path = aca_core::acl::normalize_group(&a.next(GROUP_PATH)?);
+            match a.maybe() {
+                None => {
+                    let vis = store.group_visibility(&path)?;
+                    if json {
+                        println!("{}", json!({ "path": path, "visibility": vis.as_str() }));
+                    } else {
+                        println!("{vis}");
+                    }
+                }
+                Some(raw) => {
+                    let vis = aca_core::acl::Visibility::parse(&raw).map_err(|_| {
+                        tr!("可见性只能是 share 或 private,无法识别 {raw}", "visibility must be share or private, not {raw}")
+                    })?;
+                    store.group_set_visibility(&path, vis)?;
+                    if json {
+                        println!("{}", json!({ "path": path, "visibility": vis.as_str() }));
+                    }
+                }
+            }
+        }
         // Internal, for Rex's 「新建分组」 (new group) action: the group's Rex session, made with a shell tab in DIR (else the
         // group's default directory) when Rex doesn't have one. Prints its id
         "rex" => {
@@ -889,7 +1018,7 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
 /// Which group's notebook `aca note ls` / `add` mean: `-g GROUP` (`.` = the one this directory decides); not given, the group
 /// of the session it's run in
 fn note_group(store: &Store, a: &mut Args) -> Res<String> {
-    let me = || std::env::var("ACA_SESSION_ID").ok().filter(|x| !x.is_empty()).or_else(here).and_then(|id| store.get(&id).ok());
+    let me = || store.caller_session().or_else(|| store.is_owner().then(here).flatten().and_then(|id| store.get(&id).ok()));
     let group = match a.opt("-g")? {
         Some(g) if g.trim_matches('/') == session::BY_DIR => {
             let dir = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -924,7 +1053,9 @@ fn note_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
     let sub = a.next(SUB)?;
     let note_id = Tr::new("笔记 id", "a note id");
     // The one note a group used to have was kept in a file of the interface's: any still there are notes before anything is read
-    aca_tui::adopt_group_notes(store);
+    if store.is_owner() {
+        aca_tui::adopt_group_notes(store);
+    }
     match sub.as_str() {
         "ls" => {
             let notes = store.notes_in(&note_group(store, &mut a)?)?;
@@ -946,7 +1077,7 @@ fn note_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
                 return Err(t!("没有要写的内容", "nothing to write").into());
             }
             // Written from inside a session: it's that session's
-            let by = std::env::var("ACA_SESSION_ID").ok().and_then(|id| store.get(&id).ok()).map(|s| s.id).unwrap_or_default();
+            let by = store.caller_id().unwrap_or("").to_string();
             println!("{}", store.note_add(&group, text.trim_end(), &by)?.id);
         }
         "show" => {
@@ -1394,7 +1525,8 @@ fn restore(store: &Store, cfg: &config::Config, mut a: Args, json: bool) -> Res<
         go(&entries);
         return Ok(());
     }
-    let p = boot::plan(&status::collect(store, cfg, false)?);
+    let rows = status::collect(store, cfg, false)?;
+    let p = if store.is_owner() { boot::plan(&rows) } else { boot::plan_readonly(&rows) };
     if json {
         println!("{}", serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?);
         return Ok(());
@@ -1523,12 +1655,12 @@ fn in_secs(v: &str) -> Res<u64> {
 /// and not inside one: which sessions have undelivered messages
 fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
     let n: usize = a.opt("-n")?.map(|n| n.parse().map_err(|_| t!("-n 应为条数", "-n takes a count"))).transpose()?.unwrap_or(20);
-    let key = a.maybe().or_else(|| std::env::var("ACA_SESSION_ID").ok().filter(|s| !s.is_empty())).or_else(here);
+    let key = a.maybe().or_else(|| store.caller_id().map(str::to_string)).or_else(|| store.is_owner().then(here).flatten());
     let Some(key) = key else {
         let mut any = false;
         for s in store.sessions(false)? {
             let waiting =
-                inbox::list(&s.id)?.iter().filter(|(_, st)| matches!(st, inbox::Stage::Pending | inbox::Stage::Unconfirmed)).count();
+                inbox::list_for(store, &s)?.iter().filter(|(_, st)| matches!(st, inbox::Stage::Pending | inbox::Stage::Unconfirmed)).count();
             if waiting > 0 {
                 any = true;
                 println!(
@@ -1543,7 +1675,7 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         return Ok(0);
     };
     let s = store.get(&key)?;
-    let all = inbox::list(&s.id)?;
+    let all = inbox::list_for(store, &s)?;
     let tail = &all[all.len().saturating_sub(n)..];
     if json_out {
         let rows: Vec<serde_json::Value> = tail
@@ -1672,7 +1804,7 @@ fn run(mut a: Args) -> Res<i32> {
         }
         // Resolve a default directory or tool for plugins/router/router.sh.
         "router-default" => {
-            let store = Store::open()?;
+            let store = Store::open_scoped()?;
             let group = a.next(GROUP_PATH)?;
             let g = store.groups()?.into_iter().find(|g| g.path == group).ok_or_else(|| tr!("没有分组 {group}", "no group {group}"))?;
             let (dir, tool) = aca_core::router::defaults(&g, &status::peek(&store)?, &aca_tui::new_group_dir());
@@ -1829,7 +1961,7 @@ fn run(mut a: Args) -> Res<i32> {
             std::process::Command::new(&l.argv[0]).args(&l.argv[1..]).envs(l.env).exec()
         ));
     }
-    let store = Store::open()?;
+    let store = Store::open_scoped()?;
     // What follows `--` goes to the agent as is, not taken as aca's own arguments
     let passed = a.0.iter().position(|x| x == "--").map(|i| a.0.split_off(i).split_off(1));
     let pass = passed.clone().unwrap_or_default();
@@ -1903,7 +2035,9 @@ fn run(mut a: Args) -> Res<i32> {
                 aca_tui::jump::by_attention(&mut rows, &reads);
             }
             // Every session is in hand here: note which are running, for `aca restore` after a restart
-            aca_core::boot::note(&rows);
+            if store.is_owner() {
+                aca_core::boot::note(&rows);
+            }
             let group = a.opt("-g")?;
             if let Some(group) = &group {
                 rows.retain(|r| r.group == *group);
@@ -2004,7 +2138,9 @@ fn run(mut a: Args) -> Res<i32> {
             // The restart table: it isn't this backend's to bring back, and isn't running here any more. Forgotten first: the
             // last one to leave a tmux server ends that server, which would otherwise read as a restart with it running
             aca_core::boot::forget(&id);
-            if let Ok(rows) = status::collect(&store, &cfg, false) {
+            if store.is_owner()
+                && let Ok(rows) = status::collect(&store, &cfg, false)
+            {
                 aca_core::boot::note(&rows);
             }
         }
@@ -2077,7 +2213,7 @@ fn run(mut a: Args) -> Res<i32> {
                 keys.push(std::mem::replace(&mut to, more));
             }
             // Run inside a session: the event says it was that session's doing
-            let me = std::env::var("ACA_SESSION_ID").ok().and_then(|id| store.get(&id).ok()).map(|s| s.id).unwrap_or_default();
+            let me = store.caller_id().unwrap_or("").to_string();
             let got = session::move_all(&store, &keys, &to, tree, &me)?;
             // Decided by directory: say which one each went into
             if to.trim_matches('/') == session::BY_DIR {
@@ -2363,5 +2499,79 @@ mod tests {
             assert_eq!(wait_line(&s, inbox::Outcome::Exited), "aca-test-wait-lang exited");
             assert_eq!(wait_line(&s, inbox::Outcome::Done), "aca-test-wait-lang is idle");
         });
+    }
+
+    #[test]
+    fn v03_a1_event_visible_hides_private_events_and_refs() {
+        use aca_core::acl::{Actor, Visibility};
+        use aca_core::store::Session;
+
+        let store = Store::memory();
+        store.group_create("A", "").unwrap();
+        store.group_create("B", "").unwrap();
+        store.group_set_visibility("B", Visibility::Private).unwrap();
+        store.insert(&Session { id: "a1".into(), group: "A".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+        store.insert(&Session { id: "b1".into(), group: "B".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+
+        let pub_line = json!({ "event": "turn.done", "session": "a1", "group": "A" }).to_string();
+        let priv_session = json!({ "event": "turn.done", "session": "b1" }).to_string();
+        let priv_moved = json!({ "event": "session.moved", "session": "a1", "from": "B", "group": "A" }).to_string();
+        let priv_msg = json!({ "event": "message.sent", "session": "a1", "from": "b1" }).to_string();
+        let priv_router = json!({ "event": "turn.done", "session": "a1", "routers": ["b1"] }).to_string();
+        let deleted_session = json!({ "event": "session.removed", "session": "gone9999" }).to_string();
+
+        // Owner sees every event.
+        let (owner_pol, owner_ids) = events_filter_state(&store).unwrap();
+        for l in [&pub_line, &priv_session, &priv_moved, &priv_msg, &priv_router, &deleted_session] {
+            assert!(event_visible(&store, &owner_pol, &owner_ids, l));
+        }
+
+        // Outsider in A only sees the clean public event.
+        let st_a = store.with_actor(Actor::session("a1", "A"));
+        let (pol, ids) = events_filter_state(&st_a).unwrap();
+        assert!(event_visible(&st_a, &pol, &ids, &pub_line));
+        assert!(!event_visible(&st_a, &pol, &ids, &priv_session));
+        assert!(!event_visible(&st_a, &pol, &ids, &priv_moved));
+        assert!(!event_visible(&st_a, &pol, &ids, &priv_msg));
+        assert!(!event_visible(&st_a, &pol, &ids, &priv_router));
+        assert!(!event_visible(&st_a, &pol, &ids, &deleted_session));
+    }
+
+    #[test]
+    fn v03_a1_event_visible_matches_with_or_without_private_groups() {
+        use aca_core::acl::{Actor, Visibility};
+        use aca_core::store::Session;
+
+        let make = |with_private: bool| -> Store {
+            let store = Store::memory();
+            store.group_create("A", "").unwrap();
+            store.insert(&Session { id: "a1".into(), group: "A".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+            if with_private {
+                store.group_create("B", "").unwrap();
+                store.group_set_visibility("B", Visibility::Private).unwrap();
+                store.insert(&Session { id: "b1".into(), group: "B".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+            }
+            store.with_actor(Actor::session("a1", "A"))
+        };
+
+        let a_plain = make(false);
+        let a_priv = make(true);
+        let (pol_plain, ids_plain) = events_filter_state(&a_plain).unwrap();
+        let (pol_priv, ids_priv) = events_filter_state(&a_priv).unwrap();
+
+        let pub_line = json!({ "event": "turn.done", "session": "a1", "group": "A" }).to_string();
+        let deleted_session = json!({ "event": "session.removed", "session": "gone9999" }).to_string();
+        let deleted_from = json!({ "event": "message.sent", "session": "a1", "from": "gone9999" }).to_string();
+
+        for line in [&pub_line, &deleted_session, &deleted_from] {
+            assert_eq!(
+                event_visible(&a_plain, &pol_plain, &ids_plain, line),
+                event_visible(&a_priv, &pol_priv, &ids_priv, line),
+                "visibility must not depend on unrelated private groups: {line}"
+            );
+        }
+        assert!(event_visible(&a_plain, &pol_plain, &ids_plain, &pub_line));
+        assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_session));
+        assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_from));
     }
 }

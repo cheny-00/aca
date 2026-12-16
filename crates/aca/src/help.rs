@@ -650,6 +650,7 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
                     Tr::new("group rm <路径>", "group rm <PATH>"),
                     Tr::new("group order <路径> <位置>", "group order <PATH> <POS>"),
                     Tr::new("group router <路径> [id | '']", "group router <PATH> [id | '']"),
+                    Tr::new("group visibility <路径> [share|private]", "group visibility <PATH> [share|private]"),
                 ],
                 more: Tr::new(
                     "  ls        全部分组:顺序、路径、默认目录,有 router 的后面是 @它的 id
@@ -666,6 +667,9 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
   router    这个分组的 router(替你把这个分组的事分给会话的那个会话,界面左栏上的 @):只写分组 = 打印它的 id,
             没有就什么都不打印、退出码 1;写 id = 指定,必须是这个分组里的会话;'' = 取消。
             它被删除、移到别的分组以后不再算数,放回来又算。Claude router 按 [router] idle 自动换班
+  visibility  查看或由所有者设置分组可见性(默认 share):组内共享,组外按目标组单向决定
+  share     允许其他分组的会话看到本组及其中的会话、笔记和任务
+  private   仅本组内会话和所有者可见,对组外会话完全隐藏
 
 按目录定组(group add,以及 new / adopt / move 里的 -g . 或分组写 .;在界面里按 N 改了路径时也按这套规则):
   1. 某个组的默认目录就是它 → 那个组
@@ -694,6 +698,10 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
             interface's rail): the group alone prints its id, or nothing and exit 1 when it has none; an id names
             it, one of the group's own sessions; '' = nobody. Deleted or moved to another group it no longer
             counts, put back it does again. Claude routers change shifts after [router] idle
+  visibility  show, or (owner only) set, a group's visibility (default: share): shared within the group,
+              one-way by the target group from outside
+  share       allow sessions in other groups to see this group and its sessions, notes and tasks
+  private     visible only to members of this group and the owner; completely hidden from outside
 
 Groups by directory (group add, and -g . or GROUP . in new / adopt / move; N in the list with a
 changed path follows the same rules):

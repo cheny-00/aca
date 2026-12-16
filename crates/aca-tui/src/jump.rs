@@ -104,7 +104,7 @@ pub fn next_json(args: &[String]) -> i32 {
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).filter(|v| !v.is_empty()).cloned();
     let b = backend::get();
     let cfg = aca_core::config::load();
-    let got = aca_core::store::Store::open().and_then(|s| Ok((aca_core::status::collect_placed(&s, &cfg, true)?, s)));
+    let got = aca_core::store::Store::open_scoped().and_then(|s| Ok((aca_core::status::collect_placed(&s, &cfg, true)?, s)));
     let ((rows, panes), store) = match got {
         Ok(v) => v,
         Err(e) => {
@@ -115,7 +115,7 @@ pub fn next_json(args: &[String]) -> i32 {
     let here = opt("--session").or_else(|| b.self_pane().and_then(|p| b.pane(&p).ok()).map(|p| p.id)).unwrap_or_default();
     let mut reads = Reads::open(Reads::default_path());
     let rex = b.kind() == aca_core::backend::rex::KIND;
-    if rex && !here.is_empty() {
+    if rex && !here.is_empty() && (store.is_owner() || store.get(&here).is_ok()) {
         let _ = reads.mark_read(&here, aca_core::paths::now(), &|_| true);
     }
     let Some(r) = next(&rows, &reads, &here) else {
@@ -176,10 +176,16 @@ pub fn key_json(store: &aca_core::store::Store, cfg: &aca_core::config::Config, 
     if !c.is_ascii_uppercase() {
         return Value::Null;
     }
-    let groups = keys::relabel(&world).unwrap_or_else(|_| keys::groups(&world));
+    let groups = if store.is_owner() {
+        keys::relabel(&world).unwrap_or_else(|_| keys::groups(&world))
+    } else {
+        keys::groups(&world)
+    };
     match keys::group_of(&world, &groups, c) {
-        Some((group, held)) => json!({ "key": c.to_string(), "group": group, "session": held, "window": "" }),
-        None => Value::Null,
+        Some((group, held)) if store.can_see_group(&group).unwrap_or(false) => {
+            json!({ "key": c.to_string(), "group": group, "session": held, "window": "" })
+        }
+        _ => Value::Null,
     }
 }
 

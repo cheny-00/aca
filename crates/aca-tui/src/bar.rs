@@ -39,8 +39,10 @@ const DONE: u8 = 1;
 pub fn run(args: &[String]) -> i32 {
     let here = args.first().map(String::as_str).unwrap_or("");
     // Whatever goes wrong, this segment just isn't there: no errors on the status bar
-    let Ok(rows) = aca_core::store::Store::open().and_then(|s| status::peek(&s)) else { return 0 };
-    let parts = [text(&rows, &Reads::open(Reads::default_path()), here), alerts(&health::problems())];
+    let Ok(store) = aca_core::store::Store::open_scoped() else { return 0 };
+    let Ok(rows) = status::peek(&store) else { return 0 };
+    let alert = if store.is_owner() { alerts(&health::problems()) } else { String::new() };
+    let parts = [text(&rows, &Reads::open(Reads::default_path()), here), alert];
     let line = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  ");
     if !line.is_empty() {
         println!("{line}");
@@ -134,7 +136,7 @@ pub fn next(args: &[String]) -> i32 {
     };
     // Read screens (as the list does): with peek alone, ones the list shows as ◐ but whose hook didn't report couldn't be reached
     let cfg = aca_core::config::load();
-    let rows = match aca_core::store::Store::open().and_then(|s| Ok((status::collect(&s, &cfg, true)?, s))) {
+    let rows = match aca_core::store::Store::open_scoped().and_then(|s| Ok((status::collect(&s, &cfg, true)?, s))) {
         Ok(v) => v,
         Err(e) => {
             say(&e);
@@ -160,7 +162,10 @@ pub fn next(args: &[String]) -> i32 {
         .unwrap_or_default();
     let mut reads = Reads::open(Reads::default_path());
     let now = aca_core::paths::now();
-    if !here.is_empty() && aca_core::runtime::try_load(&here).is_ok_and(|run| !run.is_migrated()) {
+    if !here.is_empty()
+        && (store.is_owner() || store.get(&here).is_ok())
+        && aca_core::runtime::try_load(&here).is_ok_and(|run| !run.is_migrated())
+    {
         let _ = reads.mark_read(&here, now, &|_| true);
     }
     let Some(r) = pick(&rows, &reads, &here) else {

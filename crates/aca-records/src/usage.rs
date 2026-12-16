@@ -1023,7 +1023,7 @@ fn real(p: &Path) -> PathBuf {
 pub fn deck() -> Deck {
     let mut d = Deck::default();
     let mut moves = aca_core::runtime::kept_moves();
-    let Ok(store) = aca_core::store::Store::open() else {
+    let Ok(store) = aca_core::store::Store::open_scoped() else {
         d.homes = homes_of(moves);
         return d;
     };

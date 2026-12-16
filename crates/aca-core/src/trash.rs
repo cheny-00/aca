@@ -175,6 +175,30 @@ impl Item {
     pub fn expired(&self, now: u64) -> bool {
         self.at + KEEP <= now
     }
+    /// True when this trash entry's group, subgroups, note, and sessions are all visible under `policy`.
+    fn visible_with(&self, actor: &crate::acl::Actor, policy: &crate::acl::GroupPolicy) -> bool {
+        if actor.is_owner() {
+            return true;
+        }
+        if !self.group.is_empty() && !policy.can_see_group(actor, &self.group) {
+            return false;
+        }
+        if let Some(n) = &self.note
+            && !policy.can_see_group(actor, &n.group)
+        {
+            return false;
+        }
+        if self.groups.iter().any(|g| !policy.can_see_group(actor, &g.path)) {
+            return false;
+        }
+        self.sessions.iter().all(|s| policy.can_see_session(actor, &s.group))
+    }
+
+    /// True when this trash entry's group, subgroups, note, and sessions are all visible to `store`'s viewer.
+    pub fn visible_to(&self, store: &Store) -> crate::paths::Res<bool> {
+        let policy = store.visibility_policy()?;
+        Ok(self.visible_with(store.actor(), &policy))
+    }
 }
 
 /// An entry's key: the time + a few random characters
@@ -259,6 +283,17 @@ impl Trash {
         self.save()
     }
 
+    /// Keeps only trash entries whose groups, notes, and sessions are visible to `store`'s viewer.
+    pub fn retain_visible(&mut self, store: &Store) -> crate::paths::Res<()> {
+        let policy = store.visibility_policy()?;
+        if store.is_owner() {
+            return Ok(());
+        }
+        let actor = store.actor();
+        self.items.retain(|item| item.visible_with(actor, &policy));
+        Ok(())
+    }
+
     /// Take the expired ones out of the file
     pub fn take_due(&mut self, now: u64) -> std::io::Result<Vec<Item>> {
         self.reload();
@@ -288,7 +323,10 @@ pub fn drop_now(store: &Store, item: &Item) -> usize {
     }
     let _ = store.notes_drop_with(&item.id);
     let still = |id: &str| store.get(id).is_ok_and(|s| s.id == id && s.archived > 0);
-    item.sessions.iter().filter(|s| still(&s.id) && crate::session::remove(store, &s.id).is_ok()).count()
+    let removed = item.sessions.iter().filter(|s| still(&s.id) && crate::session::remove(store, &s.id).is_ok()).count();
+    let paths: Vec<String> = item.groups.iter().map(|g| g.path.clone()).collect();
+    let _ = store.prune_orphan_visibility(&paths);
+    removed
 }
 
 /// Delete expired ones for good (first moving over what the old version recorded)
@@ -332,4 +370,39 @@ pub fn legacy(old: &Path, bin: &mut Trash, store: &Store, alive: impl Fn(u32) ->
         paths::write_atomic(old, &keep)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acl::{Actor, Visibility};
+    use crate::store::Session;
+
+    #[test]
+    fn v03_a1_retain_visible_hides_private_trash_entries() {
+        let store = Store::memory();
+        store.group_create("A", "").unwrap();
+        store.group_create("B", "").unwrap();
+        store.group_set_visibility("B", Visibility::Private).unwrap();
+        store.insert(&Session { id: "a1".into(), group: "A".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+        store.insert(&Session { id: "b1".into(), group: "B".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+
+        let items = vec![
+            Item::session(REGISTERED, Gone { id: "a1".into(), title: "pub".into(), group: "A".into(), archived: false }),
+            Item::session(REGISTERED, Gone { id: "b1".into(), title: "priv".into(), group: "B".into(), archived: false }),
+            Item { id: "g-priv".into(), at: 1, profile: REGISTERED.into(), group: "B".into(), ..Item::default() },
+            Item::note(&Note { id: "n-priv".into(), group: "B".into(), text: "secret".into(), ..Note::default() }),
+        ];
+
+        let st_a = store.with_actor(Actor::session("a1", "A"));
+        let mut t_a = Trash { path: None, items: items.clone() };
+        t_a.retain_visible(&st_a).unwrap();
+        assert_eq!(t_a.items.len(), 1);
+        assert_eq!(t_a.items[0].sessions[0].id, "a1");
+
+        let st_b = st_a.with_actor(Actor::session("b1", "B"));
+        let mut t_b = Trash { path: None, items };
+        t_b.retain_visible(&st_b).unwrap();
+        assert_eq!(t_b.items.len(), 4);
+    }
 }

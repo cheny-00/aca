@@ -172,6 +172,14 @@ pub fn plan(rows: &[Row]) -> Plan {
     plan_of(&load().before, rows, &|id| runtime::load(id).status == "ended")
 }
 
+/// Like [`plan`], without overwriting the shared boot snapshot (for restricted callers).
+pub fn plan_readonly(rows: &[Row]) -> Plan {
+    if rex_restores() {
+        return Plan::default();
+    }
+    plan_of(&load().before, rows, &|id| runtime::load(id).status == "ended")
+}
+
 /// Start these, one by one with a pause in between; `each` hears about every one as it goes (what `aca start` said, or
 /// why it failed)
 pub fn start(store: &Store, cfg: &Config, ids: &[String], each: &mut dyn FnMut(&str, Res<&'static str>)) {

@@ -162,7 +162,7 @@ fn offered_for(ctx: &super::Context) -> Vec<Offered> {
         Ok(role) => role,
         Err(_) => return vec![],
     };
-    let s = (!ctx.session.is_empty()).then(|| crate::store::Store::open().ok()?.get(&ctx.session).ok()).flatten();
+    let s = (!ctx.session.is_empty()).then(|| crate::store::Store::open().ok()?.raw_get_exact(&ctx.session).ok().flatten()).flatten();
     let cfg = crate::config::load();
     let (tool, account) = s.as_ref().map(|s| (s.tool.clone(), s.account.clone())).unwrap_or_default();
     let kind = crate::agent::tool(&cfg, &tool).map(|t| t.kind).unwrap_or_default();
@@ -228,7 +228,7 @@ fn call(params: &Value) -> Value {
 }
 
 fn router_group(session: &str, action: &str, args: &Value) -> Res<String> {
-    let st = crate::store::Store::open()?;
+    let st = crate::store::Store::open()?.scoped_to_session(session)?;
     let role = st.router_role(session)?.ok_or_else(|| tr!("会话不是 router", "session is not a router"))?;
     let me = st.get(session)?;
     let group = args["group"].as_str().unwrap_or(&me.group);

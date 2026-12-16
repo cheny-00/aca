@@ -570,13 +570,15 @@ pub(super) fn idle_note(v: &[aca_core::session::Idled], scope: Scope) -> String 
 /// The scratch directory's group, made sure of: by the settings page once the directory is set, and when the interface opens
 /// (the setting may have been written into config.toml by hand)
 fn scratch_group(dir: &str) -> Result<String, String> {
-    aca_core::store::Store::open().and_then(|s| crate::groups::ensure_scratch(&s, dir))
+    aca_core::store::Store::open_scoped().and_then(|s| crate::groups::ensure_scratch(&s, dir))
 }
 
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
+    let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
+    let owner = store.is_owner();
     // Before the first read, so its group is in it. Not having one is no reason not to open: the list just has no scratch group
     let scratch = crate::config::scratch_dir();
-    if accounts.is_none() && !scratch.is_empty() {
+    if owner && accounts.is_none() && !scratch.is_empty() {
         let _ = scratch_group(&scratch);
     }
     // Draw the first screen once read (~20ms), to avoid flashing an empty list first; read in the background while switching the input
@@ -587,16 +589,30 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     crate::ime::start();
     let _ime = crate::ime::Guard;
     // Opened with keywords: show only the matches, don't restore the group it was last on
-    // An account tab has no list selection to restore or save over the user's workspace.
-    let view_file = if accounts.is_some() { None } else { aca_records::paths::state_file("view") };
+    // An account tab or non-owner session has no list selection to restore or save over the owner's workspace.
+    let view_file = if accounts.is_some() || !owner { None } else { aca_records::paths::state_file("view") };
     let restore = filter.is_empty();
     let sessions = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    let mut pins = Pins::open(Pins::default_path());
+    let mut notes = Notes::open(Notes::default_path());
+    notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
+    let mut reads = Reads::open(Reads::default_path());
+    let mut spaces = Spaces::open(Spaces::default_path());
+    let mut trash = Trash::open(Trash::default_path());
+    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
+    if !owner {
+        pins = pins.detached();
+        notes = notes.detached();
+        reads = reads.detached();
+        spaces = spaces.detached();
+        trash = trash.detached();
+    }
     let mut app = App::new(filter, sessions)
-        .with_pins(Pins::open(Pins::default_path()))
-        .with_notes(Notes::open(Notes::default_path()))
-        .with_book(crate::book::Book::open())
-        .with_marks(Reads::open(Reads::default_path()), Spaces::open(Spaces::default_path()))
-        .with_trash(Trash::open(Trash::default_path()))
+        .with_pins(pins)
+        .with_notes(notes)
+        .with_book(crate::book::Book::open_scoped().map_err(anyhow::Error::msg)?)
+        .with_marks(reads, spaces)
+        .with_trash(trash)
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
@@ -615,7 +631,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     app = app.with_setting(Box::new(crate::modrow::ModRow::real()));
     app = app.with_setting(Box::new(crate::trust::TrustRow::real()));
     app = app.with_setting(Box::new(crate::channels::Channels::real()));
-    if accounts.is_none() {
+    if owner && accounts.is_none() {
         // Sessions a killed / crashed interface deleted but didn't get to really delete
         thread::spawn(crate::trash::purge);
         // Upgraded without running install.sh (brew and the like): rewrite aca's tmux settings for this version
@@ -682,7 +698,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 (seen, last) = (stamp(), Instant::now());
                 if !paused.load(Ordering::Relaxed)
-                    && (tx.send(collect()).is_err() || alert_tx.send(aca_core::plugin::health::problems()).is_err())
+                    && (tx.send(collect()).is_err()
+                        || alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_err())
                 {
                     break;
                 }
@@ -693,7 +710,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     // Stop idle sessions when their time is up: its own thread, not paused with the refresh —
     // it keeps watch whichever session you're attached to
     let (idle_tx, idle_rx) = mpsc::channel::<IdleTick>();
-    if accounts.is_none() {
+    if owner && accounts.is_none() {
         thread::spawn(move || idle_watch(idle_tx));
     }
 
@@ -1057,7 +1074,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 let _ = req_tx.send(());
             }
-            if std::mem::take(&mut app.purge) {
+            if std::mem::take(&mut app.purge) && owner {
                 thread::spawn(crate::trash::purge);
             }
             if let Some(ed) = app.edit_note.take() {
@@ -1280,7 +1297,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         crate::exitlog::term_gone(res.as_ref().err(), restored.as_ref().err());
     }
     // Trash entries that are due: really delete (in a separate process, so exit isn't delayed; deleted even if the terminal is gone)
-    if accounts.is_none() && app.trash.due(epoch()) {
+    if owner && accounts.is_none() && app.trash.due(epoch()) {
         crate::trash::purge_detached();
     }
     if gone {
@@ -1310,14 +1327,19 @@ fn read_glance(name: &str, w: &Where, turn: Option<&str>, session: Option<&super
 /// For debugging: render one frame of the given size in memory, feed the keys in keys in order, print it as text (CJK counted as two
 /// cells). Draws a frame per key like the interface: some state (which steps of the record can unfold) is only computed while drawing
 pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
+    let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
+    let mut notes = Notes::open(Notes::default_path()).detached();
+    notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
+    let mut trash = Trash::open(Trash::default_path()).detached();
+    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
     // Shows the real pinned ones, but p only changes memory, doesn't write the file
-    let mut app = App::new(String::new(), collect())
+    let mut app = App::new(String::new(), crate::data::collect_for(&store, true, store.is_owner()))
         .with_pins(Pins::open(Pins::default_path()).detached())
-        .with_notes(Notes::open(Notes::default_path()).detached())
+        .with_notes(notes)
         // The notebooks as they are, copied: writing a note here changes memory only
-        .with_book(crate::book::Book::copy())
+        .with_book(crate::book::Book::copy_from(&store))
         .with_marks(Reads::open(Reads::default_path()).detached(), Spaces::open(Spaces::default_path()).detached())
-        .with_trash(Trash::open(Trash::default_path()).detached())
+        .with_trash(trash)
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)

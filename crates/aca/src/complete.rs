@@ -490,7 +490,7 @@ fn values(k: Kind, cmd: &str) -> Vec<Cand> {
         Kind::Session => sessions(cmd == "unarchive"),
         Kind::Group { .. } => {
             let mut v = vec![];
-            if let Ok(st) = Store::open() {
+            if let Ok(st) = Store::open_scoped() {
                 let mut n = std::collections::HashMap::<String, usize>::new();
                 for s in st.sessions(false).unwrap_or_default() {
                     *n.entry(s.group).or_default() += 1;
@@ -561,7 +561,7 @@ fn tool_note(cfg: &config::Config, name: &str) -> String {
 /// Registered sessions, most recently active first; the note is "title · group", so typing a title or a group name finds
 /// them in fzf
 fn sessions(archived: bool) -> Vec<Cand> {
-    let Ok(st) = Store::open() else { return vec![] };
+    let Ok(st) = Store::open_scoped() else { return vec![] };
     let mut rows: Vec<(u64, Cand)> = st
         .sessions(true)
         .unwrap_or_default()
