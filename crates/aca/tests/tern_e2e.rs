@@ -1347,3 +1347,523 @@ exec "$REAL_TERN" "$@"
     check_front(&lab.inspect(), "focus", 1, &home).unwrap();
     assert_eq!(std::fs::read_to_string(lab.home.join("focus-attempts")).unwrap(), "refused\nnoop\nlate\nmark\nlost\n");
 }
+
+// Isolated daemon E2E for `aca tern jump --visit` guard, legacy unmigrated counterexample, manual unread, and
+// explicit `TERN_WINDOW_KEY` routing. Dual real GUI windows remain reserved for `v03_b3t_tern_switch`.
+#[test]
+fn v03_b3t_visit_guard() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let Some(lab) = Lab::new("b3visit") else { return };
+    lab.install_pid_agent();
+
+    let (home_id, home_block, home_runner, home_pid) = lab.spawn_pid_session("home", "visit");
+    let (target_id, target_block, target_runner, target_pid) = lab.spawn_pid_session("target", "visit");
+    let (legacy_id, legacy_block, legacy_runner, legacy_pid) = lab.spawn_pid_session("legacy", "visit");
+    check_front(&lab.inspect(), "visit", 3, &home_block).unwrap();
+
+    let state = |id: &str| lab.run_state_typed(id);
+    let old_reads = || std::fs::read(lab.home.join("state/ui/read")).ok();
+    let row_state = |page: &Value, id: &str| -> String {
+        page["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).and_then(|r| r["state"].as_str()).unwrap_or_default().to_string()
+    };
+
+    // Migrated session with both an unseen Stop event and an explicit manual unread mark.
+    lab.hook(&target_id, r#"{"hook_event_name":"Stop","session_id":"conv-target"}"#);
+    lab.aca(&["tern", "op", "unread", "--id", &target_id]);
+    let target_before = state(&target_id);
+    assert!(
+        target_before.is_migrated()
+            && target_before.event_seq > target_before.seen_seq
+            && target_before.manual_unread
+            && target_before.mark_rev > 0
+            && target_before.seen == 0,
+        "{target_before:?}"
+    );
+
+    // Legacy unmigrated (`state_version == 0`) counterexample with a done turn and legacy `ui/read` unread mark.
+    let done_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(60);
+    let legacy_file = lab.home.join("state/run").join(format!("{legacy_id}.json"));
+    let mut legacy_json = lab.run_state(&legacy_id);
+    legacy_json["state_version"] = serde_json::json!(0);
+    legacy_json["status"] = serde_json::json!("done");
+    legacy_json["done"] = serde_json::json!(done_ts);
+    legacy_json["seen"] = serde_json::json!(0);
+    legacy_json["event_seq"] = serde_json::json!(0);
+    legacy_json["seen_seq"] = serde_json::json!(0);
+    legacy_json["mark_rev"] = serde_json::json!(0);
+    legacy_json["manual_unread"] = serde_json::json!(false);
+    std::fs::write(&legacy_file, legacy_json.to_string()).unwrap();
+    let legacy_before = state(&legacy_id);
+    assert!(!legacy_before.is_migrated() && legacy_before.done == done_ts && legacy_before.seen == 0, "{legacy_before:?}");
+    let ui_dir = lab.home.join("state/ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(ui_dir.join("read"), format!("{legacy_id}\t-\n")).unwrap();
+    let reads_before = old_reads();
+
+    // Background/stale `--visit` on migrated `target` while `home` is in front: still returns the page without
+    // changing `seen`, `seen_seq`, `mark_rev`, `manual_unread`, or legacy `ui/read`.
+    let stale_out = lab.aca_with(&[], &["tern", "jump", "--visit", &target_block]);
+    assert!(stale_out.status.success(), "{}", String::from_utf8_lossy(&stale_out.stderr));
+    let stale_page: Value = serde_json::from_slice(&stale_out.stdout).unwrap();
+    assert_eq!(stale_page["here"].as_str(), Some(""), "{stale_page}");
+    assert_eq!(row_state(&stale_page, &target_id), "unread", "{stale_page}");
+    assert_eq!(state(&target_id), target_before);
+    assert_eq!(old_reads(), reads_before);
+    check_front(&lab.inspect(), "visit", 3, &home_block).unwrap();
+
+    // Background/stale `--visit` on legacy unmigrated `legacy`: still returns the page and keeps `seen == 0` and `ui/read`.
+    let legacy_stale = lab.aca_with(&[], &["tern", "jump", "--visit", &legacy_block]);
+    assert!(legacy_stale.status.success(), "{}", String::from_utf8_lossy(&legacy_stale.stderr));
+    let legacy_stale_page: Value = serde_json::from_slice(&legacy_stale.stdout).unwrap();
+    assert_eq!(legacy_stale_page["here"].as_str(), Some(""), "{legacy_stale_page}");
+    assert_eq!(row_state(&legacy_stale_page, &legacy_id), "unread", "{legacy_stale_page}");
+    assert_eq!(state(&legacy_id), legacy_before);
+    assert_eq!(old_reads(), reads_before);
+
+    // Focus `target`, then verify an invalid explicit `TERN_WINDOW_KEY` never falls back to default or `TERN_PANE`.
+    assert!(lab.tern(&["focus", &target_block]).status.success());
+    check_front(&lab.inspect(), "visit", 3, &target_block).unwrap();
+    let bad_win_env = [("TERN_WINDOW_KEY", "no-such-window"), ("TERN_PANE", target_block.as_str())];
+    let bad_visit = lab.aca_with(&bad_win_env, &["tern", "jump", "--visit", &target_block]);
+    assert!(bad_visit.status.success(), "{}", String::from_utf8_lossy(&bad_visit.stderr));
+    let bad_visit_page: Value = serde_json::from_slice(&bad_visit.stdout).unwrap();
+    assert_eq!(bad_visit_page["here"].as_str(), Some(""), "{bad_visit_page}");
+    assert!(bad_visit_page["rows"].is_array(), "{bad_visit_page}");
+    assert_eq!(state(&target_id), target_before);
+    assert_eq!(old_reads(), reads_before);
+
+    let bad_go = lab.aca_with(&bad_win_env, &["tern", "go", &target_id]);
+    assert!(!bad_go.status.success(), "go with invalid TERN_WINDOW_KEY unexpectedly succeeded");
+    assert_eq!(state(&target_id), target_before);
+    assert_eq!(old_reads(), reads_before);
+    lab.assert_pid_session_intact(&target_id, &target_block, target_runner, target_pid);
+
+    // Verify explicit `--window ""` forwarding when `TERN_WINDOW_KEY=""` is set (and no `--window` when unset),
+    // plus concurrent manual unread winning over an in-flight `--visit`.
+    let log_file = lab.home.join("tern-args.log");
+    let shim = lab.home.join("tern-visit-shim");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$1" = inspect ] || [ "$1" = focus ]; then
+  first=1
+  for a in "$@"; do
+    if [ "$first" = 1 ]; then
+      printf '%s' "$a" >> "$LOG_FILE"
+      first=0
+    else
+      printf '|%s' "$a" >> "$LOG_FILE"
+    fi
+  done
+  printf '\n' >> "$LOG_FILE"
+fi
+if [ "${INJECT_MARK:-}" = "1" ] && [ "$1" = process ] && [ "$2" = "$MARK_BLOCK" ]; then
+  INJECT_MARK=0 TERN_EXE="$REAL_TERN" "$ACA" tern op unread --id "$MARK_ID" >/dev/null 2>&1 || exit 1
+fi
+exec "$REAL_TERN" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let raced = lab.aca_with(
+        &[
+            ("TERN_EXE", shim.to_str().unwrap()),
+            ("REAL_TERN", lab.tern.to_str().unwrap()),
+            ("LOG_FILE", log_file.to_str().unwrap()),
+            ("ACA", env!("CARGO_BIN_EXE_aca")),
+            ("INJECT_MARK", "1"),
+            ("MARK_BLOCK", target_block.as_str()),
+            ("MARK_ID", target_id.as_str()),
+            ("TERN_WINDOW_KEY", ""),
+        ],
+        &["tern", "jump", "--visit", &target_block],
+    );
+    assert!(raced.status.success(), "{}", String::from_utf8_lossy(&raced.stderr));
+    let raced_page: Value = serde_json::from_slice(&raced.stdout).unwrap();
+    let after_race = state(&target_id);
+    assert!(
+        after_race.manual_unread
+            && after_race.mark_rev > target_before.mark_rev
+            && after_race.seen_seq == target_before.seen_seq
+            && after_race.seen == 0,
+        "{after_race:?}"
+    );
+    assert_eq!(row_state(&raced_page, &target_id), "unread", "{raced_page}");
+    assert_eq!(old_reads(), reads_before);
+
+    // Positive control with explicit empty window key `TERN_WINDOW_KEY=""`: verified foreground `--visit` confirms
+    // `target` read without bumping `mark_rev` or writing legacy `ui/read`.
+    let _ = std::fs::remove_file(&log_file);
+    let ok_visit = lab.aca_with(
+        &[
+            ("TERN_EXE", shim.to_str().unwrap()),
+            ("REAL_TERN", lab.tern.to_str().unwrap()),
+            ("LOG_FILE", log_file.to_str().unwrap()),
+            ("TERN_WINDOW_KEY", ""),
+        ],
+        &["tern", "jump", "--visit", &target_block],
+    );
+    assert!(ok_visit.status.success(), "{}", String::from_utf8_lossy(&ok_visit.stderr));
+    let ok_page: Value = serde_json::from_slice(&ok_visit.stdout).unwrap();
+    assert_eq!(ok_page["here"].as_str(), Some(target_id.as_str()), "{ok_page}");
+    assert_eq!(row_state(&ok_page, &target_id), "idle", "{ok_page}");
+    let target_after = state(&target_id);
+    assert!(
+        !target_after.manual_unread
+            && target_after.seen_seq == target_before.event_seq
+            && target_after.seen > 0
+            && target_after.mark_rev == after_race.mark_rev,
+        "{target_after:?}"
+    );
+    assert_eq!(old_reads(), reads_before);
+    let win_log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(win_log.lines().any(|l| l == "inspect|--json|--window|"), "{win_log}");
+
+    // Positive `aca tern go` with explicit `TERN_WINDOW_KEY=""` passes `--window ""` on `focus`; unset omits `--window`.
+    let _ = std::fs::remove_file(&log_file);
+    let go_win = lab.aca_with(
+        &[
+            ("TERN_EXE", shim.to_str().unwrap()),
+            ("REAL_TERN", lab.tern.to_str().unwrap()),
+            ("LOG_FILE", log_file.to_str().unwrap()),
+            ("TERN_WINDOW_KEY", ""),
+        ],
+        &["tern", "go", &home_id],
+    );
+    assert!(go_win.status.success(), "{}", String::from_utf8_lossy(&go_win.stderr));
+    check_front(&lab.inspect(), "visit", 3, &home_block).unwrap();
+    let go_win_log = std::fs::read_to_string(&log_file).unwrap();
+    let want_home_focus = format!("focus|{home_block}|--window|");
+    assert!(go_win_log.lines().any(|l| l == want_home_focus), "{go_win_log}");
+
+    let _ = std::fs::remove_file(&log_file);
+    let go_default = lab.aca_with(
+        &[("TERN_EXE", shim.to_str().unwrap()), ("REAL_TERN", lab.tern.to_str().unwrap()), ("LOG_FILE", log_file.to_str().unwrap())],
+        &["tern", "go", &target_id],
+    );
+    assert!(go_default.status.success(), "{}", String::from_utf8_lossy(&go_default.stderr));
+    check_front(&lab.inspect(), "visit", 3, &target_block).unwrap();
+    let go_default_log = std::fs::read_to_string(&log_file).unwrap();
+    let want_target_focus = format!("focus|{target_block}");
+    assert!(go_default_log.lines().any(|l| l == "inspect|--json"), "{go_default_log}");
+    assert!(go_default_log.lines().any(|l| l == want_target_focus), "{go_default_log}");
+    assert!(!go_default_log.contains("--window"), "{go_default_log}");
+
+    // Positive control for legacy unmigrated session once focused in front.
+    assert!(lab.tern(&["focus", &legacy_block]).status.success());
+    check_front(&lab.inspect(), "visit", 3, &legacy_block).unwrap();
+    let legacy_ok = lab.aca_json(&["tern", "jump", "--visit", &legacy_block]);
+    assert_eq!(legacy_ok["here"].as_str(), Some(legacy_id.as_str()), "{legacy_ok}");
+    assert_eq!(row_state(&legacy_ok, &legacy_id), "idle", "{legacy_ok}");
+    assert!(state(&legacy_id).seen > 0);
+    assert_ne!(old_reads(), reads_before);
+
+    // Rapid switch / late `--visit`: mark `target` unread, bounce focus `target` -> `home`, then send late `--visit target`.
+    assert!(lab.tern(&["focus", &home_block]).status.success());
+    lab.aca(&["tern", "op", "unread", "--id", &target_id]);
+    let rapid_before = state(&target_id);
+    let reads_rapid = old_reads();
+    assert!(lab.tern(&["focus", &target_block]).status.success());
+    assert!(lab.tern(&["focus", &home_block]).status.success());
+    check_front(&lab.inspect(), "visit", 3, &home_block).unwrap();
+    let late_visit = lab.aca_json(&["tern", "jump", "--visit", &target_block]);
+    assert_eq!(late_visit["here"].as_str(), Some(""), "{late_visit}");
+    assert_eq!(row_state(&late_visit, &target_id), "unread", "{late_visit}");
+    assert_eq!(state(&target_id), rapid_before);
+    assert_eq!(old_reads(), reads_rapid);
+
+    lab.assert_pid_session_intact(&home_id, &home_block, home_runner, home_pid);
+    lab.assert_pid_session_intact(&target_id, &target_block, target_runner, target_pid);
+    lab.assert_pid_session_intact(&legacy_id, &legacy_block, legacy_runner, legacy_pid);
+}
+
+// Isolated daemon E2E for tmux-via-Tern `go`/`show_tmux`/`jump --visit`: verifies foreground Tern block, live tmux
+// client session+pane arrival, focus refusal/noop/late switch rejection, manual unread preservation, and no restarts.
+#[test]
+fn v03_b3t_tmux_arrival() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(lab) = Lab::new("b3tmux") else { return };
+    if !Command::new("tmux").arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        eprintln!("no tmux: skipped");
+        return;
+    }
+    lab.install_pid_agent();
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    let tmux = [("ACA_BACKEND", "tmux")];
+    let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let state = |id: &str| lab.run_state_typed(id);
+    let old_reads = || std::fs::read(lab.home.join("state/ui/read")).ok();
+    let row_of = |page: &Value, id: &str| -> Value {
+        page["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or(Value::Null)
+    };
+    let tmux_out = |args: &[&str]| -> String {
+        let mut c = Command::new("tmux");
+        scrub(&mut c).args(["-u", "-L", lab.tmux.as_str()]).args(args);
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let live_tmux_clients = || -> Vec<(u64, String, String, String)> {
+        let mut c = Command::new("tmux");
+        scrub(&mut c).args([
+            "-u",
+            "-L",
+            lab.tmux.as_str(),
+            "list-clients",
+            "-F",
+            "#{client_pid}\t#{client_name}\t#{client_control_mode}\t#{session_id}\t#{pane_id}",
+        ]);
+        let Ok(o) = c.output() else { return vec![] };
+        if !o.status.success() {
+            return vec![];
+        }
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.split('\t').collect();
+                let &[pid, name, ctrl, sid, pane] = parts.as_slice() else { return None };
+                if ctrl != "0" {
+                    return None;
+                }
+                let pid = pid.parse::<u64>().ok()?;
+                (pid > 0).then(|| (pid, name.to_string(), sid.to_string(), pane.to_string()))
+            })
+            .collect()
+    };
+    let spawn_tmux = |title: &str| -> (String, String, String, u64, u64) {
+        let o = lab.aca_with(&tmux, &["new", "fake", dir, "-t", title]);
+        assert!(o.status.success(), "{}", said(&o));
+        let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        wait_for("tmux agent to start and record pid", || {
+            lab.lines(&format!("starts-{id}")).len() == 1 && lab.lines(&format!("pids-{id}")).len() == 1
+        });
+        let agent_pid: u64 = lab.lines(&format!("pids-{id}")).pop().unwrap().parse().unwrap();
+        let ls = lab.aca_with(&tmux, &["ls", "--json"]);
+        assert!(ls.status.success(), "{}", said(&ls));
+        let rows: Value = serde_json::from_slice(&ls.stdout).unwrap();
+        let pane = rows.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).and_then(|r| r["pane"].as_str()).unwrap().to_string();
+        let info = tmux_out(&["display-message", "-p", "-t", &pane, "#{session_id} #{pane_pid}"]);
+        let (sid, pane_pid) = info.split_once(' ').unwrap();
+        let pane_pid: u64 = pane_pid.parse().unwrap();
+        assert!(alive(pane_pid) && alive(agent_pid));
+        (id, sid.to_string(), pane, pane_pid, agent_pid)
+    };
+
+    let (home_id, home_block, home_runner, home_pid) = lab.spawn_pid_session("home", "mix");
+    check_front(&lab.inspect(), "mix", 1, &home_block).unwrap();
+    let (ta, ta_sid, ta_pane, ta_pane_pid, ta_agent_pid) = spawn_tmux("tmux-a");
+    let (tb, tb_sid, tb_pane, tb_pane_pid, tb_agent_pid) = spawn_tmux("tmux-b");
+
+    // Mark both tmux sessions unread via Stop hook + manual unread.
+    for id in [&ta, &tb] {
+        lab.hook(id, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{id}"}}"#));
+        lab.aca(&["tern", "op", "unread", "--id", id]);
+    }
+    let ta_before = state(&ta);
+    let tb_before = state(&tb);
+    let reads_before = old_reads();
+    assert!(ta_before.manual_unread && ta_before.event_seq > ta_before.seen_seq && ta_before.seen == 0, "{ta_before:?}");
+    assert!(tb_before.manual_unread && tb_before.event_seq > tb_before.seen_seq && tb_before.seen == 0, "{tb_before:?}");
+
+    // Invalid explicit `TERN_WINDOW_KEY` must fail before touching tmux or opening any tab.
+    let bad_go = lab.aca_with(&[("TERN_WINDOW_KEY", "no-such-window"), ("TERN_PANE", home_block.as_str())], &["tern", "go", &ta]);
+    assert!(!bad_go.status.success(), "tmux go with invalid TERN_WINDOW_KEY unexpectedly succeeded");
+    check_front(&lab.inspect(), "mix", 1, &home_block).unwrap();
+    assert!(live_tmux_clients().is_empty());
+    assert_eq!(state(&ta), ta_before);
+    assert_eq!(old_reads(), reads_before);
+
+    // Failure-injection shim for `tern focus` on any non-origin block.
+    let shim = lab.home.join("tern-tmux-shim");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$1" = focus ] && [ "$2" != "$ORIGIN" ]; then
+  echo "$CAUSE" >> "$ACA_HOME/focus-attempts"
+  case "$CAUSE" in
+    refused) exit 17 ;;
+    noop) exit 0 ;;
+    late) "$REAL_TERN" "$@" || exit 1; exec "$REAL_TERN" focus "$ORIGIN" ;;
+    mark) "$REAL_TERN" "$@" || exit 1; TERN_EXE="$REAL_TERN" exec "$ACA" tern op unread --id "$ID" ;;
+  esac
+fi
+exec "$REAL_TERN" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let go_with_cause = |id: &str, cause: &str| {
+        lab.aca_with(
+            &[
+                ("TERN_EXE", shim.to_str().unwrap()),
+                ("REAL_TERN", lab.tern.to_str().unwrap()),
+                ("ACA", env!("CARGO_BIN_EXE_aca")),
+                ("ID", id),
+                ("ORIGIN", home_block.as_str()),
+                ("CAUSE", cause),
+            ],
+            &["tern", "go", id],
+        )
+    };
+
+    // Cold attach with focus refused: fails, keeps focus on `home`, does not mark `ta` read.
+    assert!(!go_with_cause(&ta, "refused").status.success(), "cold tmux go succeeded despite refused focus");
+    check_front(&lab.inspect(), "mix", 2, &home_block).unwrap();
+    assert_eq!(state(&ta), ta_before);
+    assert_eq!(old_reads(), reads_before);
+    let bg_viewer = lab
+        .blocks()
+        .into_iter()
+        .find_map(|(sess, _, b)| {
+            let id = b["id"].as_u64()?.to_string();
+            (sess == "mix" && id != home_block).then_some(id)
+        })
+        .expect("background viewer block opened by refused cold attach");
+    assert!(lab.tern(&["close", &bg_viewer]).status.success());
+    wait_for("background viewer block and its tmux client to close", || lab.block(&bg_viewer).is_none() && live_tmux_clients().is_empty());
+    assert_eq!(state(&ta), ta_before);
+
+    // Cold attach positive control with explicit `TERN_WINDOW_KEY=""`: bounded wait confirms live attachment before returning.
+    let went_ta_out = lab.aca_with(&[("TERN_WINDOW_KEY", "")], &["tern", "go", &ta]);
+    assert!(went_ta_out.status.success(), "{}", said(&went_ta_out));
+    let went_ta: Value = serde_json::from_slice(&went_ta_out.stdout).unwrap();
+    assert_eq!((went_ta["id"].as_str(), went_ta["at"].as_str()), (Some(ta.as_str()), Some("tmux")), "{went_ta}");
+    let viewer_block = went_ta["pane"].as_str().unwrap_or_default().to_string();
+    assert!(!viewer_block.is_empty() && viewer_block != home_block, "{went_ta}");
+    check_front(&lab.inspect(), "mix", 2, &viewer_block).unwrap();
+    let viewer_pids = lab.process_pids(&viewer_block);
+    assert!(
+        live_tmux_clients().iter().any(|(pid, _, sid, pane)| viewer_pids.contains(pid) && sid == &ta_sid && pane == &ta_pane),
+        "cold attach returned before viewer block attached to target tmux pane"
+    );
+    let ta_after_go = state(&ta);
+    assert!(
+        !ta_after_go.manual_unread
+            && ta_after_go.seen_seq == ta_before.event_seq
+            && ta_after_go.seen > 0
+            && ta_after_go.mark_rev == ta_before.mark_rev,
+        "{ta_after_go:?}"
+    );
+    assert_eq!(state(&tb), tb_before);
+    assert_eq!(old_reads(), reads_before);
+
+    // Focus back to `home`; existing viewer reuse must fail on refused, noop, and late focus without marking `tb` read.
+    assert!(lab.tern(&["focus", &home_block]).status.success());
+    check_front(&lab.inspect(), "mix", 2, &home_block).unwrap();
+    for cause in ["refused", "noop", "late"] {
+        assert!(!go_with_cause(&tb, cause).status.success(), "tmux go reported arrival on {cause}");
+        check_front(&lab.inspect(), "mix", 2, &home_block).unwrap();
+        assert_eq!(state(&tb), tb_before);
+        assert_eq!(old_reads(), reads_before);
+    }
+
+    // Stale/background `jump --visit <viewer_block>` while `home` is in front must not mark `tb` read.
+    let bg_visit = lab.aca_json(&["tern", "jump", "--visit", &viewer_block]);
+    assert_eq!(bg_visit["here"].as_str(), Some(""), "{bg_visit}");
+    assert_eq!(row_of(&bg_visit, &tb)["state"].as_str(), Some("unread"), "{bg_visit}");
+    assert_eq!(state(&tb), tb_before);
+    assert_eq!(old_reads(), reads_before);
+
+    // Concurrent manual unread during focus must win over the in-flight `aca tern go` receipt.
+    let _ = go_with_cause(&tb, "mark");
+    check_front(&lab.inspect(), "mix", 2, &viewer_block).unwrap();
+    let tb_marked = state(&tb);
+    assert!(
+        tb_marked.manual_unread
+            && tb_marked.mark_rev > tb_before.mark_rev
+            && tb_marked.seen_seq == tb_before.seen_seq
+            && tb_marked.seen == 0,
+        "{tb_marked:?}"
+    );
+    assert_eq!(old_reads(), reads_before);
+
+    // Positive existing-viewer reuse with explicit `TERN_WINDOW_KEY=""`.
+    assert!(lab.tern(&["focus", &home_block]).status.success());
+    let went_tb_out = lab.aca_with(&[("TERN_WINDOW_KEY", "")], &["tern", "go", &tb]);
+    assert!(went_tb_out.status.success(), "{}", said(&went_tb_out));
+    let went_tb: Value = serde_json::from_slice(&went_tb_out.stdout).unwrap();
+    assert_eq!(
+        (went_tb["id"].as_str(), went_tb["pane"].as_str(), went_tb["at"].as_str()),
+        (Some(tb.as_str()), Some(viewer_block.as_str()), Some("tmux")),
+        "{went_tb}"
+    );
+    check_front(&lab.inspect(), "mix", 2, &viewer_block).unwrap();
+    let viewer_pids = lab.process_pids(&viewer_block);
+    let viewer_client = live_tmux_clients()
+        .into_iter()
+        .find_map(|(pid, name, sid, pane)| (viewer_pids.contains(&pid) && sid == tb_sid && pane == tb_pane).then_some(name))
+        .expect("viewer block client must display tb session and pane");
+    let tb_after = state(&tb);
+    assert!(
+        !tb_after.manual_unread && tb_after.seen_seq == tb_marked.event_seq && tb_after.seen > 0 && tb_after.mark_rev == tb_marked.mark_rev,
+        "{tb_after:?}"
+    );
+    assert_eq!(old_reads(), reads_before);
+
+    // Mark `ta` unread again; viewer block in front but showing a non-agent window of `ta_sid` must NOT mark `ta` read.
+    lab.aca(&["tern", "op", "unread", "--id", &ta]);
+    let ta_unread = state(&ta);
+    assert!(ta_unread.manual_unread);
+    let other_pane = tmux_out(&["new-window", "-t", &ta_sid, "-P", "-F", "#{pane_id}", "sleep", "90"]);
+    assert!(other_pane.starts_with('%') && other_pane != ta_pane);
+    tmux_out(&["switch-client", "-c", &viewer_client, "-t", &other_pane]);
+    wait_for("viewer client to show non-agent pane", || {
+        live_tmux_clients().iter().any(|(_, name, sid, pane)| name == &viewer_client && sid == &ta_sid && pane == &other_pane)
+    });
+    let wrong_pane_visit_out = lab.aca_with(&[("TERN_WINDOW_KEY", "")], &["tern", "jump", "--visit", &viewer_block]);
+    assert!(wrong_pane_visit_out.status.success(), "{}", said(&wrong_pane_visit_out));
+    let wrong_pane_visit: Value = serde_json::from_slice(&wrong_pane_visit_out.stdout).unwrap();
+    assert_eq!(wrong_pane_visit["here"].as_str(), Some(""), "{wrong_pane_visit}");
+    assert_eq!(state(&ta), ta_unread);
+    assert_eq!(old_reads(), reads_before);
+
+    // Switch viewer client onto `ta`'s real agent pane: invalid window key still refuses; valid `TERN_WINDOW_KEY=""` confirms.
+    tmux_out(&["switch-client", "-c", &viewer_client, "-t", &ta_pane]);
+    wait_for("viewer client to show ta agent pane", || {
+        live_tmux_clients().iter().any(|(_, name, sid, pane)| name == &viewer_client && sid == &ta_sid && pane == &ta_pane)
+    });
+    let bad_win_visit_out = lab.aca_with(&[("TERN_WINDOW_KEY", "no-such-window")], &["tern", "jump", "--visit", &viewer_block]);
+    assert!(bad_win_visit_out.status.success(), "{}", said(&bad_win_visit_out));
+    let bad_win_visit: Value = serde_json::from_slice(&bad_win_visit_out.stdout).unwrap();
+    assert_eq!(bad_win_visit["here"].as_str(), Some(""), "{bad_win_visit}");
+    assert_eq!(state(&ta), ta_unread);
+    assert_eq!(old_reads(), reads_before);
+
+    let ok_tmux_visit_out = lab.aca_with(&[("TERN_WINDOW_KEY", "")], &["tern", "jump", "--visit", &viewer_block]);
+    assert!(ok_tmux_visit_out.status.success(), "{}", said(&ok_tmux_visit_out));
+    let ok_tmux_visit: Value = serde_json::from_slice(&ok_tmux_visit_out.stdout).unwrap();
+    assert_eq!(ok_tmux_visit["here"].as_str(), Some(ta.as_str()), "{ok_tmux_visit}");
+    let ta_row = row_of(&ok_tmux_visit, &ta);
+    assert_eq!(
+        (ta_row["state"].as_str(), ta_row["at"].as_str(), ta_row["part"].as_str()),
+        (Some("idle"), Some("tmux"), Some("recent")),
+        "{ok_tmux_visit}"
+    );
+    let ta_final = state(&ta);
+    assert!(
+        !ta_final.manual_unread
+            && ta_final.seen_seq == ta_unread.event_seq
+            && ta_final.seen >= ta_unread.seen
+            && ta_final.seen > 0
+            && ta_final.mark_rev == ta_unread.mark_rev,
+        "{ta_final:?}"
+    );
+    assert_eq!(old_reads(), reads_before);
+
+    // Neither tmux session nor native home session was restarted or disturbed.
+    lab.assert_pid_session_intact(&home_id, &home_block, home_runner, home_pid);
+    for (id, sid, pane, pane_pid, agent_pid) in
+        [(&ta, &ta_sid, &ta_pane, ta_pane_pid, ta_agent_pid), (&tb, &tb_sid, &tb_pane, tb_pane_pid, tb_agent_pid)]
+    {
+        let info = tmux_out(&["display-message", "-p", "-t", pane.as_str(), "#{session_id} #{pane_pid}"]);
+        assert_eq!(info, format!("{sid} {pane_pid}"));
+        assert!(alive(pane_pid) && alive(agent_pid));
+        assert_eq!(lab.lines(&format!("starts-{id}")).len(), 1);
+        assert_eq!(lab.lines(&format!("pids-{id}")), [agent_pid.to_string()]);
+        assert_ne!(lab.run_state(id)["backend"]["kind"].as_str(), Some("tern"));
+    }
+    assert_eq!(std::fs::read_to_string(lab.home.join("focus-attempts")).unwrap(), "refused\nrefused\nnoop\nlate\nmark\n");
+}

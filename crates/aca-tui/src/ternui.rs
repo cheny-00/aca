@@ -211,11 +211,14 @@ fn state_of(r: &Row, panes: &[Pane], reads: &Reads, away: &HashSet<String>) -> A
 
 fn entries(rows: &[Row], panes: &[Pane], pins: &Pins, reads: &Reads, away: &HashSet<String>) -> Vec<Entry> {
     rows.iter()
-        .map(|r| Entry {
-            id: r.id.clone(),
-            pin: pins.rank(&r.id),
-            running: live_pane(panes, &r.id).is_some() || (away.contains(&r.id) && reads.read_at(&r.id).is_some()),
-            seen: crate::reads::visited_at(&r.id, &r.id, reads).unwrap_or(0),
+        .map(|r| {
+            let seen = crate::reads::visited_at(&r.id, &r.id, reads);
+            Entry {
+                id: r.id.clone(),
+                pin: pins.rank(&r.id),
+                running: live_pane(panes, &r.id).is_some() || (away.contains(&r.id) && seen.is_some()),
+                seen: seen.unwrap_or(0),
+            }
         })
         .collect()
 }
@@ -379,15 +382,60 @@ fn origin_at(w: &World, from: &str) -> Origin {
     }
 }
 
-fn jump_json(args: &[String]) -> Res<Value> {
-    let w = load()?;
-    let mut reads = Reads::open(Reads::default_path());
-    let visit = opt(args, "--visit").unwrap_or_default();
-    let seen = session_at(&w.panes, &visit);
-    if !seen.is_empty() && (w.store.is_owner() || w.store.get(&seen).is_ok()) {
-        let _ = reads.mark_read(&seen, paths::now(), &|_| true);
-        let _ = session::seen(&w.store, &seen);
+/// Confirms a passive focus visit on `block` only after verifying it is live and in front in this window and owns
+/// either a native Tern session or a live tmux client showing a live agent pane. Returns the verified session id
+/// (empty on any verification or visibility failure) so stale visits still render the jump page without mutating state.
+fn visit_block(store: &Store, block: &str) -> String {
+    let visible = |id: &str| !id.is_empty() && (store.is_owner() || store.get(id).is_ok());
+    let marks = tern::marks();
+    let claimed: Vec<&str> = marks.iter().filter(|(_, m)| m.pane == block).map(|(id, _)| id.as_str()).collect();
+    if let &[id] = claimed.as_slice() {
+        if !visible(id) {
+            return String::new();
+        }
+        let Ok((observed, run)) = session::verify_tern(id, true) else {
+            return String::new();
+        };
+        let client = tern::viewport_key(observed.server.as_deref(), tern::window().as_deref());
+        let mut view = backend::route::Viewport::new(&client);
+        let ok = observed
+            .location(id)
+            .and_then(|loc| {
+                let receipt = aca_core::marks::request_from(&mut view, loc, &run)?;
+                confirm_tern_visit(id, &mut view, &receipt, loc, &run, &run)
+            })
+            .is_ok();
+        return if ok { id.to_string() } else { String::new() };
     }
+    if !claimed.is_empty() {
+        return String::new();
+    }
+    let Ok((id, observed, run)) = session::verify_tern_tmux_block(block) else {
+        return String::new();
+    };
+    if !visible(&id) {
+        return String::new();
+    }
+    let client = tern::viewport_key(tern::server().as_deref(), tern::window().as_deref());
+    let mut view = backend::route::Viewport::new(&client);
+    let ok = observed
+        .location(&id)
+        .and_then(|loc| {
+            let receipt = aca_core::marks::request_from(&mut view, loc, &run)?;
+            confirm_tern_visit(&id, &mut view, &receipt, loc, &run, &run)
+        })
+        .is_ok();
+    if ok { id } else { String::new() }
+}
+
+fn jump_json(args: &[String]) -> Res<Value> {
+    let store = Store::open_scoped()?;
+    let visit = opt(args, "--visit").unwrap_or_default();
+    let seen = if visit.is_empty() { String::new() } else { visit_block(&store, &visit) };
+    let cfg = aca_core::config::load();
+    let (rows, panes) = status::collect_placed(&store, &cfg, false)?;
+    let w = World { store, cfg, rows, panes };
+    let reads = Reads::open(Reads::default_path());
     // `here`: the session in the block the page is opened over (`--from`) or the sidebar beside (`--here`), else the one
     // just gone to
     let from = opt(args, "--from");
@@ -545,10 +593,8 @@ fn go(id: &str, from: &str) -> Res<Value> {
     let w = load()?;
     let s = w.store.get(id)?;
     if live_pane(&w.panes, &s.id).is_none() {
-        if let Some(p) = backend::tmux_agents().into_iter().find(|p| p.id == s.id) {
-            let block = show_tmux(&p, from)?;
-            jump::seen(&w.store, &s.id);
-            return Ok(json!({ "id": s.id, "pane": block, "at": "tmux" }));
+        if backend::tmux_agents().into_iter().any(|p| p.id == s.id) {
+            return show_tmux(&s.id, from);
         }
         session::take(&w.store, &w.cfg, &s.id)?;
     }
@@ -596,7 +642,8 @@ fn show_here(id: &str) -> Res<Value> {
         return Err(t!("当前后端不是 Tern", "the current backend is not Tern").into());
     }
     let (expected, before_run) = session::verify_tern(id, false)?;
-    let mut view = backend::route::Viewport::new(expected.server.as_deref().unwrap_or(tern::KIND));
+    let client = tern::viewport_key(expected.server.as_deref(), tern::window().as_deref());
+    let mut view = backend::route::Viewport::new(&client);
     let receipt = aca_core::marks::request_from(&mut view, expected.location(id)?, &before_run)?;
     tern::try_focus(&expected.pane).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", expected.pane, e))?;
     let (observed, after_run) = session::verify_tern(id, true)?;
@@ -634,20 +681,75 @@ fn viewings() -> Vec<Viewing> {
     tmux::client_pids().into_iter().filter_map(of).collect()
 }
 
-/// Shows pane `p` of a session that runs in tmux, nothing restarted: a block of this window that runs a tmux client
-/// switches it there, else a new tab attaches. Returns the block
-fn show_tmux(p: &Pane, from: &str) -> Res<String> {
-    let world = tern::world();
-    let all = viewings();
-    let to = backend::Target { session: &p.sid, pane: Some(&p.pane) };
-    if let Some(v) = viewer(&all, &tern::blocks(&world), from, tern::server().as_deref()) {
-        tmux::Tmux.go(&to, &backend::Viewer { client: Some(&v.tty), ..Default::default() })?;
-        backend::get().focus(&v.block);
-        return Ok(v.block.clone());
+/// How long a newly opened Tern tab attaching to tmux has to finish registering its live tmux client.
+const TMUX_ATTACH_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Live non-exited blocks in this Tern window's tabs.
+fn live_blocks(world: &tern::World) -> Vec<String> {
+    world.sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.blocks).filter(|b| b.exited.is_none()).map(|b| b.id.to_string()).collect()
+}
+
+/// Live interactive tmux clients verified to run inside live blocks of this Tern window on this daemon.
+fn window_viewings(blocks: &[String], ours: Option<&str>) -> Res<Vec<Viewing>> {
+    let mut out = Vec::new();
+    for c in tmux::try_live_clients()? {
+        let Some(im) = aca_core::proc::image(c.pid) else { continue };
+        let Some(block) = im.var("TERN_PANE").filter(|b| !b.is_empty()) else { continue };
+        let im_server = im.var("TERN_DAEMON_SOCKET").filter(|v| !v.is_empty());
+        let server_ok = match (im_server, ours) {
+            (Some(a), Some(b)) => a == b || paths::real(a) == paths::real(b),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if server_ok && blocks.iter().any(|b| b == block) && session::tern_block_has_pid(block, c.pid) {
+            out.push(Viewing { tty: c.name, block: block.to_string(), server: ours.map(String::from) });
+        }
     }
-    let block = tern::open_tab(&world, Some(from).filter(|f| !f.is_empty()), &tern::shell_line(&tmux::attach_words(&p.pane)))?;
-    backend::get().focus(&block);
-    Ok(block)
+    Ok(out)
+}
+
+/// Shows session `id` running in tmux through a Tern block of this window without restarting it, confirming the visit
+/// only after the Tern block is verified in front and its live tmux client displays the target session and pane.
+fn show_tmux(id: &str, from: &str) -> Res<Value> {
+    if backend::get().kind() != tern::KIND {
+        return Err(t!("当前后端不是 Tern", "the current backend is not Tern").into());
+    }
+    let server_tern = tern::server();
+    let window_tern = tern::window();
+    let world = tern::try_world()?;
+    let (expected, before_run) = session::verify_tmux(id)?;
+    let client = tern::viewport_key(server_tern.as_deref(), window_tern.as_deref());
+    let mut view = backend::route::Viewport::new(&client);
+    let receipt = aca_core::marks::request_from(&mut view, expected.location(id)?, &before_run)?;
+    let blocks = live_blocks(&world);
+    let all = window_viewings(&blocks, server_tern.as_deref())?;
+    let (block, client_name, wait_attach) = if let Some(v) = viewer(&all, &blocks, from, server_tern.as_deref()) {
+        let to = backend::Target { session: &expected.sid, pane: Some(&expected.pane) };
+        tmux::Tmux.go(&to, &backend::Viewer { client: Some(&v.tty), ..Default::default() })?;
+        tern::try_focus(&v.block).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", v.block, e))?;
+        (v.block.clone(), Some(v.tty.clone()), false)
+    } else {
+        let block = tern::open_tab(&world, Some(from).filter(|f| !f.is_empty()), &tern::shell_line(&tmux::attach_words(&expected.pane)))?;
+        tern::try_focus(&block).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", block, e))?;
+        (block, None, true)
+    };
+    let started = std::time::Instant::now();
+    let (observed, after_run) = loop {
+        match session::verify_tern_tmux_arrival(id, &block, client_name.as_deref(), &expected)? {
+            Some(arrived) => break arrived,
+            None if wait_attach && started.elapsed() < TMUX_ATTACH_WITHIN && !backend::out_of_time() => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None => {
+                return Err(tr!(
+                    "Tern 格子 {block} 未能确认附着到 tmux 会话 {id}",
+                    "Tern block {block} did not attach to tmux session {id}"
+                ));
+            }
+        }
+    };
+    confirm_tern_visit(id, &mut view, &receipt, observed.location(id)?, &before_run, &after_run)?;
+    Ok(json!({ "id": id, "pane": block, "at": "tmux" }))
 }
 
 /// `aca tern hop <id>`: the key for where a session runs. One in tmux comes here ([`session::take`]) and is shown. One

@@ -149,10 +149,49 @@ pub fn server() -> Option<String> {
     std::env::var("TERN_DAEMON_SOCKET").ok().filter(|v| !v.is_empty())
 }
 
+/// Explicit Tern window key from `TERN_WINDOW_KEY`, preserving `""` (Tern's first window key).
+/// Returns `None` when `TERN_WINDOW_KEY` is unset.
+pub fn window() -> Option<String> {
+    std::env::var("TERN_WINDOW_KEY").ok()
+}
+
+/// Viewport client identity for local Tern receipts: daemon identity plus explicit window key when set.
+/// Window identity stays strictly scoped to viewports and is never mixed into daemon ownership records.
+pub fn viewport_key(server: Option<&str>, window: Option<&str>) -> String {
+    match window {
+        Some(win) => format!(
+            "tern:server={};window={}",
+            serde_json::to_string(&server).unwrap_or_default(),
+            serde_json::to_string(win).unwrap_or_default()
+        ),
+        None => server.unwrap_or(KIND).to_string(),
+    }
+}
+
+fn inspect_args(window: Option<&str>) -> Vec<String> {
+    let mut args = vec!["inspect".into(), "--json".into()];
+    if let Some(win) = window {
+        args.extend(["--window".into(), win.into()]);
+    }
+    args
+}
+
+fn focus_args(block: &str, window: Option<&str>) -> Vec<String> {
+    let mut args = vec!["focus".into(), block.into()];
+    if let Some(win) = window {
+        args.extend(["--window".into(), win.into()]);
+    }
+    args
+}
+
 /// Runs `tern` with these arguments; its output, or its message
 fn call<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Res<String> {
-    let o =
-        Command::new(tern_bin()).args(args).stdin(Stdio::null()).output().map_err(|e| tr!("无法运行 tern:{e}", "can't run tern: {e}"))?;
+    let mut cmd = Command::new(tern_bin());
+    // When `TERN_WINDOW_KEY` is explicitly set, prevent an inherited `TERN_PANE` from taking precedence in `tern`.
+    if window().is_some() {
+        cmd.env_remove("TERN_PANE");
+    }
+    let o = cmd.args(args).stdin(Stdio::null()).output().map_err(|e| tr!("无法运行 tern:{e}", "can't run tern: {e}"))?;
     if !o.status.success() {
         let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
         return Err(if msg.is_empty() { tr!("tern 退出码 {}", "tern exited with {}", o.status.code().unwrap_or(-1)) } else { msg });
@@ -167,13 +206,13 @@ pub fn world() -> World {
 
 /// Everything Tern has now, or why it can't be read
 pub fn try_world() -> Res<World> {
-    let out = call(&["inspect", "--json"])?;
+    let out = call(&inspect_args(window().as_deref()))?;
     serde_json::from_str(&out).map_err(|e| tr!("tern 给出的会话列表无法读取:{}", "can't read the sessions tern gave: {}", e))
 }
 
 /// Focuses `block` in Tern and returns any error from `tern focus`.
 pub fn try_focus(block: &str) -> Res<()> {
-    call(&["focus", block]).map(drop)
+    call(&focus_args(block, window().as_deref())).map(drop)
 }
 
 /// The Tern blocks aca sessions run in on this daemon, from their state files: (session id, where)
@@ -904,14 +943,14 @@ impl Backend for Tern {
 
     /// Its window shows it: the Tern session it's in, on its tab
     fn focus(&self, pane: &str) {
-        let _ = call(&["focus", pane]);
+        let _ = try_focus(pane);
     }
 
     /// The window shows it (`tern focus`). Always [`Going::Shown`]: Tern has no terminal to hand over
     fn go(&self, to: &Target, _from: &Viewer) -> Res<Going> {
         let w = try_world()?;
         let block = spot_of(&w, to).ok_or_else(|| tr!("Tern 中没有 {}", "{} isn't in Tern", to.pane.unwrap_or(to.session)))?;
-        call(&["focus", block.as_str()])?;
+        try_focus(block.as_str())?;
         Ok(Going::Shown)
     }
 
@@ -1197,5 +1236,29 @@ mod tests {
         assert_eq!(ids(Some("/tmp/lab.sock")), ["bbbb"]);
         assert!(ids(Some("/tmp/other.sock")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_window_key_routes_cli_args_and_viewport_without_mixing_daemon_marks() {
+        assert_eq!(inspect_args(None), ["inspect", "--json"]);
+        assert_eq!(inspect_args(Some("")), ["inspect", "--json", "--window", ""]);
+        assert_eq!(inspect_args(Some("2")), ["inspect", "--json", "--window", "2"]);
+        assert_eq!(focus_args("12", None), ["focus", "12"]);
+        assert_eq!(focus_args("12", Some("")), ["focus", "12", "--window", ""]);
+        assert_eq!(focus_args("12", Some("2")), ["focus", "12", "--window", "2"]);
+
+        assert_eq!(viewport_key(None, None), KIND);
+        assert_eq!(viewport_key(Some("/tmp/d.sock"), None), "/tmp/d.sock");
+        let keys = [
+            viewport_key(None, None),
+            viewport_key(None, Some("")),
+            viewport_key(None, Some("2")),
+            viewport_key(Some("/tmp/d.sock"), None),
+            viewport_key(Some("/tmp/d.sock"), Some("")),
+            viewport_key(Some("/tmp/d.sock"), Some("2")),
+            viewport_key(Some("/tmp/other.sock"), Some("")),
+        ];
+        let unique: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), keys.len(), "{keys:?}");
     }
 }

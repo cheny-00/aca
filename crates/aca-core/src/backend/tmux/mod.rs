@@ -479,9 +479,24 @@ fn parse_client_pids(out: &str) -> Vec<(u32, String)> {
 
 /// The words that attach a terminal to `target` on aca's tmux server (a pane: its window and pane become the session's
 /// current ones), for another program's terminal to run: aca's Tern plugin shows a session that runs in tmux in a Tern tab
-/// this way. tmux as [`bin`] finds it, on the server `ACA_TMUX_SOCKET` names
+/// this way. Prefers the absolute path of tmux found via [`bin`] and `PATH` (another shell may not share aca's `PATH`),
+/// on the server `ACA_TMUX_SOCKET` names
 pub fn attach_words(target: &str) -> Vec<String> {
-    attach_words_on(&bin().to_string_lossy(), std::env::var("ACA_TMUX_SOCKET").ok().as_deref(), target)
+    let tmux = attach_bin(bin(), std::env::var_os("PATH").as_deref());
+    attach_words_on(&tmux.to_string_lossy(), std::env::var("ACA_TMUX_SOCKET").ok().as_deref(), target)
+}
+
+/// Resolves [`bin`] to an absolute path for handing off to another shell: keeps an already-absolute path, else looks up
+/// the first absolute `tmux` on `path` in `PATH` order, falling back to `resolved`
+fn attach_bin(resolved: &std::path::Path, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    if resolved.is_absolute() {
+        return resolved.to_path_buf();
+    }
+    let Some(path) = path else {
+        return resolved.to_path_buf();
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    found(None, &dirs).filter(|p| p.is_absolute()).unwrap_or_else(|| resolved.to_path_buf())
 }
 
 fn attach_words_on(bin: &str, socket: Option<&str>, target: &str) -> Vec<String> {
@@ -642,6 +657,38 @@ pub fn try_panes() -> Res<Vec<Pane>> {
     }
 }
 
+/// A live interactive (non-control) tmux client with its PID and currently displayed session and pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveClient {
+    pub pid: u32,
+    pub name: String,
+    pub session: String,
+    pub pane: String,
+}
+
+const LIVE_CLIENT_FMT: &str = "#{client_pid}\t#{client_name}\t#{session_id}\t#{pane_id}\t#{client_control_mode}";
+
+/// Strict parser for `list-clients -F LIVE_CLIENT_FMT`: skips control clients and rejects malformed rows.
+fn parse_live_clients_strict(out: &str) -> Res<Vec<LiveClient>> {
+    let mut clients = Vec::new();
+    for l in out.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        match f.as_slice() {
+            &[pid, name, session, pane, control] if matches!(control, "0" | "1") && !name.trim().is_empty() => {
+                let pid: u32 = pid.parse().map_err(|_| tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"))?;
+                if control == "0" {
+                    if pid == 0 || session.trim().is_empty() || pane.trim().is_empty() {
+                        return Err(tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data"));
+                    }
+                    clients.push(LiveClient { pid, name: name.to_string(), session: session.to_string(), pane: pane.to_string() });
+                }
+            }
+            _ => return Err(tr!("tmux 返回了无效的客户端数据", "tmux returned invalid client data")),
+        }
+    }
+    Ok(clients)
+}
+
 /// Strict `list-clients`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
 pub(super) fn try_clients() -> Res<Vec<Client>> {
     match run(&["list-clients", "-F", CLIENT_FMT]) {
@@ -652,8 +699,18 @@ pub(super) fn try_clients() -> Res<Vec<Client>> {
     }
 }
 
+/// Strict `list-clients` returning live interactive clients with PID, client name, session, and pane.
+pub fn try_live_clients() -> Res<Vec<LiveClient>> {
+    match run(&["list-clients", "-F", LIVE_CLIENT_FMT]) {
+        Ok(out) => parse_live_clients_strict(&out),
+        Err(err) if is_no_server(&err) => Ok(Vec::new()),
+        Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 客户端", "can't read tmux clients")),
+        Err(err) => Err(tr!("无法读取 tmux 客户端:{err}", "can't read tmux clients: {err}")),
+    }
+}
+
 /// Strict tmux server identity (`#{pid}:#{start_time}`).
-pub(super) fn try_server() -> Res<String> {
+pub fn try_server() -> Res<String> {
     let out = run(&["display-message", "-p", "#{pid}:#{start_time}"]).map_err(|err| {
         if err.is_empty() {
             tr!("无法确认 tmux 服务", "can't verify tmux server")
@@ -814,6 +871,46 @@ mod tests {
     }
 
     #[test]
+    fn attaching_from_another_terminal_prefers_absolute_tmux_from_path_in_order() {
+        let dir = std::env::temp_dir().join(format!("aca-tmux-attach-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (first, second, usual, empty) = (dir.join("first"), dir.join("second"), dir.join("usual"), dir.join("empty"));
+        for d in [&first, &second, &usual, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(first.join("tmux"), "").unwrap();
+        std::fs::write(second.join("tmux"), "").unwrap();
+        std::fs::write(usual.join("tmux"), "").unwrap();
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs.iter().map(|d| d.as_path())).unwrap();
+
+        // On PATH: bin()/found() keeps bare "tmux", while attach handoff resolves the first PATH hit's absolute path
+        let on_path = path(&[&empty, &first, &second]);
+        let resolved = found(Some(&on_path), std::slice::from_ref(&usual)).unwrap_or_else(|| "tmux".into());
+        assert_eq!(resolved, PathBuf::from("tmux"));
+        let tmux = attach_bin(&resolved, Some(&on_path));
+        assert_eq!(tmux, first.join("tmux"));
+        let want = first.join("tmux").to_string_lossy().into_owned();
+        assert_eq!(
+            attach_words_on(&tmux.to_string_lossy(), Some("lab"), "%7"),
+            [want.as_str(), "-u", "-Llab", "attach-session", "-t", "%7"]
+        );
+        let reversed = path(&[&second, &first]);
+        assert_eq!(attach_bin(&resolved, Some(&reversed)), second.join("tmux"));
+
+        // Missing from PATH: keeps the absolute fallback from usual
+        let off_path = path(&[&empty]);
+        let from_usual = found(Some(&off_path), std::slice::from_ref(&usual)).unwrap_or_else(|| "tmux".into());
+        assert_eq!(attach_bin(&from_usual, Some(&off_path)), usual.join("tmux"));
+
+        // Nowhere: falls back to bare "tmux"
+        let missing = found(Some(&off_path), std::slice::from_ref(&empty)).unwrap_or_else(|| "tmux".into());
+        assert_eq!(attach_bin(&missing, Some(&off_path)), PathBuf::from("tmux"));
+        assert_eq!(attach_bin(&missing, None), PathBuf::from("tmux"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn names_follow_titles_but_stay_addressable() {
         assert_eq!(safe_name("修登录 bug"), "修登录 bug");
         assert_eq!(safe_name("  fix v1.2:  auth\t\n"), "fix v1_2_ auth");
@@ -964,5 +1061,18 @@ mod tests {
         assert_eq!(parse_server_strict("1234:1700000000\n").unwrap(), "1234:1700000000");
         assert!(parse_server_strict(":").is_err());
         assert!(parse_server_strict("abc:1700000000").is_err());
+    }
+
+    #[test]
+    fn strict_live_client_parser_skips_control_and_rejects_malformed_rows() {
+        let valid = "4242\t/dev/ttys003\t$1\t%2\t0\n5555\t/dev/ttys004\t\t\t1\n";
+        let live = parse_live_clients_strict(valid).unwrap();
+        assert_eq!(live, [LiveClient { pid: 4242, name: "/dev/ttys003".into(), session: "$1".into(), pane: "%2".into() }]);
+        assert!(parse_live_clients_strict("").unwrap().is_empty());
+        assert!(parse_live_clients_strict("0\t/dev/ttys003\t$1\t%2\t0\n").is_err());
+        assert!(parse_live_clients_strict("4242\t/dev/ttys003\t\t%2\t0\n").is_err());
+        assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t\t0\n").is_err());
+        assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t%2\t2\n").is_err());
+        assert!(parse_live_clients_strict("broken\n").is_err());
     }
 }
