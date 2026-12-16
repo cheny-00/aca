@@ -728,9 +728,8 @@ fn view_file(key: Option<&str>) -> Option<std::path::PathBuf> {
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
-    // Enter resident home mode if the active host supports it (e.g. a Tern tab, not a popup or --accounts window).
     let host = crate::host::current();
-    let tui_home = host.enter_home(accounts.is_some());
+    let tui_home = host.enter_home(accounts.is_some() || !owner);
     let tty = (!io::stdin().is_terminal()).then(|| std::fs::File::open("/dev/tty")).transpose()?;
     let tty_fd = tty.as_ref().map_or(libc::STDIN_FILENO, AsRawFd::as_raw_fd);
     if let Ok(w) = Wake::new() {
@@ -835,6 +834,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     } else if let Some(m) = crate::exitlog::take_notice() {
         app.flash_for(&m, NOTICE);
     }
+    // Consume the legacy cold-start handoff once. Live returns arrive over the control socket.
     if let Some(origin) = host.take_return_origin() {
         controls.origin(&mut app, origin);
     }
@@ -941,13 +941,6 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     controls.pending_origin = Some(origin);
                 }
                 refreshed = true;
-            }
-            // Older host plugins still deliver their return origin through a file.
-            if tui_home.is_resident()
-                && let Some(origin) = host.take_return_origin()
-            {
-                controls.origin(&mut app, origin);
-                controls.refresh();
             }
             for event in tui_home.drain_events() {
                 controls.control(&mut app, event);

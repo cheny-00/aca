@@ -1873,6 +1873,59 @@ fn out_said(o: &std::process::Output) -> String {
 }
 
 #[test]
+fn ui_ctl_navigates_a_live_home_and_only_consumes_the_startup_origin() {
+    use aca_core::agent::sh_quote;
+
+    let Some(lab) = Lab::new("ctl") else { return };
+    let id = lab.aca(&["new", "fake", lab.home.join("proj").to_str().unwrap(), "-g", "work/app", "-t", "CtlTarget"]);
+    let (pane, _) = lab.at(&id);
+    let window = [("TERN_WINDOW_KEY", "")];
+    let refresh = || lab.aca_with(&window, &["ui", "ctl", "refresh"]);
+
+    // A restricted TUI can display its own session but must leave this window's home available to the owner.
+    let line = format!(
+        "exec env ACA_HOME={} ACA_BACKEND=tern ACA_TMUX_SOCKET={} ACA_SESSION_ID={id} TERN_WINDOW_KEY='' {} ui",
+        sh_quote(lab.home.to_str().unwrap()),
+        sh_quote(&lab.tmux),
+        sh_quote(env!("CARGO_BIN_EXE_aca"))
+    );
+    let restricted = lab.tern(&["new", "session", "restricted", "--json", "--", &line]);
+    assert!(restricted.status.success(), "{}", out_said(&restricted));
+    let block = serde_json::from_slice::<Value>(&restricted.stdout).unwrap()["block"].to_string();
+    wait_for("the restricted TUI to draw", || String::from_utf8_lossy(&lab.tern(&["capture", &block]).stdout).contains("CtlTarget"));
+    assert!(!refresh().status.success());
+
+    let home = lab.aca_with(&window, &["tern", "tui", "--from", &pane]);
+    assert!(home.status.success(), "{}", out_said(&home));
+    let home: Value = serde_json::from_slice(&home.stdout).unwrap();
+    wait_for("the resident control socket", || refresh().status.success());
+    assert_eq!(refresh().stdout, b"accepted\n");
+    let select = |cmd: &str, target: &str, expected: &str| {
+        let out = lab.aca_with(&window, &["ui", "ctl", cmd, target, "--json"]);
+        assert!(out.status.success(), "{}", out_said(&out));
+        let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["pane"], home["pane"]);
+        assert_eq!(receipt["status"], expected);
+        receipt["instance"].as_str().unwrap().to_string()
+    };
+    let instance = select("select-session", &id[..6], "applied");
+    let dir = std::fs::read_dir(lab.home.join("state/tern"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("tern-tui"))
+        .find(|dir| dir.join("win-main.json").is_file())
+        .unwrap();
+    let marker: Value = serde_json::from_slice(&std::fs::read(dir.join("win-main.json")).unwrap()).unwrap();
+    assert_eq!(marker["instance"], instance);
+    let origin = dir.join("from-main.json");
+    assert!(!origin.exists(), "the cold-start handoff was not consumed");
+    std::fs::write(&origin, serde_json::json!({"pane": pane, "window": "", "ts": aca_core::paths::now()}).to_string()).unwrap();
+    assert_eq!(select("select-group", "work/app", "applied"), instance);
+    assert_eq!(select("select-session", "absent", "missing"), instance);
+    assert!(origin.exists(), "a live TUI must not poll the handoff file");
+}
+
+#[test]
 fn tern_tui_home_creates_home_aca_tab_and_reuses_live_marker() {
     let Some(lab) = Lab::new("tuihome") else { return };
     // Works even when caller's ACA_BACKEND is tmux (e.g. from Ctrl+Q or a default-tmux shell inside Tern).

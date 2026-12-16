@@ -32,10 +32,14 @@ pub fn is_active() -> bool {
     backend::current_kind() == Kind::Tern || (backend::current_kind() == Kind::Tmux && in_tern_pane())
 }
 
+fn endpoint_key() -> EndpointKey {
+    EndpointKey::new(Kind::Tern, backend::tern::server().as_deref(), backend::tern::window())
+}
+
 fn endpoint() -> std::io::Result<EndpointKey> {
     // Resolve the same canonical state root as later clients even on a fresh ACA_HOME.
     std::fs::create_dir_all(paths::state_dir())?;
-    Ok(EndpointKey::new(Kind::Tern, backend::tern::server().as_deref(), backend::tern::window()))
+    Ok(endpoint_key())
 }
 
 fn register_home(pane: &str) -> std::io::Result<Option<ControlServer>> {
@@ -108,10 +112,12 @@ impl HostSurface for TernHost {
         Kind::Tern
     }
 
-    fn enter_home(&self, accounts_mode: bool) -> HomeGuard {
-        let pane = (!accounts_mode && in_tern_pane())
-            .then(|| std::env::var("TERN_PANE").ok().filter(|v| !v.is_empty()))
-            .flatten();
+    fn control_endpoint(&self) -> Option<EndpointKey> {
+        Some(endpoint_key())
+    }
+
+    fn enter_home(&self, temporary: bool) -> HomeGuard {
+        let pane = (!temporary && in_tern_pane()).then(|| std::env::var("TERN_PANE").ok().filter(|v| !v.is_empty())).flatten();
         let Some(pane) = pane else { return HomeGuard::non_resident() };
         match register_home(&pane) {
             Ok(Some(server)) => HomeGuard::resident(server),

@@ -319,8 +319,63 @@ pub fn command(name: &str, args: &[String]) -> Option<i32> {
     })
 }
 
+fn ctl(args: &[String]) -> Result<(), String> {
+    use host::control::{ControlClient, Message, Role, Status};
+
+    // A navigation receipt alone can reveal whether a private session or group exists.
+    let store = aca_core::store::Store::open_scoped()?;
+    if !store.is_owner() {
+        return Err(tr!("只有所有者可以控制常驻界面", "only the owner can control the resident TUI"));
+    }
+    let (args, json) = match args {
+        [rest @ .., flag] if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(tr!("aca ui ctl 缺少子命令", "missing an aca ui ctl subcommand"));
+    };
+    let id = aca_core::paths::short_id();
+    let target = |s: &str| !s.trim().is_empty() && !s.starts_with('-');
+    let request = match (cmd.as_str(), rest) {
+        ("refresh", []) => Message::Refresh { id },
+        ("select-session", [key]) if target(key) => {
+            let session = store.find(key)?.map_or_else(|| key.clone(), |s| s.id);
+            Message::SelectSession { id, session }
+        }
+        ("select-group", [group]) if target(group) => Message::SelectGroup { id, group: group.clone() },
+        ("refresh", _) => return Err(tr!("refresh 不接受参数", "refresh takes no arguments")),
+        ("select-session", _) => return Err(tr!("select-session 需要一个会话 id", "select-session requires exactly one session id")),
+        ("select-group", _) => return Err(tr!("select-group 需要一个分组名", "select-group requires exactly one group name")),
+        _ => return Err(tr!("未知的 aca ui ctl 子命令 {cmd}", "unknown aca ui ctl subcommand {cmd}")),
+    };
+    let key = host::current()
+        .control_endpoint()
+        .ok_or_else(|| tr!("当前宿主不支持控制常驻界面", "this host doesn't support resident TUI control"))?;
+    let mut client = ControlClient::connect(&key, Role::Ctl)
+        .map_err(|e| tr!("无法连接当前窗口的常驻界面:{e}", "can't connect to this window's resident TUI: {e}"))?;
+    let reply = client.send(&request).map_err(|e| tr!("常驻界面控制请求失败:{e}", "resident TUI request failed: {e}"))?;
+    let status = match reply {
+        Some(Status::Accepted) => "accepted",
+        Some(Status::Applied) => "applied",
+        Some(Status::Busy) => "busy",
+        Some(Status::Missing) => "missing",
+        None => return Err(tr!("常驻界面没有返回状态", "the resident TUI returned no status")),
+    };
+    if json {
+        println!("{}", serde_json::json!({ "status": status, "pane": client.pane, "instance": client.instance }));
+    } else {
+        println!("{status}");
+    }
+    Ok(())
+}
+
 /// `aca ui …` (plain `aca` with no arguments too)
 pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
+    if let [cmd, rest @ ..] = args.as_slice()
+        && cmd == "ctl"
+    {
+        return ctl(rest).map_err(anyhow::Error::msg);
+    }
     if let Some(c) = take_opt(&mut args, "--client") {
         data::set_client(c);
     }

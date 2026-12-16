@@ -801,6 +801,17 @@ mod tests {
     }
 
     #[test]
+    fn ui_control_completes_commands_targets_and_json() {
+        assert!(has("ui ", "sub", "ctl"));
+        for sub in ["refresh", "select-session", "select-group"] {
+            assert!(has("ui ctl ", "sub", sub));
+            assert!(has(&format!("ui ctl {sub} -"), "flag", "--json"));
+        }
+        assert!(has("ui ctl select-session ", "session", "<会话>"));
+        assert_eq!(got("ui ctl select-group "), [("group".to_string(), "<分组>".to_string())]);
+    }
+
+    #[test]
     fn subcommands_then_their_own_arguments() {
         for sub in ["ls", "add", "create", "rename", "dir", "rm", "order"] {
             assert!(has("group ", "sub", sub), "{sub}");

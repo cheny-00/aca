@@ -10603,6 +10603,119 @@ fn lifecycle_legacy_directory_recovery_checks_all_versions_and_rolls_back() {
     lifecycle_scenario("history-repair");
 }
 
+#[test]
+fn v03_ui_ctl_rejects_invalid_commands_and_unavailable_hosts() {
+    let Some(sb) = Sandbox::new("ctl-errors") else { return };
+    let fail = |out: Output, reason: &str| {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains(reason), "{out:?}");
+    };
+    for (args, reason) in [
+        (&[][..], "缺少子命令"),
+        (&["bogus"], "未知"),
+        (&["refresh", "--purge"], "不接受参数"),
+        (&["refresh", "--json", "--json"], "不接受参数"),
+        (&["select-session", "--json"], "会话 id"),
+        (&["select-session", "a", "b"], "会话 id"),
+        (&["select-group"], "分组名"),
+        (&["select-group", ""], "分组名"),
+        (&["select-group", "a", "b"], "分组名"),
+    ] {
+        fail(sb.cmd().args(["ui", "ctl"]).args(args).output().unwrap(), reason);
+    }
+    let refresh = ["ui", "ctl", "refresh"];
+    fail(sb.run(&refresh), "当前宿主不支持");
+    fail(sb.cmd().env("TMUX", "test").args(refresh).output().unwrap(), "当前宿主不支持");
+    fail(sb.cmd().env("ACA_BACKEND", "rex").args(refresh).output().unwrap(), "当前宿主不支持");
+    fail(sb.cmd().env("ACA_BACKEND", "tern").env("ACA_LANG", "en").args(refresh).output().unwrap(), "can't connect");
+    assert!(!sb.home.join("state").exists());
+    assert!(sb.aca(&["ui", "ctl", "--help"]).contains("ui ctl select-session <id> [--json]"));
+}
+
+#[test]
+fn v03_ui_ctl_routes_owner_receipts_and_denies_private_probes() {
+    use aca_tui::host::control::{ControlEvent, ControlServer, EndpointKey, Status};
+
+    let Some(sb) = Sandbox::new("ctl") else { return };
+    let held = |group| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-g", group, "-t", "Twin"]);
+    let private = held("secret");
+    let caller = held("public");
+    sb.aca(&["group", "visibility", "secret", "private"]);
+    let state = sb.home.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let backend = "tern";
+    let key = EndpointKey {
+        state_root: state.canonicalize().unwrap(),
+        host: aca_core::backend::Kind::parse(backend).unwrap(),
+        server: None,
+        surface: Some("w1".into()),
+    };
+    let marker = state.join("marker");
+    let server = ControlServer::bind(&key, "42", |instance| {
+        std::fs::write(&marker, serde_json::json!({"instance": instance}).to_string())?;
+        Ok(marker.clone())
+    })
+    .unwrap()
+    .unwrap();
+    let record: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+    let ctl = |args: &[&str]| {
+        let mut cmd = sb.cmd();
+        cmd.env("ACA_BACKEND", backend).env("TERN_WINDOW_KEY", "w1").args(["ui", "ctl"]).args(args);
+        cmd
+    };
+    for args in [
+        &["refresh"][..],
+        &["select-session", &private, "--json"],
+        &["select-session", "absent"],
+        &["select-session", "Twin"],
+        &["select-group", "secret"],
+        &["select-group", "absent", "--json"],
+    ] {
+        let out = ctl(args).env("ACA_SESSION_ID", &caller).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(String::from_utf8(out.stderr).unwrap().trim(), "只有所有者可以控制常驻界面");
+    }
+    let ambiguous = ctl(&["select-session", "Twin"]).output().unwrap();
+    assert!(!ambiguous.status.success() && String::from_utf8_lossy(&ambiguous.stderr).contains("匹配到 2 个"));
+    let other = ctl(&["refresh"]).env("TERN_WINDOW_KEY", "w2").output().unwrap();
+    assert!(!other.status.success() && String::from_utf8_lossy(&other.stderr).contains("无法连接"));
+    assert!(server.drain_events().is_empty());
+
+    let refresh = ctl(&["refresh", "--json"]).output().unwrap();
+    assert!(refresh.status.success(), "{refresh:?}");
+    assert_eq!(String::from_utf8_lossy(&refresh.stdout).lines().count(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refresh.stdout).unwrap(),
+        serde_json::json!({"status": "accepted", "pane": "42", "instance": record["instance"]})
+    );
+    assert!(matches!(server.drain_events().as_slice(), [ControlEvent::Refresh]));
+    for (args, status, expected) in [
+        (&["select-session", &private][..], Status::Applied, "applied"),
+        (&["select-session", "absent"], Status::Missing, "missing"),
+        (&["select-group", "secret"], Status::Busy, "busy"),
+    ] {
+        let child = ctl(args).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let start = std::time::Instant::now();
+        let event = loop {
+            if let Some(event) = server.drain_events().pop() {
+                break event;
+            }
+            assert!(start.elapsed().as_secs() < 2, "{args:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let reply = match event {
+            ControlEvent::SelectSession { session, reply } if args[0] == "select-session" && session == args[1] => reply,
+            ControlEvent::SelectGroup { group, reply } if args[0] == "select-group" && group == args[1] => reply,
+            other => panic!("{other:?}"),
+        };
+        reply.send(status).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{expected}\n"));
+    }
+}
+
 fn v03_a1_call(sb: &Sandbox, caller: Option<&str>, args: &[&str]) -> Output {
     let mut cmd = sb.cmd();
     cmd.args(args);

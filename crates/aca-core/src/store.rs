@@ -856,6 +856,11 @@ impl Store {
 
     /// Find by id: the full id, its first few characters (matching only one), or an identical title
     pub fn get(&self, key: &str) -> Res<Session> {
+        self.find(key)?.ok_or_else(|| tr!("没有会话 {key}", "no session {key}"))
+    }
+
+    /// Like [`Self::get`], but distinguish a missing session from an ambiguous key or a lookup failure.
+    pub fn find(&self, key: &str) -> Res<Option<Session>> {
         let one = |sql: &str, k: &str| -> Res<Vec<Session>> {
             let mut st = self.conn.prepare_cached(sql).map_err(e)?;
             let v = st.query_map([k], row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
@@ -879,14 +884,14 @@ impl Store {
             hit = filter(one(&format!("select {COLS} from sessions where title = ?1 and archived_at = 0"), key)?);
         }
         match hit.len() {
-            0 => Err(tr!("没有会话 {key}", "no session {key}")),
+            0 => Ok(None),
             1 => {
                 let mut s = hit.remove(0);
                 if !self.viewer.is_owner() {
                     let sgroups = self.raw_session_groups()?;
                     self.redact_session(&mut s, &policy, &sgroups);
                 }
-                Ok(s)
+                Ok(Some(s))
             }
             n => Err(tr!("{key} 匹配到 {n} 个会话,请写得更完整", "{key} matches {n} sessions; type more of it")),
         }
@@ -2009,6 +2014,9 @@ mod tests {
         assert_eq!(st.get("修登录").unwrap().id, "ab12cd34");
         assert!(st.get("ab").unwrap_err().contains("2 个"));
         assert!(st.get("zz").unwrap_err().contains("没有"));
+        assert_eq!(st.find("ab12").unwrap().unwrap().id, "ab12cd34");
+        assert!(st.find("ab").is_err());
+        assert!(st.find("zz").unwrap().is_none());
         // Creating a session also created the group along with its parents
         let g: Vec<String> = st.groups().unwrap().into_iter().map(|g| g.path).collect();
         assert_eq!(g, ["work", "work/app"]);

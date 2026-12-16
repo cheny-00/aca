@@ -165,9 +165,12 @@ pub trait HostSurface: Sync {
     fn managed_backends(&self) -> &'static [Kind];
     /// Default backend used when creating a new session in the TUI.
     fn default_new_backend(&self) -> Kind;
-    /// Enter resident home mode if supported and not in a temporary overlay (`accounts_mode`).
-    fn enter_home(&self, accounts_mode: bool) -> HomeGuard {
-        let _ = accounts_mode;
+    /// Locate this surface's control socket without registering a home.
+    fn control_endpoint(&self) -> Option<control::EndpointKey> {
+        None
+    }
+    /// Temporary and restricted views must never register a resident home.
+    fn enter_home(&self, _temporary: bool) -> HomeGuard {
         HomeGuard::non_resident()
     }
     /// Consume a pending return-origin written by the host when jumping back to `aca-tui`.
