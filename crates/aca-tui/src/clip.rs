@@ -16,12 +16,8 @@ const MAX: usize = 64 * 1024;
 pub fn copy(text: &str) -> Result<&'static str, String> {
     let text = cut(text, MAX);
     let remote = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
-    if std::env::var_os("TMUX").is_some() {
-        pipe(aca_core::backend::tmux::yours().args(["load-buffer", "-w", "-"]), text)?;
-        if !remote {
-            let _ = pipe(&mut Command::new("pbcopy"), text);
-        }
-        return Ok("tmux");
+    if let Some(res) = crate::host::copy_via_host(text, remote) {
+        return res;
     }
     if remote {
         let mut out = std::io::stdout().lock();

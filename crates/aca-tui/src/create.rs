@@ -155,13 +155,9 @@ impl Draft {
         self.backend.unwrap_or_else(crate::data::default_new_backend)
     }
 
-    /// Toggle target backend between Tern and Tmux.
+    /// Cycle target backend via the active adapter (`^B`).
     pub fn toggle_backend(&mut self) {
-        let next = match self.effective_backend() {
-            aca_core::backend::Kind::Tern => aca_core::backend::Kind::Tmux,
-            _ => aca_core::backend::Kind::Tern,
-        };
-        self.backend = Some(next);
+        self.backend = Some(crate::host::adapter(self.effective_backend()).next_create_backend());
     }
 
     /// `^N`: go into the named group, picking from its default directory (the input box holds it; fzf has no query while the path is
@@ -797,28 +793,11 @@ pub enum Removed {
 /// Other tmux sessions are kill-session'd directly. Waits for the processes in the session to exit cleanly (a few seconds at most),
 /// so it runs in the background (`Job::Remove`)
 pub fn remove(t: &Target, pane: Option<&str>) -> Result<Removed, String> {
-    // tmux closing a pane only sends SIGHUP; processes that ignore it stay running where nobody can find them: reap them first (see
-    // park.rs). Tern panes are numeric block ids (never `%N`) and are closed directly via the Tern backend.
     if let Some(pane) = pane {
-        if !pane.is_empty() && pane.chars().all(|c| c.is_ascii_digit()) {
-            return aca_core::backend::of(aca_core::backend::Kind::Tern)
-                .kill_pane(pane)
-                .map(|()| Removed::Gone)
-                .map_err(|e| first_line(e.as_bytes()));
-        }
-        return crate::park::close(pane).map(|()| Removed::Gone);
+        return crate::host::adapter_for_pane(pane).close_pane(pane).map(|()| Removed::Gone);
     }
     if t.id.is_empty() {
-        if let Some(block) = t.name.strip_prefix("tern:") {
-            return aca_core::backend::of(aca_core::backend::Kind::Tern)
-                .kill_pane(block)
-                .map(|()| Removed::Gone)
-                .map_err(|e| first_line(e.as_bytes()));
-        }
-        // A plain tmux session's key is its session name
-        crate::park::close_session(&t.name);
-        let b = aca_core::backend::of(aca_core::backend::Kind::Tmux);
-        return b.kill_session(&b.session_named(&t.name)).map(|()| Removed::Gone).map_err(|e| first_line(e.as_bytes()));
+        return crate::host::adapter_for_key(&t.name).close_unregistered(&t.name).map(|()| Removed::Gone);
     }
     let store = Store::open_scoped()?;
     let (was, group) = store.get(&t.id).map(|s| (s.archived > 0, s.group)).unwrap_or_default();

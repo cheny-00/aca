@@ -86,7 +86,7 @@ impl Term {
         let mut cmd = CommandBuilder::from_argv(argv.iter().map(Into::into).collect());
         cmd.cwd(dir);
         for (k, _) in std::env::vars_os() {
-            if k.to_str().is_some_and(|k| crate::data::session_id_var(k) || k == "TMUX_PANE") {
+            if k.to_str().is_some_and(|k| crate::data::session_id_var(k) || crate::host::is_pane_env_var(k)) {
                 cmd.env_remove(k);
             }
         }

@@ -1060,6 +1060,10 @@ impl Backend for Tern {
         Some(title.to_string())
     }
 
+    fn rename_pane(&self, pane: &str, title: &str) -> Res<()> {
+        rename_block(pane, title)
+    }
+
     fn paste(&self, pane: &str, what: Paste) -> Result<(), PasteError> {
         let text = match what {
             Paste::Text(t) => t.to_string(),
@@ -1118,6 +1122,10 @@ impl Backend for Tern {
     /// Its window shows it: the Tern session it's in, on its tab
     fn focus(&self, pane: &str) {
         let _ = try_focus(pane);
+    }
+
+    fn try_focus(&self, pane: &str) -> Res<()> {
+        try_focus(pane)
     }
 
     /// The window shows it (`tern focus`). Always [`Going::Shown`]: Tern has no terminal to hand over

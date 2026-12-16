@@ -10,7 +10,6 @@ mod accounts;
 mod acts;
 mod acctpage;
 mod ansi;
-mod bar;
 mod basket;
 mod bill;
 mod book;
@@ -31,6 +30,7 @@ mod gwpage;
 mod handoff;
 mod help;
 mod hl;
+pub mod host;
 mod ime;
 pub mod jump;
 mod kit;
@@ -49,8 +49,8 @@ pub mod print;
 mod reads;
 mod refer;
 mod rehome;
-pub mod rexkeys;
-pub mod ternui;
+pub use host::rex::keys as rexkeys;
+pub use host::tern::cli as ternui;
 mod setup;
 mod sheet;
 mod spaces;
@@ -59,7 +59,6 @@ mod subagent;
 mod term;
 mod theme;
 mod tickets;
-mod tmuxconf;
 mod tools;
 mod trace;
 mod trace_page;
@@ -93,16 +92,6 @@ pub use book::adopt_file as adopt_group_notes;
 pub use config::new_group_dir;
 pub use groups::scratch as scratch_group;
 pub use groups::within as group_within;
-
-/// Go into this tmux session (`tmux` is the session id): if already inside tmux, switch this client to it
-fn attach_now(tmux: &str) -> bool {
-    if aca_core::backend::get().here() != aca_core::backend::Here::Outside {
-        aca_core::backend::get().ensure_keys(&aca_core::plugin::hotkey_binds);
-        let _ = crate::data::switch_to(tmux);
-        std::process::exit(0);
-    }
-    crate::data::attach(tmux)
-}
 
 /// Take out `--flag value` (both are removed from args so the value isn't taken as a keyword)
 fn take_opt(args: &mut Vec<String>, flag: &str) -> Option<String> {
@@ -309,14 +298,13 @@ fn take_only(args: &mut Vec<String>) -> Vec<String> {
 /// The commands outside the interface that share its code: `aca cost | setup | account | theme | tmux | next …`. Anything
 /// else = None
 pub fn command(name: &str, args: &[String]) -> Option<i32> {
+    if name == "next" && args.iter().any(|a| a == "--json") {
+        return Some(jump::next_json(args));
+    }
+    if let Some(code) = host::command(name, args) {
+        return Some(code);
+    }
     Some(match name {
-        // tmux's status bar runs it every few seconds: read-only, which sessions need you
-        "tmux-status" => bar::run(args),
-        // The sessions the status bar's two numbers count: go to the next one (bound to a key, or typed yourself)
-        "next" if args.iter().any(|a| a == "--json") => jump::next_json(args),
-        "next" => bar::next(args),
-        // The switcher keys and the status bar segment go into aca's own tmux config; your tmux.conf only gains one source-file line
-        "tmux" => tmuxconf::run(args),
         // What to decide after installing: register accounts, whether to wire Claude's status bar (a table in the terminal)
         "setup" => setup::run(args),
         "account" => setup::account(args),
@@ -439,27 +427,10 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
             return Ok(());
         }
         if let [one] = hits.as_slice() {
-            if one.backend == Some(aca_core::backend::Kind::Tern) {
-                let res = if !one.deck_id.is_empty() {
-                    ternui::show_here_in_tern(&one.deck_id).map(drop)
-                } else {
-                    aca_core::backend::tern::try_focus(&one.pane)
-                };
-                if res.is_ok() {
-                    return Ok(());
-                }
-            } else if data::in_tern_pane() {
-                let res = if !one.deck_id.is_empty() {
-                    ternui::show_tmux_in_tern(&one.deck_id, "").map(drop)
-                } else {
-                    ternui::show_unregistered_tmux_in_tern(&one.tmux, (!one.pane.is_empty()).then_some(one.pane.as_str()), "").map(drop)
-                };
-                if res.is_ok() {
-                    return Ok(());
-                }
-            } else {
-                attach_now(&one.tmux);
-                filter.clear(); // back from detach, show the full list
+            match host::current().direct_open(one) {
+                host::DirectOpen::Handled => return Ok(()),
+                host::DirectOpen::Returned => filter.clear(), // back from detach, show the full list
+                host::DirectOpen::Fallback => {}
             }
         }
     }

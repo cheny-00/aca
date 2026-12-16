@@ -290,8 +290,10 @@ impl App {
             self.flash(t!("已停止 · ⏎ 启动", "already stopped · ⏎ starts it"));
             return true;
         }
-        if s.backend == Some(aca_core::backend::Kind::Tern) && s.deck_id.is_empty() {
-            self.flash(t!("Tern 标签页请用 d 关闭", "use d to close a Tern tab"));
+        if s.deck_id.is_empty()
+            && let Some(msg) = s.backend.and_then(|k| crate::host::adapter(k).park_unregistered_blocked())
+        {
+            self.flash(msg);
             return true;
         }
         let p = self.pane_of(s);
@@ -355,13 +357,7 @@ impl App {
         if s.state == State::Dead {
             return self.flash(t!("该窗格的程序已退出,无法接管", "the program in that pane has exited; nothing to adopt"));
         }
-        let target = if s.backend == Some(aca_core::backend::Kind::Tern) {
-            format!("tern:{}", s.pane)
-        } else if s.sub.is_some() {
-            s.pane.clone()
-        } else {
-            s.tmux.clone()
-        };
+        let target = crate::host::adapter(s.backend.unwrap_or_else(aca_core::backend::current_kind)).adopt_target(s);
         let t = Target { name: s.name.clone(), title: s.title.clone(), profile: s.profile.clone(), id: String::new() };
         match (self.adopt_planner)(&target) {
             Ok(plan) => self.confirm = Some(Confirm::Adopt { t, plan: Box::new(plan) }),
@@ -369,17 +365,13 @@ impl App {
         }
     }
 
-    /// B: migrate a registered session between Tern and tmux backends (asks first).
+    /// B: migrate a registered session to another supported backend (asks first).
     pub(super) fn ask_hop(&mut self) {
         let Some(t) = self.deck_target(t!("切换后端", "switch backend")) else { return };
         let Some(s) = self.current() else { return };
-        let cur = s.backend.or(s.last_backend);
-        let to = match cur {
-            Some(aca_core::backend::Kind::Rex) => {
-                return self.flash(t!("Rex 会话不支持切换后端", "Rex sessions can't switch backends"));
-            }
-            Some(aca_core::backend::Kind::Tern) => aca_core::backend::Kind::Tmux,
-            Some(aca_core::backend::Kind::Tmux) | None => aca_core::backend::Kind::Tern,
+        let to = match crate::host::hop_target(s.backend.or(s.last_backend)) {
+            Ok(to) => to,
+            Err(msg) => return self.flash(msg),
         };
         let why = match s.state {
             State::Running => t!("正在运行,将重启并在新后端继续对话", "running; restarts and resumes on the new backend"),
@@ -412,11 +404,11 @@ impl App {
         if let Some(g) = self.group_row().map(String::from) {
             return self.ask_group_edit(g);
         }
-        // Unregistered Tern tabs can also be renamed directly (`tern rename <block> <title>`).
+        // Backends that support renaming unregistered tabs directly (e.g. Tern).
         if let Some(s) = self.current()
             && s.sub.is_none()
             && s.deck_id.is_empty()
-            && s.backend == Some(aca_core::backend::Kind::Tern)
+            && s.backend.is_some_and(|k| crate::host::adapter(k).can_rename_unregistered())
         {
             if let Some(b) = self.doing() {
                 return self.flash(&tr!("请稍候:{b}", "still busy: {b}"));
@@ -1248,10 +1240,8 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
         }
         Confirm::Remove(r) => {
             // Say the result first: registered ones go to the Trash, recoverable; plain tmux sessions and Tern tabs are closed for good
-            let mut notes = vec![if r.id.is_empty() && r.name.starts_with("tern:") {
-                t!("Tern 标签页:将直接关闭,无法撤销", "a Tern tab: closed for good, no undo").to_string()
-            } else if r.id.is_empty() {
-                t!("普通 tmux 会话:将直接关闭,无法撤销", "a plain tmux session: closed for good, no undo").to_string()
+            let mut notes = vec![if r.id.is_empty() {
+                crate::host::adapter_for_key(&r.name).remove_unregistered_note().to_string()
             } else {
                 t!("移入回收站，保留 1 天 · b 恢复", "goes to the trash; b brings it back within a day").to_string()
             }];
@@ -1511,14 +1501,11 @@ fn draw_many(f: &mut Frame, act: Batch, ts: &[Target], notes: &[String], all: &[
     });
 }
 
-/// `A`: work out what adopting this tmux session or Tern tab would look like (look only, touch nothing)
+/// `A`: work out what adopting this unregistered session/tab would look like (look only, touch nothing)
 pub(super) fn adopt_plan(target: &str) -> Result<aca_core::adopt::Plan, String> {
     let store = aca_core::store::Store::open_scoped()?;
     let cfg = aca_core::config::load();
-    if let Some(block) = target.strip_prefix("tern:") {
-        return aca_core::adopt::plan_on(&store, &cfg, aca_core::backend::Kind::Tern, block, &aca_core::adopt::Opts::default());
-    }
-    aca_core::adopt::plan(&store, &cfg, target, &aca_core::adopt::Opts::default())
+    crate::host::adopt_plan(&store, &cfg, target)
 }
 
 /// In the adopt confirm: what it was recognized as, and what happens after adopting. One thing per line
@@ -1539,11 +1526,7 @@ fn adopt_summary(p: &aca_core::adopt::Plan) -> String {
         ),
     });
     if p.title() != p.tmux {
-        if p.backend == aca_core::backend::Kind::Tern {
-            v.push(tr!("Tern 标签页名改为「{}」", "Tern tab renamed to “{}”", p.title()));
-        } else {
-            v.push(tr!("tmux 会话名改为「{}」", "tmux session renamed to “{}”", p.title()));
-        }
+        v.push(crate::host::adapter(p.backend).adopt_rename_note(p.title()));
     }
     if !p.s.args.is_empty() {
         v.push(tr!("每次启动时附带 {}", "every start adds {}", p.s.args.join(" ")));
@@ -3320,7 +3303,7 @@ mod tests {
         d.toggle_backend();
         assert_eq!(d.effective_backend(), before);
 
-        // focus_tern_origin jumps straight to the source Tern block even when a backend filter was hiding it.
+        // focus_origin jumps straight to the source Tern block even when a backend filter was hiding it.
         let mut s1 = mk("甲", "work", State::Idle, 10);
         s1.pane = "42".into();
         s1.backend = Some(aca_core::backend::Kind::Tern);
@@ -3331,7 +3314,7 @@ mod tests {
         press(&mut app, KeyCode::Char('F'));
         press(&mut app, KeyCode::Char('m')); // tmux-only filter hides s1
         assert_eq!(app.current().map(|s| s.title.as_str()), Some("乙"));
-        assert!(app.focus_tern_origin("42"));
+        assert!(app.focus_origin(&crate::host::ReturnOrigin { kind: aca_core::backend::Kind::Tern, target: "42".into() }));
         assert_eq!(app.current().map(|s| s.title.as_str()), Some("甲"));
         assert_eq!(app.backend_filter, None);
     }

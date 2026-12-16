@@ -1229,11 +1229,8 @@ impl App {
 
     /// Session key → live backend (falling back to last known backend or live probe across local backends).
     pub(super) fn backend_of(&self, key: &str) -> Option<aca_core::backend::Kind> {
-        if key.starts_with('$') {
-            return Some(aca_core::backend::Kind::Tmux);
-        }
-        if key.starts_with("tern:") {
-            return Some(aca_core::backend::Kind::Tern);
+        if let Some(k) = crate::host::kind_from_key(key) {
+            return Some(k);
         }
         if let Some(s) = self.all.iter().find(|s| s.sub.is_none() && s.name == key) {
             if let Some(k) = s.backend {
@@ -1256,7 +1253,7 @@ impl App {
             .find(|s| s.sub.is_none() && s.name == key)
             .map(|s| s.pane.clone())
             .filter(|p| !p.is_empty())
-            .or_else(|| key.strip_prefix("tern:").map(str::to_string))
+            .or_else(|| crate::host::unregistered_pane_from_key(key).map(str::to_string))
     }
 
     /// Session key → tmux session id (`$3`; going in and splitting look it up by this: the tmux session name is the title, which changes).

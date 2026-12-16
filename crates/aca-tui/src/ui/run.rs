@@ -85,25 +85,10 @@ fn config_bad() -> Vec<String> {
     [theme::problems(), crate::config::problems()].concat()
 }
 
-/// True when `aca-tui` is running in Tern resident mode (focus events are always kept on so the background refresher pauses
-/// while you work in another Tern tab and refreshes immediately when Ctrl+Q brings you back).
-static TERN_RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Removes the per-window resident `aca-tui` marker on exit (normal, error, or unwind).
-struct TuiHomeGuard(Option<String>);
-
-impl Drop for TuiHomeGuard {
-    fn drop(&mut self) {
-        if let Some(pane) = self.0.as_deref() {
-            aca_core::backend::tern::unregister_tui_home(pane);
-        }
-    }
-}
-
-/// Focus events are needed when managing the input method (desktop) or running resident inside Tern;
+/// Focus events are needed when managing the input method (desktop) or running resident inside a host tab;
 /// turned off before handing over the terminal, since programs inside don't know them
 fn focus_events(on: bool) {
-    if crate::ime::active() || TERN_RESIDENT.load(Ordering::Relaxed) {
+    if crate::ime::active() || crate::host::is_resident() {
         let _ = if on { execute!(stdout(), EnableFocusChange) } else { execute!(stdout(), DisableFocusChange) };
     }
 }
@@ -278,12 +263,7 @@ fn yazi_blocked(dir: &str) -> Option<String> {
 /// focus events and mouse, leave full screen and raw mode. Don't touch the input method: its lock may be held by the code that failed
 /// (ime::Guard switches back on exit)
 fn release_terminal() -> std::io::Result<()> {
-    if TERN_RESIDENT.load(Ordering::Relaxed)
-        && let Ok(pane) = std::env::var("TERN_PANE")
-        && !pane.is_empty()
-    {
-        aca_core::backend::tern::unregister_tui_home(&pane);
-    }
+    crate::host::release_home();
     kbd(false);
     // A frame cut short by the error never sent its end of sync (see `frame`): end it, or the terminal keeps the screen frozen
     let _ = execute!(stdout(), EndSynchronizedUpdate, DisableFocusChange, DisableMouseCapture);
@@ -357,7 +337,7 @@ pub fn list_keys(key: &str, prefix: &str) -> Vec<(KeyCode, KeyModifiers)> {
         let c = rest.chars().next()?;
         Some((KeyCode::Char(if mods.contains(KeyModifiers::CONTROL) { c.to_ascii_lowercase() } else { c }), mods))
     }
-    let keys = match key.strip_prefix(aca_core::backend::tmux::PREFIX_KEY) {
+    let keys = match crate::host::strip_prefix_key(key) {
         Some(after) => vec![one(prefix.trim()), one(after.trim())],
         None => vec![one(key)],
     };
@@ -399,121 +379,20 @@ fn installed_at() -> Option<String> {
     Some(local_when(t.max(0) as u64, now.max(0) as u64))
 }
 
-/// Local tmux viewport receipt captured before switching or attaching and confirmed only on verified display.
-struct TmuxReceipt {
-    view: aca_core::backend::route::Viewport,
-    receipt: aca_core::marks::Receipt,
-    id: String,
-    sid: String,
-    pane: String,
-}
-
-/// Captures a read-only tmux receipt before switching or attaching for a registered session's live agent pane.
-///
-/// When `direct_pane` is true (in-tmux switch without a prior `focus_pane`), probes `focus` directly instead of assuming
-/// the session's active window already points at that pane.
-fn begin_tmux_receipt(app: &App, name: &str, target: &str, focus: Option<&str>, direct_pane: bool) -> Option<Result<TmuxReceipt, String>> {
-    let b = aca_core::backend::get();
-    if b.kind() != "tmux" || target.is_empty() {
-        return None;
+/// Applies host-reported side effects (confirmed receipt, legacy read mark, filled note, status flash) to `app`.
+fn apply_open_effects(app: &mut App, name: &str, effects: crate::host::OpenEffects) {
+    if let Some(id) = effects.confirmed_id {
+        app.note_confirmed(&id);
     }
-    let id = app.registered_id(name)?;
-    let focus = focus.filter(|p| !p.is_empty());
-    let probe = match focus {
-        Some(fp) if direct_pane => fp.to_owned(),
-        _ => b.session_pane(target),
-    };
-    let pane = b.pane(&probe).ok()?;
-    if pane.dead || !pane.agent || pane.id != id || pane.sid != target || focus.is_some_and(|fp| pane.pane != fp) {
-        return None;
+    if effects.mark_seen {
+        app.mark_seen(name);
     }
-    let (server, mut view) = if direct_pane {
-        let (server, client) = aca_core::backend::tmux::switch_origin(crate::data::client()).ok()?;
-        (Some(server), aca_core::backend::route::Viewport::new(&client.name))
-    } else {
-        (b.server(), aca_core::backend::route::Viewport::new("ui"))
-    };
-    let loc = aca_core::backend::route::Location {
-        session: aca_core::backend::route::SessionRef { host: "local", id: &id },
-        kind: aca_core::backend::Kind::Tmux,
-        server: server.as_deref(),
-        pane: &pane.pane,
-    };
-    Some(aca_core::marks::request(&mut view, loc).map(|receipt| TmuxReceipt { view, receipt, id, sid: target.to_owned(), pane: pane.pane }))
-}
-
-fn confirm_tmux_receipt(app: &mut App, mut rc: TmuxReceipt, pane: &aca_core::backend::Pane) -> (bool, Option<String>) {
-    if pane.id != rc.id || pane.sid != rc.sid || pane.pane != rc.pane || !pane.agent {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
+    if let Some(key) = effects.filled_key {
+        app.note_filled(&key);
     }
-    let observed_server = aca_core::backend::get().server();
-    let observed = aca_core::backend::route::Location {
-        session: aca_core::backend::route::SessionRef { host: "local", id: &rc.id },
-        kind: aca_core::backend::Kind::Tmux,
-        server: observed_server.as_deref(),
-        pane: &pane.pane,
-    };
-    match aca_core::marks::confirm(&mut rc.view, &rc.receipt, observed) {
-        Ok(true) => {
-            app.note_confirmed(&rc.id);
-            (true, None)
-        }
-        Ok(false) => {
-            rc.view.cancel(&rc.receipt.ticket);
-            (false, None)
-        }
-        Err(e) => (false, Some(e)),
+    if let Some(msg) = effects.flash {
+        app.flash(&msg);
     }
-}
-
-/// Confirms a foreground receipt after `go_in` returns on the same tmux session and verified foreground pane.
-fn finish_fg_receipt(app: &mut App, pending: Option<Result<TmuxReceipt, String>>, target: &str, left: Option<&str>) -> Option<String> {
-    let pending = pending?;
-    let Some(left_sid) = left else {
-        if let Ok(mut rc) = pending {
-            rc.view.cancel(&rc.receipt.ticket);
-        }
-        return None;
-    };
-    let mut rc = match pending {
-        Ok(rc) => rc,
-        Err(e) => return Some(e),
-    };
-    if left_sid != target {
-        rc.view.cancel(&rc.receipt.ticket);
-        return None;
-    }
-    let b = aca_core::backend::get();
-    let Ok(pane) = b.pane(&b.session_pane(&rc.sid)) else {
-        rc.view.cancel(&rc.receipt.ticket);
-        return None;
-    };
-    confirm_tmux_receipt(app, rc, &pane).1
-}
-
-/// Confirms an in-tmux switch receipt only when the target client is actually displaying the verified target pane.
-fn finish_client_receipt(app: &mut App, pending: Option<Result<TmuxReceipt, String>>) -> (bool, Option<String>) {
-    let mut rc = match pending {
-        Some(Ok(rc)) => rc,
-        Some(Err(e)) => return (false, Some(e)),
-        None => return (false, None),
-    };
-    let b = aca_core::backend::get();
-    let client_ok = b.clients().iter().any(|c| !c.control && c.name == rc.view.client() && c.session == rc.sid && c.pane == rc.pane);
-    if !client_ok {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
-    }
-    let Ok(pane) = b.pane(&rc.pane) else {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
-    };
-    if pane.dead {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
-    }
-    confirm_tmux_receipt(app, rc, &pane)
 }
 
 /// Stop idle sessions on the timer from config.toml's `[idle] stop_after` (see `session::stop_idle`), sending the stopped ones back to the
@@ -597,16 +476,9 @@ fn scratch_group(dir: &str) -> Result<String, String> {
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
-    // Resident Tern mode: running inside a Tern tab (not a tmux popup, not a temporary --accounts window).
-    // Stays alive on Enter (focusing Tern tabs or a Tern tmux viewer tab) so Ctrl+Q returns here instantly.
-    let tern_pane = (accounts.is_none() && !crate::data::in_popup())
-        .then(|| std::env::var("TERN_PANE").ok().filter(|v| !v.is_empty()))
-        .flatten();
-    TERN_RESIDENT.store(tern_pane.is_some(), Ordering::Relaxed);
-    if let Some(ref pane) = tern_pane {
-        let _ = aca_core::backend::tern::register_tui_home(pane);
-    }
-    let _tui_home = TuiHomeGuard(tern_pane.clone());
+    // Enter resident home mode if the active host supports it (e.g. a Tern tab, not a popup or --accounts window).
+    let host = crate::host::current();
+    let tui_home = host.enter_home(accounts.is_some());
     // Before the first read, so its group is in it. Not having one is no reason not to open: the list just has no scratch group
     let scratch = crate::config::scratch_dir();
     if owner && accounts.is_none() && !scratch.is_empty() {
@@ -665,8 +537,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     if owner && accounts.is_none() {
         // Sessions a killed / crashed interface deleted but didn't get to really delete
         thread::spawn(crate::trash::purge);
-        // Upgraded without running install.sh (brew and the like): rewrite aca's tmux settings for this version
-        thread::spawn(crate::tmuxconf::refresh);
+        // Upgraded without running install.sh (brew and the like): let adapters refresh their host config for this version
+        thread::spawn(crate::host::refresh_configs);
         thread::spawn(aca_core::plugin::timer::refresh_locales);
     }
     if let (true, Some(p)) = (restore, &view_file) {
@@ -684,9 +556,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     // On this machine's terminal the preview keeps up with the highlight; a phone over mosh keeps SETTLE's hold. Read once: a popup
     // belongs to one client
     app.preview_follows = crate::data::local_term();
-    // The reference key works in the list too (no tmux in between: its prefix key arrives here as is)
+    // The reference key works in the list too (no multiplexer in between: its prefix key arrives here as is)
     if let Ok(Some(k)) = aca_core::config::load().keys.ref_key() {
-        let prefix = aca_core::backend::tmux::prefix();
+        let prefix = crate::host::key_prefix();
         app.ref_keys = list_keys(&k, &prefix);
     }
     // config.toml is broken: treat accounts and tools as unset; the settings page's Problems says where
@@ -700,9 +572,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     } else if let Some(m) = crate::exitlog::take_notice() {
         app.flash_for(&m, NOTICE);
     }
-    let mut pending_origin: Option<String> = if tern_pane.is_some() { aca_core::backend::tern::take_tui_origin() } else { None };
-    if let Some(orig) = pending_origin.as_deref()
-        && app.focus_tern_origin(orig)
+    let mut pending_origin = host.take_return_origin();
+    if let Some(orig) = pending_origin.as_ref()
+        && app.focus_origin(orig)
     {
         pending_origin = None;
     }
@@ -818,7 +690,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if let Some(v) = pending.take_if(|_| !app.just_moved()) {
                 app.set_sessions(v);
                 if let Some(orig) = pending_origin.take() {
-                    let _ = app.focus_tern_origin(&orig);
+                    let _ = app.focus_origin(&orig);
                 }
                 refreshed = true;
             }
@@ -909,7 +781,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if cfg_changed || std::mem::take(&mut app.ime_changed) {
                 let was = crate::ime::active();
                 crate::ime::reconfigure();
-                let resident = TERN_RESIDENT.load(Ordering::Relaxed);
+                let resident = crate::host::is_resident();
                 match (was || resident, crate::ime::active() || resident) {
                     (false, true) => execute!(stdout(), EnableFocusChange)?,
                     (true, false) => execute!(stdout(), DisableFocusChange)?,
@@ -991,15 +863,15 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                         Event::Mouse(m) => app.on_mouse(m),
                         Event::FocusLost => {
                             focused = false;
-                            if tern_pane.is_some() {
+                            if tui_home.is_resident() {
                                 paused.store(true, Ordering::Relaxed);
                             }
                         }
                         Event::FocusGained => {
                             focused = true;
-                            if tern_pane.is_some() {
-                                if let Some(orig) = aca_core::backend::tern::take_tui_origin()
-                                    && !app.focus_tern_origin(&orig)
+                            if tui_home.is_resident() {
+                                if let Some(orig) = host.take_return_origin()
+                                    && !app.focus_origin(&orig)
                                 {
                                     pending_origin = Some(orig);
                                 }
@@ -1029,11 +901,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             // Picked: into the pane. Opened by `aca ui --ref`: close (the popup goes with it); started in the list: back to the row it
             // went into, its preview shows it
             if let (Some((text, of)), Some(pane)) = (app.put.take(), app.insert_to.clone()) {
-                let paste_kind = if !pane.is_empty() && pane.chars().all(|c| c.is_ascii_digit()) {
-                    aca_core::backend::Kind::Tern
-                } else {
-                    aca_core::backend::Kind::Tmux
-                };
+                let paste_kind = crate::host::adapter_for_pane(&pane).kind();
                 match crate::data::paste_into_on(paste_kind, &pane, &text) {
                     Ok(()) if app.insert_back.is_none() => return Ok(()),
                     Ok(()) => {
@@ -1249,181 +1117,68 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
             }
             if let Some(name) = app.attach.take() {
-                // name is the session's key; tmux looks it up by session number (the session name is the title, which changes)
+                // name is the session's key; target is its backend session handle (session titles can change)
                 let target = app.tmux_of(&name);
                 let focus = app.focus.take();
                 let fill = app.fill.take();
-                // Resident Tern mode: never suspend or exit `aca-tui` on Enter; focus the target Tern tab directly or show
-                // a tmux session through a Tern tmux viewer tab so Ctrl+Q always returns to this running TUI.
-                if tern_pane.is_some() {
-                    let reg_id = app.registered_id(&name);
-                    let target_backend = app.backend_of(&name).unwrap_or(aca_core::backend::Kind::Tmux);
-                    if let Some((key, text)) = fill {
-                        let dst = match target_backend {
-                            aca_core::backend::Kind::Tern => focus
-                                .as_deref()
-                                .filter(|p| !p.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| app.pane_of_key(&name))
-                                .or_else(|| {
-                                    reg_id
-                                        .as_deref()
-                                        .and_then(|id| aca_core::session::locate_live(id).ok().flatten())
-                                        .map(|(_, p)| p.pane)
-                                }),
-                            _ => Some(focus.as_deref().filter(|p| !p.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("{target}:"))),
-                        };
-                        if let Some(dst) = dst.filter(|d| !d.is_empty())
-                            && crate::data::paste_into_on(target_backend, &dst, &text).is_ok()
-                        {
-                            app.note_filled(&key);
+                let reg_id = app.registered_id(&name);
+                let target_backend = app.backend_of(&name);
+                let row_pane = app.pane_of_key(&name);
+                let req = crate::host::OpenRequest {
+                    name: &name,
+                    target: &target,
+                    reg_id: reg_id.as_deref(),
+                    target_backend,
+                    focus: focus.as_deref(),
+                    row_pane: row_pane.as_deref(),
+                    fill: fill.as_ref().map(|(k, t)| (k.as_str(), t.as_str())),
+                };
+                match host.open_session(&req) {
+                    crate::host::OpenOutcome::Stayed { effects, refresh } => {
+                        apply_open_effects(&mut app, &name, effects);
+                        if refresh {
+                            let _ = req_tx.send(());
                         }
                     }
-                    match target_backend {
-                        aca_core::backend::Kind::Tern => {
-                            if let Some(id) = reg_id {
-                                match crate::ternui::show_here_in_tern(&id) {
-                                    Ok(_) => {
-                                        app.note_confirmed(&id);
-                                        if !aca_core::runtime::try_load(&id).is_ok_and(|r| r.is_migrated()) {
-                                            app.mark_seen(&name);
-                                        }
-                                    }
-                                    Err(e) => app.flash(&tr!("无法进入:{e}", "can't go in: {e}")),
-                                }
-                            } else {
-                                let pane = focus
-                                    .as_deref()
-                                    .filter(|p| !p.is_empty())
-                                    .map(str::to_owned)
-                                    .or_else(|| app.pane_of_key(&name))
-                                    .unwrap_or_default();
-                                if pane.is_empty() {
-                                    app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
-                                } else if let Err(e) = aca_core::backend::tern::try_focus(&pane) {
-                                    app.flash(&tr!("无法进入:{e}", "can't go in: {e}"));
-                                } else {
-                                    app.mark_seen(&name);
-                                }
-                            }
-                        }
-                        _ => {
-                            aca_core::backend::of(aca_core::backend::Kind::Tmux).ensure_keys(&aca_core::plugin::hotkey_binds);
-                            if let Some(id) = reg_id {
-                                match crate::ternui::show_tmux_in_tern(&id, "") {
-                                    Ok(_) => {
-                                        app.note_confirmed(&id);
-                                        if !aca_core::runtime::try_load(&id).is_ok_and(|r| r.is_migrated()) {
-                                            app.mark_seen(&name);
-                                        }
-                                    }
-                                    Err(e) => app.flash(&tr!("无法进入:{e}", "can't go in: {e}")),
-                                }
-                            } else if target.is_empty() {
-                                app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
-                            } else {
-                                match crate::ternui::show_unregistered_tmux_in_tern(&target, focus.as_deref(), "") {
-                                    Ok(_) => app.mark_seen(&name),
-                                    Err(e) => app.flash(&tr!("无法进入:{e}", "can't go in: {e}")),
-                                }
-                            }
-                        }
-                    }
-                    let _ = req_tx.send(());
-                    continue;
-                }
-                let backend = aca_core::backend::get();
-                if backend.here() != aca_core::backend::Here::Outside {
-                    if backend.kind() == "tmux" {
-                        // Already in tmux: switch this client directly to the target pane without mutating global focus,
-                        // read state, or drafts before the switch is verified.
-                        if target.is_empty() {
-                            app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
-                            let _ = req_tx.send(());
-                            continue;
-                        }
-                        let receipt = begin_tmux_receipt(&app, &name, &target, focus.as_deref(), true);
-                        backend.ensure_keys(&aca_core::plugin::hotkey_binds);
-                        if let Err(e) = crate::data::switch_to_pane(&target, focus.as_deref()) {
-                            if let Some(Ok(mut rc)) = receipt {
-                                rc.view.cancel(&rc.receipt.ticket);
-                            }
-                            app.flash(&tr!("无法进入:{e}", "can't go in: {e}"));
-                            let _ = req_tx.send(());
-                            continue;
-                        }
-                        let reg_id = app.registered_id(&name);
-                        let (confirmed, confirm_err) = finish_client_receipt(&mut app, receipt);
-                        match reg_id {
-                            None => app.mark_seen(&name),
-                            Some(id) if confirmed && !aca_core::runtime::try_load(&id).is_ok_and(|r| r.is_migrated()) => {
-                                app.mark_seen(&name);
-                            }
-                            Some(_) => {}
-                        }
-                        if let Some((key, text)) = fill {
-                            let dst = focus.as_deref().filter(|p| !p.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("{target}:"));
-                            if crate::data::paste_into(&dst, &text).is_ok() {
-                                app.note_filled(&key);
-                            }
-                        }
-                        if let Some(e) = confirm_err {
-                            app.flash(&tr!("已读状态保存失败:{e}", "failed to save read state: {e}"));
-                        }
+                    crate::host::OpenOutcome::Exit { effects } => {
+                        apply_open_effects(&mut app, &name, effects);
                         suspend()?;
                         return Ok(());
                     }
-                    // Other backends keep their original direct-switch path.
-                    if let Some(p) = &focus {
-                        crate::data::focus_pane(p);
-                    }
-                    if let Some((key, text)) = fill {
-                        let dst = focus.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{target}:"));
-                        if crate::data::paste_into(&dst, &text).is_ok() {
-                            app.note_filled(&key);
+                    crate::host::OpenOutcome::Foreground { effects, entry, receipt } => {
+                        apply_open_effects(&mut app, &name, effects);
+                        paused.store(true, Ordering::Relaxed);
+                        suspend()?;
+                        let left = crate::data::go_in(&entry);
+                        let confirm_err = match receipt {
+                            Some(Ok(rc)) => {
+                                let out = rc.finish_foreground(&target, left.as_deref());
+                                if let Some(id) = out.confirmed_id {
+                                    app.note_confirmed(&id);
+                                }
+                                out.err
+                            }
+                            Some(Err(e)) => Some(e),
+                            None => None,
+                        };
+                        if let Some(left_sid) = left.as_deref() {
+                            app.came_back(&name, left_sid);
+                            if let Some(e) = confirm_err {
+                                app.flash(&tr!("已读状态保存失败:{e}", "failed to save read state: {e}"));
+                            }
+                        } else {
+                            app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
+                        }
+                        // Draw the first frame back with the list from before going in;
+                        // the new one is read in the background (tens of ms) and swapped in
+                        resume(&mut terminal, &mut app)?;
+                        quiet_until = Instant::now() + BACK_QUIET;
+                        paused.store(false, Ordering::Relaxed);
+                        let _ = req_tx.send(());
+                        if let Some(left) = left {
+                            crate::data::remember_left(&entry, &left);
                         }
                     }
-                    app.mark_seen(&name);
-                    backend.ensure_keys(&aca_core::plugin::hotkey_binds);
-                    crate::data::switch_to(&target)?;
-                    suspend()?;
-                    return Ok(());
-                }
-                // Switch to that pane first: the session itself lands on the main pane (where the agent is),
-                // a child row on that window / pane
-                if let Some(p) = &focus {
-                    crate::data::focus_pane(p);
-                }
-                // E: paste the note into its input box first (no Enter), so you see it on entering
-                if let Some((key, text)) = fill {
-                    let dst = focus.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{target}:"));
-                    if crate::data::paste_into(&dst, &text).is_ok() {
-                        app.note_filled(&key);
-                    }
-                }
-                // Prepare before handing over the terminal (the interface is still on screen), so tmux comes up showing it
-                let entry = crate::data::prepare(&target);
-                let fg_receipt = begin_tmux_receipt(&app, &name, &target, focus.as_deref(), false);
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
-                let left = crate::data::go_in(&entry);
-                let confirm_err = finish_fg_receipt(&mut app, fg_receipt, &target, left.as_deref());
-                if let Some(left_sid) = left.as_deref() {
-                    app.came_back(&name, left_sid);
-                    if let Some(e) = confirm_err {
-                        app.flash(&tr!("已读状态保存失败:{e}", "failed to save read state: {e}"));
-                    }
-                } else {
-                    app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
-                }
-                // Draw the first frame back with the list from before going in;
-                // the new one is read in the background (tens of ms) and swapped in
-                resume(&mut terminal, &mut app)?;
-                quiet_until = Instant::now() + BACK_QUIET;
-                paused.store(false, Ordering::Relaxed);
-                let _ = req_tx.send(());
-                if let Some(left) = left {
-                    crate::data::remember_left(&entry, &left);
                 }
             }
         }

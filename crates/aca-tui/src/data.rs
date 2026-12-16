@@ -391,20 +391,9 @@ pub fn in_popup() -> bool {
     backend::get().here() == Here::Popup
 }
 
-/// True when running inside a Tern terminal pane (excluding tmux popups).
-pub fn in_tern_pane() -> bool {
-    std::env::var_os("TERN_PANE").is_some_and(|v| !v.is_empty()) && !in_popup()
-}
-
-/// True when Tern should be collected alongside tmux: either Tern is configured, or the UI runs inside a Tern pane
-/// while using the default tmux backend.
-pub fn tern_active() -> bool {
-    backend::current_kind() == backend::Kind::Tern || (backend::current_kind() == backend::Kind::Tmux && in_tern_pane())
-}
-
-/// Default backend for creating new sessions in the UI: Tern when Tern is active, otherwise the configured backend.
+/// Default backend for creating new sessions in the UI (delegated to the active host surface).
 pub fn default_new_backend() -> backend::Kind {
-    if tern_active() { backend::Kind::Tern } else { backend::current_kind() }
+    crate::host::current().default_new_backend()
 }
 
 pub fn set_client(c: String) {
@@ -503,7 +492,7 @@ fn open_in(place: Place, session: &str, dir: &str, yazi: bool, env: &[(String, S
 }
 
 /// Each vendor's session id (ACA_SESSION_ID, CLAUDE_SESSION_ID, the old AGENTDECK_*): not carried into a newly opened shell
-pub use aca_core::backend::tmux::session_id_var;
+pub use aca_core::backend::session_id_var;
 
 /// The account a temporary terminal carries: each vendor's config dir (CLAUDE_CONFIG_DIR / CODEX_HOME / PI_CODING_AGENT_DIR)
 /// from the registered account layer (`shell_env`); if the agent is running, what's in its process wins. s is the registered
@@ -822,69 +811,13 @@ pub fn project_dirs() -> Vec<String> {
     rows.into_iter().map(|r| r.1).collect()
 }
 
-/// Sessions someone is attached to in a terminal (by session id) on the given backend. Not `#{session_attached}`: it counts
-/// control-mode clients too
-fn attached_sessions_in(kind: backend::Kind) -> HashSet<String> {
-    humans(&backend::of(kind).clients())
-}
-
-fn humans(clients: &[Client]) -> HashSet<String> {
+/// Sessions someone is attached to in a terminal (by session id). Not `#{session_attached}`: it counts control-mode clients too.
+pub(crate) fn humans(clients: &[Client]) -> HashSet<String> {
     clients.iter().filter(|c| !c.control).map(|c| c.session.clone()).collect()
 }
 
-/// Tern block ids currently running an interactive tmux client on the active Tern daemon.
-/// Unregistered Tern tabs hosting a tmux viewer are hidden from the list because their tmux sessions are listed directly.
-fn tern_viewer_blocks() -> HashSet<String> {
-    let ours = aca_core::backend::tern::server();
-    let mut out = HashSet::new();
-    for (pid, _tty) in aca_core::backend::tmux::client_pids() {
-        let Some(im) = proc::image(pid) else { continue };
-        let Some(block) = im.var("TERN_PANE").filter(|b| !b.is_empty()) else { continue };
-        let im_server = im.var("TERN_DAEMON_SOCKET").filter(|v| !v.is_empty());
-        let server_ok = match (im_server, ours.as_deref()) {
-            (Some(a), Some(b)) => a == b || paths::real(a) == paths::real(b),
-            (None, None) => true,
-            _ => false,
-        };
-        if server_ok {
-            out.insert(block.to_string());
-        }
-    }
-    out
-}
-
-/// Drop panes belonging to hidden registered sessions before capture and build so they never surface as plain sessions.
-fn filter_hidden_panes(panes: &mut Vec<Pane>, visible: &HashSet<&str>, raw: &HashSet<String>) {
-    let hidden_sids: HashSet<String> = panes
-        .iter()
-        .filter(|p| !p.id.is_empty() && raw.contains(&p.id) && !visible.contains(p.id.as_str()))
-        .map(|p| p.sid.clone())
-        .collect();
-    panes.retain(|p| !hidden_sids.contains(&p.sid) && (p.id.is_empty() || !raw.contains(&p.id) || visible.contains(p.id.as_str())));
-}
-
-/// Filter unregistered Tern panes that should not appear as standalone rows: detached plugin overlays, the TUI's own pane,
-/// and live tmux-viewer blocks.
-fn filter_tern_unregistered(panes: &mut Vec<Pane>, self_pane: Option<&str>, viewers: &HashSet<String>) {
-    panes.retain(|p| {
-        if !p.id.is_empty() {
-            return true;
-        }
-        if p.sid.starts_with("alone:") {
-            return false;
-        }
-        if self_pane == Some(p.pane.as_str()) {
-            return false;
-        }
-        if viewers.contains(&p.pane) {
-            return false;
-        }
-        true
-    });
-}
-
 fn kind_at(kinds: &[backend::Kind], i: usize) -> backend::Kind {
-    kinds.get(i).copied().unwrap_or(backend::Kind::Tmux)
+    kinds.get(i).copied().unwrap_or(crate::host::DEFAULT_PANE_KIND)
 }
 
 /// When there was last output (used both to compare with read marks and to compute idle time): the window's activity time;
@@ -951,70 +884,56 @@ pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Sessi
         store.groups().unwrap_or_default(),
         store.routers().unwrap_or_default(),
     );
-    let hidden_filter: Option<(HashSet<&str>, HashSet<String>)> = (!store.is_owner()).then(|| {
+    let hidden_filter: Option<crate::host::HiddenFilter<'_>> = (!store.is_owner()).then(|| {
         let visible = sessions.iter().map(|s| s.id.as_str()).collect();
         let raw = store.raw_session_ids(true).unwrap_or_default();
-        (visible, raw)
+        crate::host::HiddenFilter { visible, raw }
     });
-    let (panes, pane_kinds, screens, attached, kids) = if tern_active() {
-        let self_pane = std::env::var("TERN_PANE").ok().filter(|v| !v.is_empty());
-        let (mut tern_panes, mut tmux_panes, viewers) = thread::scope(|s| {
-            let t = s.spawn(|| backend::of(backend::Kind::Tern).panes());
-            let m = s.spawn(|| backend::of(backend::Kind::Tmux).panes());
-            let v = s.spawn(tern_viewer_blocks);
-            (t.join().unwrap_or_default(), m.join().unwrap_or_default(), v.join().unwrap_or_default())
-        });
-        if let Some((ref visible, ref raw)) = hidden_filter {
-            filter_hidden_panes(&mut tern_panes, visible, raw);
-            filter_hidden_panes(&mut tmux_panes, visible, raw);
-        }
-        filter_tern_unregistered(&mut tern_panes, self_pane.as_deref(), &viewers);
-        let (tern_screens, tmux_screens, attached, kids) = thread::scope(|s| {
-            let other = s.spawn(|| (attached_sessions_in(backend::Kind::Tmux), proc::fg_kids()));
-            let t = s.spawn(|| {
-                let ids: Vec<&str> = tern_panes.iter().map(|p| p.pane.as_str()).collect();
-                backend::of(backend::Kind::Tern)
-                    .capture_many(&ids, Shot { ansi: true, ..Shot::default() })
-                    .into_iter()
-                    .map(trim_tail)
-                    .collect::<Vec<_>>()
-            });
-            let ids: Vec<&str> = tmux_panes.iter().map(|p| p.pane.as_str()).collect();
-            let tmux_screens: Vec<Vec<String>> = backend::of(backend::Kind::Tmux)
-                .capture_many(&ids, Shot { ansi: true, ..Shot::default() })
-                .into_iter()
-                .map(trim_tail)
-                .collect();
-            let tern_screens = t.join().unwrap_or_default();
-            let (attached, kids) = other.join().unwrap_or_default();
-            (tern_screens, tmux_screens, attached, kids)
-        });
-        let mut panes = Vec::with_capacity(tern_panes.len() + tmux_panes.len());
-        let mut pane_kinds = Vec::with_capacity(tern_panes.len() + tmux_panes.len());
-        let mut screens = Vec::with_capacity(tern_screens.len() + tmux_screens.len());
-        pane_kinds.extend(std::iter::repeat_n(backend::Kind::Tern, tern_panes.len()));
-        panes.extend(tern_panes);
-        screens.extend(tern_screens);
-        pane_kinds.extend(std::iter::repeat_n(backend::Kind::Tmux, tmux_panes.len()));
-        panes.extend(tmux_panes);
-        screens.extend(tmux_screens);
-        (panes, pane_kinds, screens, attached, kids)
-    } else {
-        let kind = backend::current_kind();
-        let mut panes = backend::of(kind).panes();
-        if let Some((ref visible, ref raw)) = hidden_filter {
-            filter_hidden_panes(&mut panes, visible, raw);
-        }
-        let (screens, (attached, kids)) = thread::scope(|s| {
-            let other = s.spawn(|| (attached_sessions_in(kind), proc::fg_kids()));
-            let ids: Vec<&str> = panes.iter().map(|p| p.pane.as_str()).collect();
-            let screens: Vec<Vec<String>> =
-                backend::of(kind).capture_many(&ids, Shot { ansi: true, ..Shot::default() }).into_iter().map(trim_tail).collect();
-            (screens, other.join().unwrap_or_default())
-        });
-        let pane_kinds = vec![kind; panes.len()];
-        (panes, pane_kinds, screens, attached, kids)
-    };
+    let managed = crate::host::current().managed_backends();
+    let per_backend: Vec<(backend::Kind, Vec<Pane>, HashSet<String>)> = thread::scope(|s| {
+        let handles: Vec<_> = managed
+            .iter()
+            .copied()
+            .map(|kind| {
+                let hf = hidden_filter.as_ref();
+                s.spawn(move || {
+                    let (panes, attached) = crate::host::adapter(kind).collect_panes(hf);
+                    (kind, panes, attached)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| (crate::host::DEFAULT_PANE_KIND, vec![], HashSet::new()))).collect()
+    });
+    let (screens_per_backend, kids) = thread::scope(|s| {
+        let kids_handle = s.spawn(proc::fg_kids);
+        let cap_handles: Vec<_> = per_backend
+            .iter()
+            .map(|(kind, panes, _)| {
+                let kind = *kind;
+                s.spawn(move || {
+                    let ids: Vec<&str> = panes.iter().map(|p| p.pane.as_str()).collect();
+                    backend::of(kind)
+                        .capture_many(&ids, Shot { ansi: true, ..Shot::default() })
+                        .into_iter()
+                        .map(trim_tail)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let screens_per: Vec<Vec<Vec<String>>> = cap_handles.into_iter().map(|h| h.join().unwrap_or_default()).collect();
+        (screens_per, kids_handle.join().unwrap_or_default())
+    });
+    let total: usize = per_backend.iter().map(|(_, p, _)| p.len()).sum();
+    let mut panes = Vec::with_capacity(total);
+    let mut pane_kinds = Vec::with_capacity(total);
+    let mut screens = Vec::with_capacity(total);
+    let mut attached = HashSet::new();
+    for ((kind, b_panes, b_attached), b_screens) in per_backend.into_iter().zip(screens_per_backend) {
+        pane_kinds.extend(std::iter::repeat_n(kind, b_panes.len()));
+        panes.extend(b_panes);
+        screens.extend(b_screens);
+        attached.extend(b_attached);
+    }
     // Record pane titles whose title changed first (so the state files read below are current); no need to relist when the
     // session name follows, since registered sessions aren't identified by session name
     if reconcile {
@@ -1198,20 +1117,8 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
                 None => (Agent::None, String::new()),
             };
             let own = own_title(&p.title);
-            let (name, title) = if kind == backend::Kind::Tern {
-                let title = if !own.is_empty() {
-                    own
-                } else if !p.session.is_empty() {
-                    p.session.clone()
-                } else if !p.cmd.is_empty() {
-                    pretty(&p.cmd)
-                } else {
-                    format!("Tern #{}", p.pane)
-                };
-                (format!("tern:{}", p.pane), title)
-            } else {
-                (p.session.clone(), if own.is_empty() { p.session.clone() } else { own })
-            };
+            let adapter = crate::host::adapter(kind);
+            let (name, title) = adapter.unregistered_row_identity(p, &own);
             out.push(Session {
                 name,
                 tmux: p.sid.clone(),
@@ -1225,7 +1132,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
                 idle_for: now.saturating_sub(act),
                 active_at: act,
                 ran: scr_ran,
-                attached: kind != backend::Kind::Tern && attached.contains(&p.sid),
+                attached: adapter.tracks_attached() && attached.contains(&p.sid),
                 screen,
                 pinned: false,
                 noted: false,
@@ -1315,7 +1222,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             idle_for: now.saturating_sub(act),
             active_at: act,
             ran,
-            attached: kind != backend::Kind::Tern && attached.contains(&p.sid),
+            attached: crate::host::adapter(kind).tracks_attached() && attached.contains(&p.sid),
             screen,
             pinned: false,
             noted: false,
@@ -2377,20 +2284,5 @@ account = \"alt\"
         let u2 = by("tern:202");
         assert_eq!((u2.group.as_str(), u2.backend, u2.pane.as_str()), ("-", Some(aca_core::backend::Kind::Tern), "202"));
         assert!(!u2.title.is_empty(), "unregistered Tern tab with empty title should receive a fallback title");
-    }
-
-    #[test]
-    fn filter_tern_unregistered_drops_self_alone_and_tmux_viewers_but_keeps_registered_and_regular_tabs() {
-        let mut panes = vec![
-            Pane { id: "reg1".into(), sid: "tab:1".into(), pane: "10".into(), ..Default::default() },
-            Pane { id: String::new(), sid: "tab:2".into(), pane: "11".into(), ..Default::default() },
-            Pane { id: String::new(), sid: "alone:12".into(), pane: "12".into(), ..Default::default() },
-            Pane { id: String::new(), sid: "tab:3".into(), pane: "13".into(), ..Default::default() },
-            Pane { id: String::new(), sid: "tab:4".into(), pane: "14".into(), ..Default::default() },
-        ];
-        let viewers: HashSet<String> = ["14".into()].into();
-        filter_tern_unregistered(&mut panes, Some("13"), &viewers);
-        let kept_panes: Vec<&str> = panes.iter().map(|p| p.pane.as_str()).collect();
-        assert_eq!(kept_panes, ["10", "11"]);
     }
 }

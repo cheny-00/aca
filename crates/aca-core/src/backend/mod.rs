@@ -16,6 +16,7 @@ pub mod tmux;
 use std::path::Path;
 
 pub use crate::key::Key;
+pub use tmux::session_id_var;
 use crate::paths::Res;
 use crate::t;
 
@@ -359,6 +360,10 @@ pub trait Backend: Send + Sync {
     fn rename(&self, _id: &str, _title: &str) -> Option<String> {
         None
     }
+    /// Renames a pane/tab directly by its pane handle (used for unregistered tabs when supported). Default: unsupported.
+    fn rename_pane(&self, _pane: &str, _title: &str) -> Res<()> {
+        Err(unsupported(self.kind()))
+    }
     /// Marks a session aca didn't start as aca's `id`, with its agent in `pane`. `agent` is the agent's own process (the pane's
     /// when it wasn't recognized): a backend that keeps no marks on its panes (Tern) goes by it to tell while it runs.
     /// Default: can't
@@ -400,6 +405,11 @@ pub trait Backend: Send + Sync {
     fn session_named(&self, name: &str) -> String;
     /// Makes this pane the current one in its session (that's where going in lands). Default: does nothing
     fn focus(&self, _pane: &str) {}
+    /// Like [`Backend::focus`], returning any backend error instead of swallowing it. Default delegates to [`Backend::focus`].
+    fn try_focus(&self, pane: &str) -> Res<()> {
+        self.focus(pane);
+        Ok(())
+    }
     /// Shows a session to someone. Never blocks: when this very terminal has to be handed over, that's returned to run.
     /// Default: can't
     fn go(&self, _to: &Target, _from: &Viewer) -> Res<Going> {

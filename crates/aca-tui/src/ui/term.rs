@@ -117,50 +117,13 @@ impl App {
         self.set_sessions(all);
     }
 
-    /// Resident Tern `aca-tui`: lands the highlight on the session/tab corresponding to the Tern block `Ctrl+Q` came from
-    /// (a registered Tern session, an unregistered `tern:<pane>` tab, or a tmux session viewed through that Tern block).
-    pub fn focus_tern_origin(&mut self, block: &str) -> bool {
-        if block.is_empty() || self.typing() || self.confirm.is_some() || !self.overlays.is_empty() {
+    /// Resident host `aca-tui`: lands the highlight on the session/tab corresponding to the host return origin
+    /// (resolved through the origin backend's [`crate::host::BackendAdapter::resolve_origin`]).
+    pub fn focus_origin(&mut self, origin: &crate::host::ReturnOrigin) -> bool {
+        if origin.target.is_empty() || self.typing() || self.confirm.is_some() || !self.overlays.is_empty() {
             return false;
         }
-        let idx = self
-            .all
-            .iter()
-            .position(|s| {
-                s.sub.is_none()
-                    && s.subagent.is_none()
-                    && !s.blank
-                    && s.backend == Some(aca_core::backend::Kind::Tern)
-                    && s.pane == block
-            })
-            .or_else(|| {
-                self.all.iter().position(|s| {
-                    s.subagent.is_none() && !s.blank && s.backend == Some(aca_core::backend::Kind::Tern) && s.pane == block
-                })
-            })
-            .or_else(|| {
-                let (sid, pane) = crate::ternui::tmux_session_in_tern_block(block)?;
-                self.all
-                    .iter()
-                    .position(|s| {
-                        s.sub.is_none()
-                            && s.subagent.is_none()
-                            && !s.blank
-                            && s.backend == Some(aca_core::backend::Kind::Tmux)
-                            && !pane.is_empty()
-                            && s.pane == pane
-                    })
-                    .or_else(|| {
-                        self.all.iter().position(|s| {
-                            s.sub.is_none()
-                                && s.subagent.is_none()
-                                && !s.blank
-                                && s.backend == Some(aca_core::backend::Kind::Tmux)
-                                && s.tmux == sid
-                        })
-                    })
-            });
-        let Some(idx) = idx else { return false };
+        let Some(idx) = crate::host::resolve_origin(&self.all, origin) else { return false };
         let name = self.all[idx].name.clone();
         let space = self.all[idx].space;
         let group = self.all[idx].group.clone();

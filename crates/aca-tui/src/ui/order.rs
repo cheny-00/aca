@@ -3,10 +3,6 @@
 
 use super::*;
 
-/// Backend filter choices appended at the end of `F` when live backend metadata is present.
-pub(super) const BACKEND_PICKS: [(char, aca_core::backend::Kind); 2] =
-    [('t', aca_core::backend::Kind::Tern), ('m', aca_core::backend::Kind::Tmux)];
-
 impl App {
     /// Switch to showing only this group (None = all groups). The highlight goes to the row it was on when that place was
     /// left, the first row if it never was there (or that session is gone). With no rail on screen to show where the list is
@@ -46,12 +42,13 @@ impl App {
     /// `F`: the small only-one-state list. The highlight is on the state picked now (or backend filter, else all at row 0)
     pub(super) fn open_only_menu(&mut self) {
         self.digits.clear();
+        let backends = crate::host::filter_adapters(&self.all, self.backend_filter);
         let at = self
             .status
             .and_then(|p| PICKS.iter().position(|&x| x == p))
             .or_else(|| {
                 self.has_backend_choices()
-                    .then(|| self.backend_filter.and_then(|k| BACKEND_PICKS.iter().position(|&(_, b)| b == k)).map(|i| PICKS.len() + i))
+                    .then(|| self.backend_filter.and_then(|k| backends.iter().position(|a| a.kind() == k)).map(|i| PICKS.len() + i))
                     .flatten()
             })
             .unwrap_or(0);
@@ -62,7 +59,8 @@ impl App {
     /// directly (the same one again = cancel); Esc / F / q close
     pub(super) fn on_only_menu_key(&mut self, k: KeyEvent) {
         let Some(sel) = self.only_menu else { return };
-        let n = PICKS.len() + if self.has_backend_choices() { BACKEND_PICKS.len() } else { 0 };
+        let backends = crate::host::filter_adapters(&self.all, self.backend_filter);
+        let n = PICKS.len() + if self.has_backend_choices() { backends.len() } else { 0 };
         let choose = |me: &mut Self, p: Pick| {
             me.only_menu = None;
             me.toggle_status(p);
@@ -78,16 +76,16 @@ impl App {
             KeyCode::Enter => {
                 if sel < PICKS.len() {
                     choose(self, PICKS[sel]);
-                } else if let Some(&(_, kind)) = BACKEND_PICKS.get(sel - PICKS.len()) {
-                    choose_backend(self, kind);
+                } else if let Some(a) = backends.get(sel - PICKS.len()) {
+                    choose_backend(self, a.kind());
                 }
             }
             KeyCode::Esc | KeyCode::Char('F' | 'q') => self.only_menu = None,
             KeyCode::Char(c) => {
                 if let Some(&p) = PICKS.iter().find(|p| p.label().0 == c) {
                     choose(self, p);
-                } else if let Some(&(_, kind)) = BACKEND_PICKS.iter().find(|&&(key, _)| key == c) {
-                    choose_backend(self, kind);
+                } else if let Some(a) = backends.iter().find(|a| a.filter_key() == c) {
+                    choose_backend(self, a.kind());
                 }
             }
             _ => {}

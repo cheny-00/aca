@@ -329,10 +329,8 @@ pub fn run(job: &Job) -> Outcome {
             Err(e) => Outcome::Failed(tr!("重启失败:{e}", "restart failed: {e}")),
         },
         Job::Rename { t, to, unlock } => {
-            if t.id.is_empty()
-                && let Some(block) = t.name.strip_prefix("tern:")
-            {
-                return match aca_core::backend::tern::rename_block(block, to) {
+            if t.id.is_empty() {
+                return match crate::host::adapter_for_key(&t.name).rename_unregistered(&t.name, to) {
                     Ok(()) => Outcome::Done(tr!("已改名为「{}」", "renamed to “{}”", short(to))),
                     Err(e) => Outcome::Failed(tr!("改名失败:{e}", "rename failed: {e}")),
                 };
@@ -383,11 +381,7 @@ pub fn run(job: &Job) -> Outcome {
         Job::Send { t, pane, text, .. } => {
             let sent = match t.id.as_str() {
                 "" => {
-                    let kind = if t.name.starts_with("tern:") || (!pane.is_empty() && pane.chars().all(|c| c.is_ascii_digit())) {
-                        aca_core::backend::Kind::Tern
-                    } else {
-                        aca_core::backend::Kind::Tmux
-                    };
+                    let kind = crate::host::kind_for_target(&t.name, pane);
                     crate::data::send_into_on(kind, pane, text).map_err(String::from)
                 }
                 id => match session::say(&store, &cfg, id, text) {

@@ -205,9 +205,10 @@ pub(super) fn backend_cell(s: &Session, any_remote: bool) -> (String, Style) {
     } else {
         b.to_string()
     };
-    let style = match s.backend {
-        Some(aca_core::backend::Kind::Tern) => Style::new().fg(theme::pal().accent),
-        _ => dim(),
+    let style = if s.backend.is_some_and(|k| crate::host::adapter(k).accent_badge()) {
+        Style::new().fg(theme::pal().accent)
+    } else {
+        dim()
     };
     (text, style)
 }
@@ -1126,7 +1127,7 @@ pub(super) fn preview_head(
             (Some(k), _) => (
                 t!("后端", "backend"),
                 k.as_str().to_string(),
-                if k == aca_core::backend::Kind::Tern { Style::new().fg(theme::pal().accent) } else { dim() },
+                if crate::host::adapter(k).accent_badge() { Style::new().fg(theme::pal().accent) } else { dim() },
             ),
             (None, Some(k)) => (t!("上次后端", "last backend"), k.as_str().to_string(), dim()),
             (None, None) => (t!("后端", "backend"), t!("已停止", "stopped").to_string(), dim()),

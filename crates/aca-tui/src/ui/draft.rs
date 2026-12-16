@@ -353,7 +353,7 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
         }
         out.push(Line::from(group_line));
         let backend_kind = d.effective_backend();
-        let backend_style = if backend_kind == aca_core::backend::Kind::Tern {
+        let backend_style = if crate::host::adapter(backend_kind).accent_badge() {
             theme::accent().add_modifier(Modifier::BOLD)
         } else {
             Style::new().add_modifier(Modifier::BOLD)

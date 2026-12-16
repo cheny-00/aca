@@ -150,9 +150,8 @@ pub fn clip_left(s: &str, w: usize) -> String {
 
 pub(crate) fn group_label(group: &str) -> &str {
     match group {
-        // What a backend has besides aca's sessions: in Tern its own tabs (shells, agents aca didn't start), not tmux's
-        "-" if aca_core::backend::get().kind() == aca_core::backend::tern::KIND => t!("其他标签页", "Other tabs"),
-        "-" => t!("其他 tmux 会话", "Other tmux sessions"),
+        // What a backend has besides aca's sessions: each adapter supplies its own label (tabs vs tmux sessions)
+        "-" => crate::host::adapter(aca_core::backend::current_kind()).unregistered_group_label(),
         crate::data::UNGROUPED => t!("未分组", "No group"),
         _ => group,
     }

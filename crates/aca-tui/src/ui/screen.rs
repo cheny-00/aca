@@ -1359,22 +1359,14 @@ fn draw_only(f: &mut Frame, app: &App, sel: usize) {
             })
             .collect();
         if app.has_backend_choices() {
-            for &(key, kind) in &order::BACKEND_PICKS {
-                let label = match kind {
-                    aca_core::backend::Kind::Tern => t!("仅 Tern", "Tern only"),
-                    aca_core::backend::Kind::Tmux => t!("仅 tmux", "tmux only"),
-                    aca_core::backend::Kind::Rex => t!("仅 Rex", "Rex only"),
-                };
-                let ic_style = if kind == aca_core::backend::Kind::Tern {
-                    Style::new().fg(theme::pal().accent)
-                } else {
-                    dim()
-                };
+            for a in crate::host::filter_adapters(&app.all, app.backend_filter) {
+                let kind = a.kind();
+                let ic_style = if a.accent_badge() { Style::new().fg(theme::pal().accent) } else { dim() };
                 rows.push(row(
-                    &key.to_string(),
+                    &a.filter_key().to_string(),
                     app.backend_filter == Some(kind),
                     vec![("▪", ic_style)],
-                    label,
+                    a.filter_only_label(),
                     app.backend_pick_count(kind),
                     false,
                 ));
