@@ -1,5 +1,6 @@
 //! Tern host surface, backend adapter, resident-home lifecycle, and `aca tern` plugin bridge.
 
+mod bridge;
 pub mod cli;
 
 use std::collections::HashSet;
@@ -31,10 +32,14 @@ pub fn is_active() -> bool {
     backend::current_kind() == Kind::Tern || (backend::current_kind() == Kind::Tmux && in_tern_pane())
 }
 
-fn register_home(pane: &str) -> std::io::Result<Option<ControlServer>> {
+fn endpoint() -> std::io::Result<EndpointKey> {
     // Resolve the same canonical state root as later clients even on a fresh ACA_HOME.
     std::fs::create_dir_all(paths::state_dir())?;
-    let key = EndpointKey::new(Kind::Tern, backend::tern::server().as_deref(), backend::tern::window());
+    Ok(EndpointKey::new(Kind::Tern, backend::tern::server().as_deref(), backend::tern::window()))
+}
+
+fn register_home(pane: &str) -> std::io::Result<Option<ControlServer>> {
+    let key = endpoint()?;
     ControlServer::bind(&key, pane, |instance| {
         let path = backend::tern::tui_home_path_for(key.server.as_deref(), key.surface.as_deref());
         let record = backend::tern::TuiHome {

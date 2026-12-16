@@ -1,6 +1,8 @@
 //! What aca's Tern plugin (`tern-aca`, kept outside this repository as rex-aca is) asks aca for, as `aca tern <verb>`. The plugin draws and takes keys; which
 //! sessions there are, their letters, what's pinned and where a new one goes are worked out here, printed as JSON.
 //!
+//! - `aca tern bridge`: stream this window's focus and return requests to its resident TUI over the control socket.
+//! - `aca tern tui [--from PANE]`: show the resident TUI, creating its tab if needed.
 //! - `aca tern jump [--visit PANE] [--from PANE]`: the jump page ([`page`]). Pinned sessions first (always there, running or
 //!   not), then the ones you went to most recently among those running, each with a letter that stays its own while it's
 //!   on the page ([`letters`]); then every other session without a letter, for searching. `--visit` first counts the
@@ -43,7 +45,10 @@
 //!   ([`session::rehome`]).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use aca_core::backend::rex::keys::LOWER;
 use aca_core::backend::{self, Backend, Pane, tern, tmux};
@@ -54,6 +59,8 @@ use aca_core::store::Store;
 use aca_core::{adopt, session, t, tr};
 use serde_json::{Value, json};
 
+use super::bridge;
+use crate::host::control::{ControlClient, EndpointKey, Role};
 use crate::jump::{self, Attention};
 use crate::pins::Pins;
 use crate::reads::Reads;
@@ -835,16 +842,61 @@ pub(crate) fn tmux_session_in_tern_block(block: &str) -> Option<(String, String)
     None
 }
 
+// The new TUI must be able to register while its launcher still holds this lock.
+fn launch_lock(key: &EndpointKey) -> std::io::Result<File> {
+    let dir = key.state_root.join("tern-tui");
+    std::fs::create_dir_all(&dir)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(format!("launch-{}.lock", key.hash())))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+// Tern can return the new block before the child publishes its marker.
+fn launching(file: &File, world: &tern::World) -> Option<String> {
+    let meta = file.metadata().ok()?;
+    if !(1..=20).contains(&meta.len()) || meta.modified().ok()?.elapsed().ok()? >= Duration::from_secs(15) {
+        return None;
+    }
+    let pane = std::io::read_to_string(file).ok()?;
+    live_blocks(world).contains(&pane).then_some(pane)
+}
+
 /// Focuses this Tern window's live resident `aca-tui` tab if present, or opens a new tab named `ACA` in Tern's `home`
 /// session (creating `home` if missing) and focuses it.
 fn tui_home(args: &[String]) -> Res<Value> {
-    if let Some(from) = opt(args, "--from").filter(|f| !f.is_empty()) {
+    let key = super::endpoint().map_err(|e| tr!("无法定位 ACA 界面:{e}", "couldn't locate ACA TUI: {e}"))?;
+    let lock = launch_lock(&key).map_err(|e| tr!("无法锁定 ACA 标签页启动:{e}", "couldn't lock ACA tab launch: {e}"))?;
+    let from = opt(args, "--from");
+    let focus = |pane: &str| {
+        tern::try_focus(pane).map_err(|e| tr!("无法切到 ACA 格子 {pane}: {e}", "couldn't focus ACA block {pane}: {e}"))?;
+        Ok(json!({ "pane": pane, "created": false }))
+    };
+    if let Ok(mut client) = ControlClient::connect(&key, Role::Ctl) {
+        let result = focus(&client.pane)?;
+        if let Some(from) = from
+            && client.send(&bridge::return_focus(1, &from, &paths::short_id())).is_err()
+        {
+            tern::write_tui_origin(&from);
+        }
+        return Ok(result);
+    }
+    if let Some(from) = from {
         tern::write_tui_origin(&from);
     }
     let world = tern::try_world()?;
-    if let Some(home) = tern::live_tui_home(&world) {
-        tern::try_focus(&home.pane).map_err(|e| tr!("无法切到 ACA 格子 {}: {}", "couldn't focus ACA block {}: {}", home.pane, e))?;
-        return Ok(json!({ "pane": home.pane, "created": false }));
+    if let Some(pane) = tern::live_tui_home(&world).map(|home| home.pane).or_else(|| launching(&lock, &world)) {
+        return focus(&pane);
     }
     let mut words: Vec<String> = vec!["env".into()];
     for var in ["ACA_HOME", "ACA_TMUX_SOCKET", "TERN_DAEMON_SOCKET", "ACA_LANG"] {
@@ -857,6 +909,9 @@ fn tui_home(args: &[String]) -> Res<Value> {
     words.push(aca_core::agent::self_exe());
     let cmd = tern::shell_line(&words);
     let block = tern::open_home_tab("ACA", &cmd)?;
+    lock.set_len(0)
+        .and_then(|()| lock.write_all_at(block.as_bytes(), 0))
+        .map_err(|e| tr!("已打开 ACA 格子 {block},但无法记录启动信息:{e}", "opened ACA block {block} but couldn't record its launch: {e}"))?;
     Ok(json!({ "pane": block, "created": true }))
 }
 
@@ -1623,7 +1678,7 @@ fn context_cmd(args: &[String]) -> Res<Value> {
 /// `aca tern <verb> …`: prints what the verb gives as one line of JSON; an error goes to standard error, status 1
 pub fn run(args: &[String]) -> i32 {
     let (verb, rest) = args.split_first().map(|(v, r)| (v.as_str(), r)).unwrap_or(("", &[]));
-    let worker = verb == "tui"
+    let worker = matches!(verb, "tui" | "bridge")
         || (backend::get().kind() == tmux::Tmux.kind()
             && (matches!(verb, "info" | "diff" | "reply")
                 || (verb == "op" && matches!(rest.first().map(String::as_str), Some("stop" | "restart" | "rm")))));
@@ -1635,6 +1690,10 @@ pub fn run(args: &[String]) -> i32 {
         "jump" => jump_json(rest),
         "next" => next(rest),
         "tui" => tui_home(rest),
+        "bridge" => match bridge::run() {
+            Ok(()) => return 0,
+            Err(e) => Err(e),
+        },
         "trash" => trash_list(),
         "info" | "reply" | "diff" => inspect(verb, rest),
         "go" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| go(id, &opt(rest, "--from").unwrap_or_default())),
@@ -1653,8 +1712,8 @@ pub fn run(args: &[String]) -> i32 {
         "op" => op(rest),
         "context" => context_cmd(rest),
         _ => Err(tr!(
-            "aca tern jump | next | tui | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
-            "aca tern jump | next | tui | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
+            "aca tern jump | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
+            "aca tern jump | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
         )),
     };
     match out {
