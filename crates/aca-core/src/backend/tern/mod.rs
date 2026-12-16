@@ -613,6 +613,9 @@ pub fn take_tui_origin() -> Option<String> {
 
 fn take_tui_origin_at(path: &std::path::Path, win: &str, now: u64) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
     let _ = std::fs::remove_file(path);
     let rec: TuiOrigin = serde_json::from_str(&text).ok()?;
     if rec.pane.is_empty() || rec.window != win {

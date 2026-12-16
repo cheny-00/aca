@@ -694,6 +694,17 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 refreshed = true;
             }
+            // Resident hosts (such as Tern tab switches) may focus the TUI pane without emitting ANSI FocusGained;
+            // polling the lightweight per-window origin handoff file on each loop tick guarantees Ctrl+Q lands reliably.
+            if tui_home.is_resident()
+                && let Some(orig) = host.take_return_origin()
+            {
+                paused.store(false, Ordering::Relaxed);
+                let _ = req_tx.send(());
+                if !app.focus_origin(&orig) {
+                    pending_origin = Some(orig);
+                }
+            }
             while let Ok(a) = alert_rx.try_recv() {
                 app.plugin_alerts = a;
             }
@@ -859,8 +870,18 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.burst = keys.len() >= 3;
                 for e in batch {
                     match e {
-                        Event::Key(k) if k.kind == KeyEventKind::Press && !drop => app.on_key(k),
-                        Event::Mouse(m) => app.on_mouse(m),
+                        Event::Key(k) if k.kind == KeyEventKind::Press && !drop => {
+                            if tui_home.is_resident() && paused.swap(false, Ordering::Relaxed) {
+                                let _ = req_tx.send(());
+                            }
+                            app.on_key(k);
+                        }
+                        Event::Mouse(m) => {
+                            if tui_home.is_resident() && paused.swap(false, Ordering::Relaxed) {
+                                let _ = req_tx.send(());
+                            }
+                            app.on_mouse(m);
+                        }
                         Event::FocusLost => {
                             focused = false;
                             if tui_home.is_resident() {

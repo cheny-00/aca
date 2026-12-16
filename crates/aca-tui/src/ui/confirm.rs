@@ -3303,11 +3303,11 @@ mod tests {
         d.toggle_backend();
         assert_eq!(d.effective_backend(), before);
 
-        // focus_origin jumps straight to the source Tern block even when a backend filter was hiding it.
+        // focus_origin jumps straight to the source Tern block even when a backend filter, status filter, or text filter was hiding it.
         let mut s1 = mk("甲", "work", State::Idle, 10);
         s1.pane = "42".into();
         s1.backend = Some(aca_core::backend::Kind::Tern);
-        let mut s2 = mk("乙", "fun", State::Idle, 20);
+        let mut s2 = mk("乙", "fun", State::Running, 20);
         s2.pane = "%9".into();
         s2.backend = Some(aca_core::backend::Kind::Tmux);
         let mut app = App::new(String::new(), vec![s1, s2]);
@@ -3317,5 +3317,12 @@ mod tests {
         assert!(app.focus_origin(&crate::host::ReturnOrigin { kind: aca_core::backend::Kind::Tern, target: "42".into() }));
         assert_eq!(app.current().map(|s| s.title.as_str()), Some("甲"));
         assert_eq!(app.backend_filter, None);
+        // Also recovers when a text filter hid s1 (first rebuild must not clobber selected to s2).
+        app.filter = "乙".into();
+        app.rebuild();
+        assert_eq!(app.current().map(|s| s.title.as_str()), Some("乙"));
+        assert!(app.focus_origin(&crate::host::ReturnOrigin { kind: aca_core::backend::Kind::Tern, target: "42".into() }));
+        assert_eq!(app.current().map(|s| s.title.as_str()), Some("甲"));
+        assert!(app.filter.is_empty());
     }
 }

@@ -130,7 +130,7 @@ impl App {
         let backend = self.all[idx].backend;
         self.rail = None;
         self.head = None;
-        self.selected = Some(name);
+        self.selected = Some(name.clone());
         if self.space != space {
             self.space = space;
         }
@@ -144,6 +144,12 @@ impl App {
         if !self.view.contains(&idx) {
             self.status = None;
             self.filter.clear();
+            self.selected = Some(name.clone());
+            self.rebuild();
+        }
+        if !self.view.contains(&idx) && self.scope != Scope::Week {
+            self.scope = Scope::Week;
+            self.selected = Some(name);
             self.rebuild();
         }
         true
