@@ -530,7 +530,11 @@ impl Term {
 
     /// Runs one agent behind the relay until it exits. Its reports are recorded for session `id`. `stop`: once raised, the
     /// agent is hung up as if its terminal closed (it's then up to the caller what comes next)
-    pub fn run(&self, mut cmd: Command, id: &str, stop: Option<&AtomicBool>) -> Ran {
+    pub fn run(&self, cmd: Command, id: &str, stop: Option<&AtomicBool>) -> Ran {
+        self.run_with_start(cmd, id, stop, || {})
+    }
+
+    pub(crate) fn run_with_start(&self, mut cmd: Command, id: &str, stop: Option<&AtomicBool>, started: impl FnOnce()) -> Ran {
         let source_gen = cmd_run_gen(&cmd, id);
         let (master, slave) = match open_pty(self.saved.as_ref()) {
             Ok(p) => p,
@@ -541,7 +545,13 @@ impl Term {
                 if raw {
                     set_raw(self.saved.as_ref(), false);
                 }
-                let st = cmd.status().map_or(127, code);
+                let st = cmd
+                    .spawn()
+                    .and_then(|mut child| {
+                        started();
+                        child.wait()
+                    })
+                    .map_or(127, code);
                 if raw {
                     set_raw(self.saved.as_ref(), true);
                 }
@@ -565,6 +575,7 @@ impl Term {
             Err(e) => return Ran::NoStart(e.to_string()),
         };
         drop(slave);
+        started();
         let first = !self.started.swap(true, Ordering::Relaxed);
         if first {
             set_raw(self.saved.as_ref(), true);

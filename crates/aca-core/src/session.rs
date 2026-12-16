@@ -25,6 +25,9 @@ use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
 use crate::{t, tr};
 
+mod history;
+pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, to_history};
+
 #[derive(Clone, Debug, Default)]
 pub struct New {
     /// Tool name, or "tool:account"
@@ -164,6 +167,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         fork_of: String::new(),
         created: paths::now(),
         archived: 0,
+        history: 0,
     };
     // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
     let guard = crate::router::lock_shift(&s.id)?;
@@ -202,7 +206,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         return Ok((s, unsaid));
     }
     let target_kind = n.backend.unwrap_or_else(backend::current_kind);
-    match launch_saying_on(cfg, &s, None, How::Fresh, say.as_deref(), target_kind) {
+    match launch_saying_on(store, cfg, &s, None, How::Fresh, say.as_deref(), target_kind) {
         Ok(said) => {
             drop(guard);
             let unsaid = say.filter(|_| !said).and_then(|text| send_fresh_on(store, cfg, &s.id, &text, Duration::from_secs(60), target_kind).err());
@@ -274,8 +278,8 @@ fn inside_record(cfg: &Config, s: &Session, conv: &str, r: &Run) -> Option<Run> 
 }
 
 /// Starts the agent on `target`: in place if there's a pane, otherwise creates a session named after the title
-fn launch_on(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, target: backend::Kind) -> Res<()> {
-    launch_saying_on(cfg, s, pane, how, None, target).map(drop)
+fn launch_on(store: &Store, cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, target: backend::Kind) -> Res<()> {
+    launch_saying_on(store, cfg, s, pane, how, None, target).map(drop)
 }
 
 /// [`backend::elsewhere_for`], looked at twice: a runner another backend recorded counts only while that process still is the
@@ -896,17 +900,26 @@ fn type_verified(id: &str, current: backend::Kind, expected: &LiveLoc, source: b
 }
 
 fn is_router_shift(store: &Store, cfg: &Config, s: &Session) -> Res<bool> {
-    Ok(agent::tool(cfg, &s.tool).is_some_and(|t| t.kind == "claude") && store.router_role(&s.id)?.is_some())
+    Ok(agent::tool(cfg, &s.tool).is_some_and(|t| t.kind == "claude") && store.start_role(s)?.is_some())
 }
 
 /// Acquires the per-session lifecycle lock on canonical `s.id`, reloads the session inside the lock,
 /// and reports whether it uses Claude router shifts without re-acquiring the lock.
 fn lock_session(store: &Store, cfg: &Config, key: &str) -> Res<(std::fs::File, Session, bool)> {
-    let id = store.get(key)?.id;
-    let guard = crate::router::lock_shift(&id)?;
-    let s = store.get(&id)?;
+    let (guard, s) = lock_registered(store, key)?;
     let router_shift = is_router_shift(store, cfg, &s)?;
     Ok((guard, s, router_shift))
+}
+
+fn lock_registered(store: &Store, key: &str) -> Res<(std::fs::File, Session)> {
+    let old = store.get(key)?;
+    runtime::check_id(&old.id)?;
+    let guard = crate::router::lock_shift(&old.id)?;
+    let s = store.get(&old.id)?;
+    if s.id != old.id || s.created != old.created || !store.can_see_session_live(&s.id)? {
+        return Err(location_conflict(&old.id));
+    }
+    Ok((guard, s))
 }
 
 /// Migrates legacy read state (preserving unread deltas), allocates the next `run_gen`, and clears stale per-process
@@ -951,7 +964,15 @@ fn rollback_start(id: &str, before: &Run, prepared: &Run) {
 }
 
 /// [`launch_on`], with the opening prompt. Returns whether the launch has already sent it.
-fn launch_saying_on(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, say: Option<&str>, target: backend::Kind) -> Res<bool> {
+fn launch_saying_on(
+    store: &Store,
+    cfg: &Config,
+    s: &Session,
+    pane: Option<&Pane>,
+    how: How,
+    say: Option<&str>,
+    target: backend::Kind,
+) -> Res<bool> {
     // Running under another backend (the registry is shared): not a second agent on the same conversation. Also with a pane
     // of it left here: tmux keeps the pane of one that stopped or exited, and starting in it is starting all the same
     if let Some(kind) = elsewhere_for(&s.id, target) {
@@ -984,19 +1005,16 @@ fn launch_saying_on(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, sa
     let run = backend::Spawn { dir: &s.dir, env: &l.env, argv: &l.argv };
     let spawned = match pane {
         Some(p) => b.respawn_as(&p.pane, &backend::New { title: &title, id: &s.id, group: &s.group, run }),
-        None => {
-            let res = b.create_in(&backend::New { title: &title, id: &s.id, group: &s.group, run }, held.as_deref());
-            if res.is_ok() {
-                b.ensure_keys(&crate::plugin::hotkey_binds);
-            }
-            res.map(drop)
-        }
+        None => b.create_in(&backend::New { title: &title, id: &s.id, group: &s.group, run }, held.as_deref()).map(drop),
     };
     if let Err(e) = spawned {
         rollback_start(&s.id, &before, &prepared);
         return Err(e);
     }
-    started_on(cfg, s, &how, target)?;
+    started_on(store, cfg, s, &how, target)?;
+    if pane.is_none() {
+        b.ensure_keys(&crate::plugin::hotkey_binds);
+    }
     if let Some(text) = l.handoff {
         submit_handoff_on(cfg, s, &text, target)?;
         return Ok(true);
@@ -1006,37 +1024,51 @@ fn launch_saying_on(cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, sa
 
 /// What to start for a session whose pane is already there and runs nothing yet: the runner in its Rex tab (`aca rex-run`)
 /// when Rex brought it back after a restart, or someone ran it by hand. Worked out as [`start`] would (resume the
-/// conversation), with the same bookkeeping; the caller starts it. Returns the session as started (its current conversation)
-pub(crate) fn relaunch(cfg: &Config, s: &Session) -> Res<(Session, crate::agent::Launch)> {
+/// conversation). The runner holds the lifecycle lock through spawn and commits only on success.
+pub(crate) fn relaunch<'a>(store: &'a Store, cfg: &'a Config, id: &str) -> Res<(String, crate::agent::Launch, impl FnOnce() + 'a)> {
+    let (guard, s, shift) = lock_session(store, cfg, id)?;
+    if s.id != id {
+        return Err(location_conflict(id));
+    }
     let target = backend::current_kind();
-    let (how, conv) = how_to_resume(cfg, s, &runtime::try_load(&s.id)?);
-    let s = Session { conv, ..s.clone() };
+    let (how, conv) = if shift { (How::Fresh, agent::of(cfg, &s)?.0.new_conv()) } else { how_to_resume(cfg, &s, &runtime::try_load(id)?) };
+    let s = Session { conv, ..s };
     let mut l = crate::launch::launch_on(cfg, &s, &how, None, target.as_str())?;
     let (_, prepared) = prepare_start(&s.id, None, &l.env)?;
     l.env.push(("ACA_RUN_GEN".to_string(), prepared.run_gen.to_string()));
-    started_on(cfg, &s, &how, target)?;
-    Ok((s, l))
+    Ok((s.dir.clone(), l, move || {
+        if let Err(e) = started_on(store, cfg, &s, &how, target) {
+            eprintln!("aca: {e}");
+        }
+        drop(guard);
+    }))
 }
 
 /// The bookkeeping of a start: the state of this run, messages waiting, the trust question, the event
-fn started_on(cfg: &Config, s: &Session, how: &How, target: backend::Kind) -> Res<()> {
+fn started_on(store: &Store, cfg: &Config, s: &Session, how: &How, target: backend::Kind) -> Res<()> {
+    if s.history > 0 {
+        store.set_history(&s.id, 0)?;
+    }
+    let now = paths::now();
     runtime::try_update(&s.id, |r| {
+        r.mark_started(now);
         // tmux tracks sessions via native marks; drop any stale record left by a previous backend.
         if target == backend::Kind::Tmux {
             r.backend = None;
         }
         // A fast router may already have connected its bell or reported a question.
         if r.shift == s.conv && !r.shift.is_empty() {
-            r.idle_stopped = 0;
             return;
         }
         // Stale ask/error/bell were already cleared in prepare_start before spawn so early hooks from this run are kept.
-        r.started = paths::now();
+        r.started = now;
         // Record how long the record is now: anything scheduled this time only gets written after it (see schedule::due)
         r.started_file = r.transcript.clone();
         r.started_len = std::fs::metadata(&r.transcript).map_or(0, |m| m.len());
-        r.idle_stopped = 0;
     })?;
+    if s.history > 0 {
+        event::emit("session.restored", &s.id, json!({}));
+    }
     crate::inbox::launched(cfg, s);
     // The first time in a directory it asks whether to trust it first: if the setting is on, answer for you
     crate::trust::spawn(cfg, &s.id);
@@ -1079,13 +1111,13 @@ fn submit_handoff_on(cfg: &Config, s: &Session, text: &str, target: backend::Kin
 }
 
 /// Start one new conversation in the existing registration. The caller holds the shift lock.
-fn new_shift_on(cfg: &Config, s: &Session, pane: Option<&Pane>, target: backend::Kind) -> Res<()> {
+fn new_shift_on(store: &Store, cfg: &Config, s: &Session, pane: Option<&Pane>, target: backend::Kind) -> Res<()> {
     let conv = agent::of(cfg, s)?.0.new_conv();
-    launch_on(cfg, &Session { conv, ..s.clone() }, pane, How::Fresh, target)
+    launch_on(store, cfg, &Session { conv, ..s.clone() }, pane, How::Fresh, target)
 }
 
 /// A delivery holds the shift lock through the paste and Enter in the new pane.
-pub(crate) fn wake_shift(cfg: &Config, s: &Session, pane: Option<&Pane>) -> Res<bool> {
+pub(crate) fn wake_shift(store: &Store, cfg: &Config, s: &Session, pane: Option<&Pane>) -> Res<bool> {
     let target = backend::current_kind();
     let checked;
     let pane = match local_kind() {
@@ -1100,7 +1132,7 @@ pub(crate) fn wake_shift(cfg: &Config, s: &Session, pane: Option<&Pane>) -> Res<
         halt_on(target, p);
         event::emit("session.stopped", &s.id, json!({ "idle": idle }));
     }
-    new_shift_on(cfg, s, pane, target)?;
+    new_shift_on(store, cfg, s, pane, target)?;
     Ok(true)
 }
 
@@ -1122,7 +1154,7 @@ pub fn start_on(store: &Store, cfg: &Config, key: &str, target: backend::Kind) -
         }
     };
     if router_shift {
-        new_shift_on(cfg, &s, pane.as_ref(), target)?;
+        new_shift_on(store, cfg, &s, pane.as_ref(), target)?;
         return Ok(t!("已启动,开始新对话", "started, with a new conversation"));
     }
     let (how, conv) = how_to_resume(cfg, &s, &runtime::load(&s.id));
@@ -1134,7 +1166,7 @@ pub fn start_on(store: &Store, cfg: &Config, key: &str, target: backend::Kind) -
         ),
         How::Fresh => t!("已启动,开始新对话", "started, with a new conversation"),
     };
-    launch_on(cfg, &Session { conv, ..s }, pane.as_ref(), how, target)?;
+    launch_on(store, cfg, &Session { conv, ..s }, pane.as_ref(), how, target)?;
     Ok(said)
 }
 
@@ -1185,11 +1217,39 @@ fn halt_on(kind: backend::Kind, p: &Pane) {
 
 /// The conversation id goes by what the hook reported, written back to the registry (the interface and exports read the
 /// registry)
-fn sync_conv(store: &Store, s: &Session) {
-    let r = runtime::load(&s.id);
+fn try_sync_conv(store: &Store, s: &Session) -> Res<()> {
+    let r = runtime::try_load(&s.id)?;
     if !r.conv.is_empty() && r.conv != s.conv {
-        let _ = store.set_conv(&s.id, &r.conv);
+        store.set_conv(&s.id, &r.conv)?;
     }
+    Ok(())
+}
+
+fn halt_confirmed(kind: backend::Kind, p: &Pane) -> Res<()> {
+    if p.dead {
+        return Ok(());
+    }
+    if p.pid <= 1 || p.pid > i32::MAX as u32 {
+        return Err(location_conflict(&p.id));
+    }
+    let inner = proc::agent_at(&proc::fg_kids(), p.pid).map(|a| a.1);
+    halt_on(kind, p);
+    if !wait_gone(|| !proc::alive(p.pid) && !inner.is_some_and(proc::alive)) {
+        return Err(tr!("无法确认 {} 的进程已停止", "can't confirm the process for {} has stopped", p.id));
+    }
+    Ok(())
+}
+
+fn record_stop(store: &Store, s: &Session, idle: Option<u64>) -> Res<()> {
+    let now = paths::now();
+    runtime::try_update(&s.id, |r| {
+        r.status = "ended".into();
+        r.stopped_at = now;
+        r.idle_stopped = if idle.is_some() { now } else { 0 };
+    })?;
+    try_sync_conv(store, s)?;
+    event::emit("session.stopped", &s.id, idle.map_or_else(|| json!({}), |secs| json!({ "idle": secs })));
+    Ok(())
 }
 
 pub fn stop(store: &Store, key: &str) -> Res<()> {
@@ -1203,14 +1263,8 @@ pub fn stop(store: &Store, key: &str) -> Res<()> {
         },
         None => (backend::current_kind(), backend::find(&s.id).ok_or(t!("未运行", "not running"))?),
     };
-    halt_on(kind, &p);
-    sync_conv(store, &s);
-    runtime::update(&s.id, |r| {
-        r.status = "ended".into();
-        r.idle_stopped = 0;
-    });
-    event::emit("session.stopped", &s.id, json!({}));
-    Ok(())
+    halt_confirmed(kind, &p)?;
+    record_stop(store, &s, None)
 }
 
 /// Why session `s`, whose agent runs in pane `p` on `kind`, can't be handed to another backend right now; None when it can.
@@ -1255,13 +1309,8 @@ fn hand_over_on(store: &Store, cfg: &Config, key: &str, kind: backend::Kind) -> 
         if let Some(why) = unsettled_on(store, cfg, &s, kind, &p) {
             return Err(why);
         }
-        halt_on(kind, &p);
-        sync_conv(store, &s);
-        runtime::update(&s.id, |r| {
-            r.status = "ended".into();
-            r.idle_stopped = 0;
-        });
-        event::emit("session.stopped", &s.id, json!({}));
+        halt_confirmed(kind, &p)?;
+        record_stop(store, &s, None)?;
     }
     let _ = backend::of(kind).kill_pane(&p.pane);
     Ok(())
@@ -1352,26 +1401,19 @@ pub struct Idled {
 pub fn stop_idle(store: &Store, cfg: &Config, after: Option<u64>, spare: &dyn Fn(&str) -> bool) -> Res<Vec<Idled>> {
     let rows = status::collect(store, cfg, true)?;
     let routers: HashSet<String> = store.routers()?.into_iter().map(|(_, id)| id).collect();
-    // Hidden open children still protect their visible parent from being idle-stopped.
-    let raw_open_kids: HashSet<String> = if store.is_owner() {
-        HashSet::new()
-    } else {
-        let panes = backend::get().panes();
-        store
-            .raw_sessions(false)?
-            .into_iter()
-            .filter(|k| !k.parent.is_empty() && backend::agent_pane(&panes, &k.id).is_some_and(|p| !p.dead))
-            .map(|k| k.parent)
-            .collect()
-    };
     let mut out = vec![];
     for (row, after) in candidates(&rows, paths::now(), after, &routers, cfg) {
         let Ok(s) = store.get(&row.id) else { continue };
         let _guard = crate::router::lock_shift(&s.id)?;
         let Ok(s) = store.get(&s.id) else { continue };
+        if s.id != row.id || s.archived != 0 || s.history != 0 {
+            continue;
+        }
         let router_shift = is_router_shift(store, cfg, &s)?;
-        if !router_shift
-            && (raw_open_kids.contains(&s.id) || spare(&s.id) || how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh)
+        if spare(&s.id)
+            || crate::marks::pinned_or_noted(&s.id)
+            || history::has_live_children(store, &s).unwrap_or(true)
+            || !router_shift && how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh
         {
             continue;
         }
@@ -1388,13 +1430,8 @@ pub fn stop_idle(store: &Store, cfg: &Config, after: Option<u64>, spare: &dyn Fn
         }) else {
             continue;
         };
-        halt_on(backend::current_kind(), &p);
-        sync_conv(store, &s);
-        runtime::update(&s.id, |r| {
-            r.status = "ended".into();
-            r.idle_stopped = paths::now();
-        });
-        event::emit("session.stopped", &s.id, json!({ "idle": idle }));
+        halt_confirmed(backend::current_kind(), &p)?;
+        record_stop(store, &s, Some(idle))?;
         out.push(Idled { id: s.id.clone(), title: row.title.clone(), idle });
     }
     Ok(out)
@@ -1572,7 +1609,7 @@ pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
         halt_on(target, p);
     }
     if router_shift {
-        return new_shift_on(cfg, &s, pane.as_ref(), target);
+        return new_shift_on(store, cfg, &s, pane.as_ref(), target);
     }
     let (how, conv) = how_to_resume(cfg, &s, &runtime::load(&s.id));
     let (how, conv) = if fresh { (How::Fresh, agent::of(cfg, &s)?.0.new_conv()) } else { (how, conv) };
@@ -1583,7 +1620,7 @@ pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
             r.transcript.clear();
         });
     }
-    launch_on(cfg, &Session { conv, ..s }, pane.as_ref(), how, target)
+    launch_on(store, cfg, &Session { conv, ..s }, pane.as_ref(), how, target)
 }
 
 /// What switching accounts and carrying on ([`rehome`]) did
@@ -1728,9 +1765,9 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     }
     let moved = Session { tool: p.tool, account: p.account, args, conv, ..s };
     if router_shift {
-        new_shift_on(cfg, &moved, pane.as_ref(), target_kind)?;
+        new_shift_on(store, cfg, &moved, pane.as_ref(), target_kind)?;
     } else {
-        launch_on(cfg, &moved, pane.as_ref(), how, target_kind)?;
+        launch_on(store, cfg, &moved, pane.as_ref(), how, target_kind)?;
     }
     Ok(Rehomed { to: target, copied, note })
 }
@@ -1829,6 +1866,7 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
         fork_of: from.id.clone(),
         created: paths::now(),
         archived: 0,
+        history: 0,
         ..from
     };
     // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
@@ -1848,7 +1886,7 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
             "parent": s.parent, "fork": true, "fork_of": s.fork_of
         }),
     );
-    launch_on(cfg, &s, None, How::Fork(conv), target_kind)?;
+    launch_on(store, cfg, &s, None, How::Fork(conv), target_kind)?;
     Ok(s)
 }
 
@@ -1980,8 +2018,11 @@ fn kill_live(kind: backend::Kind, p: &Pane) {
 /// Archive: closes the tmux session, keeps the registration (`unarchive` + `start` brings it back, with the conversation
 /// intact)
 pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
-    let s = store.get(key)?;
+    let (_guard, s) = lock_registered(store, key)?;
     if on {
+        if s.history != 0 {
+            return Err(tr!("{} 已在历史中", "{} is already in history", s.id));
+        }
         store.may_detach(&s.id)?;
         let live = match local_kind() {
             Some(kind) => match locate_local(&s.id, kind)? {
@@ -2001,7 +2042,7 @@ pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
                 backend::find(&s.id).map(|p| (backend::current_kind(), p))
             }
         };
-        sync_conv(store, &s);
+        try_sync_conv(store, &s)?;
         if let Some((kind, p)) = live {
             kill_live(kind, &p);
         }
@@ -2022,9 +2063,20 @@ pub fn remove(store: &Store, key: &str) -> Res<(String, Option<String>)> {
 
 /// The caller holds the lifecycle lock and has already stopped the pane, or never started one.
 fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
-    store.may_detach(&s.id)?;
     let title = status::title(&s, &runtime::load(&s.id));
-    store.remove(&s.id)?;
+    store.edit(|| {
+        let current = store.get(&s.id)?;
+        if current.id != s.id
+            || current.created != s.created
+            || current.history != s.history
+            || current.archived != s.archived
+            || !store.can_see_session_live(&s.id)?
+        {
+            return Err(location_conflict(&s.id));
+        }
+        store.may_detach(&s.id)?;
+        store.remove(&s.id)
+    })?;
     runtime::remove(&s.id);
     crate::inbox::remove(&s.id);
     event::emit("session.removed", &s.id, json!({ "title": title }));
@@ -2082,7 +2134,7 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
 /// running, and becomes an ordinary tmux session again. The session name isn't changed back. Returns (displayed title,
 /// tmux session name; empty if not running)
 pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
-    let s = store.get(key)?;
+    let (_guard, s) = lock_registered(store, key)?;
     store.may_detach(&s.id)?;
     let title = status::title(&s, &runtime::load(&s.id));
     let mut name = String::new();
@@ -2234,6 +2286,9 @@ fn compact_in(
     let hint = hint.split_whitespace().collect::<Vec<_>>().join(" ");
     if !hint.is_empty() && !how.hint {
         return Err(tr!("{} 的 {} 不接受提示:去掉提示再试", "{}'s {} takes no hint: try again without one", agent.name(), how.command));
+    }
+    if s.history != 0 {
+        return Err(tr!("{} 在历史中,请先恢复", "{} is in history, restore it first", s.id));
     }
     if s.archived != 0 {
         return Err(tr!("{} 已归档,未在运行:没有可压缩的上下文", "{} is archived and not running: there's nothing to compact", s.id));

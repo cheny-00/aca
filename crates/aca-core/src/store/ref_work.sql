@@ -14,9 +14,9 @@ with current as (
     from task_refs r join tasks t on t.n=r.task_id
     left join sessions s on s.id=json_extract(r.manifest,'$.source')
       and s.created_at=json_extract(r.manifest,'$.source_created')
-      and s.group_path=t.group_path and s.archived_at=0
+      and s.group_path=t.group_path and s.archived_at=0 and s.history_at=0
     left join sessions w on w.id=r.assignee and w.created_at=json_extract(r.manifest,'$.assignee_created')
-      and w.group_path=t.group_path and w.archived_at=0
+      and w.group_path=t.group_path and w.archived_at=0 and w.history_at=0
    where r.revision=(select max(revision) from task_refs where task_id=r.task_id)
 )
 select current.*,
@@ -40,12 +40,7 @@ union all select owner from ref_work where owner is not null;
 create trigger ref_keep_session before delete on sessions
 when exists(select 1 from ref_required where id=old.id)
 begin select raise(abort,'session required by active task reference'); end;
-create trigger ref_keep_scope before update of archived_at,group_path,dir on sessions
-when (new.archived_at<>0 or new.group_path<>old.group_path or new.dir<>old.dir)
+create trigger ref_keep_scope before update of archived_at,history_at,group_path,dir on sessions
+when (new.archived_at<>0 or new.history_at<>0 or new.group_path<>old.group_path or new.dir<>old.dir)
  and exists(select 1 from ref_required where id=old.id)
 begin select raise(abort,'session required by active task reference'); end;
-
--- Older prototypes finished the task on submission. Preserve the result in
--- task_refs while reopening exactly those current tickets still awaiting work.
-update tasks set done_at=0, result='', session=(select owner from ref_work where task_id=n)
-where n in (select task_id from ref_work where phase in ('submitted','redo','orphaned'));

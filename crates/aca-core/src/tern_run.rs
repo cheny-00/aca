@@ -190,11 +190,11 @@ fn go(id: &str) -> Res<i32> {
     // Paused for a change in between and nothing came in time: ends as stopped
     let mut let_go = false;
     let (status, last_gen) = loop {
-        let mut sp = match tern::take_spawn(&s.id) {
-            Some(sp) => sp,
+        let (mut sp, started) = match tern::take_spawn(&s.id) {
+            Some(sp) => (sp, None),
             None => {
-                let (now, l) = crate::session::relaunch(&cfg, &store.get(id)?)?;
-                Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv }
+                let (dir, l, started) = crate::session::relaunch(&store, &cfg, id)?;
+                (Spawned { dir, env: l.env, argv: l.argv }, Some(started))
             }
         };
         let run_gen =
@@ -202,7 +202,11 @@ fn go(id: &str) -> Res<i32> {
         if let Some(a) = &agent {
             a.tern_argv(&mut sp.argv, &|k| std::env::var(k).ok());
         }
-        let ran = term.run(command(&sp), &s.id, Some(&AGAIN));
+        let ran = term.run_with_start(command(&sp), &s.id, Some(&AGAIN), || {
+            if let Some(started) = started {
+                started();
+            }
+        });
         if AGAIN.swap(false, Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
             let _ = out.write_all(RESET.as_bytes());
             // Paused for a change in between (another account): wait here for the next command, or end as stopped

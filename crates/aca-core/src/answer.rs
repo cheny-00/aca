@@ -199,7 +199,7 @@ fn may_answer(store: &Store, me: &str, target: &Session) -> bool {
         }
         // Store::get also accepts titles and prefixes. Delegation links must be exact.
         let Ok(parent) = store.get(&up) else { return false };
-        if parent.id != up || parent.archived != 0 {
+        if parent.id != up || parent.archived != 0 || parent.history != 0 {
             return false;
         }
         if up == me {
@@ -484,7 +484,13 @@ fn press(store: &Store, cfg: &Config, s: &Session, reply: &str, me: Option<Strin
     let (verified_kind, verified) = live_pane(&s.id)?;
     let screen = backend::capture_in(verified_kind, &verified.pane);
     let current = store.get(&s.id).map_err(Unanswered::Failed)?;
-    if current.id != s.id || current.archived != 0 || verified_kind != kind || verified.pane != pane.pane || verified.pid != pane.pid {
+    if current.id != s.id
+        || current.archived != 0
+        || current.history != 0
+        || verified_kind != kind
+        || verified.pane != pane.pane
+        || verified.pid != pane.pid
+    {
         return Err(Unanswered::Changed);
     }
     if me.is_some() && caller(store, &current, t!("回答", "answer for")).map_err(Unanswered::Failed)? != me {

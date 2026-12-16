@@ -657,6 +657,12 @@ pub fn try_panes() -> Res<Vec<Pane>> {
     }
 }
 
+/// Test pane_dead on the server so a concurrent respawn cannot turn cleanup into a live kill.
+pub(crate) fn close_dead(pane: &str) -> Res<()> {
+    let n = pane.strip_prefix('%').and_then(|s| s.parse::<u32>().ok()).ok_or_else(|| tr!("无效的窗格 {pane}", "invalid pane {pane}"))?;
+    run(&["if-shell", "-F", "-t", pane, "#{pane_dead}", &format!("kill-pane -t %{n}")]).map(drop)
+}
+
 /// A live interactive (non-control) tmux client with its PID and currently displayed session and pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveClient {

@@ -1,25 +1,6 @@
-//! Trash: deleted sessions, and deleted groups (with their subgroups and the sessions in them), stay here for 1 day; within
-//! that they can be brought back (the interface's `b` page and `^Z`), and only after 1 day are they deleted for good. One
-//! deletion is one entry: a group deleted with its sessions is also one entry, and they come back together. The interface's
-//! trash.rs draws the page; what's kept, and deleting for good, are here.
-//!
-//! Delete = archive (the program and tmux session are stopped, the registration and conversation kept); a group's registration
-//! is deleted and recorded here as it was; restore = recreate the groups as recorded and unarchive (the interface's
-//! `Job::Restore`). Only the interface deletes into it (`d`, and `[idle] remove_after` while it's open).
-//! Deleting for good is done in passing ([`purge`]) by the interface as it opens, while it's open (a look on every refresh)
-//! and as it exits (aca has no resident process): it can only be late, never early. Only what's still archived is deleted
-//! for good: a session unarchived with `aca unarchive` in the meantime is wanted again, so it stays.
-//!
-//! Stored in ~/.local/state/aca/ui/deleted, one entry per line (JSON). Like pins, it's reread on every refresh and before every
-//! change, so an interface open on the phone and one on the desktop agree.
-//! A note deleted on its own isn't in that file: it stays in the registry, marked deleted (`Store::note_bin`), and the
-//! interface lists it from there, an entry like the others (see [`Item::note`]).
-//! Older versions kept it in trash in the same directory (`<pid of the interface that deleted it>\t<profile>\t<session id>`,
-//! deleted for good when the interface exited): entries whose interface has exited are moved over and kept for 1 day from the
-//! move; those of an old interface still open are left to it.
+//! Legacy UI deletion records. Standalone session entries migrate to History without expiring anything.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -306,11 +287,6 @@ impl Trash {
     }
 }
 
-/// The process with that pid is still around (tries sending signal 0)
-fn alive(pid: u32) -> bool {
-    Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-}
-
 /// Delete for good, right now, the sessions in this entry that are still archived, and the notes deleted along with it. An
 /// entry that is a note: that note, if it's still deleted (one brought back meanwhile is wanted again, so it stays).
 /// Returns how many sessions were deleted
@@ -329,18 +305,63 @@ pub fn drop_now(store: &Store, item: &Item) -> usize {
     removed
 }
 
-/// Delete expired ones for good (first moving over what the old version recorded)
-pub fn purge() {
-    let Ok(store) = Store::open() else { return };
-    let mut bin = Trash::open(Trash::default_path());
-    let _ = legacy(&paths::state_dir().join("ui").join("trash"), &mut bin, &store, alive);
-    let now = paths::now();
-    // Deleted notes are kept as long (in the registry): the ones deleted on their own, and any whose entry is no longer here
-    let _ = store.notes_purge(now.saturating_sub(KEEP));
-    let Ok(due) = bin.take_due(now) else { return };
-    for i in due {
-        drop_now(&store, &i);
+/// Kept for older UI callers. Sessions and notes never expire automatically.
+pub fn purge() {}
+
+pub fn migrate_legacy_deleted(store: &Store) -> paths::Res<usize> {
+    let ui = paths::state_dir().join("ui");
+    migrate_legacy_deleted_in(store, &ui.join("deleted"), &ui.join("trash"))
+}
+
+pub fn migrate_legacy_deleted_in(store: &Store, deleted: &Path, legacy_trash: &Path) -> paths::Res<usize> {
+    if !store.is_owner() {
+        return Ok(0);
     }
+    let mut moved = 0;
+    for path in [deleted, legacy_trash] {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let backup = path.with_extension("migrated");
+        if backup.try_exists().map_err(|e| e.to_string())? {
+            return Err(tr!("迁移备份已存在:{}", "migration backup already exists: {}", backup.display()));
+        }
+        let mut migrate = |id: &str| -> paths::Res<()> {
+            store.edit(|| {
+                if let Some(s) = store.raw_get_exact(id)?
+                    && s.archived > 0
+                    && store.migrate_archived_to_history(id, s.archived)?
+                {
+                    moved += 1;
+                }
+                Ok(())
+            })
+        };
+        for line in text.lines() {
+            if path == deleted {
+                if let Ok(item) = serde_json::from_str::<Item>(line)
+                    && item.profile == REGISTERED
+                    && item.group.is_empty()
+                    && item.groups.is_empty()
+                {
+                    for s in item.sessions {
+                        migrate(&s.id)?;
+                    }
+                }
+            } else {
+                let mut fields = line.split('\t');
+                if let (Some(_), Some(REGISTERED), Some(id), None) =
+                    (fields.next().and_then(|s| s.parse::<u32>().ok()), fields.next(), fields.next(), fields.next())
+                {
+                    migrate(id)?;
+                }
+            }
+        }
+        std::fs::rename(path, backup).map_err(|e| e.to_string())?;
+    }
+    Ok(moved)
 }
 
 /// The old version's trash: entries whose interface has exited (pid 0 / process gone) and that are still archived move into
@@ -377,6 +398,41 @@ mod tests {
     use super::*;
     use crate::acl::{Actor, Visibility};
     use crate::store::Session;
+
+    #[test]
+    fn only_owner_migrates_still_archived_standalone_sessions_once() {
+        let dir = std::env::temp_dir().join(format!("aca-deleted-{}", paths::short_id()));
+        std::fs::create_dir(&dir).unwrap();
+        let deleted = dir.join("deleted");
+        let trash = dir.join("trash");
+        let store = Store::memory();
+        for (id, archived) in [("one", 12), ("two", 20), ("restored", 0), ("group", 8), ("other", 9)] {
+            store.insert(&Session { id: id.into(), archived, conv: "keep".into(), ..Default::default() }).unwrap();
+        }
+        let json = r#"{"id":"a","at":9,"profile":"default","sessions":[{"id":"one","title":"title"}]}
+{"id":"b","at":9,"profile":"default","group":"g","sessions":[{"id":"group","title":"group"}]}
+malformed"#;
+        let old = "0\tdefault\ttwo\n0\tdefault\tone\n0\tdefault\trestored\n0\tdefault\toth\n";
+        std::fs::write(&deleted, json).unwrap();
+        std::fs::write(&trash, old).unwrap();
+        let migrate = |st: &Store| migrate_legacy_deleted_in(st, &deleted, &trash).unwrap();
+        let store = store.with_actor(Actor::session("restored", ""));
+        assert_eq!(migrate(&store), 0);
+        assert!(deleted.exists() && trash.exists());
+        let store = store.with_actor(Actor::Owner);
+        assert_eq!(migrate(&store), 2);
+        assert_eq!(migrate(&store), 0);
+        assert_eq!(std::fs::read_to_string(dir.join("deleted.migrated")).unwrap(), json);
+        assert_eq!(std::fs::read_to_string(dir.join("trash.migrated")).unwrap(), old);
+        assert_eq!(store.get("one").unwrap().history, 12);
+        assert_eq!(store.get("two").unwrap().history, 20);
+        assert_eq!(store.get("two").unwrap().archived, 0);
+        assert_eq!(store.get("one").unwrap().conv, "keep");
+        assert_eq!(store.get("group").unwrap().archived, 8);
+        assert_eq!(store.get("other").unwrap().archived, 9);
+        assert_eq!(store.get("restored").unwrap().history, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn v03_a1_retain_visible_hides_private_trash_entries() {

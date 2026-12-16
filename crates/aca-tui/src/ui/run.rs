@@ -473,8 +473,7 @@ fn apply_open_effects(app: &mut App, name: &str, effects: crate::host::OpenEffec
 }
 
 /// Stop idle sessions on the timer from config.toml's `[idle] stop_after` (see `session::stop_idle`), sending the stopped ones back to the
-/// interface. The config is read fresh each time, so changes need no reopen; missing or invalid (listed in the settings page) = no
-/// stopping. Ones marked unread with u are kept: core's "seen" doesn't know about that
+/// interface. Re-read settings and legacy unread marks on each tick.
 fn idle_watch(tx: mpsc::Sender<IdleTick>) {
     let mut wait = IDLE_FIRST;
     loop {
@@ -493,33 +492,18 @@ fn idle_watch(tx: mpsc::Sender<IdleTick>) {
         if let Ok(rows) = aca_core::status::collect(&store, &cfg, false) {
             aca_core::boot::note(&rows);
         }
-        let remove = cfg.idle.remove_after().ok().flatten().map(|after| (after, archived_sessions(&store)));
-        if tx.send(IdleTick { stopped, remove }).is_err() {
+        // The former removal job can stop a session restarted while queued. Only Auto History may collect stopped sessions.
+        if tx.send(IdleTick { stopped, remove: None }).is_err() {
             return;
         }
         wake();
     }
 }
 
-/// What `idle_watch` hands back each round: which ones were auto-stopped; if `[idle] remove_after` is set, it and the archived sessions
-/// (see `App::sweep`)
+/// What `idle_watch` hands back each round.
 struct IdleTick {
     stopped: Vec<aca_core::session::Idled>,
     remove: Option<(u64, Vec<(Target, u64)>)>,
-}
-
-/// Archived registered sessions (not listed) and their last activity: when archived, the hook's last report, the latest in the registry
-fn archived_sessions(store: &aca_core::store::Store) -> Vec<(Target, u64)> {
-    let all = store.sessions(true).unwrap_or_default();
-    all.into_iter()
-        .filter(|s| s.archived > 0)
-        .map(|s| {
-            let r = aca_core::runtime::load(&s.id);
-            let title = aca_core::status::title(&s, &r);
-            let at = s.archived.max(r.ts).max(s.created);
-            (Target { name: s.id.clone(), title, profile: crate::data::REGISTERED.into(), id: s.id }, at)
-        })
-        .collect()
 }
 
 /// The bottom bar's line after auto-stopping some idle sessions: which ones (only the first three if many), and the next key: ⏎ starts
