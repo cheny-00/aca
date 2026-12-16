@@ -79,6 +79,10 @@ impl HomeGuard {
         self.server.as_ref().map(control::ControlServer::wake_fd)
     }
 
+    pub fn view_key(&self) -> Option<String> {
+        self.server.as_ref()?.view_key()
+    }
+
     pub fn prepare_relaunch(&self) -> std::io::Result<()> {
         if let Some(server) = &self.server {
             server.prepare_relaunch()?;

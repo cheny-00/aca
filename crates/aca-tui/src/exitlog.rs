@@ -51,7 +51,7 @@ const CAP: u64 = 256 * 1024;
 /// without a signal. It takes two failed writes in a row, plus GRACE, so it's found within three or four seconds and
 /// needn't check too often (at 250 ms it was the biggest item in a sample of the interface process apart from waiting)
 const PROBE: Duration = Duration::from_secs(1);
-/// After finding the terminal gone, how long to wait for the main thread to finish up itself (a round takes at most 150 ms);
+/// After waking the main thread, how long to wait for it to finish up itself;
 /// still there = stuck
 const GRACE: Duration = Duration::from_millis(1500);
 
@@ -95,6 +95,11 @@ pub fn gone() -> bool {
     hung_up() || GONE.load(Ordering::Relaxed)
 }
 
+pub(crate) fn mark_gone() {
+    GONE.store(true, Ordering::Relaxed);
+    crate::ui::wake();
+}
+
 /// The watchdog thread: writes 0 bytes to the terminal; nothing happens while it's there, EIO once it's gone. Only two
 /// failures in a row count (one could be a fluke)
 fn watch(out: std::fs::File) {
@@ -110,7 +115,7 @@ fn watch(out: std::fs::File) {
             break;
         }
     }
-    GONE.store(true, Ordering::Relaxed);
+    mark_gone();
     std::thread::sleep(GRACE);
     // The main thread still hasn't quit: it's stuck (most likely reading 0 bytes forever inside crossterm). Finish up for it:
     // write an entry, really delete what's due in the trash in a separate process, quit. The input method isn't switched
@@ -185,6 +190,7 @@ fn on_panic(info: &PanicHookInfo<'_>, main: bool) {
         write_last(&dir, now, "panic", place(), &short);
     } else if let Ok(mut live) = LIVE.lock() {
         *live = Some(tr!("后台出错:{short} · 详见 exit.log", "something failed in the background: {short} · details in exit.log"));
+        crate::ui::wake();
     }
 }
 

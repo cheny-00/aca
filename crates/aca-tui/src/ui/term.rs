@@ -3,6 +3,13 @@
 
 use super::*;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NavigateResult {
+    Applied,
+    Busy,
+    Missing,
+}
+
 impl App {
     /// Clicked a desktop notification (see clicked.rs): go into that session, move the highlight onto it (if it's in the list)
     pub fn open_clicked(&mut self, id: &str) {
@@ -119,40 +126,68 @@ impl App {
 
     /// Resident host `aca-tui`: lands the highlight on the session/tab corresponding to the host return origin
     /// (resolved through the origin backend's [`crate::host::BackendAdapter::resolve_origin`]).
-    pub fn focus_origin(&mut self, origin: &crate::host::ReturnOrigin) -> bool {
-        if origin.target.is_empty() || self.typing() || self.confirm.is_some() || !self.overlays.is_empty() {
-            return false;
+    pub(super) fn focus_origin(&mut self, origin: &crate::host::ReturnOrigin) -> NavigateResult {
+        self.navigate(|all| if origin.target.is_empty() { None } else { crate::host::resolve_origin(all, origin) })
+    }
+
+    pub(super) fn select_session_by_id(&mut self, id: &str) -> NavigateResult {
+        self.navigate(|all| all.iter().position(|s| !id.is_empty() && s.deck_id == id && s.sub.is_none() && counted(s)))
+    }
+
+    pub(super) fn select_group_by_name(&mut self, group: &str) -> NavigateResult {
+        if self.navigation_busy() {
+            return NavigateResult::Busy;
         }
-        let Some(idx) = crate::host::resolve_origin(&self.all, origin) else { return false };
-        let name = self.all[idx].name.clone();
-        let space = self.all[idx].space;
-        let group = self.all[idx].group.clone();
-        let backend = self.all[idx].backend;
+        let Some(row) = self.all.iter().filter(|s| s.group == group).min_by_key(|s| s.space != self.space) else {
+            return NavigateResult::Missing;
+        };
+        self.space = row.space;
+        self.filter.clear();
+        self.backend_filter = None;
+        self.status = None;
+        self.head = None;
+        self.rail_from = None;
+        self.rail_go(&RailKind::Group(group.into()));
+        NavigateResult::Applied
+    }
+
+    fn navigation_busy(&self) -> bool {
+        self.typing() || self.confirm.is_some() || !self.overlays.is_empty()
+    }
+
+    fn navigate(&mut self, find: impl FnOnce(&[Session]) -> Option<usize>) -> NavigateResult {
+        if self.navigation_busy() {
+            return NavigateResult::Busy;
+        }
+        let Some(idx) = find(&self.all) else { return NavigateResult::Missing };
+        let row = &self.all[idx];
         self.rail = None;
         self.head = None;
-        self.selected = Some(name.clone());
-        if self.space != space {
-            self.space = space;
-        }
-        if self.group.as_deref().is_some_and(|g| g != group) {
+        self.space = row.space;
+        if self.group.as_ref().is_some_and(|g| g != &row.group) {
             self.group = None;
         }
-        if self.backend_filter.is_some_and(|bf| backend != Some(bf)) {
+        if self.backend_filter.is_some_and(|bf| row.backend != Some(bf)) {
             self.backend_filter = None;
         }
+        self.show_sessions();
         self.rebuild();
         if !self.view.contains(&idx) {
             self.status = None;
             self.filter.clear();
-            self.selected = Some(name.clone());
             self.rebuild();
         }
-        if !self.view.contains(&idx) && self.scope != Scope::Week {
-            self.scope = Scope::Week;
-            self.selected = Some(name);
+        if !self.view.contains(&idx) {
+            if in_scope(Scope::Week, &self.all[idx]) {
+                self.scope = Scope::Week;
+            } else {
+                self.status = Some(Pick::Every);
+            }
             self.rebuild();
         }
-        true
+        let Some(pos) = self.view.iter().position(|&i| i == idx) else { return NavigateResult::Missing };
+        self.select(Some(pos));
+        NavigateResult::Applied
     }
 
     /// Start following (see follow.rs): session / pane is where this client is now. `highlight_here` first; whichever row the highlight

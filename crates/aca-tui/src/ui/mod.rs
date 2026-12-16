@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::stdout;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -107,11 +107,12 @@ use router::{RouterPane, pen_lines, router_pane};
 use run::{cant_fill, closes_popup, key_is, write_view};
 use screen::{draw, input_row, input_rule, modal, modal_beside, side_panel, side_width, title_rule};
 use settings::{Set, Settings, ThemeMenu, draw_settings, draw_themes};
+use term::NavigateResult;
 use tools::draw_tools;
 use trace::{TraceView, below_tag, draw_trace};
 
 pub(crate) use list::list_rows;
-pub(crate) use run::{run, snapshot};
+pub(crate) use run::{run, snapshot, wake};
 
 const REFRESH: Duration = Duration::from_secs(2);
 /// How long the bottom bar's message stays

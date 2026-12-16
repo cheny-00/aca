@@ -196,6 +196,10 @@ impl Wake {
         let _ = (&self.tx).write_all(&[1]);
     }
 
+    pub(crate) fn writer(&self) -> io::Result<UnixStream> {
+        self.tx.try_clone()
+    }
+
     pub fn drain(&self) {
         let mut buf = [0; 1024];
         loop {
@@ -597,6 +601,11 @@ impl ControlServer {
         self.lease.lock().unwrap().is_some()
     }
 
+    pub(super) fn view_key(&self) -> Option<String> {
+        // The socket stem is the hash of the exact endpoint we bound.
+        self.lease.lock().unwrap().as_ref()?.socket.file_stem()?.to_str().map(str::to_owned)
+    }
+
     pub fn prepare_relaunch(&self) -> io::Result<()> {
         let lease = self.lease.lock().unwrap();
         let registration = lease.as_ref().ok_or(ErrorKind::NotConnected)?;
@@ -712,6 +721,7 @@ mod tests {
                 })
                 .unwrap()
                 .unwrap();
+                assert_eq!(server.view_key(), Some(key.hash()));
                 homes.push((server, socket, pane));
             }
         }

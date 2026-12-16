@@ -377,6 +377,7 @@ impl Menu {
             let go = move || {
                 let got = ask(agent, &account);
                 logins.lock().unwrap_or_else(|e| e.into_inner()).insert(spec, got);
+                crate::ui::wake();
             };
             if self.env.background {
                 std::thread::spawn(go);

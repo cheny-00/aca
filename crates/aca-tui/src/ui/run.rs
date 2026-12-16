@@ -1,9 +1,16 @@
 //! Running the interface: setting the terminal up and giving it back, the event loop, external programs it hands the screen
 //! to, and `aca ui --snapshot`.
 
-use ratatui::crossterm::queue;
+use std::io::{self, IsTerminal};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::OnceLock;
+
+use crossterm::queue;
+use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::host::ReturnOrigin;
+use crate::host::control::{ControlEvent, Status, Wake};
 
 /// How long the startup quiet period is. by_hand = opened by your own keypress (in a tmux popup, ^L restart): no Moshi is connecting then,
 /// the quiet period would only swallow the ⏎ pressed right after (keys pressed before the popup is drawn are read right after the first
@@ -230,20 +237,84 @@ pub(super) fn write_view(name: &str, text: &str, ext: &str) -> std::io::Result<S
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Wait for a key, up to max. With a terminal open, its output also wakes it to redraw
-fn wait_input(max: Duration, term: bool) -> std::io::Result<bool> {
-    if !term {
-        return event::poll(max);
+// Like the watchdog, the wake pipe lives for the lifetime of the UI process.
+static WAKE: OnceLock<Wake> = OnceLock::new();
+
+pub(crate) fn wake() {
+    if let Some(w) = WAKE.get() {
+        w.wake();
     }
-    let end = Instant::now() + max;
-    loop {
-        if event::poll(Duration::from_millis(8))? {
-            return Ok(true);
+}
+
+fn poll_input(tty: RawFd, home: Option<RawFd>, wake: Option<RawFd>, max: Duration) -> io::Result<bool> {
+    let mut fds = [tty, home.unwrap_or(-1), wake.unwrap_or(-1)].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    // SAFETY: poll borrows exactly the initialized entries of fds for this call.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, max.as_millis() as _) };
+    // macOS returns POLLNVAL for a working /dev/tty when stdin is redirected.
+    #[cfg(target_os = "macos")]
+    let ready = if ready > 0 && fds[0].revents & libc::POLLNVAL != 0 {
+        let highest = tty.max(home.unwrap_or(-1)).max(wake.unwrap_or(-1));
+        if highest >= libc::FD_SETSIZE as RawFd {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        if crate::term::DIRTY.swap(false, Ordering::Relaxed) || Instant::now() >= end {
-            return Ok(false);
+        let mut timeout = libc::timeval { tv_sec: max.as_secs() as _, tv_usec: max.subsec_micros() as _ };
+        // SAFETY: all set indices are nonnegative and below FD_SETSIZE. Both pointers live through select.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            for p in fds.iter().filter(|p| p.fd >= 0) {
+                libc::FD_SET(p.fd, &mut set);
+            }
+            let n = libc::select(highest + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut timeout);
+            for p in &mut fds {
+                p.revents = if n > 0 && p.fd >= 0 && libc::FD_ISSET(p.fd, &set) { libc::POLLIN } else { 0 };
+            }
+            n
         }
+    } else {
+        ready
+    };
+    if ready < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+        return Ok(false);
     }
+    // Never ask crossterm to read an EOF in a loop (see exitlog).
+    if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        crate::exitlog::mark_gone();
+        return Ok(false);
+    }
+    Ok(fds[0].revents & libc::POLLIN != 0 && fds[1].revents == 0)
+}
+
+// With use-dev-tty, a zero timeout checks the event queue but skips the parser's buffered bytes.
+fn input_ready() -> io::Result<bool> {
+    if event::poll(Duration::ZERO)? {
+        return Ok(true);
+    }
+    event::poll(Duration::from_micros(100))
+}
+
+fn wait_input(tty: RawFd, home: Option<RawFd>, max: Duration, term: bool) -> io::Result<bool> {
+    if input_ready()? {
+        return Ok(true);
+    }
+    let wake = WAKE.get().map(AsRawFd::as_raw_fd);
+    if wake.is_none() && term {
+        let end = Instant::now() + max.min(EVENT_TICK);
+        while !crate::term::DIRTY.load(Ordering::Relaxed) && Instant::now() < end {
+            if event::poll(Duration::from_millis(8))? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let max = if wake.is_some() { max } else { max.min(EVENT_TICK) };
+    if poll_input(tty, home, wake, max)? {
+        return input_ready();
+    }
+    Ok(false)
 }
 
 /// Why yazi can't open: directory gone, not installed
@@ -272,7 +343,8 @@ fn release_terminal() -> std::io::Result<()> {
 
 /// Hand over the terminal (go into a session / fzf / editor). Turn off the extended keyboard protocol first, else programs inside get key
 /// codes they don't know
-fn suspend() -> std::io::Result<()> {
+fn suspend(controls: &mut Controls) -> std::io::Result<()> {
+    controls.update(|a| a.suspended = true);
     kbd(false);
     focus_events(false);
     crate::ime::english(false);
@@ -289,7 +361,7 @@ fn suspend() -> std::io::Result<()> {
 /// resize, not clear: to put the cursor back, clear first asks the terminal where the cursor is and waits for the answer; on a phone over
 /// ssh, one stall (no answer for 2 seconds) is an error and aca exits with it. resize clears too and the next frame redraws the whole
 /// screen, but it doesn't ask
-fn resume(t: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+fn resume(t: &mut DefaultTerminal, app: &mut App, controls: &mut Controls) -> std::io::Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EndSynchronizedUpdate, BeginSynchronizedUpdate, EnterAlternateScreen, EnableMouseCapture)?;
     kbd(true);
@@ -298,13 +370,18 @@ fn resume(t: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let area = t.size()?.into();
     t.resize(area)?;
     t.draw(|f| draw(f, app))?;
-    execute!(stdout(), EndSynchronizedUpdate)
+    execute!(stdout(), EndSynchronizedUpdate)?;
+    controls.update(|a| a.suspended = false);
+    Ok(())
 }
 
 /// Draw one frame inside a synchronized update: the terminal shows it only once all of it has arrived. Paging rewrites nearly every
 /// cell, about 9 KB on a 200×50 screen (more with links: each link cell is wrapped in OSC 8); without this the terminal can show a
 /// frame it has only half read, half old page and half new, seen as a smear while paging. tmux 3.8 holds the pane's redraw the same way
-fn frame(t: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+fn frame(t: &mut DefaultTerminal, app: &mut App, activity: &Activity) -> std::io::Result<()> {
+    if !activity.is_active() {
+        return Ok(());
+    }
     queue!(stdout(), BeginSynchronizedUpdate)?;
     t.draw(|f| draw(f, app))?;
     execute!(stdout(), EndSynchronizedUpdate)
@@ -420,6 +497,7 @@ fn idle_watch(tx: mpsc::Sender<IdleTick>) {
         if tx.send(IdleTick { stopped, remove }).is_err() {
             return;
         }
+        wake();
     }
 }
 
@@ -473,12 +551,193 @@ fn scratch_group(dir: &str) -> Result<String, String> {
     aca_core::store::Store::open_scoped().and_then(|s| crate::groups::ensure_scratch(&s, dir))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RefreshCmd {
+    Pause,
+    Resume,
+    Refresh,
+    Stop,
+}
+
+fn refresh_loop<T: PartialEq>(req_rx: mpsc::Receiver<RefreshCmd>, mut stamp: impl FnMut() -> T, mut refresh: impl FnMut() -> bool) {
+    let (mut seen, mut last) = (stamp(), Instant::now());
+    let mut paused = false;
+    loop {
+        let cmd = if paused {
+            let Ok(cmd) = req_rx.recv() else { break };
+            cmd
+        } else {
+            match req_rx.recv_timeout(EVENT_TICK) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if last.elapsed() < REFRESH && (last.elapsed() < EVENT_GAP || stamp() == seen) {
+                        continue;
+                    }
+                    RefreshCmd::Refresh
+                }
+            }
+        };
+        // A burst of requests needs one read. While paused, the next Resume covers all of them.
+        for cmd in std::iter::once(cmd).chain(req_rx.try_iter()) {
+            match cmd {
+                RefreshCmd::Pause => paused = true,
+                RefreshCmd::Resume => paused = false,
+                RefreshCmd::Refresh => {}
+                RefreshCmd::Stop => return,
+            }
+        }
+        if !paused {
+            (seen, last) = (stamp(), Instant::now());
+            if !refresh() {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    host_focused: Option<bool>,
+    terminal_focused: Option<bool>,
+    suspended: bool,
+}
+
+impl Activity {
+    fn is_active(&self) -> bool {
+        !self.suspended && self.host_focused != Some(false) && self.terminal_focused != Some(false)
+    }
+
+    fn input(&mut self) {
+        if self.host_focused == Some(false) {
+            self.host_focused = Some(true);
+        }
+        if self.terminal_focused == Some(false) {
+            self.terminal_focused = Some(true);
+        }
+    }
+}
+
+struct Controls {
+    activity: Activity,
+    req_tx: mpsc::Sender<RefreshCmd>,
+    pending_origin: Option<ReturnOrigin>,
+    returns: VecDeque<[u8; 32]>,
+}
+
+impl Controls {
+    const RECENT: usize = 32;
+
+    fn new(req_tx: mpsc::Sender<RefreshCmd>) -> Self {
+        Self { activity: Activity::default(), req_tx, pending_origin: None, returns: VecDeque::new() }
+    }
+
+    // A reconnect can replay the last return across exec. Only fixed-size hashes go in argv.
+    fn relaunch_state(&self, page: String) -> String {
+        if self.returns.is_empty() { page } else { serde_json::to_string(&(&page, &self.returns)).unwrap_or(page) }
+    }
+
+    fn restore(&mut self, state: &str) -> String {
+        match serde_json::from_str::<(String, VecDeque<[u8; 32]>)>(state) {
+            Ok((page, ids)) if ids.len() <= Self::RECENT => {
+                self.returns = ids;
+                page
+            }
+            _ => state.into(),
+        }
+    }
+
+    fn update(&mut self, change: impl FnOnce(&mut Activity)) {
+        let was_active = self.activity.is_active();
+        change(&mut self.activity);
+        if was_active != self.activity.is_active() {
+            let _ = self.req_tx.send(if was_active { RefreshCmd::Pause } else { RefreshCmd::Resume });
+        }
+    }
+
+    fn refresh(&self) {
+        let _ = self.req_tx.send(RefreshCmd::Refresh);
+    }
+
+    fn origin(&mut self, app: &mut App, origin: ReturnOrigin) {
+        self.pending_origin = (app.focus_origin(&origin) != NavigateResult::Applied).then_some(origin);
+    }
+
+    fn control(&mut self, app: &mut App, event: ControlEvent) {
+        let (reply, result) = match event {
+            ControlEvent::Focus { active, origin, return_id, .. } => {
+                let was_active = self.activity.is_active();
+                self.update(|a| a.host_focused = Some(active));
+                let Some(origin) = origin.filter(|_| active) else { return };
+                if let Some(id) = return_id {
+                    let id = Sha256::digest(id).into();
+                    if self.returns.contains(&id) {
+                        return;
+                    }
+                    if self.returns.len() == Self::RECENT {
+                        self.returns.pop_front();
+                    }
+                    self.returns.push_back(id);
+                }
+                self.origin(app, origin);
+                if was_active {
+                    self.refresh();
+                }
+                return;
+            }
+            ControlEvent::HostDisconnected => return self.update(|a| a.host_focused = None),
+            ControlEvent::Refresh => return self.refresh(),
+            ControlEvent::SelectSession { session, reply } => (reply, app.select_session_by_id(&session)),
+            ControlEvent::SelectGroup { group, reply } => (reply, app.select_group_by_name(&group)),
+        };
+        let status = match result {
+            NavigateResult::Applied => {
+                self.pending_origin = None;
+                Status::Applied
+            }
+            NavigateResult::Busy => Status::Busy,
+            NavigateResult::Missing => Status::Missing,
+        };
+        let _ = reply.send(status);
+    }
+
+    fn input(&mut self, app: &mut App, event: Event) {
+        let cursor = |app: &App| (app.space, app.group.clone(), app.rail, app.head.clone(), app.selected.clone());
+        let before = self.pending_origin.as_ref().map(|_| cursor(app));
+        match event {
+            Event::FocusLost => return self.update(|a| a.terminal_focused = Some(false)),
+            Event::FocusGained => return self.update(|a| a.terminal_focused = Some(true)),
+            Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
+            Event::Mouse(m) => app.on_mouse(m),
+            _ => return,
+        }
+        self.update(Activity::input);
+        if before.is_some_and(|old| old != cursor(app)) {
+            self.pending_origin = None;
+        }
+    }
+}
+
+fn view_file(key: Option<&str>) -> Option<std::path::PathBuf> {
+    match key {
+        Some(key) => aca_records::paths::state_file(&format!("view-{key}")),
+        None => aca_records::paths::state_file("view"),
+    }
+}
+
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
     // Enter resident home mode if the active host supports it (e.g. a Tern tab, not a popup or --accounts window).
     let host = crate::host::current();
     let tui_home = host.enter_home(accounts.is_some());
+    let tty = (!io::stdin().is_terminal()).then(|| std::fs::File::open("/dev/tty")).transpose()?;
+    let tty_fd = tty.as_ref().map_or(libc::STDIN_FILENO, AsRawFd::as_raw_fd);
+    if let Ok(w) = Wake::new() {
+        // Window changes and worker completions share one nonblocking self-pipe.
+        signal_hook::low_level::pipe::register(libc::SIGWINCH, w.writer()?)?;
+        let _ = WAKE.set(w);
+    }
     // Before the first read, so its group is in it. Not having one is no reason not to open: the list just has no scratch group
     let scratch = crate::config::scratch_dir();
     if owner && accounts.is_none() && !scratch.is_empty() {
@@ -493,7 +752,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let _ime = crate::ime::Guard;
     // Opened with keywords: show only the matches, don't restore the group it was last on
     // An account tab or non-owner session has no list selection to restore or save over the owner's workspace.
-    let view_file = if accounts.is_some() || !owner { None } else { aca_records::paths::state_file("view") };
+    let view_key = tui_home.view_key();
+    let view_file = if accounts.is_some() || !owner { None } else { view_file(view_key.as_deref()) };
     let restore = filter.is_empty();
     let sessions = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     let mut pins = Pins::open(Pins::default_path());
@@ -542,7 +802,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         thread::spawn(aca_core::plugin::timer::refresh_locales);
     }
     if let (true, Some(p)) = (restore, &view_file) {
-        app = app.restore(View::load(p));
+        let legacy = (view_key.is_some() && !p.exists()).then(|| p.with_file_name("view"));
+        app = app.restore(View::load(legacy.as_ref().unwrap_or(p)));
     }
     if let Some((session, pane)) = crate::data::client_at() {
         app.highlight_here(&session, &pane);
@@ -563,8 +824,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     }
     // config.toml is broken: treat accounts and tools as unset; the settings page's Problems says where
     app.sync_failed = aca_core::config::problem().into_iter().collect();
+    let (req_tx, req_rx) = mpsc::channel();
+    let mut controls = Controls::new(req_tx);
     if let Some(state) = &restarted {
-        app.resume(state, installed_at());
+        app.resume(&controls.restore(state), installed_at());
     }
     if let Some(id) = accounts {
         let opening = App::account_for(app.all.iter().find(|s| !id.is_empty() && s.deck_id == id));
@@ -572,11 +835,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     } else if let Some(m) = crate::exitlog::take_notice() {
         app.flash_for(&m, NOTICE);
     }
-    let mut pending_origin = host.take_return_origin();
-    if let Some(orig) = pending_origin.as_ref()
-        && app.focus_origin(orig)
-    {
-        pending_origin = None;
+    if let Some(origin) = host.take_return_origin() {
+        controls.origin(&mut app, origin);
     }
     let mut saved = app.view_state();
     let mut lang = i18n::lang();
@@ -585,36 +845,18 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let (tx, rx) = mpsc::channel::<Vec<Session>>();
     // Whether plugins have errors: reread along with the list (the ⚠ cell in the top bar)
     let (alert_tx, alert_rx) = mpsc::channel::<Vec<aca_core::plugin::health::Problem>>();
-    let (req_tx, req_rx) = mpsc::channel::<()>();
-    let paused = Arc::new(AtomicBool::new(false));
-    {
-        let paused = paused.clone();
-        thread::spawn(move || {
-            // Reread when it's time, when someone asks, or when a hook just reported (the event stream file changed); stop once the
-            // interface is gone. However dense the events, refreshes they trigger stay EVENT_GAP apart
-            let stamp = || std::fs::metadata(aca_core::paths::events_log()).and_then(|m| m.modified()).ok();
-            let (mut seen, mut last) = (stamp(), Instant::now());
-            loop {
-                match req_rx.recv_timeout(EVENT_TICK) {
-                    Ok(()) => {}
-                    Err(RecvTimeoutError::Timeout) => {
-                        let due = last.elapsed() >= REFRESH || (stamp() != seen && last.elapsed() >= EVENT_GAP);
-                        if !due {
-                            continue;
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-                (seen, last) = (stamp(), Instant::now());
-                if !paused.load(Ordering::Relaxed)
-                    && (tx.send(collect()).is_err()
-                        || alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_err())
-                {
-                    break;
-                }
+    thread::spawn(move || {
+        let stamp = || std::fs::metadata(aca_core::paths::events_log()).and_then(|m| m.modified()).ok();
+        refresh_loop(req_rx, stamp, || {
+            if tx.send(collect()).is_err() {
+                return false;
             }
+            wake();
+            let sent = alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_ok();
+            wake();
+            sent
         });
-    }
+    });
 
     // Stop idle sessions when their time is up: its own thread, not paused with the refresh —
     // it keeps watch whichever session you're attached to
@@ -647,6 +889,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if bill_tx.send(read_bill(&only)).is_err() {
                 break;
             }
+            wake();
         }
     });
 
@@ -657,8 +900,6 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     crate::exitlog::install(std_hook, release_terminal);
     execute!(stdout(), EnableMouseCapture)?;
     focus_events(true);
-    // In a tmux pane / opened directly in kitty: switching to another pane or app gives the input method back (popups get no focus events)
-    let mut focused = true;
     // Ask only in terminals known to support it: asking waits for the terminal's answer, and with a phone behind mosh that never answers,
     // every open would wait 2 seconds for nothing
     let env = |k: &str| std::env::var(k).unwrap_or_default();
@@ -674,6 +915,11 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let mut told = (String::new(), String::new());
     let res = (|| -> anyhow::Result<()> {
         loop {
+            // Drain before inspecting flags and queues, so a concurrent completion wakes the next wait.
+            if let Some(w) = WAKE.get() {
+                w.drain();
+            }
+            crate::term::DIRTY.store(false, Ordering::Relaxed);
             // Terminal gone (window closed, ssh dropped): don't wait for a read / write error, clean up and exit (see exitlog.rs)
             if crate::exitlog::gone() {
                 return Ok(());
@@ -689,22 +935,24 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(v) = pending.take_if(|_| !app.just_moved()) {
                 app.set_sessions(v);
-                if let Some(orig) = pending_origin.take() {
-                    let _ = app.focus_origin(&orig);
+                if let Some(origin) = controls.pending_origin.take()
+                    && app.focus_origin(&origin) == NavigateResult::Busy
+                {
+                    controls.pending_origin = Some(origin);
                 }
                 refreshed = true;
             }
-            // Resident hosts (such as Tern tab switches) may focus the TUI pane without emitting ANSI FocusGained;
-            // polling the lightweight per-window origin handoff file on each loop tick guarantees Ctrl+Q lands reliably.
+            // Older host plugins still deliver their return origin through a file.
             if tui_home.is_resident()
-                && let Some(orig) = host.take_return_origin()
+                && let Some(origin) = host.take_return_origin()
             {
-                paused.store(false, Ordering::Relaxed);
-                let _ = req_tx.send(());
-                if !app.focus_origin(&orig) {
-                    pending_origin = Some(orig);
-                }
+                controls.origin(&mut app, origin);
+                controls.refresh();
             }
+            for event in tui_home.drain_events() {
+                controls.control(&mut app, event);
+            }
+            let activity = &controls.activity;
             while let Ok(a) = alert_rx.try_recv() {
                 app.plugin_alerts = a;
             }
@@ -715,7 +963,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             while let Ok(t) = idle_rx.try_recv() {
                 if !t.stopped.is_empty() {
                     app.flash_for(&idle_note(&t.stopped, app.scope), NOTICE);
-                    let _ = req_tx.send(());
+                    controls.refresh();
                 }
                 if let Some((after, archived)) = t.remove {
                     app.sweep(after, aca_core::paths::now(), archived);
@@ -732,6 +980,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 thread::spawn(move || {
                     let (ok, out) = crate::caps::run(&req);
                     let _ = tx.send((req, ok, out));
+                    wake();
                 });
             }
             while let Ok((req, ok, out)) = plug_rx.try_recv() {
@@ -747,6 +996,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 let tx = diff_tx.clone();
                 thread::spawn(move || {
                     let _ = tx.send((name, mode, diff::load(&w, mode)));
+                    wake();
                 });
             }
             while let Ok((name, r)) = trace_rx.try_recv() {
@@ -757,6 +1007,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 thread::spawn(move || {
                     let r = crate::trace::load(&s);
                     let _ = tx.send((s.name.clone(), r));
+                    wake();
                 });
             }
             if refreshed {
@@ -769,7 +1020,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     app.set_glance(name, g);
                 }
             }
-            if !glance_busy && let Some((name, w, turn)) = app.glance_request(refreshed) {
+            if activity.is_active()
+                && !glance_busy
+                && let Some((name, w, turn)) = app.glance_request(refreshed)
+            {
                 glance_busy = true;
                 let tx = glance_tx.clone();
                 let generation = app.glance_generation;
@@ -777,18 +1031,21 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 thread::spawn(move || {
                     let g = read_glance(&name, &w, turn.as_deref(), session.as_ref());
                     let _ = tx.send((generation, name, g));
+                    wake();
                 });
             }
             while let Ok(r) = bill_rx.try_recv() {
                 app.set_bill(r);
             }
-            if let Some(only) = app.bill_request() {
+            if activity.is_active()
+                && let Some(only) = app.bill_request()
+            {
                 let _ = bill_req_tx.send(only);
             }
-            crate::ime::english(focused && !app.typing());
+            crate::ime::english(activity.is_active() && !app.typing());
             // Colors changed in config.toml get swapped in; so does the input method switch
             // (changes in the settings page take effect at once)
-            let cfg_changed = theme::refresh();
+            let cfg_changed = activity.is_active() && theme::refresh();
             if cfg_changed || std::mem::take(&mut app.ime_changed) {
                 let was = crate::ime::active();
                 crate::ime::reconfigure();
@@ -814,8 +1071,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 lang = i18n::lang();
                 app.lang_changed();
             }
-            frame(&mut terminal, &mut app)?;
-            if tell {
+            frame(&mut terminal, &mut app, activity)?;
+            if activity.is_active() && tell {
                 let here = (app.here_dir(), app.here_sid());
                 if here.0 != told.0 {
                     tell_var("aca_dir", &here.0);
@@ -825,20 +1082,19 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 told = here;
             }
-            // While sliding, wake up at the time the preview should switch, so it switches on time once you stop
-            let mut wait =
-                app.settle_left().map_or(Duration::from_millis(150), |d| d.min(Duration::from_millis(150)) + Duration::from_millis(5));
-            // Billing is loading: it's back in tens of milliseconds, don't wait the full 150 ms to swap it in
-            if app.bill_loading {
-                wait = wait.min(Duration::from_millis(15));
-            }
-            if wait_input(wait, app.term_on.is_some())? {
+            // Background work wakes the pipe on completion, even during the long idle wait.
+            let wait = if activity.is_active() {
+                app.settle_left().map_or(EVENT_TICK, |d| d.min(EVENT_TICK) + Duration::from_millis(5))
+            } else {
+                Duration::from_secs(2)
+            };
+            if wait_input(tty_fd, tui_home.wake_fd(), wait, app.term_on.is_some())? {
                 // Read all the events that have arrived at once. 3 or more keys arriving together = not typed by hand: after connecting,
                 // Moshi types commands into the shell for you (like cd to the latest directory), but aca is what's taking input then — the
                 // "/" in it enters filter mode, the path becomes the filter, Enter confirms it, and the list is filtered to empty, looking
                 // like a stuck fzf. Pastes likewise. Drop the whole batch.
                 let mut batch = vec![event::read()?];
-                while batch.len() < 4096 && event::poll(Duration::ZERO)? {
+                while batch.len() < 4096 && input_ready()? {
                     batch.push(event::read()?);
                 }
                 // The sequence kitty sends back when a desktop notification is clicked isn't keys: pick it out first (else the whole
@@ -869,38 +1125,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 // Kept while typing: three or more keys together are a paste
                 app.burst = keys.len() >= 3;
                 for e in batch {
-                    match e {
-                        Event::Key(k) if k.kind == KeyEventKind::Press && !drop => {
-                            if tui_home.is_resident() && paused.swap(false, Ordering::Relaxed) {
-                                let _ = req_tx.send(());
-                            }
-                            app.on_key(k);
-                        }
-                        Event::Mouse(m) => {
-                            if tui_home.is_resident() && paused.swap(false, Ordering::Relaxed) {
-                                let _ = req_tx.send(());
-                            }
-                            app.on_mouse(m);
-                        }
-                        Event::FocusLost => {
-                            focused = false;
-                            if tui_home.is_resident() {
-                                paused.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        Event::FocusGained => {
-                            focused = true;
-                            if tui_home.is_resident() {
-                                if let Some(orig) = host.take_return_origin()
-                                    && !app.focus_origin(&orig)
-                                {
-                                    pending_origin = Some(orig);
-                                }
-                                paused.store(false, Ordering::Relaxed);
-                                let _ = req_tx.send(());
-                            }
-                        }
-                        _ => {}
+                    if !drop || !matches!(e, Event::Key(_)) {
+                        controls.input(&mut app, e);
                     }
                     // Ignore any remaining keystrokes after the last popup closes.
                     if accounts.is_some() && app.overlays.is_empty() {
@@ -910,13 +1136,14 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.burst = false;
             }
             if std::mem::take(&mut app.refresh) {
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if let Some(job) = app.take_job() {
                 let tx = job_tx.clone();
                 thread::spawn(move || {
                     let out = ops::run(&job);
                     let _ = tx.send((job, out, collect()));
+                    wake();
                 });
             }
             // Picked: into the pane. Opened by `aca ui --ref`: close (the popup goes with it); started in the list: back to the row it
@@ -968,7 +1195,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 && let Err(e) = crate::data::show(&to.session, &to.pane)
             {
                 app.follow_failed(&to, &e);
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if app.quit {
                 app.follow_done();
@@ -978,17 +1205,15 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if std::mem::take(&mut app.pick) {
                 let size = terminal.size()?;
                 if let Some(p) = app.dir_pick(size.width, size.height) {
-                    paused.store(true, Ordering::Relaxed);
-                    suspend()?;
+                    suspend(&mut controls)?;
                     let got = create::pick_dir(&p);
                     app.picked(got);
-                    resume(&mut terminal, &mut app)?;
-                    paused.store(false, Ordering::Relaxed);
+                    resume(&mut terminal, &mut app, &mut controls)?;
                 }
             }
             if let Some(req) = app.create.take() {
                 app.flash(t!("正在新建…", "creating…"));
-                frame(&mut terminal, &mut app)?;
+                frame(&mut terminal, &mut app, &controls.activity)?;
                 match create::create(&req) {
                     Ok(made) => {
                         app.adopt(&made.id);
@@ -998,14 +1223,14 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     Err(e) => app.flash(&tr!("新建失败:{e}", "creating failed: {e}")),
                 }
                 // Keys held up while waiting weren't meant for the new session
-                while event::poll(Duration::ZERO)? {
+                while input_ready()? {
                     let _ = event::read()?;
                 }
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if let Some(t) = app.start.take() {
                 app.flash(&tr!("正在启动「{}」…", "starting “{}”…", clip(&t.title, 16).trim_end()));
-                frame(&mut terminal, &mut app)?;
+                frame(&mut terminal, &mut app, &controls.activity)?;
                 let start_backend = app
                     .all
                     .iter()
@@ -1019,10 +1244,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     Ok(()) => app.attach = Some(t.name),
                     Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
                 }
-                while event::poll(Duration::ZERO)? {
+                while input_ready()? {
                     let _ = event::read()?;
                 }
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if let Some((family, p)) = app.respawn.take() {
                 match crate::park::respawn(&p) {
@@ -1032,18 +1257,16 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     }
                     Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
                 }
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if std::mem::take(&mut app.purge) && owner {
                 thread::spawn(crate::trash::purge);
             }
             if let Some(ed) = app.edit_note.take() {
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
+                suspend(&mut controls)?;
                 let got = notes::edit_in_editor(&ed.text);
                 app.note_editor_done(ed, got);
-                resume(&mut terminal, &mut app)?;
-                paused.store(false, Ordering::Relaxed);
+                resume(&mut terminal, &mut app, &mut controls)?;
             }
             // yazi in a tmux popup: it detects tmux and passes through to ask the outer terminal, the popup doesn't forward that, and every
             // exit waits 5 seconds for nothing (no images either) → instead run it in a zoomed split in the session; q quits and closes
@@ -1054,24 +1277,19 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.split = Some(sp);
             }
             if let Some(x) = app.external.take() {
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
+                suspend(&mut controls)?;
                 let err = run_external(&x);
                 app.external_done(err);
-                resume(&mut terminal, &mut app)?;
-                paused.store(false, Ordering::Relaxed);
-                let _ = req_tx.send(());
+                resume(&mut terminal, &mut app, &mut controls)?;
             }
             if let Some(p) = app.pick_group.take() {
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
+                suspend(&mut controls)?;
                 match ops::pick_group(&p.rows, &p.what(), &p.here, &p.under, &p.dirs) {
                     // Tab on a new name: its directory is asked before anything is created
                     Ok(Some((name, true))) => app.ask_move_home(p, &name),
                     got => app.group_picked(p, got.map(|g| g.map(|(g, _)| g))),
                 }
-                resume(&mut terminal, &mut app)?;
-                paused.store(false, Ordering::Relaxed);
+                resume(&mut terminal, &mut app, &mut controls)?;
             }
             if let Some(r) = app.term_req.take() {
                 let dir = aca_records::workdir::find(&r.w).dir;
@@ -1158,18 +1376,17 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     crate::host::OpenOutcome::Stayed { effects, refresh } => {
                         apply_open_effects(&mut app, &name, effects);
                         if refresh {
-                            let _ = req_tx.send(());
+                            controls.refresh();
                         }
                     }
                     crate::host::OpenOutcome::Exit { effects } => {
                         apply_open_effects(&mut app, &name, effects);
-                        suspend()?;
+                        suspend(&mut controls)?;
                         return Ok(());
                     }
                     crate::host::OpenOutcome::Foreground { effects, entry, receipt } => {
                         apply_open_effects(&mut app, &name, effects);
-                        paused.store(true, Ordering::Relaxed);
-                        suspend()?;
+                        suspend(&mut controls)?;
                         let left = crate::data::go_in(&entry);
                         let confirm_err = match receipt {
                             Some(Ok(rc)) => {
@@ -1192,10 +1409,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                         }
                         // Draw the first frame back with the list from before going in;
                         // the new one is read in the background (tens of ms) and swapped in
-                        resume(&mut terminal, &mut app)?;
+                        resume(&mut terminal, &mut app, &mut controls)?;
                         quiet_until = Instant::now() + BACK_QUIET;
-                        paused.store(false, Ordering::Relaxed);
-                        let _ = req_tx.send(());
                         if let Some(left) = left {
                             crate::data::remember_left(&entry, &left);
                         }
@@ -1204,6 +1419,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
         }
     })();
+    let _ = controls.req_tx.send(RefreshCmd::Stop);
     kbd(false);
     focus_events(false);
     if !told.0.is_empty() {
@@ -1234,7 +1450,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         if let Some(p) = &view_file {
             let _ = app.view_state().save(p);
         }
-        return Err(relaunch(&app.relaunch_state()));
+        let state = controls.relaunch_state(app.relaunch_state());
+        let _ = tui_home.prepare_relaunch();
+        return Err(relaunch(&state));
     }
     res
 }
@@ -1361,4 +1579,199 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         out.push_str(&format!("[新建 → aca new {} {}{flags}]\n", r.spec(), words::tilde(&r.dir)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{FakePage, fixture, mk, sessions, target};
+
+    fn focus(active: bool) -> ControlEvent {
+        ControlEvent::Focus { seq: 1, active, origin: None, return_id: None }
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn scroll() -> Event {
+        Event::Mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 1, row: 1, modifiers: KeyModifiers::NONE })
+    }
+
+    #[test]
+    fn activity_requires_both_focus_sources_and_the_terminal() {
+        for host in [None, Some(false), Some(true)] {
+            for terminal in [None, Some(false), Some(true)] {
+                for suspended in [false, true] {
+                    let mut a = Activity { host_focused: host, terminal_focused: terminal, suspended };
+                    assert_eq!(a.is_active(), host.unwrap_or(true) && terminal.unwrap_or(true) && !suspended);
+                    a.input();
+                    assert_eq!(a.is_active(), !suspended);
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut c = Controls::new(tx);
+        let mut app = fixture();
+        c.control(&mut app, focus(false));
+        c.input(&mut app, Event::FocusLost);
+        c.control(&mut app, ControlEvent::HostDisconnected);
+        assert_eq!(c.activity.host_focused, None);
+        assert!(!c.activity.is_active());
+        c.input(&mut app, Event::FocusGained);
+        c.control(&mut app, focus(false));
+        c.control(&mut app, ControlEvent::HostDisconnected);
+        c.update(|a| a.suspended = true);
+        c.input(&mut app, Event::FocusGained);
+        c.update(|a| a.suspended = false);
+        for event in [key(KeyCode::Down), scroll()] {
+            c.control(&mut app, focus(false));
+            c.input(&mut app, Event::FocusLost);
+            c.input(&mut app, event);
+            assert!(c.activity.is_active());
+        }
+        for _ in 0..5 {
+            assert_eq!(rx.try_recv().unwrap(), RefreshCmd::Pause);
+            assert_eq!(rx.try_recv().unwrap(), RefreshCmd::Resume);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn wakes_interrupt_a_blocked_poll_in_under_20ms() {
+        let home = Wake::new().unwrap();
+        let worker = Wake::new().unwrap();
+        let tty = Wake::new().unwrap();
+        for source in [&home, &worker, &tty] {
+            thread::scope(|s| {
+                let writer = s.spawn(|| {
+                    thread::sleep(Duration::from_millis(5));
+                    let sent = Instant::now();
+                    source.wake();
+                    sent
+                });
+                let input = poll_input(tty.as_raw_fd(), Some(home.as_raw_fd()), Some(worker.as_raw_fd()), Duration::from_secs(2)).unwrap();
+                let returned = Instant::now();
+                let sent = writer.join().unwrap();
+                assert_eq!(input, std::ptr::eq(source, &tty));
+                assert!(returned >= sent && returned - sent < Duration::from_millis(20), "{sent:?} -> {returned:?}");
+                source.drain();
+            });
+        }
+    }
+
+    #[test]
+    fn paused_refresh_blocks_without_stat_or_collection_then_resumes_once() {
+        let (tx, rx) = mpsc::channel();
+        let (stat, stamps) = mpsc::channel();
+        let (collect, reads) = mpsc::channel();
+        tx.send(RefreshCmd::Pause).unwrap();
+        let worker = thread::spawn(move || {
+            refresh_loop(
+                rx,
+                || {
+                    stat.send(()).unwrap();
+                    Instant::now()
+                },
+                || collect.send(()).is_ok(),
+            );
+        });
+        stamps.recv_timeout(Duration::from_secs(1)).unwrap();
+        tx.send(RefreshCmd::Refresh).unwrap();
+        assert_eq!(stamps.recv_timeout(EVENT_GAP + EVENT_TICK * 2), Err(RecvTimeoutError::Timeout));
+        assert!(reads.try_recv().is_err());
+        tx.send(RefreshCmd::Resume).unwrap();
+        reads.recv_timeout(EVENT_TICK).unwrap();
+        tx.send(RefreshCmd::Pause).unwrap();
+        tx.send(RefreshCmd::Stop).unwrap();
+        worker.join().unwrap();
+        assert_eq!(stamps.try_iter().count(), 1);
+        assert_eq!(reads.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn navigation_only_targets_loaded_rows_and_respects_busy_ui() {
+        let mut rows = sessions();
+        rows.push(mk("old", "archive", State::Stopped, WEEK + 1));
+        rows.push(crate::data::blank_row("empty", 5));
+        let mut app = App::new("work".into(), rows);
+        let origin = ReturnOrigin { kind: aca_core::backend::current_kind(), target: String::new() };
+        assert_eq!(app.select_session_by_id("unknown"), NavigateResult::Missing);
+        assert_eq!(app.select_session_by_id(""), NavigateResult::Missing);
+        assert_eq!(app.select_group_by_name("unknown"), NavigateResult::Missing);
+        assert_eq!(app.focus_origin(&origin), NavigateResult::Missing);
+        app.filtering = true;
+        assert_eq!(app.select_session_by_id("id-old"), NavigateResult::Busy);
+        app.filtering = false;
+        app.confirm = Some(Confirm::Stop { t: target("闲"), attached: false });
+        assert_eq!(app.select_group_by_name("fun"), NavigateResult::Busy);
+        app.confirm = None;
+        app.open(Box::new(FakePage(0)));
+        assert_eq!(app.focus_origin(&origin), NavigateResult::Busy);
+        app.overlays.clear();
+        assert_eq!(app.filter, "work");
+        assert_eq!(app.select_group_by_name("empty"), NavigateResult::Applied);
+        assert_eq!(app.group_row(), Some("empty"));
+        assert_eq!(app.select_session_by_id("id-old"), NavigateResult::Applied);
+        assert_eq!(app.here_sid(), "id-old");
+    }
+
+    #[test]
+    fn replay_updates_focus_without_moving_the_cursor_and_manual_moves_cancel_a_pending_origin() {
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Controls::new(tx);
+        let mut app = fixture();
+        let kind = aca_core::backend::current_kind();
+        app.all[0].backend = Some(kind);
+        app.all[0].pane = "42".into();
+        let origin = ReturnOrigin { kind, target: "42".into() };
+        let back = || ControlEvent::Focus { seq: 2, active: true, origin: Some(origin.clone()), return_id: Some("r1".into()) };
+        c.control(&mut app, back());
+        assert_eq!(app.here_sid(), "id-问");
+        let (reply, results) = mpsc::channel();
+        let reply = Arc::new(reply);
+        c.control(&mut app, ControlEvent::SelectSession { session: "id-闲".into(), reply: reply.clone() });
+        assert_eq!(results.try_recv().unwrap(), Status::Applied);
+        c.control(&mut app, focus(false));
+        c.control(&mut app, back());
+        assert!(c.activity.is_active());
+        assert_eq!(app.here_sid(), "id-闲");
+        let state = c.relaunch_state("bill:1\taccount".into());
+        let mut c = Controls::new(c.req_tx);
+        assert_eq!(c.restore(&state), "bill:1\taccount");
+        c.control(&mut app, back());
+        assert_eq!(app.here_sid(), "id-闲");
+        c.control(&mut app, ControlEvent::SelectGroup { group: "missing".into(), reply: reply.clone() });
+        assert_eq!(results.try_recv().unwrap(), Status::Missing);
+        app.filtering = true;
+        c.control(&mut app, ControlEvent::SelectGroup { group: "work".into(), reply });
+        assert_eq!(results.try_recv().unwrap(), Status::Busy);
+        app.filtering = false;
+        app.list_area = Rect::new(0, 0, 20, 10);
+        for event in [key(KeyCode::Up), scroll()] {
+            app.filtering = true;
+            c.origin(&mut app, origin.clone());
+            app.filtering = false;
+            c.input(&mut app, Event::FocusGained);
+            assert_eq!(c.pending_origin.as_ref(), Some(&origin));
+            c.input(&mut app, event);
+            assert_eq!(c.pending_origin, None);
+        }
+        app.select_head(0);
+        c.pending_origin = Some(origin);
+        c.input(&mut app, key(KeyCode::Down));
+        assert_eq!(app.here_sid(), "id-问");
+        assert!(c.pending_origin.is_none());
+    }
+
+    #[test]
+    fn resident_windows_save_separate_views() {
+        let key =
+            |window: &str| crate::host::control::EndpointKey::new(aca_core::backend::current_kind(), None, Some(window.into())).hash();
+        let first = view_file(Some(&key("one"))).unwrap();
+        let second = view_file(Some(&key("two"))).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(view_file(None), aca_records::paths::state_file("view"));
+        assert_ne!(Some(first), view_file(None));
+    }
 }
