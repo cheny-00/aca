@@ -44,14 +44,14 @@ pub struct Session {
     pub history: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Group {
     pub path: String,
     pub order: i64,
     pub default_path: String,
     /// The session named to route this group's work, as recorded (empty = nobody). Whether it still counts is
     /// [`Store::routers`]'s to say
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub router: String,
 }
 
@@ -1178,24 +1178,16 @@ impl Store {
         if n == 1 { Ok(()) } else { Err(tr!("没有分组 {path}", "no group {path}")) }
     }
 
-    /// Remove a group: its sessions (including those in subgroups) move up one level
-    pub fn group_remove(&self, path: &str) -> Res<usize> {
+    /// Check the whole subtree, including History and archived registrations, before stopping anything.
+    pub fn can_remove_group_to(&self, path: &str) -> Res<()> {
         let path = acl::normalize_group(path);
-        let policy = self.visibility_policy()?;
-        let tx = self.conn.unchecked_transaction().map_err(e)?;
-        if !tx.query_row("select exists(select 1 from groups where path=?1)", [&path], |r| r.get::<_, bool>(0)).map_err(e)?
-            || !policy.can_see_group(&self.viewer, &path)
-        {
-            return Err(tr!("没有分组 {path}", "no group {path}"));
-        }
-        if self.has_hidden_under(&policy, &path)? {
-            return Err(tr!("无法删除分组 {path}", "cannot remove group {path}"));
-        }
+        self.check_group_remove(&path)?;
         self.may_remove_group(&path)?;
         let prefix = format!("{path}/");
         let up = path.rsplit_once('/').map_or("", |x| x.0);
         let session_groups: Vec<String> = {
-            let mut st = tx
+            let mut st = self
+                .conn
                 .prepare("select distinct group_path from sessions where group_path=?1 or substr(group_path,1,length(?2))=?2")
                 .map_err(e)?;
             st.query_map(params![&path, &prefix], |r| r.get(0))
@@ -1204,12 +1196,22 @@ impl Store {
                 .map_err(e)?
         };
         let refs: Vec<&str> = session_groups.iter().map(String::as_str).collect();
-        if !policy.can_remove_group_to(&refs, up) {
+        if !self.visibility_policy()?.can_remove_group_to(&refs, up) {
             return Err(tr!(
                 "分组 {path} 包含 private 会话,删除会将其回迁到更公开的上级分组;请先手动移动或删除会话,或显式修改可见性",
                 "group {path} has private sessions; removing it would expose them in a less-private parent; move/remove them or change visibility explicitly first"
             ));
         }
+        Ok(())
+    }
+
+    /// Remove a group: its sessions (including those in subgroups) move up one level
+    pub fn group_remove(&self, path: &str) -> Res<usize> {
+        let path = acl::normalize_group(path);
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        self.can_remove_group_to(&path)?;
+        let prefix = format!("{path}/");
+        let up = path.rsplit_once('/').map_or("", |x| x.0);
         let dropped: Vec<String> = {
             let mut st = tx
                 .prepare("select path from groups where path=?1 or substr(path,1,length(?2))=?2")
@@ -1731,7 +1733,8 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn edit<T>(&self, edit: impl FnOnce() -> Res<T>) -> Res<T> {
+    /// Commit a registry-only edit atomically. Never acquire session locks inside this transaction.
+    pub fn edit<T>(&self, edit: impl FnOnce() -> Res<T>) -> Res<T> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(e)?;
         let result = edit()?;
         tx.commit().map_err(e)?;

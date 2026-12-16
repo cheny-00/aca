@@ -5,25 +5,17 @@
 //! Editing a group: on a group press `r`: rename first (a parent may be included: `fun/aca`), then change the default directory
 //! (`Act::Edit`, see `rename_all`).
 //!
-//! Deleting a group = its subgroups and the sessions in them (including those in subgroups, and archived ones) go to the trash
-//! together (see trash.rs):
-//! - sessions are archived (running ones stopped, all waited on together to exit cleanly); the group's registration is deleted
-//!   and recorded as it was (order, default directory) in that trash entry; the notes in its notebook are deleted along with
-//!   that entry (kept in the registry, marked with the entry's key)
-//! - within 1 day, `^Z` / `⏎` on the `b` page brings the whole entry back; only after 1 day are the sessions really deleted
-//! - sessions already archived before the delete (including ones `d` deleted that are still in the trash) are recorded as
-//!   archived and come back archived
-//!
-//! The group's workspace record and fold state are put in the trash / cleared by the interface (`App::job_done` in ui/jobs.rs).
+//! Deleting a group moves only its Main sessions to History. The registry edit moves every registration up
+//! together and tags the group's notes with a unique undo key. Visibility boundaries stay in place.
 
 use std::collections::HashMap;
 
 use aca_core::paths::Res;
+use aca_core::session::{self, HistoryMode};
 use aca_core::store::Store;
 use aca_core::{t, tr};
 
-use crate::ops::Outcome;
-use crate::trash::{Gone, GroupRec, Item};
+use crate::ops::{self, Outcome};
 
 /// A group in the registry
 #[derive(Clone, Debug, PartialEq)]
@@ -31,9 +23,9 @@ pub struct Row {
     pub profile: String,
     /// The group path (`parent/name`)
     pub path: String,
-    /// Sessions directly in this group: not archived
-    pub live: usize,
-    /// Archived ones (session ids; the interface doesn't count the ones in the trash)
+    /// Sessions directly in this group, separated by lifecycle state.
+    pub main: usize,
+    pub history: usize,
     pub archived: Vec<String>,
 }
 
@@ -109,7 +101,7 @@ pub fn ensure_scratch(store: &Store, dir: &str) -> Res<String> {
 pub enum Act {
     /// The name typed at `^N`: create this group (left alone if it exists)
     Create { group: String },
-    /// Delete this group: its subgroups and the sessions in them go to the trash together
+    /// Delete this subtree and move its registrations to the parent.
     Delete { profile: String, group: String },
     /// `r` on a group: group becomes to (the same = no rename); dir: the default directory (old, new), empty = none; None = unchanged
     Edit { profile: String, group: String, to: String, dir: Option<(String, String)> },
@@ -160,7 +152,17 @@ impl Act {
 /// What the run loop runs in the background (`Job::Group`)
 pub fn job(a: &Act) -> Outcome {
     match a {
-        Act::Delete { profile, group } => delete(profile, group),
+        Act::Delete { group, .. } => match Store::open_scoped().and_then(|store| delete(&store, group)) {
+            Ok(snapshot) => {
+                let n = snapshot.moved.len();
+                let msg = tr!(
+                    "已删除分组 {group}，{n} 个会话移入历史 · ^Z 撤销",
+                    "deleted group {group}, moved {n} sessions to History · ^Z undoes"
+                );
+                Outcome::GroupDeleted { msg, snapshot: Box::new(snapshot) }
+            }
+            Err(e) => Outcome::Failed(tr!("删除分组失败:{e}", "deleting the group failed: {e}")),
+        },
         Act::Edit { group, to, dir, .. } => edit(group, to, dir.as_ref().map(|d| d.1.as_str())),
         // Created: nothing more to say (the new-session box is open); not created: say so plainly
         Act::Create { group } => match Store::open_scoped().and_then(|s| s.group_create(group, "")) {
@@ -180,80 +182,138 @@ pub fn job(a: &Act) -> Outcome {
     }
 }
 
-/// Delete a group: first record what goes, as it is, as one trash entry; then archive the sessions (each waits for its own
-/// process to exit cleanly, all waited on together); only when all have stopped is the group's registration deleted.
-/// Any that didn't stop: the group stays, those aren't in this entry (they're still listed in the group); say so plainly
-fn delete(profile: &str, group: &str) -> Outcome {
-    let failed = |e: String| Outcome::Failed(tr!("删除分组失败:{e}", "deleting the group failed: {e}"));
-    let store = match Store::open_scoped() {
-        Ok(s) => s,
-        Err(e) => return failed(e),
-    };
-    let groups: Vec<GroupRec> = store
-        .groups()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|g| within(&g.path, group))
-        .map(|g| GroupRec { path: g.path, order: g.order, dir: g.default_path, space: None, note: String::new() })
-        .collect();
-    if groups.is_empty() {
-        return Outcome::Done(tr!("分组 {group} 已不存在", "group {group} was already gone"));
-    }
-    if let Err(e) = store.check_group_remove(group) {
-        return failed(e);
-    }
-    if let Err(e) = store.may_remove_group(group) {
-        return failed(e);
-    }
-    let sessions = match store.sessions(true) {
-        Ok(v) => v.into_iter().filter(|s| within(&s.group, group)).collect::<Vec<_>>(),
-        Err(e) => return failed(e),
-    };
-    let stuck: Vec<(String, String)> = std::thread::scope(|sc| {
-        let hs: Vec<_> = sessions
-            .iter()
-            .filter(|s| s.archived == 0)
-            .map(|s| {
-                sc.spawn(move || Store::open_scoped().and_then(|st| aca_core::session::archive(&st, &s.id, true)).err().map(|e| (s.id.clone(), e)))
-            })
-            .collect();
-        hs.into_iter().filter_map(|h| h.join().unwrap_or_else(|_| Some((String::new(), "panic".into())))).collect()
-    });
-    let mut item = Item {
-        id: crate::trash::new_id(),
-        at: aca_core::paths::now(),
-        profile: profile.into(),
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Deleted {
+    pub group: String,
+    pub undo_key: String,
+    pub groups: Vec<aca_core::store::Group>,
+    /// All registrations, including previously archived and historical ones: id, original group and position.
+    pub sessions: Vec<(String, String, i64)>,
+    /// Only transitions made by this operation: id and token.
+    pub moved: Vec<(String, String)>,
+    pub start: Vec<String>,
+    pub spaces: Vec<(crate::spaces::Group, Option<char>)>,
+}
+
+fn parent(group: &str) -> &str {
+    group.rsplit_once('/').map_or("", |(up, _)| up)
+}
+
+fn delete(store: &Store, group: &str) -> Res<Deleted> {
+    store.can_remove_group_to(group)?;
+    let subtree = || -> Res<Vec<_>> { Ok(store.groups()?.into_iter().filter(|g| within(&g.path, group)).collect()) };
+    let members = || -> Res<Vec<_>> { Ok(store.sessions(true)?.into_iter().filter(|s| within(&s.group, group)).collect()) };
+    let sessions = members()?;
+    let mut snapshot = Deleted {
         group: group.into(),
-        groups,
-        sessions: sessions
-            .iter()
-            .filter(|s| !stuck.iter().any(|(id, _)| *id == s.id))
-            .map(|s| Gone {
-                id: s.id.clone(),
-                title: aca_core::status::title(s, &aca_core::runtime::load(&s.id)),
-                group: s.group.clone(),
-                archived: s.archived > 0,
-            })
-            .collect(),
-        note: None,
+        undo_key: aca_core::paths::uuid4(),
+        groups: subtree()?,
+        sessions: sessions.iter().map(|s| (s.id.clone(), s.group.clone(), s.order)).collect(),
+        ..Deleted::default()
     };
-    if let Some((_, e)) = stuck.first() {
-        item.groups.clear();
-        let msg = tr!("{} 个会话未能删除,分组已保留:{e}", "{} sessions weren't deleted, the group stays: {e}", stuck.len());
-        return if item.sessions.is_empty() { Outcome::Failed(msg) } else { Outcome::Binned { msg, item: Box::new(item) } };
+    if !snapshot.groups.iter().any(|g| g.path == group) {
+        return Err(tr!("没有分组 {group}", "no group {group}"));
     }
-    if let Err(e) = store.group_drop(group) {
-        return failed(e);
+    let cfg = aca_core::config::load();
+    let result = (|| {
+        for s in sessions.iter().filter(|s| s.archived == 0 && s.history == 0) {
+            let session::ToHistoryOutcome::Moved { token, was_running, .. } =
+                ops::move_to_history(store, &cfg, &s.id, HistoryMode::Manual)?
+            else {
+                return Err(tr!("{} 未移入历史", "{} wasn't moved to History", s.id));
+            };
+            if was_running {
+                snapshot.start.push(s.id.clone());
+            }
+            snapshot.moved.push((s.id.clone(), token));
+        }
+        // Session locks precede SQLite transactions. Revalidate membership once the write lock is held.
+        store.edit(|| {
+            store.can_remove_group_to(group)?;
+            let current = members()?;
+            if subtree()? != snapshot.groups
+                || current.len() != sessions.len()
+                || current.iter().any(|s| {
+                    s.history == 0 && s.archived == 0
+                        || !sessions.iter().any(|old| old.id == s.id && old.group == s.group && old.created == s.created)
+                })
+            {
+                return Err(t!("分组已变化，请重试", "group changed, retry").into());
+            }
+            for s in current {
+                store.set_group(&s.id, parent(group))?;
+            }
+            store.notes_bin_group(group, &snapshot.undo_key)?;
+            store.group_drop(group)?;
+            Ok(())
+        })
+    })();
+    if let Err(mut e) = result {
+        for (id, token) in &snapshot.moved {
+            if let Err(problem) = session::from_history(store, id, Some(token)) {
+                e += &tr!(" · {id} 恢复失败:{problem}", " · couldn't restore {id}: {problem}");
+            } else if snapshot.start.contains(id)
+                && let Err(problem) = crate::create::start(id)
+            {
+                e += &tr!(" · {id} 启动失败:{problem}", " · couldn't start {id}: {problem}");
+            }
+        }
+        return Err(e);
     }
-    // Its notes go with this entry, and come back with it
-    let _ = store.notes_bin_group(group, &item.id);
-    let n = item.taken();
-    let msg = if n > 0 {
-        tr!("已删除分组 {group} 和里面 {n} 个会话 · ^Z 撤销", "deleted group {group} and its {n} sessions · ^Z undoes")
-    } else {
-        tr!("已删除分组 {group} · ^Z 撤销", "deleted group {group} · ^Z undoes")
-    };
-    Outcome::Binned { msg, item: Box::new(item) }
+    ops::refresh_cards(snapshot.moved.iter().map(|(id, _)| id.clone()).collect());
+    Ok(snapshot)
+}
+
+pub fn restore(store: &Store, snapshot: &Deleted) -> Res<String> {
+    let group = &snapshot.group;
+    let existing = store.edit(|| {
+        let existing = store.groups()?;
+        for g in &snapshot.groups {
+            store.can_create_in_group(&g.path)?;
+            if existing.iter().any(|old| old.path == g.path) {
+                continue;
+            }
+            store.group_create(&g.path, "")?;
+            store.group_order(&g.path, g.order)?;
+            // Never take a default directory assigned elsewhere in the meantime.
+            if !g.default_path.is_empty() && store.check_dir_free(&g.path, &g.default_path).is_ok() {
+                store.group_set_dir(&g.path, &g.default_path)?;
+            }
+        }
+        for (id, path, order) in &snapshot.sessions {
+            let current = store.get(id)?;
+            if current.id != *id || current.group != parent(group) {
+                return Err(tr!("{id} 的分组已变化", "group changed for {id}"));
+            }
+            store.set_group(id, path)?;
+            store.set_order(id, *order)?;
+        }
+        store.notes_unbin_with(&snapshot.undo_key)?;
+        Ok(existing)
+    })?;
+    let mut msg = tr!("已恢复分组 {group}", "restored group {group}");
+    for (id, token) in &snapshot.moved {
+        if !aca_core::runtime::try_load(id).is_ok_and(|r| r.history_token == *token) {
+            msg += &tr!(" · {id} 历史记录已变更或不可读", " · History changed or unreadable for {id}");
+            continue;
+        }
+        if let Err(e) = session::from_history(store, id, Some(token)) {
+            msg += &tr!(" · {id} 未恢复:{e}", " · {id} wasn't restored: {e}");
+            continue;
+        }
+        if let Some(g) = snapshot.groups.iter().find(|g| g.router == *id)
+            && !existing.iter().any(|old| old.path == g.path)
+            && let Err(e) = store.group_set_router(&g.path, id)
+        {
+            msg += &tr!(" · 路由未恢复:{e}", " · router wasn't restored: {e}");
+        }
+        if snapshot.start.contains(id)
+            && let Err(e) = crate::create::start(id)
+        {
+            msg += &tr!(" · {id} 启动失败:{e}", " · couldn't start {id}: {e}");
+        }
+    }
+    Ok(msg)
 }
 
 /// Rename, change the default directory. The directory is checked first (if it clashes with another group's, nothing changes),
@@ -305,10 +365,16 @@ pub fn load() -> Vec<Row> {
 
 fn rows_of(store: &Store) -> Vec<Row> {
     let order: HashMap<String, i64> = store.groups().unwrap_or_default().into_iter().map(|g| (g.path, g.order)).collect();
-    let mut counts: HashMap<String, (usize, Vec<String>)> = HashMap::new();
+    let mut counts: HashMap<String, (usize, usize, Vec<String>)> = HashMap::new();
     for s in store.sessions(true).unwrap_or_default() {
         let c = counts.entry(s.group).or_default();
-        if s.archived > 0 { c.1.push(s.id) } else { c.0 += 1 }
+        if s.archived > 0 {
+            c.2.push(s.id)
+        } else if s.history > 0 {
+            c.1 += 1
+        } else {
+            c.0 += 1
+        }
     }
     let ranks = crate::data::group_ranks(order.keys().map(String::as_str), &order);
     let mut paths: Vec<&String> = order.keys().collect();
@@ -316,8 +382,8 @@ fn rows_of(store: &Store) -> Vec<Row> {
     paths
         .into_iter()
         .map(|p| {
-            let (live, archived) = counts.remove(p.as_str()).unwrap_or_default();
-            Row { profile: crate::data::REGISTERED.into(), path: p.clone(), live, archived }
+            let (main, history, archived) = counts.remove(p.as_str()).unwrap_or_default();
+            Row { profile: crate::data::REGISTERED.into(), path: p.clone(), main, history, archived }
         })
         .collect()
 }
@@ -332,7 +398,7 @@ mod tests {
         assert!(a.covers("default", "fun/app") && a.covers("default", "fun/app/old"));
         assert!(!a.covers("default", "fun") && !a.covers("default", "fun/apple") && !a.covers("firm", "fun/app"));
         assert_eq!(a.doing(), "正在删除分组 fun/app…");
-        // Undo goes through the trash (see trash.rs), not by doing it in reverse
+        // Deletion uses its own snapshot for undo.
         assert_eq!(a.undo(), None);
     }
 
@@ -419,7 +485,7 @@ mod tests {
         for s in [mk("a", "fun", 0), mk("b", "fun/app", 0), mk("c", "fun/app", 9)] {
             store.insert(&s).unwrap();
         }
-        let got: Vec<(String, usize, Vec<String>)> = rows_of(&store).into_iter().map(|r| (r.path, r.live, r.archived)).collect();
+        let got: Vec<(String, usize, Vec<String>)> = rows_of(&store).into_iter().map(|r| (r.path, r.main, r.archived)).collect();
         assert_eq!(got, [("fun".into(), 1, vec![]), ("fun/app".into(), 1, vec!["c".to_string()]), ("empty".into(), 0, vec![])]);
     }
 }

@@ -250,6 +250,16 @@ pub fn where_of(s: &Session) -> Where {
 }
 
 impl Session {
+    pub fn stopped_placeholder(&self) -> bool {
+        // A registered pane with its last screen still present renders core Exited as Dead.
+        self.sub.is_none()
+            && self.subagent.is_none()
+            && !self.blank
+            && self.profile == REGISTERED
+            && !self.deck_id.is_empty()
+            && (matches!(self.state, State::Stopped | State::Exited) || self.state == State::Dead && !self.pane.is_empty())
+    }
+
     /// Key of the session it belongs to (a sub-pane's is the session it hangs under, a session's is itself):
     /// attach, pins and ordering go by it
     pub fn family(&self) -> &str {
@@ -871,29 +881,35 @@ pub struct Inputs {
     pub kids: Kids,
 }
 
+#[derive(Default)]
+pub struct Snapshot {
+    pub sessions: Vec<Session>,
+    pub healthy: bool,
+}
+
 #[cfg(test)]
 pub fn collect() -> Vec<Session> {
-    gather(true, true, None)
+    gather(true, true, None).sessions
 }
 
 /// Collect sessions, ensuring the currently previewed `(backend, pane)` is freshly captured even on lazy-capture backends.
-pub fn collect_with_preview(preview: Option<&(backend::Kind, String)>) -> Vec<Session> {
+pub fn collect_with_preview(preview: Option<&(backend::Kind, String)>) -> Snapshot {
     gather(true, true, preview)
 }
 
 /// The first screen when the UI opens: schedules aren't read (the first time every session's transcript is read, hundreds of MB
 /// taking a few tenths of a second); the refresh two seconds later fills them in
-pub fn collect_first() -> Vec<Session> {
+pub fn collect_first() -> Snapshot {
     gather(false, true, None)
 }
 
-fn gather(schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Vec<Session> {
-    let Ok(st) = Store::open_scoped() else { return vec![] };
+fn gather(schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Snapshot {
+    let Ok(st) = Store::open_scoped() else { return Snapshot::default() };
     collect_for_preview(&st, schedules, reconcile, preview)
 }
 
 pub fn collect_for(store: &Store, schedules: bool, reconcile: bool) -> Vec<Session> {
-    collect_for_preview(store, schedules, reconcile, None)
+    collect_for_preview(store, schedules, reconcile, None).sessions
 }
 
 /// Decides whether `pane` on a lazy-capture backend (where each capture spawns a subprocess) needs a screen capture during a
@@ -940,14 +956,12 @@ fn was_captured(captured: &[bool], i: usize) -> bool {
     captured.get(i).copied().unwrap_or(true)
 }
 
-fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Vec<Session> {
+fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Snapshot {
     let now = paths::now();
     let cfg = aca_core::config::load();
-    let (sessions, groups, routers) = (
-        store.sessions(false).unwrap_or_default(),
-        store.groups().unwrap_or_default(),
-        store.routers().unwrap_or_default(),
-    );
+    let Ok(sessions) = store.sessions(false) else { return Snapshot::default() };
+    let groups = store.groups().unwrap_or_default();
+    let routers = store.routers().unwrap_or_default();
     let hidden_filter: Option<crate::host::HiddenFilter<'_>> = (!store.is_owner()).then(|| {
         let visible = sessions.iter().map(|s| s.id.as_str()).collect();
         let raw = store.raw_session_ids(true).unwrap_or_default();
@@ -961,19 +975,14 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
             .copied()
             .map(|kind| {
                 let hf = hidden_filter.as_ref();
-                s.spawn(move || {
-                    let (panes, attached) = crate::host::adapter(kind).collect_panes(hf);
-                    (kind, panes, attached)
-                })
+                s.spawn(move || crate::host::adapter(kind).collect_panes(hf).map(|(panes, attached)| (kind, panes, attached)))
             })
             .collect();
-        let per: Vec<(backend::Kind, Vec<Pane>, HashSet<String>)> = handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| (crate::host::DEFAULT_PANE_KIND, vec![], HashSet::new())))
-            .collect();
+        let per: Vec<_> = handles.into_iter().filter_map(|h| h.join().ok()?.ok()).collect();
         (per, kids_handle.join().unwrap_or_default())
     });
     let by_id: HashMap<&str, &store::Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    let healthy = per_backend.len() == managed.len();
     let screens_per_backend: Vec<(Vec<Vec<String>>, Vec<bool>)> = thread::scope(|s| {
         let cap_handles: Vec<_> = per_backend
             .iter()
@@ -1094,7 +1103,7 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
             s.thread = threads.of(&s.deck_id).to_vec();
         }
     }
-    out
+    Snapshot { sessions: out, healthy }
 }
 
 static THREADS: LazyLock<std::sync::Mutex<aca_core::thread::Threads>> = LazyLock::new(Default::default);
@@ -1437,8 +1446,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
     for s in sessions.iter().filter(|s| !live.contains(&s.id)) {
         let r = run(&s.id);
         let (agent, who) = registered(&cfg, s);
-        // Bringing it back (unarchiving) counts as activity: otherwise one restored from the trash would be auto-removed again
-        // next round (`[idle] remove_after`)
+        // Restoring counts as recent activity in the list. Only stopped_at controls History.
         let at = r.ts.max(r.restored).max(s.created);
         let conv = if r.conv.is_empty() { s.conv.clone() } else { r.conv.clone() };
         let group = group_name(&s.group);

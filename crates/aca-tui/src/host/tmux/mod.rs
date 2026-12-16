@@ -294,11 +294,11 @@ impl BackendAdapter for TmuxAdapter {
         &["TMUX_PANE"]
     }
 
-    fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> (Vec<Pane>, HashSet<String>) {
-        let mut panes = backend::of(Kind::Tmux).panes();
+    fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
+        let mut panes = backend::tmux::try_panes()?;
         filter_hidden_panes(&mut panes, hidden);
-        let attached = crate::data::humans(&backend::of(Kind::Tmux).clients());
-        (panes, attached)
+        let attached = crate::data::humans(&backend::tmux::try_clients()?);
+        Ok((panes, attached))
     }
 
     fn remove_unregistered_note(&self) -> &'static str {

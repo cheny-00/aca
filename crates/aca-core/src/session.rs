@@ -26,7 +26,7 @@ use crate::backend::{self, Pane};
 use crate::{t, tr};
 
 mod history;
-pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, to_history};
+pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, observe_stopped, to_history};
 
 #[derive(Clone, Debug, Default)]
 pub struct New {

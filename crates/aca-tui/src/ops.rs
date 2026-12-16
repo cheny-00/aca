@@ -1,17 +1,16 @@
 //! Actions on the selected session: `R` restart, `X` carry on under another account, `r` rename, `m` move to another group,
-//! `⇧↑` `⇧↓` move within the group (on a group, reorder groups), `f` / `F` fork, `H` hand off, `M` attach MCP, `d` delete
-//! (on a group, delete the group), `A` adopt, plus `^Z` undoing a delete / stop and bringing back from / deleting for good in
-//! the trash; all are functions in aca-core (`session::*`, the registry). `s` sends a reply into its input box.
+//! `⇧↑` `⇧↓` reorder, `f` / `F` fork, `H` hand off, `M` attach MCP, `d` move to History or remove a group,
+//! `A` adopt, `s` send a reply, and `^Z` undo.
 //! Stop and delete wait for the processes to exit cleanly (a few seconds at most), so the run loop runs them on a background
 //! thread and the interface doesn't stall.
 
 use aca_core::answer::Unanswered;
-use aca_core::session::{self, Unsent};
+use aca_core::session::{self, HistoryMode, ToHistoryOutcome, Unsent};
 use aca_core::store::Store;
 use aca_core::{t, tr};
 use aca_records::agent::Agent;
 
-use crate::create::{NewReq, Removed, fzf_with};
+use crate::create::{NewReq, fzf_with};
 use crate::handoff::Source;
 
 /// The session to act on
@@ -54,7 +53,11 @@ pub enum Job {
     Fork { t: Target, title: Option<String> },
     /// M: attach / detach project-level MCPs (writes .mcp.json under dir); dir is the registered directory, tidied up afterwards
     Mcp { t: Target, dir: String, on: Vec<String>, off: Vec<String> },
-    /// d: delete the session (see `create::remove`); with pane = only close a window opened inside the session / a split-off pane
+    ToHistory { t: Target, mode: HistoryMode },
+    AutoHistory { ts: Vec<Target>, after: u64 },
+    FromHistory { entries: Vec<(Target, bool, String)> },
+    GroupRestore(Box<crate::groups::Deleted>),
+    /// d on a plain session or an extra window / split pane: close directly (see `create::remove`).
     Remove { t: Target, pane: Option<String> },
     /// ⇧↑ ⇧↓: move within the group to just before / just after (after) another session (whose id is by)
     Order { t: Target, by: String, after: bool },
@@ -161,12 +164,21 @@ pub enum Outcome {
         id: String,
         note: String,
     },
-    /// A session / group deleted with d went to the trash (see trash.rs): the interface records this entry so ^Z can undo it
+    Historied {
+        msg: String,
+        moved: Vec<(Target, bool, String)>,
+    },
+    GroupDeleted {
+        msg: String,
+        snapshot: Box<crate::groups::Deleted>,
+    },
+    /// Legacy page fixtures only. No worker produces a trash entry.
+    #[cfg(test)]
     Binned {
         msg: String,
         item: Box<crate::trash::Item>,
     },
-    /// `Job::Many`: each one's outcome, matching its jobs one to one (deletes don't come here; they merge into one `Binned`)
+    /// Independent results in job order. History moves instead return their successful subset together.
     Many(Vec<Outcome>),
 }
 
@@ -184,6 +196,7 @@ impl Job {
             | Job::Answer { t, .. }
             | Job::Fork { t, .. }
             | Job::Mcp { t, .. }
+            | Job::ToHistory { t, .. }
             | Job::Remove { t, .. }
             | Job::Order { t, .. }
             | Job::Handoff { t, .. }
@@ -192,6 +205,9 @@ impl Job {
             | Job::Adopt { t, .. }
             | Job::Revive { t, .. } => t,
             Job::GroupOrder { .. }
+            | Job::AutoHistory { .. }
+            | Job::FromHistory { .. }
+            | Job::GroupRestore(_)
             | Job::Restore { .. }
             | Job::Purge { .. }
             | Job::Group(_)
@@ -217,8 +233,11 @@ impl Job {
             Job::Answer { t, .. } => tr!("正在回答「{}」…", "answering “{}”…", short(&t.title)),
             Job::Fork { t, .. } => tr!("正在分叉「{}」…", "forking “{}”…", short(&t.title)),
             Job::Mcp { t, .. } => tr!("正在修改「{}」的 MCP…", "changing the MCPs of “{}”…", short(&t.title)),
+            Job::AutoHistory { ts, .. } => tr!("正在将 {} 个会话移入历史…", "moving {} sessions to History…", ts.len()),
+            Job::FromHistory { entries } => tr!("正在恢复 {} 个会话…", "restoring {} sessions…", entries.len()),
+            Job::GroupRestore(snapshot) => tr!("正在恢复分组 {}…", "restoring group {}…", snapshot.group),
             Job::Remove { t, pane: Some(_) } => tr!("正在关闭「{}」…", "closing “{}”…", short(&t.title)),
-            Job::Remove { t, pane: None } => tr!("正在删除「{}」…", "deleting “{}”…", short(&t.title)),
+            Job::ToHistory { t, .. } | Job::Remove { t, pane: None } => tr!("正在删除「{}」…", "deleting “{}”…", short(&t.title)),
             Job::Order { t, .. } => tr!("正在移动「{}」…", "moving “{}”…", short(&t.title)),
             Job::GroupOrder { group, .. } => tr!("正在移动分组 {}…", "moving group {}…", short(group)),
             Job::Handoff { t, .. } => tr!("正在交接「{}」…", "handing off “{}”…", short(&t.title)),
@@ -236,7 +255,7 @@ impl Job {
                 let n = jobs.len();
                 match jobs.first() {
                     Some(Job::Plugins(a)) => a.doing(),
-                    Some(Job::Remove { .. }) => tr!("正在删除 {n} 个…", "deleting {n}…"),
+                    Some(Job::ToHistory { .. } | Job::Remove { .. }) => tr!("正在删除 {n} 个…", "deleting {n}…"),
                     Some(Job::Stop { .. }) => tr!("正在停止 {n} 个…", "stopping {n}…"),
                     Some(Job::Restart { .. }) => tr!("正在重启 {n} 个…", "restarting {n}…"),
                     Some(Job::Revive { .. }) => tr!("正在撤销停止 {n} 个…", "undoing the stop of {n}…"),
@@ -408,22 +427,47 @@ pub fn run(job: &Job) -> Outcome {
             Err(e) => Outcome::Failed(tr!("分叉失败:{e}", "fork failed: {e}")),
         },
         Job::Mcp { dir, on, off, .. } => crate::mcp::apply(dir, on, off),
-        Job::Remove { t, pane } => {
-            // Closing a pane (the session stays) or deleting the session: the English verbs inflect differently, so the
-            // sentences are written separately
-            let close = pane.is_some();
-            match crate::create::remove(t, pane.as_deref()) {
-                Ok(Removed::Archived { was, group }) => {
-                    let s = crate::trash::Gone { id: t.id.clone(), title: t.title.clone(), group, archived: was };
-                    let item = Box::new(crate::trash::Item::session(&t.profile, s));
-                    Outcome::Binned { msg: tr!("已删除「{}」 · ^Z 撤销", "deleted “{}” · ^Z undoes", short(&t.title)), item }
-                }
-                Ok(Removed::Gone) if close => Outcome::Done(tr!("已关闭「{}」", "closed “{}”", short(&t.title))),
-                Ok(Removed::Gone) => Outcome::Done(tr!("已删除「{}」", "deleted “{}”", short(&t.title))),
-                Err(e) if close => Outcome::Failed(tr!("关闭失败:{e}", "close failed: {e}")),
-                Err(e) => Outcome::Failed(tr!("删除失败:{e}", "delete failed: {e}")),
-            }
+        Job::ToHistory { t, mode } => {
+            let result = move_to_history(&store, &cfg, &t.id, *mode);
+            history_result(*mode, [(t, result)])
         }
+        Job::AutoHistory { ts, after } => {
+            let mode = HistoryMode::Auto { min_stopped_secs: *after };
+            history_result(mode, ts.iter().map(|t| (t, move_to_history(&store, &cfg, &t.id, mode))))
+        }
+        Job::FromHistory { entries } => {
+            let mut back = 0;
+            let mut problems = vec![];
+            for (t, running, token) in entries {
+                match session::from_history(&store, &t.id, Some(token)) {
+                    Err(e) => problems.push(tr!("{} 恢复失败:{e}", "couldn't restore {}: {e}", t.title)),
+                    Ok(()) => {
+                        back += 1;
+                        if *running && let Err(e) = crate::create::start(&t.id) {
+                            problems.push(tr!("{} 启动失败:{e}", "couldn't start {}: {e}", t.title));
+                        }
+                    }
+                }
+            }
+            if back == 0 {
+                return Outcome::Failed(problems.join(" · "));
+            }
+            let mut msg = tr!("已恢复 {back} 个会话", "restored {back} sessions");
+            for problem in problems {
+                msg += &format!(" · {problem}");
+            }
+            Outcome::Done(msg)
+        }
+        Job::GroupRestore(snapshot) => match crate::groups::restore(&store, snapshot) {
+            Ok(msg) => Outcome::Done(msg),
+            Err(e) => Outcome::Failed(tr!("恢复失败:{e}", "restore failed: {e}")),
+        },
+        Job::Remove { t, pane } => match crate::create::remove(t, pane.as_deref()) {
+            Ok(()) if pane.is_some() => Outcome::Done(tr!("已关闭「{}」", "closed “{}”", short(&t.title))),
+            Ok(()) => Outcome::Done(tr!("已删除「{}」", "deleted “{}”", short(&t.title))),
+            Err(e) if pane.is_some() => Outcome::Failed(tr!("关闭失败:{e}", "close failed: {e}")),
+            Err(e) => Outcome::Failed(tr!("删除失败:{e}", "delete failed: {e}")),
+        },
         Job::Order { t, by, after } => order(&store, t, by, *after),
         Job::GroupOrder { group, by, after } => group_order(&store, group, by, *after),
         Job::Handoff { from, req, to, .. } => crate::handoff::run(from, req, *to),
@@ -479,13 +523,84 @@ pub fn run(job: &Job) -> Outcome {
     }
 }
 
-/// A batch selected with v: each does its own, all waited on together (stop and delete wait for processes to exit cleanly; one
-/// by one would take several rounds); moves go one after another (a group to be created is created once), trash entries one
-/// after another too (restoring recreates groups and their order; writing together would garble it). Deletes merge into one
-/// trash entry and ^Z brings them back together
+pub(crate) fn move_to_history(
+    store: &Store,
+    cfg: &aca_core::config::Config,
+    id: &str,
+    mode: HistoryMode,
+) -> Result<ToHistoryOutcome, String> {
+    if store.get(id)?.id != id {
+        return Err(tr!("没有会话 {id}", "no session {id}"));
+    }
+    session::to_history(store, cfg, id, mode)
+}
+
+pub(crate) fn refresh_cards(ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    // Sidebar commands exit as soon as the result is printed. Let the card worker outlive the caller.
+    use std::process::{Command, Stdio};
+    if !cfg!(test)
+        && let Some(me) = aca_core::agent::self_path()
+    {
+        let mut cmd = Command::new(me);
+        cmd.args(["ui", "--refresh-history-cards"]).args(&ids).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if aca_core::proc::detach(&mut cmd).is_ok() {
+            return;
+        }
+    }
+    let _ = std::thread::Builder::new().spawn(move || refresh_now(&ids));
+}
+
+pub(crate) fn refresh_now(ids: &[String]) {
+    let Ok(store) = Store::open_scoped() else { return };
+    let cfg = aca_core::config::load();
+    for id in ids {
+        let _ = aca_records::history::refresh_card(&store, &cfg, id);
+    }
+}
+
+fn history_result<'a>(mode: HistoryMode, results: impl IntoIterator<Item = (&'a Target, Result<ToHistoryOutcome, String>)>) -> Outcome {
+    let mut moved = vec![];
+    let mut errors = vec![];
+    for (t, result) in results {
+        match result {
+            Ok(ToHistoryOutcome::Moved { was_running, token, .. }) => moved.push((t.clone(), was_running, token)),
+            Ok(ToHistoryOutcome::Skipped) => {}
+            Err(e) => errors.push(format!("{}: {e}", t.title)),
+        }
+    }
+    let n = moved.len();
+    let mut msg = match (mode, moved.first()) {
+        (_, None) if !errors.is_empty() => return Outcome::Failed(errors.join(" · ")),
+        (_, None) => String::new(),
+        (HistoryMode::Manual, Some((t, ..))) => tr!("已将{}移入历史 · ^Z 撤销", "moved {} to History · ^Z undoes", named(&t.title, n)),
+        (HistoryMode::Auto { .. }, _) => tr!("已自动收进历史 {n} 个会话 · ^Z 撤销", "{n} sessions moved to History · ^Z undoes"),
+    };
+    if !errors.is_empty() {
+        msg += &tr!(" · {} 个失败:{}", " · {} failed: {}", errors.len(), errors.join(" · "));
+    }
+    refresh_cards(moved.iter().map(|(t, ..)| t.id.clone()).collect());
+    Outcome::Historied { msg, moved }
+}
+
 fn many(jobs: &[Job]) -> Outcome {
-    if !jobs.is_empty() && jobs.iter().all(|j| matches!(j, Job::Remove { pane: None, .. })) {
-        return remove_many(jobs);
+    if !jobs.is_empty() && jobs.iter().all(|j| matches!(j, Job::ToHistory { mode: HistoryMode::Manual, .. })) {
+        let cfg = aca_core::config::load();
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = jobs
+                .iter()
+                .filter_map(Job::target)
+                .map(|t| {
+                    let worker =
+                        scope.spawn(|| Store::open_scoped().and_then(|store| move_to_history(&store, &cfg, &t.id, HistoryMode::Manual)));
+                    (t, worker)
+                })
+                .collect();
+            workers.into_iter().map(|(t, h)| (t, h.join().unwrap_or_else(|_| Err("panic".into())))).collect::<Vec<_>>()
+        });
+        return history_result(HistoryMode::Manual, results);
     }
     // Plugin switches share the registry and plugins.toml, so write them in order.
     if jobs.iter().any(|j| matches!(j, Job::Move { .. } | Job::Restore { .. } | Job::Purge { .. } | Job::Plugins(_))) {
@@ -495,41 +610,6 @@ fn many(jobs: &[Job]) -> Outcome {
         let hs: Vec<_> = jobs.iter().map(|j| sc.spawn(move || run(j))).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Outcome::Failed("panic".into()))).collect()
     }))
-}
-
-/// Several sessions deleted together: each archived (waiting together for processes to exit cleanly), the deleted ones recorded
-/// as one trash entry; the ones not deleted are reported as such and stay in the list
-fn remove_many(jobs: &[Job]) -> Outcome {
-    let ts: Vec<&Target> = jobs.iter().filter_map(Job::target).collect();
-    let got: Vec<Result<Removed, String>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = ts.iter().map(|&t| sc.spawn(move || crate::create::remove(t, None))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("panic".into()))).collect()
-    });
-    let mut gone = vec![];
-    let mut bad = vec![];
-    for (t, r) in ts.iter().zip(got) {
-        match r {
-            Ok(Removed::Archived { was, group }) => {
-                gone.push(crate::trash::Gone { id: t.id.clone(), title: t.title.clone(), group, archived: was })
-            }
-            Ok(Removed::Gone) => {}
-            Err(e) => bad.push(e),
-        }
-    }
-    let n = bad.len();
-    if gone.is_empty() {
-        return Outcome::Failed(match bad.first() {
-            Some(e) if n > 1 => tr!("{n} 个均未删除:{e}", "none of the {n} were deleted: {e}"),
-            Some(e) => tr!("删除失败:{e}", "delete failed: {e}"),
-            None => t!("删除失败", "delete failed").to_string(),
-        });
-    }
-    let item = crate::trash::Item::sessions(&ts[0].profile, gone);
-    let mut msg = tr!("已删除{} · ^Z 撤销", "deleted {} · ^Z undoes", item.name());
-    if let Some(e) = bad.first() {
-        msg += &tr!(" · {n} 个未删除:{e}", " · {n} weren't deleted: {e}");
-    }
-    Outcome::Binned { msg, item: Box::new(item) }
 }
 
 /// Bring a trash entry back: recreate the groups as recorded (if one of the same name was created meanwhile, go into it without

@@ -17,7 +17,6 @@ use aca_core::store::{Note, Store};
 use crate::notes::{Notes, group_key, group_of, note_key, note_of};
 
 pub struct Book {
-    /// Shared with the trash page, which lists the deleted ones from it (see [`Book::gone`])
     store: Rc<Store>,
     /// It's the registry on disk. Otherwise a copy in memory (unit tests, --snapshot, the printed list): nothing done to it
     /// leaves this process
@@ -50,10 +49,8 @@ impl Book {
     /// Copies the notes and tickets visible in `store` into an in-memory book.
     pub fn copy_from(store: &Store) -> Book {
         let mut b = Book { can_adopt: store.is_owner(), ..Book::default() };
-        let read = |f: fn(&Store) -> Res<Vec<Note>>| f(store).unwrap_or_default();
-        // Last listed first: ones changed within the same second keep their order (the one written later comes first). The
-        // ones deleted on their own come along: the trash page lists them
-        for n in read(Store::notes).iter().rev().chain(read(Store::notes_gone).iter().rev()) {
+        // Last listed first: notes changed in the same second keep their order.
+        for n in store.notes().unwrap_or_default().iter().rev() {
             let _ = b.store.note_put(n);
         }
         // The task tickets too: they're read from the same registry (see tickets.rs)
@@ -79,18 +76,6 @@ impl Book {
         }
         self.store.live_actor()?;
         Ok(self.store.clone())
-    }
-
-    /// Reads the notes deleted on their own, as they are when called (most recently deleted first)
-    pub fn gone(&self) -> impl Fn() -> Vec<Note> + 'static {
-        let store = self.store.clone();
-        move || {
-            if !store.is_owner() && store.is_disk() {
-                store.reopen_live().and_then(|s| s.notes_gone()).unwrap_or_default()
-            } else {
-                store.notes_gone().unwrap_or_default()
-            }
-        }
     }
 
     pub fn reload(&mut self) {
@@ -119,17 +104,27 @@ impl Book {
         Ok(())
     }
 
-    /// Delete a note: out of its notebook, kept a while (writing it again under its key brings it back)
+    /// Delete a note: out of its notebook, retained in the registry (writing it again under its key brings it back)
     pub fn bin(&mut self, id: &str) -> Res<()> {
         self.live_store()?.note_bin(id)?;
         self.reload();
         Ok(())
     }
 
-    /// Bring a deleted note back, as the trash page's job does in the registry (`ops::restore`)
-    #[cfg(test)]
+    /// Restore the current database text and its notebook, even if the group disappeared.
     pub fn unbin(&mut self, id: &str) -> Res<()> {
-        self.store.note_unbin(id)?;
+        let store = self.live_store()?;
+        store.edit(|| {
+            let note = store
+                .notes_gone()?
+                .into_iter()
+                .find(|n| n.id == id)
+                .ok_or_else(|| aca_core::tr!("没有已删除的笔记 {id}", "no deleted note {id}"))?;
+            if !note.group.is_empty() {
+                store.group_create(&note.group, "")?;
+            }
+            store.note_unbin(id)
+        })?;
         self.reload();
         Ok(())
     }

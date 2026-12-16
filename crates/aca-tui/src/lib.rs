@@ -371,6 +371,12 @@ fn ctl(args: &[String]) -> Result<(), String> {
 
 /// `aca ui …` (plain `aca` with no arguments too)
 pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
+    if let [flag, ids @ ..] = args.as_slice()
+        && flag == "--refresh-history-cards"
+    {
+        ops::refresh_now(ids);
+        return Ok(());
+    }
     if let [cmd, rest @ ..] = args.as_slice()
         && cmd == "ctl"
     {
@@ -399,16 +405,12 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
         let _ = write!(std::io::stdout(), "{}", ops::typed_says(args.get(i + 1).is_some_and(|a| a == "tab")));
         return Ok(());
     }
-    // On exit the interface starts this child process to really delete what has expired in the trash (see trash.rs)
+    // Older interfaces may still invoke this flag. Nothing expires.
     if args.iter().any(|a| a == "--purge") {
-        let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
-        if store.is_owner() {
-            trash::purge();
-        }
         return Ok(());
     }
     // $ in the interface starts this child process to do the reading (it takes a lot of memory, freed when done); the result
-        // comes back as JSON
+    // comes back as JSON
     if args.iter().any(|a| a == "--cost-json") {
         let _store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
         // An older binary ignores the flag. Let clients distinguish that response without guessing from model names.

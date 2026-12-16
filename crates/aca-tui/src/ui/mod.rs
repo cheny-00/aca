@@ -66,6 +66,9 @@ use crate::trash::Trash;
 use crate::undo::{self, Undo};
 use crate::view::{External, Preview, Scope, Split, TermReq, WEEK};
 
+/// Registered id -> (stopped_at, restored) from a healthy idle observation.
+type StopTimes = HashMap<String, (u64, u64)>;
+
 mod bill;
 mod confirm;
 mod draft;
@@ -119,7 +122,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 const FLASH: Duration = Duration::from_secs(3);
 /// How the last interface went away, background errors: right when the interface opens you may not be looking yet, so keep it longer
 const NOTICE: Duration = Duration::from_secs(12);
-/// How often to apply `[idle]`: stop_after stops idle ones, remove_after removes long-stopped ones; a freshly opened interface first waits
+/// How often to apply `[idle]`: stop_after stops idle ones, history_after collects stopped ones; a freshly opened interface first waits
 /// IDLE_FIRST (see `idle_watch`)
 const IDLE_EVERY: Duration = Duration::from_secs(300);
 const IDLE_FIRST: Duration = Duration::from_secs(30);
@@ -667,9 +670,9 @@ pub struct App {
     pub trash: Trash,
     /// The background job is a ^Z undo: (the job, the undone step, what to say on success; None = its own words). Step put back on failure
     reverting: Option<(Job, Undo, Option<String>)>,
-    /// The background is deleting the auto-cleanup batch (see `sweep`) and remove_after: when done the bottom bar says it was automatic
-    swept: Option<(Job, u64)>,
-    /// Something in the trash has expired: the run loop deletes it for real
+    /// All required backends answered on the latest list refresh.
+    healthy: bool,
+    /// Legacy page indicator only. Expired entries never schedule deletion.
     pub purge: bool,
 }
 
@@ -838,7 +841,7 @@ impl App {
             undo: vec![],
             trash: Trash::default(),
             reverting: None,
-            swept: None,
+            healthy: false,
             purge: false,
         };
         app.set_sessions(sessions);
@@ -998,7 +1001,7 @@ impl App {
     }
 
     pub fn set_sessions(&mut self, mut v: Vec<Session>) {
-        // Ones in the trash (deleted by this or another aca) aren't listed; if any have expired, delete them for real while at it
+        // Ones in the trash (deleted by this or another aca) aren't listed; expiry never triggers a delete
         self.trash.reload();
         if self.trash.due(epoch()) {
             self.purge = true;
@@ -1345,12 +1348,15 @@ impl App {
         }
     }
 
-    /// What the read file keeps: sessions still listed, and deleted ones that can
-    /// still be undone. Nothing read at all (collection failed) = keep all
+    /// Preserve marks for every registration, including History, and all visible unregistered sessions.
     fn keep_marks(&self) -> impl Fn(&str) -> bool + use<> {
         let mut keys: HashSet<String> = self.all.iter().filter(|s| s.sub.is_none() && !s.blank).map(notes::key).collect();
         let none = keys.is_empty();
         keys.extend(self.trash.ids().map(String::from));
+        // A missing registry must not turn an incomplete list into a reason to discard marks.
+        let registered = self.book.store().raw_session_ids(true);
+        let none = none || registered.is_err();
+        keys.extend(registered.unwrap_or_default());
         // A router's thread has a mark of its own under its session's key (see `follow_thread`)
         move |k: &str| none || keys.contains(k.strip_prefix(router::THREAD_KEY).unwrap_or(k))
     }
@@ -2210,7 +2216,8 @@ mod tests {
             let rows = reader_rows(&mut app, 46, 12);
             // On a phone, a sheet rising from the bottom: what's asked, which session, what happens, then the y button
             let at = |t: &str| rows.iter().position(|r| r.contains(t)).unwrap_or_else(|| panic!("缺「{t}」:{rows:#?}"));
-            let (head, y) = (at("删除会话？"), at("y 删除"));
+            let (head, y) = (at("从主列表删除会话？"), at("y 删除"));
+            assert!(head < at("停止运行中的会话") && at("移入历史，保留对话") < at("^Z 撤销") && at("^Z 撤销") < y);
             assert!(head < y && rows[head..y].iter().any(|r| r.contains("跑")), "{rows:#?}");
             press(&mut app, cancel);
             assert!(app.job.is_none() && !app.quit, "{cancel:?}");
@@ -2222,7 +2229,7 @@ mod tests {
         press(&mut app, KeyCode::Char('y'));
         // Runs in the background (removing a session waits for its processes to exit fully), the UI doesn't wait: drop it from
         // the list first, highlight moves to the next
-        assert_eq!(app.job, Some(Job::Remove { t: target("跑"), pane: None }));
+        assert_eq!(app.job, Some(Job::ToHistory { t: target("跑"), mode: aca_core::session::HistoryMode::Manual }));
         let has = |app: &App, t: &str| order(app).contains(&t.to_string());
         assert!(!has(&app, "跑") && app.current().is_some_and(|s| s.title != "跑"));
         let job = app.take_job().unwrap();
@@ -3772,15 +3779,20 @@ mod tests {
         select(&mut app, "跑");
         keys(&mut app, "dy");
         let job = app.take_job().unwrap();
-        assert_eq!(job, Job::Remove { t: target("跑"), pane: None });
-        // Still archiving (this step isn't recorded yet): don't skip past it to undo Q
+        assert_eq!(job, Job::ToHistory { t: target("跑"), mode: aca_core::session::HistoryMode::Manual });
+        // Still moving (this step isn't recorded yet): don't skip past it to undo Q
         ctrl(&mut app, 'z');
         assert!(said(&app).starts_with("请稍候"), "{}", said(&app));
-        app.job_done(&job, binned("跑", "work"), sessions());
-        assert_eq!(said(&app), "已删除「跑」 · ^Z 撤销");
-        app.set_sessions(sessions()); // still registered (archived), not listed
+        let moved = |title: &str| Outcome::Historied {
+            msg: format!("已将「{title}」移入历史 · ^Z 撤销"),
+            moved: vec![(target(title), true, format!("token-{title}"))],
+        };
+        app.book.store().insert(&aca_core::store::Session { id: "id-跑".into(), history: 9, ..Default::default() }).unwrap();
+        app.job_done(&job, moved("跑"), sessions());
+        assert_eq!(said(&app), "已将「跑」移入历史 · ^Z 撤销");
+        app.set_sessions(sessions());
         assert!(!app.all.iter().any(|s| s.title == "跑"));
-        // While waiting for the real deletion, its workspace record isn't cleared along the way
+        // A workspace edit must keep the hidden registration.
         keys(&mut app, "S1");
         select(&mut app, "闲");
         keys(&mut app, "Qw");
@@ -3789,9 +3801,7 @@ mod tests {
         assert_eq!(said(&app), "已撤销 「闲」 → w");
         ctrl(&mut app, 'z');
         let job = app.take_job().unwrap();
-        // The entry in the Trash is restored; it was running before the removal, so it starts again
-        let Job::Restore { item, start } = &job else { panic!("{job:?}") };
-        assert_eq!((item.label(), start.as_slice()), ("跑", &["id-跑".to_string()][..]));
+        assert_eq!(job, Job::FromHistory { entries: vec![(target("跑"), true, "token-跑".into())] });
         ctrl(&mut app, 'z');
         assert!(said(&app).starts_with("请稍候"), "{}", said(&app));
         app.job_done(&job, Outcome::Done("已恢复「跑」".into()), sessions());
@@ -3799,30 +3809,150 @@ mod tests {
         assert_eq!(said(&app), "已恢复「跑」");
         keys(&mut app, "Sw");
         assert_eq!(app.current().unwrap().title, "跑"); // back in its original workspace
-        // Undo failed: the step is put back, still in the Trash, ^Z can be pressed again
+        // Undo failed: the step is put back, ^Z can be pressed again
         keys(&mut app, "S1");
         select(&mut app, "闲");
         keys(&mut app, "dy");
         let job = app.take_job().unwrap();
-        app.job_done(&job, binned("闲", "work"), sessions());
+        app.job_done(&job, moved("闲"), sessions());
         ctrl(&mut app, 'z');
         let job = app.take_job().unwrap();
-        assert!(matches!(&job, Job::Restore { start, .. } if start == &["id-闲".to_string()]));
+        assert_eq!(job, Job::FromHistory { entries: vec![(target("闲"), true, "token-闲".into())] });
         app.job_done(&job, Outcome::Failed("恢复失败:x".into()), sessions());
         assert_eq!(said(&app), "恢复失败:x");
-        assert!(app.trash.has("default", "id-闲") && !app.all.iter().any(|s| s.title == "闲"));
+        assert!(!app.trash.has("default", "id-闲") && !app.all.iter().any(|s| s.title == "闲"));
         ctrl(&mut app, 'z');
         assert_eq!(app.take_job(), Some(job.clone()));
         app.job_done(&job, Outcome::Failed("恢复失败:x".into()), sessions());
-        // Restored meanwhile from the Trash page (or deleted for real once expired): ^Z says so, doesn't skip past it
-        let id = app.trash.items(epoch())[0].id.clone();
-        app.trash.forget(&id).unwrap();
+        // A replacement entry cannot be undone using the original token.
         ctrl(&mut app, 'z');
-        assert!(app.job.is_none());
-        assert_eq!(said(&app), "回收站中已没有「闲」");
+        assert_eq!(app.take_job(), Some(job.clone()));
+        app.job_done(&job, Outcome::Failed("历史记录已改变,无法撤回".into()), sessions());
+        assert_eq!(said(&app), "历史记录已改变,无法撤回");
     }
 
-    /// What the background removal hands back: this session went to the Trash
+    #[test]
+    fn manual_history_undo_keeps_workspace_pins_and_only_successful_moves() {
+        if crate::host::isolated_history() {
+            return;
+        }
+        use aca_core::{paths, runtime, store::Store};
+        let store = Store::open_scoped().unwrap();
+        for id in ["a1", "b2", "c3"] {
+            store
+                .insert(&aca_core::store::Session {
+                    id: id.into(),
+                    title: id.into(),
+                    group: "work".into(),
+                    tool: "shell".into(),
+                    dir: "/".into(),
+                    created: paths::now(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let mut app = App::new(String::new(), crate::data::collect_first().sessions)
+            .with_book(Book::open_scoped().unwrap())
+            .with_marks(Reads::default(), Spaces::open(Spaces::default_path()))
+            .with_pins(Pins::open(Pins::default_path()));
+        let finish = |app: &mut App| {
+            let job = app.take_job().unwrap();
+            let out = ops::run(&job);
+            assert!(!matches!(out, Outcome::Failed(_)), "{job:?} {out:?}");
+            app.job_done(&job, out, crate::data::collect_first().sessions);
+        };
+        to_scope(&mut app, Scope::Week);
+        select(&mut app, "a1");
+        keys(&mut app, "pQwSw");
+        select(&mut app, "a1");
+        keys(&mut app, "dy");
+        finish(&mut app);
+        assert!(store.get("a1").unwrap().history > 0);
+        let original = runtime::load("a1").history_token;
+        assert!(!original.is_empty());
+        assert!(app.keep_marks()("a1"));
+        assert!(app.pins.rank("a1").is_some());
+        assert!(!paths::state_dir().join("ui/deleted").exists());
+        ctrl(&mut app, 'z');
+        finish(&mut app);
+        assert_eq!(store.get("a1").unwrap().history, 0);
+        assert_eq!(space(&app, "a1"), 'w');
+        assert!(app.pins.rank("a1").is_some());
+        keys(&mut app, "S1");
+        select(&mut app, "b2");
+        keys(&mut app, "vjdy");
+        // One target left Main between confirmation and execution.
+        store.set_history("c3", 23).unwrap();
+        finish(&mut app);
+        assert!(said(&app).contains("c3"), "{}", said(&app));
+        assert_eq!(app.spaces.of("a1"), Some('w'));
+        assert!(matches!(app.undo.last(), Some(Undo::ToHistory { entries }) if entries.len() == 1
+            && entries[0].0.id == "b2" && !entries[0].1 && entries[0].2 == runtime::load("b2").history_token));
+        assert!(!paths::state_dir().join("ui/deleted").exists());
+        ctrl(&mut app, 'z');
+        finish(&mut app);
+        assert_eq!(store.get("b2").unwrap().history, 0);
+        assert_eq!(store.get("c3").unwrap().history, 23);
+    }
+
+    #[test]
+    fn group_history_undo_restores_notes_and_only_its_own_transitions() {
+        if crate::host::isolated_history() {
+            return;
+        }
+        use aca_core::{config, paths, runtime, session, store::Store};
+        let store = Store::open_scoped().unwrap();
+        let group = "work/sub";
+        for (id, history) in [("first", 0), ("again", 0), ("before", 23)] {
+            store
+                .insert(&aca_core::store::Session {
+                    id: id.into(),
+                    title: id.into(),
+                    group: group.into(),
+                    tool: "shell".into(),
+                    dir: "/".into(),
+                    created: paths::now(),
+                    history,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let note = store.note_add(group, "original", "").unwrap();
+        store.group_set_router(group, "first").unwrap();
+        let mut app = App::new(String::new(), crate::data::collect_first().sessions)
+            .with_book(Book::open_scoped().unwrap())
+            .with_groups(groups::load);
+        let finish = |app: &mut App| {
+            let job = app.take_job().unwrap();
+            let out = ops::run(&job);
+            assert!(!matches!(out, Outcome::Failed(_)), "{job:?} {out:?}");
+            app.job_done(&job, out, crate::data::collect_first().sessions);
+        };
+        to_scope(&mut app, Scope::Week);
+        jump_to_group(&mut app, group);
+        keys(&mut app, "dy");
+        finish(&mut app);
+        assert!(matches!(app.undo.last(), Some(Undo::GroupDelete(s)) if s.moved.len() == 2 && s.sessions.len() == 3));
+        assert!(store.notes().unwrap().is_empty());
+        assert!(store.sessions(true).unwrap().iter().all(|s| s.group == "work" && s.history > 0));
+        assert!(!paths::state_dir().join("ui/deleted").exists());
+        let first = runtime::load("again").history_token;
+        session::from_history(&store, "again", Some(&first)).unwrap();
+        session::to_history(&store, &config::load(), "again", session::HistoryMode::Manual).unwrap();
+        let second = runtime::load("again").history_token;
+        assert_ne!(first, second);
+        ctrl(&mut app, 'z');
+        finish(&mut app);
+        assert_eq!(store.notes().unwrap(), [note]);
+        assert!(store.sessions(true).unwrap().iter().all(|s| s.group == group));
+        assert_eq!(store.routers().unwrap(), [(group.into(), "first".into())]);
+        assert_eq!(store.get("first").unwrap().history, 0);
+        assert_eq!(store.get("before").unwrap().history, 23);
+        assert!(store.get("again").unwrap().history > 0);
+        assert_eq!(runtime::load("again").history_token, second);
+    }
+
+    /// Legacy page fixture. No new operation creates these entries.
     fn binned(title: &str, group: &str) -> Outcome {
         let g = crate::trash::Gone { id: format!("id-{title}"), title: title.into(), group: group.into(), archived: false };
         Outcome::Binned { msg: format!("已删除「{title}」 · ^Z 撤销"), item: Box::new(crate::trash::Item::session("default", g)) }
@@ -3847,7 +3977,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_stopped_too_long_are_swept_into_the_trash_unless_something_keeps_them() {
+    fn only_confirmed_stops_are_swept_into_history_unless_protected() {
         let (now, after, old) = (1_000_000, 10 * 86_400, 11 * 86_400);
         let mut v = sessions(); // 问: needs you, never removed however old
         for (t, st, idle) in [
@@ -3859,6 +3989,9 @@ mod tests {
             ("旧签", State::Stopped, old),
             ("旧父", State::Stopped, old),
             ("旧窗", State::Exited, old),
+            ("重置", State::Stopped, old),
+            ("连接", State::Stopped, old),
+            ("未知", State::Stopped, old),
         ] {
             v.push(mk(t, "old", st, idle));
         }
@@ -3873,41 +4006,76 @@ mod tests {
         app.notes.set("id-归档签", "还要看").unwrap();
         app.pins.toggle("归档顶").unwrap();
         app.apply_pins();
-        // Archived ones (not listed): likewise checked for idle time, a note, pinned
-        let archived = || {
-            vec![(target("归档旧"), now - old), (target("归档新"), now - 100), (target("归档签"), now - old), (target("归档顶"), now - old)]
-        };
-        let mut got: Vec<String> = app.stale(after, now, archived()).into_iter().map(|t| t.title).collect();
+        app.all.iter_mut().find(|s| s.title == "连接").unwrap().attached = true;
+        let mut times: StopTimes = app.all.iter().map(|s| (s.deck_id.clone(), (now - old, 0))).collect();
+        times.insert("id-归档旧".into(), (now - old, 0));
+        times.insert("id-新停".into(), (now - 86_400, 0));
+        times.insert("id-重置".into(), (now - old, now - 10));
+        times.insert("id-未知".into(), (0, 0));
+        app.healthy = false;
+        app.sweep(after, now, &times);
+        assert!(app.job.is_none());
+        app.healthy = true;
+        let mut got: Vec<String> = app.stale(after, now, &times).into_iter().map(|t| t.title).collect();
         got.sort();
-        assert_eq!(got, ["归档旧", "旧停", "旧关", "旧退"]);
+        assert_eq!(got, ["旧停", "旧退"]);
         // The clock jumped 73 years ahead (2026-11-24): everything looks that idle, so nothing is swept this round
-        assert!(app.stale(after, now + 2_303_683_200, archived()).is_empty());
+        assert!(app.stale(after, now + 2_303_683_200, &times).is_empty());
         // Multi-selecting, a job in hand: this round does nothing
         keys(&mut app, "v");
-        app.sweep(after, now, archived());
+        app.sweep(after, now, &times);
         assert!(app.job.is_none());
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Esc);
         assert!(["旧停", "旧退", "旧关"].iter().all(|t| order(&app).contains(&t.to_string())), "{:?}", order(&app));
-        // Same as removing together: hidden from the list first, removed in the background, one entry in the Trash
-        app.sweep(after, now, archived());
+        app.sweep(after, now, &times);
         let job = app.take_job().unwrap();
-        assert_eq!(job, many(|t| Job::Remove { t, pane: None }, &["旧停", "旧关", "旧退", "归档旧"]));
-        assert!(!order(&app).iter().any(|t| ["旧停", "旧退", "旧关"].contains(&t.as_str())));
-        assert_eq!(app.doing().as_deref(), Some("正在删除 4 个…"));
-        let gone = |t: &str| crate::trash::Gone { id: format!("id-{t}"), title: t.into(), group: "old".into(), archived: t == "归档旧" };
-        let item = crate::trash::Item::sessions("default", ["旧停", "旧关", "旧退", "归档旧"].map(gone).to_vec());
-        let out = Outcome::Binned { msg: format!("已删除{} · ^Z 撤销", item.name()), item: Box::new(item) };
+        assert_eq!(job, Job::AutoHistory { ts: vec![target("旧停"), target("旧退")], after });
+        assert!(!order(&app).iter().any(|t| ["旧停", "旧退"].contains(&t.as_str())));
+        assert!(order(&app).contains(&"旧关".into()));
+        assert_eq!(app.doing().as_deref(), Some("正在将 2 个会话移入历史…"));
+        let out = Outcome::Historied {
+            msg: "已自动收进历史 2 个会话 · ^Z 撤销".into(),
+            moved: vec![(target("旧停"), false, "a".into()), (target("旧退"), false, "b".into())],
+        };
         app.job_done(&job, out, sessions());
-        assert_eq!(said(&app), "已自动删除停止超过 10天 的「旧停」等 4 个 · ^Z 撤销");
-        assert_eq!(app.trash.items(epoch()).len(), 1);
+        assert_eq!(said(&app), "已自动收进历史 2 个会话 · ^Z 撤销");
+        assert!(app.trash.items(epoch()).is_empty());
         ctrl(&mut app, 'z');
-        let Some(Job::Restore { item, .. }) = app.take_job() else { panic!("{:?}", app.job) };
-        assert_eq!(item.sessions.len(), 4);
-        // All removed: the next round, with nothing to remove, does nothing
+        assert_eq!(
+            app.take_job(),
+            Some(Job::FromHistory { entries: vec![(target("旧停"), false, "a".into()), (target("旧退"), false, "b".into())] })
+        );
         let mut app = fixture();
-        app.sweep(after, now, vec![]);
+        app.healthy = true;
+        app.sweep(after, now, &times);
         assert!(app.job.is_none());
+    }
+
+    #[test]
+    fn idle_and_manual_stops_both_wait_seven_full_days() {
+        const DAY: u64 = 86_400;
+        let idle = aca_core::config::Idle::default();
+        let stopped = 1 + idle.stop_after().unwrap().unwrap();
+        let after = idle.history_after().unwrap().unwrap();
+        assert_eq!((stopped, after), (1 + 3 * DAY, 7 * DAY));
+        let mut auto = mk("auto", "work", State::Idle, 999_999);
+        let mut manual = mk("manual", "work", State::Dead, 999_999);
+        manual.pane = "%1".into();
+        let times = StopTimes::from([(auto.deck_id.clone(), (stopped, 0)), (manual.deck_id.clone(), (stopped, 0))]);
+        auto.state = State::Stopped;
+        auto.idle_stopped = stopped;
+        let mut app = App::new(String::new(), vec![auto, manual]);
+        let mut unknown = mk("unknown", "work", State::Dead, 999_999);
+        unknown.pane.clear();
+        assert!(!unknown.stopped_placeholder());
+        app.healthy = true;
+        for now in [stopped, 1 + 7 * DAY, 10 * DAY] {
+            app.sweep(after, now, &times);
+            assert!(app.job.is_none());
+        }
+        app.sweep(after, 1 + 10 * DAY, &times);
+        assert_eq!(app.job, Some(Job::AutoHistory { ts: vec![target("auto"), target("manual")], after }));
     }
 
     #[test]
@@ -4245,7 +4413,7 @@ mod tests {
         let mut app = App::new(String::new(), life_and_work());
         select(&mut app, "生活");
         keys(&mut app, "dy");
-        assert!(matches!(app.take_job(), Some(Job::Remove { pane: None, .. })));
+        assert!(matches!(app.take_job(), Some(Job::ToHistory { mode: aca_core::session::HistoryMode::Manual, .. })));
         // Windows hide along with the session; the child session stays, flush left as it is once deleted
         assert_eq!(titles(&app), ["子", "工作", "生活二", "私"]);
         assert_eq!(app.all.iter().find(|s| s.title == "子").map(|s| &s.up), Some(&Up::Gone));
@@ -4328,45 +4496,43 @@ mod tests {
         assert_eq!((space(&app, "私"), space(&app, "生活"), app.spaces.group_of("default", "fun")), ('1', 'h', None));
     }
 
-    /// Groups in the registry (fake): the two that have sessions in the list, a child group under fun holding only archived sessions
-    /// (one of them deleted, in the Trash), plus two with no sessions
+    /// One existing History entry and one archived registration under fun/old.
     pub(super) fn deck_groups() -> Vec<groups::Row> {
-        let row = |path: &str, live, archived: &[&str]| groups::Row {
+        let row = |path: &str, main, history, archived: &[&str]| groups::Row {
             profile: "default".into(),
             path: path.into(),
-            live,
+            main,
+            history,
             archived: archived.iter().map(|s| s.to_string()).collect(),
         };
-        vec![row("fun", 4, &[]), row("fun/old", 0, &["id-旧", "id-删过"]), row("work", 1, &[]), row("empty", 0, &[]), row("misc", 0, &[])]
+        vec![
+            row("fun", 4, 0, &[]),
+            row("fun/old", 0, 1, &["id-旧"]),
+            row("work", 1, 0, &[]),
+            row("empty", 0, 0, &[]),
+            row("misc", 0, 0, &[]),
+        ]
     }
 
     fn delete_group(group: &str) -> Job {
         Job::Group(groups::Act::Delete { profile: "default".into(), group: group.into() })
     }
 
-    /// The one handed back once the background has deleted fun: the group, its child groups and the sessions in them (旧 was
-    /// already archived before the delete)
-    pub(super) fn fun_binned() -> Outcome {
-        let rec =
-            |path: &str, order| crate::trash::GroupRec { path: path.into(), order, dir: String::new(), space: None, note: String::new() };
-        let gone =
-            |t: &str, group: &str, archived| crate::trash::Gone { id: format!("id-{t}"), title: t.into(), group: group.into(), archived };
-        let item = crate::trash::Item {
-            id: "x1".into(),
-            at: epoch(),
-            profile: "default".into(),
+    fn fun_deleted() -> Outcome {
+        let groups = ["fun", "fun/old"].map(|path| aca_core::store::Group { path: path.into(), order: 1, ..Default::default() });
+        let moved = ["生活", "生活二", "私", "子"].map(|title| (format!("id-{title}"), format!("token-{title}")));
+        let mut sessions: Vec<_> = moved.iter().map(|(id, _)| (id.clone(), "fun".to_string(), 1)).collect();
+        sessions.extend(["旧", "删过"].map(|title| (format!("id-{title}"), "fun/old".into(), 1)));
+        let snapshot = groups::Deleted {
             group: "fun".into(),
-            groups: vec![rec("fun", 1), rec("fun/old", 1)],
-            sessions: vec![
-                gone("生活", "fun", false),
-                gone("生活二", "fun", false),
-                gone("私", "fun", false),
-                gone("子", "fun", false),
-                gone("旧", "fun/old", true),
-            ],
-            note: None,
+            undo_key: "x1".into(),
+            groups: groups.into(),
+            sessions,
+            start: moved.iter().map(|(id, _)| id.clone()).collect(),
+            moved: moved.into(),
+            ..Default::default()
         };
-        Outcome::Binned { msg: "已删除分组 fun 和里面 4 个会话 · ^Z 撤销".into(), item: Box::new(item) }
+        Outcome::GroupDeleted { msg: "已删除分组 fun，4 个会话移入历史 · ^Z 撤销".into(), snapshot: Box::new(snapshot) }
     }
 
     pub(super) fn without_fun() -> Vec<Session> {
@@ -4477,18 +4643,23 @@ mod tests {
         let mut v = life_and_work();
         v.iter_mut().filter(|s| s.title == "私").for_each(|s| s.state = State::Running);
         let mut app = App::new(String::new(), v).with_groups(deck_groups);
-        let gone = crate::trash::Gone { id: "id-删过".into(), title: "删过".into(), group: "fun/old".into(), archived: false };
-        app.trash.add(crate::trash::Item::session("default", gone)).unwrap();
         jump_to_group(&mut app, "fun");
         press(&mut app, KeyCode::Char('d'));
         assert!(app.job.is_none());
-        // Says what goes with it: what's in the Trash doesn't count; running sessions are noted and started again after a ^Z undo
+        // Only Main sessions will move. Existing History and archived sessions keep their states.
         let Some(Confirm::Group(g)) = &app.confirm else { panic!("没问") };
-        assert_eq!((g.sessions, g.archived, g.busy, g.kids), (5, 1, 1, 1));
+        assert_eq!((g.sessions, g.history, g.archived, g.busy, g.kids), (4, 1, 1, 1, 1));
         assert_eq!(g.running, ["id-生活", "id-子", "id-生活二", "id-私"]);
         shows(
             &reader_rows(&mut app, 100, 30),
-            &["删除分组？", "▾ fun", "同时删除其中 5 个会话（1 个运行中，1 个已归档）", "同时删除 1 个子分组", "y 删除"],
+            &[
+                "删除分组？",
+                "▾ fun",
+                "主列表 4 个会话移入历史（1 个运行中）",
+                "历史 1 个、已归档 1 个，状态不变",
+                "同时删除 1 个子分组",
+                "y 删除",
+            ],
         );
         shows(&reader_rows(&mut app, 46, 30), &["删除分组？", "▾ fun"]);
         // Any other key: not deleted, and says so; Esc says nothing
@@ -4504,14 +4675,15 @@ mod tests {
         assert_eq!(job, delete_group("fun"));
         assert_eq!(titles(&app), ["工作"]);
         shows(&reader_rows(&mut app, 46, 30), &["正在删除分组 fun…"]);
-        app.job_done(&job, fun_binned(), without_fun());
-        assert_eq!(said(&app), "已删除分组 fun 和里面 4 个会话 · ^Z 撤销");
-        assert!(app.trash.has("default", "id-生活") && app.trash.has("default", "id-旧"));
+        app.job_done(&job, fun_deleted(), without_fun());
+        assert_eq!(said(&app), "已删除分组 fun，4 个会话移入历史 · ^Z 撤销");
+        assert!(app.trash.items.is_empty());
+        assert!(matches!(app.undo.last(), Some(Undo::GroupDelete(s)) if s.sessions.len() == 6 && s.moved.len() == 4));
         // ^Z: the whole group comes back, the ones running before the delete start again; highlight on the group's header
         ctrl(&mut app, 'z');
         let job = app.take_job().unwrap();
-        let Job::Restore { item, start } = &job else { panic!("{job:?}") };
-        assert_eq!((item.id.as_str(), start.len()), ("x1", 4));
+        let Job::GroupRestore(snapshot) = &job else { panic!("{job:?}") };
+        assert_eq!((snapshot.undo_key.as_str(), snapshot.start.len()), ("x1", 4));
         app.job_done(&job, Outcome::Done("已恢复分组 fun · 4 个会话".into()), life_and_work());
         assert_eq!(said(&app), "已恢复分组 fun · 4 个会话");
         assert!(!app.trash.has("default", "id-生活"));
@@ -4553,10 +4725,11 @@ mod tests {
         jump_to_group(&mut app, "fun");
         keys(&mut app, "dy");
         let job = app.take_job().unwrap();
-        app.job_done(&job, fun_binned(), without_fun());
-        // The group's record is cleared (a new fun made later won't land in h again), and kept in the Trash entry
+        app.job_done(&job, fun_deleted(), without_fun());
+        // The group's record is cleared (a new fun made later won't land in h again), and kept in the undo step
         assert_eq!(app.spaces.group_of("default", "fun"), None);
-        assert_eq!(app.trash.get("x1").unwrap().groups.iter().map(|g| g.space).collect::<Vec<_>>(), [Some('h'), None]);
+        let Some(Undo::GroupDelete(snapshot)) = app.undo.last() else { panic!() };
+        assert_eq!(snapshot.spaces.iter().map(|(_, space)| *space).collect::<Vec<_>>(), [Some('h'), None]);
         // A while after the delete (the group's sessions are no longer hidden)
         app.vanish.iter_mut().for_each(|v| v.until = Some(Instant::now()));
         let mut v = without_fun();

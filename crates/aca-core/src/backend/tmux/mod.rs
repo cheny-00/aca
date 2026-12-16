@@ -696,7 +696,7 @@ fn parse_live_clients_strict(out: &str) -> Res<Vec<LiveClient>> {
 }
 
 /// Strict `list-clients`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
-pub(super) fn try_clients() -> Res<Vec<Client>> {
+pub fn try_clients() -> Res<Vec<Client>> {
     match run(&["list-clients", "-F", CLIENT_FMT]) {
         Ok(out) => parse_clients_strict(&out),
         Err(err) if is_no_server(&err) => Ok(Vec::new()),

@@ -1,11 +1,4 @@
-//! Trash: the `b` page. What's in it, how long it's kept and deleting for good are in aca-core (`aca_core::trash`). Within 1
-//! day `⏎` on the `b` page brings an entry back, and a fresh deletion can also be undone with `^Z` (see undo.rs). One
-//! deletion is one entry: a group deleted with its sessions is also one entry, and they come back together.
-//!
-//! Restore = recreate the groups as recorded and unarchive (see `Job::Restore` in ops.rs). Deleting for good is done in
-//! passing by the interface as it opens, while it's open (a look on every refresh) and as it exits.
-
-use std::process::{Command, Stdio};
+//! Legacy `b` page. Only explicit actions on this page can permanently delete an old entry.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::{Modifier, Style};
@@ -26,14 +19,6 @@ use crate::theme;
 
 /// At most this many entries on the page; beyond that it scrolls with the highlight
 const SHOWN: usize = 12;
-
-/// When the interface exits: start an `aca ui --purge` to delete expired ones for good. In its own process group and detached
-/// from the terminal, so it finishes even if the popup closes / the terminal drops
-pub fn purge_detached() {
-    let Some(me) = aca_core::agent::self_path() else { return };
-    let _ =
-        aca_core::proc::detach(Command::new(me).args(["ui", "--purge"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()));
-}
 
 /// `b`: the trash. One deleted entry per row, newest on top; `⏎` restores (sessions come back stopped), `d` then `y` deletes for
 /// good now.
@@ -80,6 +65,7 @@ impl Page {
     }
 
     /// Also list the notes deleted on their own: `gone` reads them
+    #[cfg(test)]
     pub fn with_notes(mut self, gone: impl Fn() -> Vec<Note> + 'static) -> Page {
         self.notes = Some(Box::new(gone));
         self.reload();

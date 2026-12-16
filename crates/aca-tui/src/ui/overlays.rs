@@ -40,15 +40,16 @@ impl App {
         if !rows.iter().any(|r| r.path == g) {
             return self.flash(&tr!("「{}」不是已登记的分组", "“{}” isn't a registered group", self.shown(&g)));
         }
-        let archived = rows.iter().flat_map(|r| &r.archived).filter(|id| !self.trash.ids().any(|x| x == id.as_str())).count();
+        let archived = rows.iter().map(|r| r.archived.len()).sum();
         let mine = |s: &&Session| s.sub.is_none() && !s.blank && !s.deck_id.is_empty() && groups::within(&s.group, &g);
         let busy = self.all.iter().filter(mine).filter(|s| s.state == State::Running).count();
-        let running = self.all.iter().filter(mine).filter(|s| !s.state.gone()).map(|s| s.deck_id.clone()).collect();
+        let running = self.all.iter().filter(mine).filter(|s| open(s)).map(|s| s.deck_id.clone()).collect();
         self.confirm = Some(Confirm::Group(GroupRemoval {
             profile: crate::data::REGISTERED.into(),
             group: g,
             kids: rows.len() - 1,
-            sessions: rows.iter().map(|r| r.live).sum::<usize>() + archived,
+            sessions: rows.iter().map(|r| r.main).sum(),
+            history: rows.iter().map(|r| r.history).sum(),
             archived,
             busy,
             running,
@@ -57,7 +58,7 @@ impl App {
 
     /// b: the trash (see trash.rs)
     pub(super) fn open_trash(&mut self) {
-        let page = crate::trash::Page::new(self.trash.clone(), epoch).with_notes(self.book.gone()).with_scratch(self.scratch.clone());
+        let page = crate::trash::Page::new(self.trash.clone(), epoch).with_scratch(self.scratch.clone());
         self.open(Box::new(page));
     }
 

@@ -81,7 +81,8 @@ pub(super) enum Batch {
 impl Batch {
     pub(super) fn job(self, t: Target) -> Job {
         match self {
-            Batch::Remove => Job::Remove { t, pane: None },
+            Batch::Remove if t.id.is_empty() => Job::Remove { t, pane: None },
+            Batch::Remove => Job::ToHistory { t, mode: aca_core::session::HistoryMode::Manual },
             Batch::Stop => Job::Stop { t },
             Batch::Restart => Job::Restart { t, force: false },
         }
@@ -94,9 +95,9 @@ pub(super) struct GroupRemoval {
     pub(super) group: String,
     /// Number of subgroups
     pub(super) kids: usize,
-    /// Number of sessions (including those in subgroups and archived ones; ones in the Trash don't count)
+    /// Main sessions, including subgroups.
     pub(super) sessions: usize,
-    /// How many of them are archived
+    pub(super) history: usize,
     pub(super) archived: usize,
     /// How many of them are still running this turn (removing interrupts them)
     pub(super) busy: usize,
@@ -202,8 +203,7 @@ impl App {
         }
         let Some(s) = self.current() else { return };
         // A plain tmux session row with other windows / panes inside: close only this cell, the lowest-numbered one becomes the head
-        // (tmux's renumber-windows turns #2 into #1). A registered session deletes the whole session: extra windows inside close with
-        // it (the confirm box says how many)
+        // (tmux's renumber-windows turns #2 into #1). History requires exclusive ownership of the registered pane.
         let others = self.all.iter().filter(|x| x.sub.is_some() && x.subagent.is_none() && x.family() == s.name).count();
         let next = match &s.sub {
             None if !s.pane.is_empty() && s.deck_id.is_empty() => self
@@ -1214,6 +1214,14 @@ impl App {
     }
 }
 
+pub(super) fn history_notes() -> Vec<String> {
+    vec![
+        t!("停止运行中的会话，关闭标签页或窗格", "Stop if running and close tabs or panes").into(),
+        t!("移入历史，保留对话，可随时搜索恢复", "Keep chats in History to search and restore").into(),
+        t!("^Z 撤销", "^Z to undo").into(),
+    ]
+}
+
 /// Confirm for delete / restart: delete uses a red box (the state red). First line asks what, then which session, what to watch out for
 /// (attached elsewhere, worktree directory), last the y button; any other key cancels
 pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
@@ -1239,17 +1247,16 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, t!("关闭", "close"))
         }
         Confirm::Remove(r) => {
-            // Say the result first: registered ones go to the Trash, recoverable; plain tmux sessions and Tern tabs are closed for good
-            let mut notes = vec![if r.id.is_empty() {
-                crate::host::adapter_for_key(&r.name).remove_unregistered_note().to_string()
+            let mut notes = if r.id.is_empty() {
+                vec![crate::host::adapter_for_key(&r.name).remove_unregistered_note().to_string()]
             } else {
-                t!("移入回收站，保留 1 天 · b 恢复", "goes to the trash; b brings it back within a day").to_string()
-            }];
+                history_notes()
+            };
             if r.worktree {
                 notes.push(t!("保留 worktree 目录", "the worktree directory stays").to_string());
             }
             if r.others > 0 {
-                notes.push(tr!("同时关闭其中的 {} 个窗口 / 窗格", "{} windows / panes opened inside close too", r.others));
+                notes.push(tr!("另有 {} 个窗口 / 窗格，请先检查", "Check {} other windows / panes first", r.others));
             }
             if r.attached {
                 notes.push(t!("⇄ 在别处打开，将被断开", "⇄ open elsewhere; it will be disconnected").to_string());
@@ -1257,27 +1264,31 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             if r.kids > 0 {
                 notes.push(tr!("{} 个子会话不会删除", "{} child sessions won't be deleted with it", r.kids));
             }
-            (r.name.as_str(), r.title.as_str(), danger, t!("删除会话？", "Delete the session?"), String::new(), notes, t!("删除", "delete"))
+            let head = if r.id.is_empty() {
+                t!("删除会话？", "Delete the session?")
+            } else {
+                t!("从主列表删除会话？", "Move session to History?")
+            };
+            (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, t!("删除", "remove"))
         }
         Confirm::Group(g) => {
             let mut notes = vec![];
             if g.sessions > 0 {
-                let mut also = vec![];
-                if g.busy > 0 {
-                    also.push(tr!("{} 个运行中", "{} running", g.busy));
-                }
-                if g.archived > 0 {
-                    also.push(tr!("{} 个已归档", "{} archived", g.archived));
-                }
-                let also = if also.is_empty() { String::new() } else { tr!("（{}）", " ({})", also.join(t!("，", ", "))) };
-                notes.push(tr!("同时删除其中 {} 个会话{also}", "its sessions are deleted too: {}{also}", g.sessions));
+                notes.push(tr!("主列表 {} 个会话移入历史（{} 个运行中）", "Move {} to History ({} running)", g.sessions, g.busy));
+                notes.push(tr!(
+                    "停止 {} 个已打开的会话，关闭标签页或窗格",
+                    "Stop {} open sessions and close tabs or panes",
+                    g.running.len()
+                ));
+            }
+            if g.history + g.archived > 0 {
+                notes.push(tr!("历史 {} 个、已归档 {} 个，状态不变", "Keep {} in History and {} archived", g.history, g.archived));
             }
             if g.kids > 0 {
                 notes.push(tr!("同时删除 {} 个子分组", "subgroups deleted with it: {}", g.kids));
             }
-            notes.push(
-                t!("移入回收站，保留 1 天 · b 恢复整组", "goes to the trash; b brings the whole group back within a day").to_string(),
-            );
+            notes.push(t!("全部会话上移到上级或根，保留对话", "Move all up one level and keep conversations").into());
+            notes.push(t!("同时删除组笔记 · ^Z 撤销整组", "Remove group notes too · ^Z undoes all").into());
             (
                 g.group.as_str(),
                 group.as_str(),
@@ -1359,7 +1370,7 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             danger,
             t!("删除笔记？", "Delete the note?"),
             String::new(),
-            vec![t!("移入回收站，保留 1 天 · b 恢复", "goes to the trash; b brings it back within a day").to_string()],
+            vec![t!("本次界面关闭前可按 ^Z 撤销", "Undo with ^Z before closing this UI").to_string()],
             t!("删除", "delete"),
         ),
         Confirm::Task { title, .. } => (
@@ -2000,15 +2011,15 @@ mod tests {
     #[test]
     fn d_on_a_registered_session_takes_its_windows_along_and_a_plain_one_only_loses_its_head() {
         let at = |app: &App, t: &str| app.all.iter().any(|s| s.title == t);
-        // Registered session: removes the whole session, other windows in it close too; the confirmation says so
+        // Registered session: warn about extra windows before attempting a guarded History transition.
         let mut app = with_windows();
         reader_rows(&mut app, 120, 30);
         select(&mut app, "闲");
         press(&mut app, KeyCode::Char('d'));
-        shows(&reader_rows(&mut app, 100, 30), &["删除会话？", "同时关闭其中的 2 个窗口 / 窗格", "y 删除"]);
+        shows(&reader_rows(&mut app, 100, 30), &["删除会话？", "另有 2 个窗口 / 窗格，请先检查", "y 删除"]);
         press(&mut app, KeyCode::Char('y'));
         let job = app.take_job().unwrap();
-        assert!(matches!(&job, Job::Remove { t, pane: None } if t.title == "闲"), "{job:?}");
+        assert!(matches!(&job, Job::ToHistory { t, mode: aca_core::session::HistoryMode::Manual } if t.title == "闲"), "{job:?}");
         assert!(!at(&app, "闲") && !at(&app, "htop") && !at(&app, "zsh"));
 
         // Plain tmux session row with other windows inside: closes only the first pane, the next one moves up

@@ -72,7 +72,7 @@ impl App {
         if matches!(self.confirm, Some(Confirm::Answer { .. })) {
             return self.on_answer_key(k);
         }
-        // Confirm: only y counts, any other key (Enter included) cancels — delete can't be undone, restart interrupts it
+        // Confirm: only y counts, any other key (Enter included) cancels
         if let Some(c) = self.confirm.take() {
             let yes = k.code == KeyCode::Char('y');
             // Any key but y means no: Esc is an explicit no, nothing to say; other keys get a line, in case it was pressed by accident
@@ -82,11 +82,12 @@ impl App {
                 Confirm::Remove(r) if yes => {
                     let t = Target { name: r.name, title: r.title, profile: r.profile, id: r.id };
                     // Remove from the list first, without waiting for the background delete (it waits for the process to exit cleanly)
-                    let running = !t.id.is_empty()
-                        && self.all.iter().any(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile && !s.state.gone());
-                    let job = Job::Remove { t: t.clone(), pane: r.pane.map(|(p, _)| p) };
-                    let running = if running { vec![t.id] } else { vec![] };
-                    self.vanish.push(Vanish { job: job.clone(), until: None, running });
+                    let job = if r.pane.is_none() && !t.id.is_empty() {
+                        Batch::Remove.job(t)
+                    } else {
+                        Job::Remove { t, pane: r.pane.map(|(p, _)| p) }
+                    };
+                    self.vanish.push(Vanish { job: job.clone(), until: None });
                     self.job = Some(job);
                     self.drop_vanished();
                     self.apply_pins();
@@ -101,7 +102,7 @@ impl App {
                     }
                     // Remove the group's sessions from the list first, without waiting for the background stop / delete
                     let job = Job::Group(groups::Act::Delete { profile: g.profile, group: g.group });
-                    self.vanish.push(Vanish { job: job.clone(), until: None, running: g.running });
+                    self.vanish.push(Vanish { job: job.clone(), until: None });
                     self.job = Some(job);
                     self.head = None;
                     self.drop_vanished();

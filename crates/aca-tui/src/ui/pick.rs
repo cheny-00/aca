@@ -286,8 +286,9 @@ impl App {
                 add(busy, tr!("{busy} 个正在运行或等待回应，将被中断", "{busy} running or waiting for you; this interrupts them"));
                 add(attached, tr!("⇄ {attached} 个在别处打开，将被断开", "⇄ {attached} open elsewhere; they will be disconnected"));
                 add(worktrees, tr!("保留 {worktrees} 个 worktree 目录", "{worktrees} worktree directories stay"));
-                add(windows, tr!("同时关闭其中的 {windows} 个窗口 / 窗格", "{windows} windows / panes opened inside close too"));
+                add(windows, tr!("另有 {windows} 个窗口 / 窗格，请先检查", "Check {windows} other windows / panes first"));
                 add(kids, tr!("{kids} 个子会话未选中，不会删除", "{kids} child sessions aren't selected and won't be deleted"));
+                notes.splice(0..0, confirm::history_notes());
                 (rows.iter().map(|s| target_of(s)).collect(), true)
             }
             Batch::Stop => {
@@ -317,14 +318,11 @@ impl App {
     }
 
     /// Confirmed d / D / R: run together in the background, multi-select cleared. Deleted ones are hidden from the list first
-    /// (same as d); ones running before deletion are noted, to start again after ^Z undo
     pub(super) fn run_many(&mut self, act: Batch, ts: Vec<Target>) {
         self.drop_picks();
-        let live = |t: &Target| self.all.iter().any(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile && !s.state.gone());
-        let running: Vec<String> = ts.iter().filter(|t| live(t)).map(|t| t.id.clone()).collect();
         let job = Job::Many(ts.into_iter().map(|t| act.job(t)).collect());
         if act == Batch::Remove {
-            self.vanish.push(Vanish { job: job.clone(), until: None, running });
+            self.vanish.push(Vanish { job: job.clone(), until: None });
             self.job = Some(job);
             self.drop_vanished();
             self.apply_pins();
@@ -334,56 +332,39 @@ impl App {
         }
     }
 
-    /// `[idle] remove_after`: ones stopped too long (see `stale`) go to the trash like a v multi-select delete, as one entry,
-    /// ^Z brings them back, the bottom bar says it was automatic. `archived` is archived sessions (not listed) and their last
-    /// activity time. Skips this round while busy or multi-selecting
-    pub(super) fn sweep(&mut self, after: u64, now: u64, archived: Vec<(Target, u64)>) {
+    /// Use a single undo step for one idle round. The worker rechecks every candidate without stopping it.
+    pub(super) fn sweep(&mut self, after: u64, now: u64, times: &StopTimes) {
         if self.job.is_some() || self.doing().is_some() || !self.picked.is_empty() || self.anchor.is_some() {
             return;
         }
-        let ts = self.stale(after, now, archived);
+        let ts = self.stale(after, now, times);
         if ts.is_empty() {
             return;
         }
-        let job = Job::Many(ts.into_iter().map(|t| Job::Remove { t, pane: None }).collect());
-        self.swept = Some((job.clone(), after));
-        self.vanish.push(Vanish { job: job.clone(), until: None, running: vec![] });
+        let job = Job::AutoHistory { ts, after };
+        self.vanish.push(Vanish { job: job.clone(), until: None });
         self.job = Some(job);
         self.drop_vanished();
         self.apply_pins();
         self.rebuild();
     }
 
-    /// Auto-deletable: registered sessions stopped (■ ☾, closed ✕) with no activity for over `after` seconds, not pinned, no note,
-    /// nobody attached, with no child session hanging under them and no extra window inside still running; plus archived ones
-    /// equally long idle, with no note, not pinned (archiving doesn't clear pins; restored they're back in place). Not ones in the trash
-    pub(super) fn stale(&self, after: u64, now: u64, archived: Vec<(Target, u64)>) -> Vec<Target> {
-        // A clock that jumped ahead makes every stopped session look long idle: take none by age this round
-        let newest = self.all.iter().map(|s| s.active_at).chain(archived.iter().map(|(_, at)| *at)).max().unwrap_or(0);
-        if !aca_core::paths::clock_sane(now, newest) {
+    pub(super) fn stale(&self, after: u64, now: u64, times: &StopTimes) -> Vec<Target> {
+        let newest = self.all.iter().map(|s| s.active_at).chain(times.values().map(|&(at, restored)| at.max(restored))).max().unwrap_or(0);
+        if !self.healthy || !aca_core::paths::clock_sane(now, newest) {
             return vec![];
         }
         let hangs = hangs(&self.all);
-        let needed: HashSet<&str> =
-            self.all.iter().filter(|s| open(s)).flat_map(|s| s.ancestors(&hangs).chain(s.sub.as_ref().map(|x| x.parent.as_str()))).collect();
-        let old = |at: u64| now.saturating_sub(at) >= after;
-        let listed = self.all.iter().filter(|s| {
-            s.sub.is_none()
-                && s.subagent.is_none()
-                && !s.blank
-                && !s.deck_id.is_empty()
-                && s.profile == crate::data::REGISTERED
-                && !open(s)
-                && !s.pinned
-                && !s.noted
-                && !s.attached
-                && old(s.active_at)
+        let mut needed: HashSet<&str> = self.all.iter().filter(|s| open(s)).flat_map(|s| s.ancestors(&hangs)).collect();
+        needed.extend(self.all.iter().filter_map(|s| s.sub.as_ref().map(|x| x.parent.as_str())));
+        self.all.iter().filter(|s| {
+            s.stopped_placeholder()
+                && !s.pinned && !s.noted && !s.attached
                 && !needed.contains(s.name.as_str())
-        });
-        let hidden = archived.into_iter().filter(|(t, at)| {
-            old(*at) && self.notes.get(&t.id).is_none() && self.pins.rank(&t.name).is_none() && !self.trash.has(&t.profile, &t.id)
-        });
-        listed.map(target_of).chain(hidden.map(|(t, _)| t)).collect()
+                && times.get(&s.deck_id).is_some_and(|&(at, restored)| {
+                    at > 0 && restored <= at && at <= now && now.saturating_sub(at) >= after
+                })
+        }).map(target_of).collect()
     }
 
     /// m after multi-select: pick a group in fzf, the selected ones move into it together (ones already in it stay)
@@ -536,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn v_stretches_a_range_and_d_deletes_them_together_as_one_trash_entry() {
+    fn v_stretches_a_range_and_d_moves_them_to_history_as_one_step() {
         let mut app = fixture();
         to_scope(&mut app, Scope::Week);
         select(&mut app, "跑");
@@ -554,27 +535,27 @@ mod tests {
         // d: asks first, listing which ones and how many running ones get interrupted; any other key doesn't remove, the
         // selection stays
         press(&mut app, KeyCode::Char('d'));
-        shows(&reader_rows(&mut app, 80, 24), &["删除 3 个会话？", "跑", "闲", "错", "1 个正在运行或等待回应，将被中断", "y 删除"]);
+        shows(
+            &reader_rows(&mut app, 80, 24),
+            &["删除 3 个会话？", "移入历史，保留对话", "^Z 撤销", "跑", "闲", "错", "1 个正在运行或等待回应，将被中断", "y 删除"],
+        );
         press(&mut app, KeyCode::Char('n'));
         assert_eq!((said(&app), app.chosen().len()), ("未删除", 3));
         keys(&mut app, "dy");
         let job = app.take_job().unwrap();
-        assert_eq!(job, many(|t| Job::Remove { t, pane: None }, &["跑", "闲", "错"]));
+        assert_eq!(job, many(|t| Job::ToHistory { t, mode: aca_core::session::HistoryMode::Manual }, &["跑", "闲", "错"]));
         // Selection ends; hidden from the list first, removed together in the background
         assert!(!app.picking());
         assert_eq!(order(&app), ["问", "未读"]);
         assert_eq!(app.doing().as_deref(), Some("正在删除 3 个…"));
-        let gone = |t: &str| crate::trash::Gone { id: format!("id-{t}"), title: t.into(), group: "work".into(), archived: false };
-        let item = crate::trash::Item::sessions("default", vec![gone("跑"), gone("闲"), gone("错")]);
-        let out = Outcome::Binned { msg: format!("已删除{} · ^Z 撤销", item.name()), item: Box::new(item) };
+        let moved = ["跑", "闲", "错"].map(|t| (crate::ui::tests::target(t), true, format!("token-{t}")));
+        let out = Outcome::Historied { msg: "已将「跑」等 3 个移入历史 · ^Z 撤销".into(), moved: moved.to_vec() };
         app.job_done(&job, out, sessions().into_iter().filter(|s| s.group != "work").collect());
-        assert_eq!(said(&app), "已删除「跑」等 3 个 · ^Z 撤销");
-        // One entry in the Trash; ^Z restores them together, ones open before the removal start again (ones stopped on an
-        // error don't count)
-        assert_eq!(app.trash.items(epoch()).len(), 1);
+        assert_eq!(said(&app), "已将「跑」等 3 个移入历史 · ^Z 撤销");
+        assert!(app.trash.items.is_empty());
         ctrl(&mut app, 'z');
-        let Some(Job::Restore { item, start }) = app.take_job() else { panic!("{:?}", app.job) };
-        assert_eq!((item.sessions.len(), start), (3, vec!["id-跑".to_string(), "id-闲".into(), "id-错".into()]));
+        let entries = ["跑", "闲", "错"].into_iter().map(|t| (crate::ui::tests::target(t), true, format!("token-{t}"))).collect();
+        assert_eq!(app.take_job(), Some(Job::FromHistory { entries }));
     }
 
     #[test]

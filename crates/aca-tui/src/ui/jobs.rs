@@ -9,9 +9,6 @@ pub(super) struct Vanish {
     pub(super) job: Job,
     /// Removal finished, hidden until this time; None = still removing
     pub(super) until: Option<Instant>,
-    /// Sessions running before the removal (registered ids; restarted after ^Z undoes it, since once hidden they can't be found in the
-    /// list)
-    pub(super) running: Vec<String>,
 }
 
 impl Vanish {
@@ -31,7 +28,8 @@ impl Vanish {
 fn hides(job: &Job, s: &Session) -> bool {
     match job {
         Job::Remove { pane: Some(p), .. } => s.sub.is_some() && s.pane == *p,
-        Job::Remove { t, pane: None } => s.family() == t.name,
+        Job::ToHistory { t, .. } | Job::Remove { t, pane: None } => s.family() == t.name,
+        Job::AutoHistory { ts, .. } => ts.iter().any(|t| s.family() == t.name),
         Job::Group(a) => a.covers(&s.profile, &s.group),
         Job::Many(jobs) => jobs.iter().any(|j| hides(j, s)),
         _ => false,
@@ -40,7 +38,7 @@ fn hides(job: &Job, s: &Session) -> bool {
 
 fn undone_by(job: &Job, item: &crate::trash::Item) -> bool {
     match job {
-        Job::Remove { t, pane: None } => item.group.is_empty() && item.sessions.iter().any(|g| g.id == t.id),
+        Job::ToHistory { t, .. } | Job::Remove { t, pane: None } => item.group.is_empty() && item.sessions.iter().any(|g| g.id == t.id),
         Job::Group(groups::Act::Delete { group, .. }) => *group == item.group,
         Job::Many(jobs) => jobs.iter().any(|j| undone_by(j, item)),
         _ => false,
@@ -52,7 +50,7 @@ pub(super) fn target_of(s: &Session) -> Target {
     Target { name: s.name.clone(), title: s.title.clone(), profile: s.profile.clone(), id: s.deck_id.clone() }
 }
 
-/// The step of a done job that can be undone (removing sessions into the Trash is recorded separately, see `job_done`). locked: whether
+/// The step of a done job that can be undone (moving sessions to History is recorded separately, see `job_done`). locked: whether
 /// the title lock was on before the rename
 fn undo_of(job: &Job, locked: bool) -> Option<Undo> {
     match job {
@@ -72,7 +70,7 @@ fn undo_of(job: &Job, locked: bool) -> Option<Undo> {
 /// `Vanish`)
 fn deleting(job: &Job) -> bool {
     match job {
-        Job::Remove { .. } | Job::Group(groups::Act::Delete { .. }) => true,
+        Job::ToHistory { .. } | Job::AutoHistory { .. } | Job::Remove { .. } | Job::Group(groups::Act::Delete { .. }) => true,
         Job::Many(jobs) => !jobs.is_empty() && jobs.iter().all(deleting),
         _ => false,
     }
@@ -136,7 +134,7 @@ impl App {
                 j => vec![j],
             })
             .filter_map(|j| match j {
-                Job::Remove { t, pane: None } => Some(t.name.as_str()),
+                Job::ToHistory { t, .. } | Job::Remove { t, pane: None } => Some(t.name.as_str()),
                 _ => None,
             })
             .collect();
@@ -150,16 +148,21 @@ impl App {
     /// Background work done. fresh is the sessions reread afterwards: a restart
     /// changes the tmux session name, so pins, highlight and seen records follow
     pub fn job_done(&mut self, job: &Job, out: Outcome, fresh: Vec<Session>) {
-        let mut was_running = None;
         if deleting(job) {
-            // Deleted (into the trash): hide it a while longer; not deleted: put it back
-            let ok = matches!(out, Outcome::Done(_) | Outcome::Binned { .. });
-            let at = self.vanish.iter().position(|v| v.until.is_none() && v.job == *job);
-            was_running = at.map(|i| self.vanish[i].running.clone());
-            match at {
-                Some(i) if ok => self.vanish[i].until = Some(Instant::now() + GONE_LINGER),
-                Some(i) => drop(self.vanish.remove(i)),
-                None => {}
+            if let Some(i) = self.vanish.iter().position(|v| v.until.is_none() && v.job == *job) {
+                let mut v = self.vanish.remove(i);
+                v.until = Some(Instant::now() + GONE_LINGER);
+                match &out {
+                    // A partial batch must immediately reveal failed or skipped rows.
+                    Outcome::Historied { moved, .. } if !moved.is_empty() => {
+                        v.job = Job::Many(moved.iter().map(|(t, ..)| Batch::Remove.job(t.clone())).collect());
+                        self.vanish.push(v);
+                    }
+                    #[cfg(test)]
+                    Outcome::Binned { .. } => self.vanish.push(v),
+                    Outcome::Done(_) | Outcome::GroupDeleted { .. } => self.vanish.push(v),
+                    _ => {}
+                }
             }
         } else {
             self.busy = None;
@@ -181,48 +184,34 @@ impl App {
         if let Some((_, u, msg)) = self.reverting.take_if(|(j, ..)| j == job) {
             return self.reverted(job, u, msg, out, fresh);
         }
-        // Done and undoable: record a step
-        // What it was like before (running or not, title locked or not)
-        let (running, locked) = self
+        let locked = self
             .all
             .iter()
             .find(|s| s.sub.is_none() && job.target().is_some_and(|t| s.deck_id == t.id && s.profile == t.profile))
-            .map_or((false, true), |s| (!s.state.gone(), s.locked));
-        let running = match (was_running, job.target()) {
-            (Some(v), _) => v,
-            (None, Some(t)) if running => vec![t.id.clone()],
-            _ => vec![],
-        };
-        let mut out = out;
-        // Deleted by auto-cleanup: say it was automatic and stopped for how long
-        if let Some((_, after)) = self.swept.take_if(|(j, _)| j == job)
-            && let Outcome::Binned { msg, item } = &mut out
-        {
-            let (age, who) = (crate::print::age(after), item.name());
-            *msg = tr!("已自动删除停止超过 {age} 的{who} · ^Z 撤销", "auto-deleted {who}, stopped over {age} · ^Z undoes");
-        }
-        // A session / group deleted with d went to the trash: record the entry (no longer listed), ^Z brings it back
-        if let Outcome::Binned { item, .. } = &mut out {
-            let mut item = *std::mem::take(item);
-            // The group's recorded workspace: restored as before when brought back (its notes went with this entry in the
-            // registry, see `groups::job`)
-            for g in &mut item.groups {
-                g.space = self.spaces.group_of(&item.profile, &g.path);
+            .is_none_or(|s| s.locked);
+        let out = match out {
+            #[cfg(test)]
+            Outcome::Binned { msg, item } => {
+                self.remember(Undo::Bin { id: item.id.clone(), label: item.name(), start: vec![] });
+                self.trash.items.push(*item);
+                Outcome::Done(msg)
             }
-            let u = Undo::Bin { id: item.id.clone(), label: item.name(), start: running };
-            let gone = item.groups.clone();
-            match self.trash.add(item) {
-                Ok(()) => {
-                    self.remember(u);
-                    // The group's records are cleared: a later group of the same name shouldn't land in the old place
-                    if !gone.is_empty() {
-                        let profile = crate::data::REGISTERED;
-                        let _ = self.spaces.forget_groups(&|p, g| p == profile && gone.iter().any(|x| x.path == g));
-                    }
+            Outcome::Historied { msg, moved } => {
+                if !moved.is_empty() {
+                    self.remember(Undo::ToHistory { entries: moved });
                 }
-                Err(e) => out = Outcome::Failed(tr!("已删除,但未能记入回收站:{e}", "deleted, but the trash didn't record it: {e}")),
+                Outcome::Done(msg)
             }
-        }
+            Outcome::GroupDeleted { msg, mut snapshot } => {
+                let profile = crate::data::REGISTERED;
+                snapshot.spaces =
+                    snapshot.groups.iter().map(|g| ((profile.into(), g.path.clone()), self.spaces.group_of(profile, &g.path))).collect();
+                let _ = self.spaces.forget_groups(&|p, g| p == profile && snapshot.groups.iter().any(|x| x.path == g));
+                self.remember(Undo::GroupDelete(snapshot));
+                Outcome::Done(msg)
+            }
+            other => other,
+        };
         // An entry in the trash was brought back / deleted for real
         match (job, &out) {
             (Job::Restore { item, .. }, Outcome::Done(m)) => return self.restored(item, fresh, m),
@@ -290,8 +279,11 @@ impl App {
         self.reload_overlays();
         self.reload_settings();
         match out {
-            Outcome::Done(m) | Outcome::Failed(m) | Outcome::Binned { msg: m, .. } if !m.is_empty() => self.flash(&m),
-            Outcome::Done(_) | Outcome::Failed(_) | Outcome::Binned { .. } => {}
+            Outcome::Done(m) | Outcome::Failed(m) if !m.is_empty() => self.flash(&m),
+            Outcome::Done(_) | Outcome::Failed(_) => {}
+            #[cfg(test)]
+            Outcome::Binned { .. } => unreachable!(),
+            Outcome::Historied { .. } | Outcome::GroupDeleted { .. } => unreachable!(),
             Outcome::Many(outs) => {
                 if let Job::Many(jobs) = job {
                     self.flash(&ops::many_msg(jobs, &outs));
@@ -523,6 +515,22 @@ impl App {
                 self.flash(&m);
                 self.apply_pins();
             }
+            Undo::NoteDelete { id, name, group } => match self.book.unbin(&id) {
+                Ok(()) => {
+                    if self.group.as_deref() == Some(&group) {
+                        self.note_at = Some(id);
+                    }
+                    self.apply_pins();
+                    self.flash(&tr!("已恢复笔记「{}」", "restored note “{}”", short(&name)));
+                }
+                Err(e) => {
+                    self.undo.push(u);
+                    self.flash(&tr!("恢复失败:{e}", "restore failed: {e}"));
+                }
+            },
+            Undo::ToHistory { entries } => self.revert(Job::FromHistory { entries }, u, None),
+            Undo::GroupDelete(snapshot) => self.revert(Job::GroupRestore(snapshot), u, None),
+            #[cfg(test)]
             Undo::Bin { id, label, start } => {
                 self.trash.reload();
                 let Some(item) = self.trash.get(&id).cloned() else {
@@ -662,6 +670,24 @@ impl App {
                 if let Job::Restore { item, .. } = job {
                     return self.restored(item, fresh, &msg.unwrap_or(m));
                 }
+                if let Job::GroupRestore(snapshot) = job {
+                    self.vanish.retain(|v| !matches!(&v.job, Job::Group(groups::Act::Delete { group, .. }) if *group == snapshot.group));
+                    let keep = self.keep_marks();
+                    let _ = self.spaces.assign(&[], &snapshot.spaces, &keep);
+                    self.set_sessions(fresh);
+                    if let Some(p) = self.head_pos(&snapshot.group) {
+                        self.select_head(p);
+                    }
+                    return self.flash(&m);
+                }
+                if let Job::FromHistory { entries } = job {
+                    let restored = |id: &str| entries.iter().any(|(t, _, _)| t.id == id);
+                    self.vanish
+                        .retain(|v| !matches!(&v.job, Job::Many(jobs) if jobs.iter().filter_map(Job::target).any(|t| restored(&t.id))));
+                    if let Some(s) = fresh.iter().find(|s| s.sub.is_none() && restored(&s.deck_id)) {
+                        self.selected = Some(s.name.clone());
+                    }
+                }
                 // The highlight goes to the one brought back
                 if let Some(t) = u.target()
                     && let Some(s) = fresh.iter().find(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile)
@@ -687,7 +713,12 @@ impl App {
                     _ => ops::many_msg(jobs, &outs),
                 }
             }
-            Outcome::Made { msg, .. } | Outcome::Handed { msg, .. } | Outcome::Binned { msg, .. } => msg,
+            #[cfg(test)]
+            Outcome::Binned { msg, .. } => msg,
+            Outcome::Made { msg, .. }
+            | Outcome::Handed { msg, .. }
+            | Outcome::GroupDeleted { msg, .. }
+            | Outcome::Historied { msg, .. } => msg,
         };
         self.set_sessions(fresh);
         self.flash(&m);

@@ -301,7 +301,7 @@ fn try_world() -> Res<World> {
 }
 
 /// The same, with the connected apps (`clients`) too
-pub(crate) fn read_world(clients: bool) -> Res<World> {
+pub fn read_world(clients: bool) -> Res<World> {
     let out = lua(WORLD, &json!({ "clients": clients }))?;
     let w: World =
         serde_json::from_str(&out).map_err(|e| tr!("rex 给出的会话列表无法读取:{}", "can't read the sessions rex gave: {}", e))?;

@@ -10,7 +10,7 @@ pub enum HistoryMode {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToHistoryOutcome {
-    Moved { id: String, history_at: u64, token: String },
+    Moved { id: String, history_at: u64, token: String, was_running: bool },
     Skipped,
 }
 
@@ -125,6 +125,19 @@ fn check_mark(id: &str, mark: &runtime::BackendState, marks: &[(String, runtime:
         return Err(location_conflict(id));
     }
     Ok(())
+}
+
+/// Recheck a legacy placeholder under the lifecycle lock before starting its clock.
+pub fn observe_stopped(store: &Store, id: &str, now: u64) -> Res<u64> {
+    let (_guard, s) = lock_registered(store, id)?;
+    if s.id != id || s.archived != 0 || s.history != 0 {
+        return Ok(0);
+    }
+    let run = runtime::try_load(id)?;
+    if run.stopped_at != 0 || panes(id, &run)?.iter().any(|(_, p)| !p.dead) {
+        return Ok(run.stopped_at);
+    }
+    Ok(runtime::ensure_stopped_at(id, now))
 }
 
 fn old_enough(s: &Session, r: &Run, now: u64, min_stopped_secs: u64) -> bool {
@@ -261,7 +274,7 @@ pub fn to_history(store: &Store, cfg: &Config, key: &str, mode: HistoryMode) -> 
         return Ok(Skipped);
     }
     event::emit("session.historied", &s.id, json!({ "history_at": now }));
-    Ok(ToHistoryOutcome::Moved { id: s.id, history_at: now, token })
+    Ok(ToHistoryOutcome::Moved { id: s.id, history_at: now, token, was_running: stopped })
 }
 
 pub fn from_history(store: &Store, key: &str, expected_token: Option<&str>) -> Res<()> {
