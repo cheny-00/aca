@@ -1502,8 +1502,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let gone = restored.is_err() || crate::exitlog::gone();
     if gone {
         crate::exitlog::term_gone(res.as_ref().err(), restored.as_ref().err());
-    }
-    if gone {
+        // `Terminal::drop` calls `show_cursor()` and `eprintln!`s on error, which panics on a closed PTY.
+        std::mem::forget(terminal);
         return Ok(());
     }
     if accounts.is_none() && app.relaunch && res.is_ok() {
