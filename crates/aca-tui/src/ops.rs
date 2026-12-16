@@ -66,6 +66,8 @@ pub enum Job {
     /// An account picked in X's box: switch to it, restart in place, resume this conversation (see `session::rehome`).
     /// to is "tool:account", label is the name shown in the menu
     Rehome { t: Target, to: String, label: String },
+    /// B: migrate a registered session between backends (Tern ↔ tmux, resuming its conversation on the target backend)
+    Hop { t: Target, to: aca_core::backend::Kind },
     /// A: adopt an ordinary tmux session (not started by aca), registering it as shown in the confirmation (see `aca_core::adopt`)
     Adopt { t: Target, plan: Box<aca_core::adopt::Plan> },
     /// `^Z`: undo a stop (start it again)
@@ -186,6 +188,7 @@ impl Job {
             | Job::Order { t, .. }
             | Job::Handoff { t, .. }
             | Job::Rehome { t, .. }
+            | Job::Hop { t, .. }
             | Job::Adopt { t, .. }
             | Job::Revive { t, .. } => t,
             Job::GroupOrder { .. }
@@ -220,6 +223,7 @@ impl Job {
             Job::GroupOrder { group, .. } => tr!("正在移动分组 {}…", "moving group {}…", short(group)),
             Job::Handoff { t, .. } => tr!("正在交接「{}」…", "handing off “{}”…", short(&t.title)),
             Job::Rehome { t, label, .. } => tr!("正在将「{}」切换到 {label}…", "moving “{}” to {label}…", short(&t.title)),
+            Job::Hop { t, to } => tr!("正在将「{}」切到 {}…", "moving “{}” to {}…", short(&t.title), to.as_str()),
             Job::Adopt { t, .. } => tr!("正在接管「{}」…", "adopting “{}”…", short(&t.title)),
             Job::Revive { t, .. } => tr!("正在撤销「{}」…", "undoing “{}”…", short(&t.title)),
             Job::Restore { item, .. } => tr!("正在恢复{}…", "restoring {}…", item.name()),
@@ -324,14 +328,24 @@ pub fn run(job: &Job) -> Outcome {
             Ok(()) => Outcome::Done(tr!("已重启「{}」", "restarted “{}”", short(&t.title))),
             Err(e) => Outcome::Failed(tr!("重启失败:{e}", "restart failed: {e}")),
         },
-        Job::Rename { t, to, unlock } => match session::rename(&store, &t.id, to) {
-            Ok(_) if *unlock => match session::unlock(&store, &t.id) {
-                Ok(()) => Outcome::Done(tr!("已改名为「{}」", "renamed to “{}”", short(to))),
-                Err(e) => Outcome::Failed(tr!("已重命名,但解锁失败:{e}", "renamed, but unlocking failed: {e}")),
-            },
-            Ok(_) => Outcome::Done(tr!("已改名为「{}」", "renamed to “{}”", short(to))),
-            Err(e) => Outcome::Failed(tr!("改名失败:{e}", "rename failed: {e}")),
-        },
+        Job::Rename { t, to, unlock } => {
+            if t.id.is_empty()
+                && let Some(block) = t.name.strip_prefix("tern:")
+            {
+                return match aca_core::backend::tern::rename_block(block, to) {
+                    Ok(()) => Outcome::Done(tr!("已改名为「{}」", "renamed to “{}”", short(to))),
+                    Err(e) => Outcome::Failed(tr!("改名失败:{e}", "rename failed: {e}")),
+                };
+            }
+            match session::rename(&store, &t.id, to) {
+                Ok(_) if *unlock => match session::unlock(&store, &t.id) {
+                    Ok(()) => Outcome::Done(tr!("已改名为「{}」", "renamed to “{}”", short(to))),
+                    Err(e) => Outcome::Failed(tr!("已重命名,但解锁失败:{e}", "renamed, but unlocking failed: {e}")),
+                },
+                Ok(_) => Outcome::Done(tr!("已改名为「{}」", "renamed to “{}”", short(to))),
+                Err(e) => Outcome::Failed(tr!("改名失败:{e}", "rename failed: {e}")),
+            }
+        }
         Job::Move { t, to, groups, home, .. } => {
             // Differing only in case counts as the same: move into the existing one
             let (path, made) = match groups.iter().find(|g| g.eq_ignore_ascii_case(to)) {
@@ -368,7 +382,14 @@ pub fn run(job: &Job) -> Outcome {
         },
         Job::Send { t, pane, text, .. } => {
             let sent = match t.id.as_str() {
-                "" => crate::data::send_into(pane, text).map_err(String::from),
+                "" => {
+                    let kind = if t.name.starts_with("tern:") || (!pane.is_empty() && pane.chars().all(|c| c.is_ascii_digit())) {
+                        aca_core::backend::Kind::Tern
+                    } else {
+                        aca_core::backend::Kind::Tmux
+                    };
+                    crate::data::send_into_on(kind, pane, text).map_err(String::from)
+                }
                 id => match session::say(&store, &cfg, id, text) {
                     Ok(()) => Ok(()),
                     Err(Unsent::Asking) => return Outcome::Failed(asking_msg()),
@@ -424,6 +445,10 @@ pub fn run(job: &Job) -> Outcome {
                 Outcome::Done(msg)
             }
             Err(e) => Outcome::Failed(tr!("换账号失败:{e}", "switching accounts failed: {e}")),
+        },
+        Job::Hop { t, to } => match session::hop(&store, &cfg, &t.id, *to) {
+            Ok(_) => Outcome::Done(tr!("已将「{}」切到 {}", "moved “{}” to {}", short(&t.title), to.as_str())),
+            Err(e) => Outcome::Failed(tr!("切换后端失败:{e}", "switching backend failed: {e}")),
         },
         Job::Adopt { plan, .. } => match aca_core::adopt::apply(&store, plan) {
             // The process was left alone and doesn't carry aca's hooks yet: only a restart gives it unread (finished, not seen)

@@ -188,6 +188,46 @@ fn who_cell(s: &Session) -> String {
     if s.within.is_empty() { who } else { format!("{who}@{}", s.within) }
 }
 
+/// Compact host/backend tag for a list row:
+/// - Empty when synthetic (`backend == None` and `host` is empty/local).
+/// - When every listed session is local: `"tern"` / `"tmux"` / `"rex"` when live; empty when stopped.
+/// - When any listed session has a non-local host: `"host:backend"` (or `"host"` when stopped).
+pub(super) fn backend_cell(s: &Session, any_remote: bool) -> (String, Style) {
+    let remote = !s.host.is_empty() && s.host != "local";
+    let b = s.backend.map(|k| k.as_str()).unwrap_or("");
+    let text = if any_remote {
+        let h = if s.host.is_empty() { "local" } else { s.host.as_str() };
+        if b.is_empty() {
+            if remote { h.to_string() } else { String::new() }
+        } else {
+            format!("{h}:{b}")
+        }
+    } else {
+        b.to_string()
+    };
+    let style = match s.backend {
+        Some(aca_core::backend::Kind::Tern) => Style::new().fg(theme::pal().accent),
+        _ => dim(),
+    };
+    (text, style)
+}
+
+/// Column width for the host/backend badge on this view (0 when no session carries backend/remote metadata or screen is very narrow).
+fn backend_col(view: &[&Session], width: usize) -> (usize, bool) {
+    if width < 32 {
+        return (0, false);
+    }
+    let any_remote = view.iter().any(|s| s.subagent.is_none() && !s.blank && !s.host.is_empty() && s.host != "local");
+    let w = view
+        .iter()
+        .filter(|s| s.subagent.is_none() && !s.blank)
+        .map(|s| backend_cell(s, any_remote).0.width())
+        .max()
+        .unwrap_or(0)
+        .min(16);
+    (w, any_remote)
+}
+
 /// One list item: a session (its index in the visible list) or a section header (pos = None)
 pub struct Row {
     pub pos: Option<usize>,
@@ -261,9 +301,11 @@ pub(super) fn list_rows_keyed(
     // A wide list has a note column at the end of each row (see `row_note`): the title column leaves it room
     let fit = if width > WIDE_LIST { fit.min((width / 3).max(40)) } else { fit };
     // On the desktop a header's number ends where the sessions' times end: a row's width up to there (see `row_segments`: its
-    // number, the icon, the title column, marks, the account and the time)
+    // number, the icon, the title column, marks, the account, the backend tag and the time)
+    let (backend_w, any_remote) = backend_col(view, width);
+    let backend_cols = if backend_w > 0 { backend_w + 1 } else { 0 };
     let edge = {
-        let tail_w = 2 + 1 + if who_w > 0 { who_w + 1 } else { 0 } + crate::data::age_w() + 1;
+        let tail_w = 2 + 1 + if who_w > 0 { who_w + 1 } else { 0 } + backend_cols + crate::data::age_w() + 1;
         4 + 2 + width.saturating_sub(4 + 2 + tail_w).max(8).min(fit) + tail_w - 1
     };
     let pinned = view.iter().filter(|s| s.pinned && s.sub.is_none() && !s.blank).count();
@@ -308,8 +350,8 @@ pub(super) fn list_rows_keyed(
                     let mark = router.or_else(|| own.then(|| (SCRATCH, group_style())));
                     let name = group_shown(&s.group, s.scratch);
                     let line = match desk {
-                        true => desk_section_line(&name, n, s.group_noted, edge, hint, mark),
-                        false => section_line(&name, n, s.group_noted, width, hint, mark),
+                        true => desk_section_line(&name, n, s.group_noted, s.group_private, edge, hint, mark),
+                        false => section_line(&name, n, s.group_noted, s.group_private, width, hint, mark),
                     };
                     (line, Some(pos))
                 }
@@ -326,7 +368,11 @@ pub(super) fn list_rows_keyed(
             (None, false) => vec![("  ".into(), Style::new())],
         };
         let (tree, cont) = &trees[pos];
-        rows.push(Row { pos: Some(pos), head: None, lines: row_segments(lead, s, width, who_w, tree, cont, fit) });
+        rows.push(Row {
+            pos: Some(pos),
+            head: None,
+            lines: row_segments(lead, s, width, who_w, backend_w, any_remote, tree, cont, fit),
+        });
     }
     rows
 }
@@ -406,9 +452,14 @@ fn group_style() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-/// The ✎ at the end of group headers: the group has a note
-fn note_mark(noted: bool) -> (String, Style) {
-    (if noted { " ✎" } else { "" }.into(), theme::warn())
+/// Marks at the end of group headers: 🔒 when the group is effectively private, ✎ when it has a note
+fn group_marks(noted: bool, private: bool) -> (String, Style) {
+    match (private, noted) {
+        (true, true) => (" 🔒 ✎".into(), theme::warn()),
+        (true, false) => (" 🔒".into(), dim()),
+        (false, true) => (" ✎".into(), theme::warn()),
+        (false, false) => (String::new(), theme::warn()),
+    }
 }
 
 /// Hint letters: already typed on gray, still to type on yellow (as in agent-deck), padded to two cells
@@ -469,6 +520,7 @@ fn section_line(
     name: &str,
     n: usize,
     noted: bool,
+    private: bool,
     width: usize,
     hint: Option<Vec<(String, Style)>>,
     mark: Option<(&str, Style)>,
@@ -480,7 +532,7 @@ fn section_line(
         (None, None) => vec![(" ▾ ".into(), theme::faint())],
     };
     let count = format!("  {n}");
-    let note = note_mark(noted);
+    let note = group_marks(noted, private);
     let name = clip(name, width.saturating_sub(4 + count.width() + note.0.width())).trim_end().to_string();
     v.extend([(name, group_style()), (count, dim()), note]);
     v
@@ -495,6 +547,7 @@ fn desk_section_line(
     name: &str,
     n: usize,
     noted: bool,
+    private: bool,
     edge: usize,
     hint: Option<Vec<(String, Style)>>,
     mark: Option<(&str, Style)>,
@@ -504,7 +557,7 @@ fn desk_section_line(
         (None, Some((m, st))) => vec![(" ".into(), Style::new()), (format!("{m} "), st)],
         (None, None) => vec![("   ".into(), Style::new())],
     };
-    headed(lead, (name, group_style()), note_mark(noted), n, edge)
+    headed(lead, (name, group_style()), group_marks(noted, private), n, edge)
 }
 
 /// A header row: what leads it, the name (cut when it doesn't fit), a mark right after it, then the number ending at `edge`
@@ -534,11 +587,14 @@ fn pinned_line(desk: Option<(usize, usize)>) -> Vec<(String, Style)> {
 /// `who_w`: account column width, 0 = not shown (when there isn't a single registered session)
 /// `tree` / `cont`: the branch before the icon, the vertical bar on the continuation line (see tree_marks)
 /// `fit`: the title column is at most this wide (branch and window number included), usize::MAX = take it all
+#[allow(clippy::too_many_arguments)]
 fn row_segments(
     lead: Vec<(String, Style)>,
     s: &Session,
     width: usize,
     who_w: usize,
+    backend_w: usize,
+    any_remote: bool,
     tree: &str,
     cont: &str,
     fit: usize,
@@ -553,7 +609,8 @@ fn row_segments(
     let age_w = crate::data::age_w();
     let when = format!("{}{when}", " ".repeat(age_w.saturating_sub(when.width())));
     let who_cols = if who_w > 0 { who_w + 1 } else { 0 };
-    let tail_w = 2 + 1 + who_cols + age_w + 1;
+    let backend_cols = if backend_w > 0 { backend_w + 1 } else { 0 };
+    let tail_w = 2 + 1 + who_cols + backend_cols + age_w + 1;
     let pre = tree;
     let loc = row_loc(s);
     let badge = agents_badge(s);
@@ -611,9 +668,12 @@ fn row_segments(
         (format!("{flags:<2}"), flag_style),
         swatch,
         (if who_cols > 0 { format!("{} ", clip(&who, who_w)) } else { String::new() }, dim()),
-        (when, dim()),
-        (" ".into(), Style::new()),
     ]);
+    if backend_cols > 0 {
+        let (b_text, b_style) = if own { backend_cell(s, any_remote) } else { (String::new(), dim()) };
+        first.push((format!("{} ", clip(&b_text, backend_w)), b_style));
+    }
+    first.extend([(when, dim()), (" ".into(), Style::new())]);
     let mut lines = vec![first];
     // What's worth reading about it: on a wide list at the end of the row, a column of its own; otherwise a line below, aligned with
     // the title. The key after an error is kept whole, the text is cut
@@ -1060,6 +1120,19 @@ pub(super) fn preview_head(
     }
     pieces.extend(tail);
     let mut out = vec![fit_line([vec![(word, sty)], pieces].concat(), w)];
+    if !s.host.is_empty() || s.backend.is_some() || s.last_backend.is_some() {
+        let host = if s.host.is_empty() { "local" } else { s.host.as_str() };
+        let (b_label, b_val, b_style) = match (s.backend, s.last_backend) {
+            (Some(k), _) => (
+                t!("后端", "backend"),
+                k.as_str().to_string(),
+                if k == aca_core::backend::Kind::Tern { Style::new().fg(theme::pal().accent) } else { dim() },
+            ),
+            (None, Some(k)) => (t!("上次后端", "last backend"), k.as_str().to_string(), dim()),
+            (None, None) => (t!("后端", "backend"), t!("已停止", "stopped").to_string(), dim()),
+        };
+        out.push(fit_line(vec![(tr!("主机 {host} · {b_label} ", "host {host} · {b_label} "), dim()), (b_val, b_style)], w));
+    }
     if let Some(x) = &s.sub {
         let kind = if x.split { t!("拆分的窗格", "split pane") } else { t!("窗口", "window") };
         out.push(Line::styled(
@@ -1890,6 +1963,7 @@ mod tests {
             pinned: false,
             noted: false,
             group_noted: false,
+            group_private: false,
             space: spaces::HOME,
             dir: String::new(),
             profile: String::new(),
@@ -1919,6 +1993,9 @@ mod tests {
             scratch: 0,
             ticket: String::new(),
             thread: vec![],
+            host: String::new(),
+            backend: None,
+            last_backend: None,
             blank: false,
         }
     }
@@ -2204,5 +2281,30 @@ mod tests {
         rest.extend(JUMP_CHARS.chars());
         rest.sort();
         assert_eq!(rest.into_iter().collect::<String>(), "abcdefghijklmnopqrstuvwxyz");
+    }
+
+    #[test]
+    fn list_and_preview_show_host_and_backend_and_private_group_lock() {
+        let mut s1 = mk("本地Tern", "secret", State::Idle, 10);
+        s1.host = "local".into();
+        s1.backend = Some(aca_core::backend::Kind::Tern);
+        s1.group_private = true;
+        let mut s2 = mk("远端Tmux", "work", State::Running, 20);
+        s2.host = "gpu01".into();
+        s2.backend = Some(aca_core::backend::Kind::Tmux);
+        let mut app = App::new(String::new(), vec![s1, s2]);
+        let mut t = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..110).map(|x| t.backend().buffer()[(x, y)].symbol()).collect::<String>())
+            .collect();
+        let full = rows.join("\n");
+        // Remote host causes list rows to show host:backend for non-local rows and local:backend for local rows
+        assert!(full.contains("gpu01:tmux"), "expected gpu01:tmux in rendered list:\n{full}");
+        assert!(full.contains("local:tern"), "expected local:tern in rendered list:\n{full}");
+        // Private group row shows lock icon
+        assert!(full.contains("🔒"), "expected private group lock badge in rendered list:\n{full}");
+        // Preview header includes host and backend metadata
+        assert!(full.contains("gpu01") && full.contains("·") && full.contains("tmux"), "expected host · backend in preview header:\n{full}");
     }
 }

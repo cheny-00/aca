@@ -190,7 +190,9 @@ Creating, taking over
             running or needs you the box says switching interrupts the turn. The new account's cache is cold:
             the first turn writes the whole context again. A session stopped by quota or login shows the error and
             "X switch account" under its row. Same as aca restart <id> --as ACCOUNT
-  A         adopt: register an ordinary tmux session (not started by aca: by hand, by agent-deck) as aca's, without
+  B         switch backend: migrate a registered session between Tern and tmux (asks first; y restarts and resumes on the target backend)
+  I         group visibility (on a group heading / rail row, owner-only): toggle between share and private (private groups show 🔒)
+  A         adopt: register an ordinary tmux session or Tern tab (not started by aca: by hand, by agent-deck) as aca's, without
             stopping it. A confirmation shows which agent, which account, which conversation it recognized and what the
             session will be renamed to; only y adopts. Same as aca adopt (what it recognizes and what to watch out for
             afterwards: aca help adopt). Once adopted it can be renamed, moved, restarted, forked

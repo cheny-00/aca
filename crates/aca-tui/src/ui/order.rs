@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// Backend filter choices appended at the end of `F` when live backend metadata is present.
+pub(super) const BACKEND_PICKS: [(char, aca_core::backend::Kind); 2] =
+    [('t', aca_core::backend::Kind::Tern), ('m', aca_core::backend::Kind::Tmux)];
+
 impl App {
     /// Switch to showing only this group (None = all groups). The highlight goes to the row it was on when that place was
     /// left, the first row if it never was there (or that session is gone). With no rail on screen to show where the list is
@@ -39,30 +43,51 @@ impl App {
         self.rebuild();
     }
 
-    /// `F`: the small only-one-state list. The highlight is on the state picked now (on all, the top row, if none)
+    /// `F`: the small only-one-state list. The highlight is on the state picked now (or backend filter, else all at row 0)
     pub(super) fn open_only_menu(&mut self) {
         self.digits.clear();
-        self.only_menu = Some(self.status.and_then(|p| PICKS.iter().position(|&x| x == p)).unwrap_or(0));
+        let at = self
+            .status
+            .and_then(|p| PICKS.iter().position(|&x| x == p))
+            .or_else(|| {
+                self.has_backend_choices()
+                    .then(|| self.backend_filter.and_then(|k| BACKEND_PICKS.iter().position(|&(_, b)| b == k)).map(|i| PICKS.len() + i))
+                    .flatten()
+            })
+            .unwrap_or(0);
+        self.only_menu = Some(at);
     }
 
     /// In the only-state list: ↑↓ j k pick, ⏎ shows only it (on the one already picked = cancel), the key at the start of a row picks
     /// directly (the same one again = cancel); Esc / F / q close
     pub(super) fn on_only_menu_key(&mut self, k: KeyEvent) {
         let Some(sel) = self.only_menu else { return };
-        let n = PICKS.len();
+        let n = PICKS.len() + if self.has_backend_choices() { BACKEND_PICKS.len() } else { 0 };
         let choose = |me: &mut Self, p: Pick| {
             me.only_menu = None;
             me.toggle_status(p);
+        };
+        let choose_backend = |me: &mut Self, kind: aca_core::backend::Kind| {
+            me.only_menu = None;
+            me.toggle_backend_filter(kind);
         };
         match k.code {
             KeyCode::Char('?') if !k.modifiers.contains(KeyModifiers::CONTROL) => self.open_sheet(&super::screen::only_keys()),
             KeyCode::Down | KeyCode::Char('j') => self.only_menu = Some((sel + 1) % n),
             KeyCode::Up | KeyCode::Char('k') => self.only_menu = Some((sel + n - 1) % n),
-            KeyCode::Enter => choose(self, PICKS[sel]),
+            KeyCode::Enter => {
+                if sel < PICKS.len() {
+                    choose(self, PICKS[sel]);
+                } else if let Some(&(_, kind)) = BACKEND_PICKS.get(sel - PICKS.len()) {
+                    choose_backend(self, kind);
+                }
+            }
             KeyCode::Esc | KeyCode::Char('F' | 'q') => self.only_menu = None,
             KeyCode::Char(c) => {
                 if let Some(&p) = PICKS.iter().find(|p| p.label().0 == c) {
                     choose(self, p);
+                } else if let Some(&(_, kind)) = BACKEND_PICKS.iter().find(|&&(key, _)| key == c) {
+                    choose_backend(self, kind);
                 }
             }
             _ => {}

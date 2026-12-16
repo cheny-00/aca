@@ -85,10 +85,25 @@ fn config_bad() -> Vec<String> {
     [theme::problems(), crate::config::problems()].concat()
 }
 
-/// Focus events are needed only when managing the input method (desktop);
+/// True when `aca-tui` is running in Tern resident mode (focus events are always kept on so the background refresher pauses
+/// while you work in another Tern tab and refreshes immediately when Ctrl+Q brings you back).
+static TERN_RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Removes the per-window resident `aca-tui` marker on exit (normal, error, or unwind).
+struct TuiHomeGuard(Option<String>);
+
+impl Drop for TuiHomeGuard {
+    fn drop(&mut self) {
+        if let Some(pane) = self.0.as_deref() {
+            aca_core::backend::tern::unregister_tui_home(pane);
+        }
+    }
+}
+
+/// Focus events are needed when managing the input method (desktop) or running resident inside Tern;
 /// turned off before handing over the terminal, since programs inside don't know them
 fn focus_events(on: bool) {
-    if crate::ime::active() {
+    if crate::ime::active() || TERN_RESIDENT.load(Ordering::Relaxed) {
         let _ = if on { execute!(stdout(), EnableFocusChange) } else { execute!(stdout(), DisableFocusChange) };
     }
 }
@@ -263,6 +278,12 @@ fn yazi_blocked(dir: &str) -> Option<String> {
 /// focus events and mouse, leave full screen and raw mode. Don't touch the input method: its lock may be held by the code that failed
 /// (ime::Guard switches back on exit)
 fn release_terminal() -> std::io::Result<()> {
+    if TERN_RESIDENT.load(Ordering::Relaxed)
+        && let Ok(pane) = std::env::var("TERN_PANE")
+        && !pane.is_empty()
+    {
+        aca_core::backend::tern::unregister_tui_home(&pane);
+    }
     kbd(false);
     // A frame cut short by the error never sent its end of sync (see `frame`): end it, or the terminal keeps the screen frozen
     let _ = execute!(stdout(), EndSynchronizedUpdate, DisableFocusChange, DisableMouseCapture);
@@ -576,6 +597,16 @@ fn scratch_group(dir: &str) -> Result<String, String> {
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
+    // Resident Tern mode: running inside a Tern tab (not a tmux popup, not a temporary --accounts window).
+    // Stays alive on Enter (focusing Tern tabs or a Tern tmux viewer tab) so Ctrl+Q returns here instantly.
+    let tern_pane = (accounts.is_none() && !crate::data::in_popup())
+        .then(|| std::env::var("TERN_PANE").ok().filter(|v| !v.is_empty()))
+        .flatten();
+    TERN_RESIDENT.store(tern_pane.is_some(), Ordering::Relaxed);
+    if let Some(ref pane) = tern_pane {
+        let _ = aca_core::backend::tern::register_tui_home(pane);
+    }
+    let _tui_home = TuiHomeGuard(tern_pane.clone());
     // Before the first read, so its group is in it. Not having one is no reason not to open: the list just has no scratch group
     let scratch = crate::config::scratch_dir();
     if owner && accounts.is_none() && !scratch.is_empty() {
@@ -801,7 +832,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             // Full-screen reader: just opened / session changed / every timed refresh, refetch the history
             // (even 3000 lines take only a few ms)
             if let Some(target) = app.reader_target().filter(|_| std::mem::take(&mut app.reader_load) || refreshed) {
-                app.set_reader_lines(crate::data::capture_history(&target));
+                app.set_reader_lines(crate::data::capture_history_on(app.reader_backend(), &target));
             }
             // Plugin capabilities / views / panes: one thread each, sent back when done
             for req in std::mem::take(&mut app.plugin_q) {
@@ -869,7 +900,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if cfg_changed || std::mem::take(&mut app.ime_changed) {
                 let was = crate::ime::active();
                 crate::ime::reconfigure();
-                match (was, crate::ime::active()) {
+                let resident = TERN_RESIDENT.load(Ordering::Relaxed);
+                match (was || resident, crate::ime::active() || resident) {
                     (false, true) => execute!(stdout(), EnableFocusChange)?,
                     (true, false) => execute!(stdout(), DisableFocusChange)?,
                     _ => {}
@@ -948,8 +980,19 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     match e {
                         Event::Key(k) if k.kind == KeyEventKind::Press && !drop => app.on_key(k),
                         Event::Mouse(m) => app.on_mouse(m),
-                        Event::FocusLost => focused = false,
-                        Event::FocusGained => focused = true,
+                        Event::FocusLost => {
+                            focused = false;
+                            if tern_pane.is_some() {
+                                paused.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        Event::FocusGained => {
+                            focused = true;
+                            if tern_pane.is_some() {
+                                paused.store(false, Ordering::Relaxed);
+                                let _ = req_tx.send(());
+                            }
+                        }
                         _ => {}
                     }
                     // Ignore any remaining keystrokes after the last popup closes.
@@ -972,7 +1015,12 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             // Picked: into the pane. Opened by `aca ui --ref`: close (the popup goes with it); started in the list: back to the row it
             // went into, its preview shows it
             if let (Some((text, of)), Some(pane)) = (app.put.take(), app.insert_to.clone()) {
-                match crate::data::paste_into(&pane, &text) {
+                let paste_kind = if !pane.is_empty() && pane.chars().all(|c| c.is_ascii_digit()) {
+                    aca_core::backend::Kind::Tern
+                } else {
+                    aca_core::backend::Kind::Tmux
+                };
+                match crate::data::paste_into_on(paste_kind, &pane, &text) {
                     Ok(()) if app.insert_back.is_none() => return Ok(()),
                     Ok(()) => {
                         app.end_insert();
@@ -1055,7 +1103,16 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if let Some(t) = app.start.take() {
                 app.flash(&tr!("正在启动「{}」…", "starting “{}”…", clip(&t.title, 16).trim_end()));
                 frame(&mut terminal, &mut app)?;
-                match create::start(&t.id) {
+                let start_backend = app
+                    .all
+                    .iter()
+                    .find(|s| s.sub.is_none() && s.deck_id == t.id)
+                    .and_then(|s| s.last_backend)
+                    .or_else(|| {
+                        let def = crate::data::default_new_backend();
+                        (def != aca_core::backend::current_kind()).then_some(def)
+                    });
+                match create::start_on(&t.id, start_backend) {
                     Ok(()) => app.attach = Some(t.name),
                     Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
                 }
@@ -1182,6 +1239,85 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 let target = app.tmux_of(&name);
                 let focus = app.focus.take();
                 let fill = app.fill.take();
+                // Resident Tern mode: never suspend or exit `aca-tui` on Enter; focus the target Tern tab directly or show
+                // a tmux session through a Tern tmux viewer tab so Ctrl+Q always returns to this running TUI.
+                if tern_pane.is_some() {
+                    let reg_id = app.registered_id(&name);
+                    let target_backend = app.backend_of(&name).unwrap_or(aca_core::backend::Kind::Tmux);
+                    if let Some((key, text)) = fill {
+                        let dst = match target_backend {
+                            aca_core::backend::Kind::Tern => focus
+                                .as_deref()
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| app.pane_of_key(&name))
+                                .or_else(|| {
+                                    reg_id
+                                        .as_deref()
+                                        .and_then(|id| aca_core::session::locate_live(id).ok().flatten())
+                                        .map(|(_, p)| p.pane)
+                                }),
+                            _ => Some(focus.as_deref().filter(|p| !p.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("{target}:"))),
+                        };
+                        if let Some(dst) = dst.filter(|d| !d.is_empty())
+                            && crate::data::paste_into_on(target_backend, &dst, &text).is_ok()
+                        {
+                            app.note_filled(&key);
+                        }
+                    }
+                    match target_backend {
+                        aca_core::backend::Kind::Tern => {
+                            if let Some(id) = reg_id {
+                                match crate::ternui::show_here_in_tern(&id) {
+                                    Ok(_) => {
+                                        app.note_confirmed(&id);
+                                        if !aca_core::runtime::try_load(&id).is_ok_and(|r| r.is_migrated()) {
+                                            app.mark_seen(&name);
+                                        }
+                                    }
+                                    Err(e) => app.flash(&tr!("无法进入:{e}", "can't go in: {e}")),
+                                }
+                            } else {
+                                let pane = focus
+                                    .as_deref()
+                                    .filter(|p| !p.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| app.pane_of_key(&name))
+                                    .unwrap_or_default();
+                                if pane.is_empty() {
+                                    app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
+                                } else if let Err(e) = aca_core::backend::tern::try_focus(&pane) {
+                                    app.flash(&tr!("无法进入:{e}", "can't go in: {e}"));
+                                } else {
+                                    app.mark_seen(&name);
+                                }
+                            }
+                        }
+                        _ => {
+                            aca_core::backend::of(aca_core::backend::Kind::Tmux).ensure_keys(&aca_core::plugin::hotkey_binds);
+                            if let Some(id) = reg_id {
+                                match crate::ternui::show_tmux_in_tern(&id, "") {
+                                    Ok(_) => {
+                                        app.note_confirmed(&id);
+                                        if !aca_core::runtime::try_load(&id).is_ok_and(|r| r.is_migrated()) {
+                                            app.mark_seen(&name);
+                                        }
+                                    }
+                                    Err(e) => app.flash(&tr!("无法进入:{e}", "can't go in: {e}")),
+                                }
+                            } else if target.is_empty() {
+                                app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
+                            } else {
+                                match crate::ternui::show_unregistered_tmux_in_tern(&target, focus.as_deref(), "") {
+                                    Ok(_) => app.mark_seen(&name),
+                                    Err(e) => app.flash(&tr!("无法进入:{e}", "can't go in: {e}")),
+                                }
+                            }
+                        }
+                    }
+                    let _ = req_tx.send(());
+                    continue;
+                }
                 let backend = aca_core::backend::get();
                 if backend.here() != aca_core::backend::Here::Outside {
                     if backend.kind() == "tmux" {

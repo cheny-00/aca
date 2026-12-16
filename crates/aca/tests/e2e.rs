@@ -45,7 +45,12 @@ exit 127
 fn scrub(c: &mut Command) -> &mut Command {
     for (k, _) in std::env::vars() {
         // Drop everything starting with CLAUDE: it says which config directory the outer session uses and where to get login credentials
-        if k.starts_with("AGENTDECK_") || k.starts_with("CLAUDE") || k.starts_with("ACA_") || matches!(k.as_str(), "TMUX" | "TMUX_PANE") {
+        if k.starts_with("AGENTDECK_")
+            || k.starts_with("CLAUDE")
+            || k.starts_with("ACA_")
+            || k.starts_with("TERN_")
+            || matches!(k.as_str(), "TMUX" | "TMUX_PANE")
+        {
             c.env_remove(k);
         }
     }

@@ -439,8 +439,28 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
             return Ok(());
         }
         if let [one] = hits.as_slice() {
-            attach_now(&one.tmux);
-            filter.clear(); // back from detach, show the full list
+            if one.backend == Some(aca_core::backend::Kind::Tern) {
+                let res = if !one.deck_id.is_empty() {
+                    ternui::show_here_in_tern(&one.deck_id).map(drop)
+                } else {
+                    aca_core::backend::tern::try_focus(&one.pane)
+                };
+                if res.is_ok() {
+                    return Ok(());
+                }
+            } else if data::in_tern_pane() {
+                let res = if !one.deck_id.is_empty() {
+                    ternui::show_tmux_in_tern(&one.deck_id, "").map(drop)
+                } else {
+                    ternui::show_unregistered_tmux_in_tern(&one.tmux, (!one.pane.is_empty()).then_some(one.pane.as_str()), "").map(drop)
+                };
+                if res.is_ok() {
+                    return Ok(());
+                }
+            } else {
+                attach_now(&one.tmux);
+                filter.clear(); // back from detach, show the full list
+            }
         }
     }
     ui::run(filter, restarted, None)
@@ -610,9 +630,33 @@ mod tests {
         assert_eq!(
             home.rows,
             vec![
-                nav::ListRow { id: "a".into(), title: "ZuluDesk".into(), key: "d".into(), pin: true, state: "idle" },
-                nav::ListRow { id: "b".into(), title: "AlphaDesk".into(), key: "f".into(), pin: false, state: "unread" },
-                nav::ListRow { id: "c".into(), title: "BetaDesk".into(), key: "s".into(), pin: false, state: "unread" },
+                nav::ListRow {
+                    id: "a".into(),
+                    title: "ZuluDesk".into(),
+                    key: "d".into(),
+                    pin: true,
+                    state: "idle",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
+                nav::ListRow {
+                    id: "b".into(),
+                    title: "AlphaDesk".into(),
+                    key: "f".into(),
+                    pin: false,
+                    state: "unread",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
+                nav::ListRow {
+                    id: "c".into(),
+                    title: "BetaDesk".into(),
+                    key: "s".into(),
+                    pin: false,
+                    state: "unread",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
             ]
         );
 
@@ -621,7 +665,15 @@ mod tests {
         assert_eq!(filtered.selected.as_deref(), Some("b"));
         assert_eq!(
             filtered.rows,
-            vec![nav::ListRow { id: "b".into(), title: "AlphaDesk".into(), key: "s".into(), pin: false, state: "unread" }]
+            vec![nav::ListRow {
+                id: "b".into(),
+                title: "AlphaDesk".into(),
+                key: "s".into(),
+                pin: false,
+                state: "unread",
+                host: "local".into(),
+                backend: "stopped",
+            }]
         );
 
         // Filtering ignores Scope::Open, so a stopped session in this workspace appears as state "stopped".
@@ -629,7 +681,15 @@ mod tests {
         assert_eq!(stopped.selected.as_deref(), Some("e"));
         assert_eq!(
             stopped.rows,
-            vec![nav::ListRow { id: "e".into(), title: "StoppedOne".into(), key: "s".into(), pin: false, state: "stopped" }]
+            vec![nav::ListRow {
+                id: "e".into(),
+                title: "StoppedOne".into(),
+                key: "s".into(),
+                pin: false,
+                state: "stopped",
+                host: "local".into(),
+                backend: "stopped",
+            }]
         );
 
         // Workspace 2 only includes sessions assigned to workspace 2.
@@ -637,7 +697,15 @@ mod tests {
         assert_eq!(ws2.selected.as_deref(), Some("d"));
         assert_eq!(
             ws2.rows,
-            vec![nav::ListRow { id: "d".into(), title: "OtherSpace".into(), key: "s".into(), pin: false, state: "running" }]
+            vec![nav::ListRow {
+                id: "d".into(),
+                title: "OtherSpace".into(),
+                key: "s".into(),
+                pin: false,
+                state: "running",
+                host: "local".into(),
+                backend: "stopped",
+            }]
         );
 
         // Unmatched filter returns null selected and empty rows.

@@ -482,7 +482,7 @@ pub(crate) fn unsupported(kind: &str) -> String {
 }
 
 /// The backends there are
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Tmux,
     Rex,
@@ -497,6 +497,21 @@ impl Kind {
             Kind::Tern => "tern",
         }
     }
+
+    /// Parses a persisted or user-supplied backend name (case-insensitive).
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tmux" => Some(Kind::Tmux),
+            "rex" => Some(Kind::Rex),
+            "tern" => Some(Kind::Tern),
+            _ => None,
+        }
+    }
+}
+
+/// Returns the process-wide default backend [`Kind`].
+pub fn current_kind() -> Kind {
+    Kind::parse(get().kind()).unwrap_or(Kind::Tmux)
 }
 
 /// Returns the static backend implementation for `kind` without reading or mutating process state.
@@ -546,18 +561,28 @@ pub fn get() -> &'static dyn Backend {
     of(kind)
 }
 
+/// Where session `id` runs when that isn't `target` (its kind), None when nowhere else.
+pub fn elsewhere_for(id: &str, target: Kind) -> Option<String> {
+    let kind = target.as_str();
+    let recorded = crate::runtime::load(id).backend.filter(|b| b.kind != kind && b.runner_pid.or(b.agent_pid).is_some_and(rex::alive));
+    if let Some(b) = recorded {
+        return Some(b.kind);
+    }
+    (target != Kind::Tmux && tmux_agents_all().iter().any(|p| p.id == id)).then(|| tmux::Tmux.kind().to_string())
+}
+
 /// Where session `id` runs when that isn't the backend in use (its kind), None when nowhere else. The registry is shared by
 /// every backend, and a session running under one looks stopped from another: starting it there too would put two agents
 /// on one conversation. Two things say so: a runner another backend recorded for it that's still alive (`Run.backend`; or the
 /// agent itself, for one adopted where it ran), and,
 /// from a backend that isn't tmux, tmux having a live agent pane marked as it
 pub fn elsewhere(id: &str) -> Option<String> {
-    let kind = get().kind();
-    let recorded = crate::runtime::load(id).backend.filter(|b| b.kind != kind && b.runner_pid.or(b.agent_pid).is_some_and(rex::alive));
-    if let Some(b) = recorded {
-        return Some(b.kind);
-    }
-    (kind != tmux::Tmux.kind() && in_tmux().contains(id)).then(|| tmux::Tmux.kind().to_string())
+    elsewhere_for(id, current_kind())
+}
+
+/// All live registered agent panes currently running in tmux, regardless of the process default backend.
+pub fn tmux_agents_all() -> Vec<Pane> {
+    tmux::Tmux.panes().into_iter().filter(|p| p.agent && !p.dead && !p.id.is_empty()).collect()
 }
 
 /// The sessions with a live agent pane in tmux, as seen from a backend that isn't tmux (under tmux itself: none, they are
@@ -572,7 +597,7 @@ pub fn tmux_agents() -> Vec<Pane> {
     if get().kind() == tmux::Tmux.kind() {
         return Vec::new();
     }
-    tmux::Tmux.panes().into_iter().filter(|p| p.agent && !p.dead && !p.id.is_empty()).collect()
+    tmux_agents_all()
 }
 
 /// When the command running now has to be done by (`aca restart --wait`): the backend's waits for an agent to stop and for
@@ -597,12 +622,22 @@ pub fn agent_pane<'a>(panes: &'a [Pane], id: &str) -> Option<&'a Pane> {
 }
 
 pub fn find(id: &str) -> Option<Pane> {
-    agent_pane(&get().panes(), id).cloned()
+    find_in(current_kind(), id)
+}
+
+/// Finds `id`'s agent pane in a specific backend.
+pub fn find_in(kind: Kind, id: &str) -> Option<Pane> {
+    agent_pane(&of(kind).panes(), id).cloned()
+}
+
+/// The text on screen now (no colors) in a specific backend.
+pub fn capture_in(kind: Kind, pane: &str) -> Vec<String> {
+    plain_lines(&of(kind).capture(pane, Shot::default()))
 }
 
 /// The text on screen now (no colors): for telling the state
 pub fn capture(pane: &str) -> Vec<String> {
-    plain_lines(&get().capture(pane, Shot::default()))
+    capture_in(current_kind(), pane)
 }
 
 /// Captured text → lines of text: no trailing whitespace on lines, no trailing empty lines
@@ -623,9 +658,14 @@ pub fn text(pane: &str, back: bool) -> String {
     lines[..end].iter().map(|l| format!("{l}\n")).collect()
 }
 
+/// The screen with colors in a specific backend.
+pub fn capture_ansi_in(kind: Kind, pane: &str) -> Vec<String> {
+    of(kind).capture(pane, Shot { ansi: true, ..Shot::default() }).lines().map(String::from).collect()
+}
+
 /// The screen with colors: telling which text in the input box is gray (a hint) and which a person typed takes the colors
 pub fn capture_ansi(pane: &str) -> Vec<String> {
-    get().capture(pane, Shot { ansi: true, ..Shot::default() }).lines().map(String::from).collect()
+    capture_ansi_in(current_kind(), pane)
 }
 
 /// Whether you're typing in this pane right now ([`Backend::typing`])

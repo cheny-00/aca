@@ -58,6 +58,8 @@ pub struct Plan {
     /// The registry already has this id (the row moved over from agent-deck that's still stopped): don't register anew, attach this
     /// tmux session to it
     pub previous: Option<Session>,
+    /// Which backend holds the pane being adopted (Tmux, Tern, or Rex).
+    pub backend: backend::Kind,
     /// tmux's session id, the current session name, the agent's pane (Tern: the tab, its name, the block)
     pub sid: String,
     pub tmux: String,
@@ -95,28 +97,34 @@ struct World {
 }
 
 impl World {
-    fn read() -> World {
-        Self::of(backend::get().panes(), |_| true)
+    fn read_on(kind: backend::Kind) -> World {
+        Self::of_on(kind, backend::of(kind).panes(), |_| true)
     }
 
     /// With the pid of every pane `ask` picks that the backend listed without one ([`backend::Backend::pid_of`]; asked side
     /// by side, Tern takes a call for each)
-    fn of(mut panes: Vec<Pane>, ask: impl Fn(&Pane) -> bool + Sync) -> World {
+    fn of_on(kind: backend::Kind, mut panes: Vec<Pane>, ask: impl Fn(&Pane) -> bool + Sync) -> World {
+        let b = backend::of(kind);
         std::thread::scope(|sc| {
             for p in panes.iter_mut().filter(|p| p.pid == 0 && !p.dead && p.id.is_empty() && ask(p)) {
-                sc.spawn(move || p.pid = backend::get().pid_of(p));
+                sc.spawn(move || p.pid = b.pid_of(p));
             }
         });
         World { panes, kids: proc::fg_kids() }
     }
 }
 
-/// What the backend calls what's adopted, and its panes: for messages
-pub fn host() -> (&'static str, &'static str) {
-    match backend::get().kind() {
-        backend::tern::KIND => (t!("Tern 标签页", "Tern tab"), t!("格子", "block")),
+/// What `kind` calls what's adopted, and its panes: for messages
+pub fn host_of(kind: backend::Kind) -> (&'static str, &'static str) {
+    match kind {
+        backend::Kind::Tern => (t!("Tern 标签页", "Tern tab"), t!("格子", "block")),
         _ => (t!("tmux 会话", "tmux session"), t!("窗格", "pane")),
     }
+}
+
+/// What the backend calls what's adopted, and its panes: for messages
+pub fn host() -> (&'static str, &'static str) {
+    host_of(backend::current_kind())
 }
 
 /// The registry has this id (an exact match, not "the first few characters")
@@ -126,8 +134,8 @@ fn registered(store: &Store, id: &str) -> Option<Session> {
 
 /// "Which one to adopt" → (tmux session id, the named pane). Accepts: `%pane-id` (Tern: a block id), `$session-id`, a session
 /// name, or part of a session name (when it matches only one)
-fn locate<'a>(panes: &'a [Pane], target: &str) -> Res<(&'a str, Option<&'a Pane>)> {
-    let (what, part) = host();
+fn locate_on<'a>(kind: backend::Kind, panes: &'a [Pane], target: &str) -> Res<(&'a str, Option<&'a Pane>)> {
+    let (what, part) = host_of(kind);
     if let Some(p) = panes.iter().find(|p| p.pane == target && !target.is_empty()) {
         return Ok((&p.sid, Some(p)));
     }
@@ -293,12 +301,12 @@ fn visible_panes(store: &Store, panes: &[Pane]) -> Res<Vec<Pane>> {
         .collect())
 }
 
-fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) -> Res<Plan> {
+fn plan_in(store: &Store, cfg: &Config, kind: backend::Kind, w: &World, target: &str, opts: &Opts) -> Res<Plan> {
     if let Some(g) = opts.group.as_deref().map(|g| g.trim_matches('/')).filter(|g| !g.is_empty() && *g != session::BY_DIR) {
         store.can_create_in_group(g)?;
     }
     let panes = visible_panes(store, &w.panes)?;
-    let (sid, named) = locate(&panes, target)?;
+    let (sid, named) = locate_on(kind, &panes, target)?;
     let all = panes_of(&panes, sid);
     if let Some(p) = all.iter().find(|p| !p.id.is_empty() && registered(store, &p.id).is_some()) {
         return Err(tr!("「{}」已是 aca 会话({})", "“{}” is already an aca session ({})", p.session, p.id));
@@ -313,7 +321,7 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
         .or(all.first().copied())
         .ok_or(t!("该会话中没有窗格", "this session has no panes"))?;
     if pane.dead {
-        return Err(tr!("{} {} 中的程序已退出,无法接管", "the program in {} {} has exited; nothing to adopt", host().1, pane.pane));
+        return Err(tr!("{} {} 中的程序已退出,无法接管", "the program in {} {} has exited; nothing to adopt", host_of(kind).1, pane.pane));
     }
     let running = found(pane);
     let mut notes = vec![];
@@ -435,6 +443,7 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
     }
     Ok(Plan {
         previous: old.cloned(),
+        backend: kind,
         sid: sid.to_string(),
         tmux: pane.session.clone(),
         pane: pane.pane.clone(),
@@ -455,26 +464,37 @@ fn plan_in(store: &Store, cfg: &Config, w: &World, target: &str, opts: &Opts) ->
 /// `target`: a tmux session name (or part of the name), `$session-id`, `%pane-id` (to name the pane when the agent isn't in the
 /// first one)
 pub fn plan(store: &Store, cfg: &Config, target: &str, opts: &Opts) -> Res<Plan> {
-    plan_in(store, cfg, &World::read(), target, opts)
+    plan_on(store, cfg, backend::current_kind(), target, opts)
+}
+
+/// [`plan`] targeting an explicit backend kind.
+pub fn plan_on(store: &Store, cfg: &Config, kind: backend::Kind, target: &str, opts: &Opts) -> Res<Plan> {
+    plan_in(store, cfg, kind, &World::read_on(kind), target, opts)
 }
 
 /// What the agent in pane `pane` would be adopted as ([`plan`]) when one runs there that isn't aca's, to offer it (Tern's jump
 /// page, over that block). Only that pane's process is looked up. None: nothing to offer (aca's already, no agent recognized,
 /// or it can't be adopted)
 pub fn offer(store: &Store, cfg: &Config, pane: &str) -> Option<Plan> {
-    let w = World::of(backend::get().panes(), |p| p.pane == pane);
+    offer_on(store, cfg, backend::current_kind(), pane)
+}
+
+/// [`offer`] targeting an explicit backend kind.
+pub fn offer_on(store: &Store, cfg: &Config, kind: backend::Kind, pane: &str) -> Option<Plan> {
+    let w = World::of_on(kind, backend::of(kind).panes(), |p| p.pane == pane);
     let p = w.panes.iter().find(|p| p.pane == pane && !pane.is_empty())?;
     if !p.id.is_empty() || p.dead || proc::agent_at(&w.kids, p.pid).is_none() {
         return None;
     }
-    plan_in(store, cfg, &w, pane, &Opts::default()).ok()
+    plan_in(store, cfg, kind, &w, pane, &Opts::default()).ok()
 }
 
 /// The ones that can be adopted directly: unregistered tmux sessions with a recognizable agent running in the first pane.
 /// Second return value: the other unregistered tmux sessions (no agent recognized, or the agent isn't in the first pane) — to
 /// adopt those, name them
 pub fn candidates(store: &Store, cfg: &Config) -> Res<(Vec<Plan>, Vec<String>)> {
-    let w = World::read();
+    let kind = backend::current_kind();
+    let w = World::read_on(kind);
     let mine = store.raw_session_ids(true)?;
     let mut sids: Vec<&str> = w.panes.iter().map(|p| p.sid.as_str()).collect();
     sids.dedup();
@@ -485,7 +505,7 @@ pub fn candidates(store: &Store, cfg: &Config) -> Res<(Vec<Plan>, Vec<String>)> 
             continue;
         }
         let Some(first) = all.first() else { continue };
-        match (!first.dead && proc::agent_at(&w.kids, first.pid).is_some()).then(|| plan_in(store, cfg, &w, sid, &Opts::default())) {
+        match (!first.dead && proc::agent_at(&w.kids, first.pid).is_some()).then(|| plan_in(store, cfg, kind, &w, sid, &Opts::default())) {
             Some(Ok(p)) => plans.push(p),
             _ => others.push(if first.session.is_empty() { first.pane.clone() } else { first.session.clone() }),
         }
@@ -516,26 +536,27 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
         .map_err(|e| e.to_string())?;
     claim.lock().map_err(|e| e.to_string())?;
     let target = &p.pane;
-    let world = World::read();
+    let b = backend::of(p.backend);
+    let world = World::read_on(p.backend);
     let current = world.panes.iter().find(|v| v.sid == p.sid && v.pane == p.pane && !v.dead);
     if current.is_none_or(|v| proc::agent_at(&world.kids, v.pid).map_or(v.pid, |r| r.1) != p.pid)
         || world.panes.iter().any(|v| v.id == s.id || v.sid == p.sid && !v.id.is_empty())
-        || session::elsewhere(&s.id).is_some()
+        || session::elsewhere_for(&s.id, p.backend).is_some()
         || store.raw_get_exact(&s.id)?.as_ref() != p.previous.as_ref()
     {
         return Err(t!("接管目标已改变", "adoption target changed").into());
     }
-    backend::get().mark(&p.sid, target, &s.id, p.pid).map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
+    b.mark(&p.sid, target, &s.id, p.pid).map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
     let updated = match &p.previous {
         Some(previous) => store.attach_import(previous, &s),
         None => by_dir(store, &mut s).and_then(|()| store.insert(&s)),
     };
     if let Err(e) = updated {
-        let _ = backend::get().unmark(&p.sid, target, backend::Unmark::Undo);
+        let _ = b.unmark(&p.sid, target, backend::Unmark::Undo);
         return Err(e);
     }
     drop(claim);
-    backend::get().ensure_keys(&crate::plugin::hotkey_binds);
+    b.ensure_keys(&crate::plugin::hotkey_binds);
     let (_, r) = runtime::update(&s.id, |r| {
         r.locked = s.title_locked;
         r.note_conv(&s.conv);
@@ -554,7 +575,7 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
         }
     });
     let title = status::title(&s, &r);
-    let name = backend::get().rename(&s.id, &title).unwrap_or_else(|| p.tmux.clone());
+    let name = b.rename(&s.id, &title).unwrap_or_else(|| p.tmux.clone());
     event::emit(
         "session.created",
         &s.id,
@@ -583,7 +604,7 @@ mod tests {
             pane("$2", "agentdeck_iron-moon_573c", "%3", 1),
             pane("$3", "iron", "%4", 1),
         ];
-        let at = |t: &str| locate(&panes, t).map(|(sid, p)| (sid.to_string(), p.map(|p| p.pane.clone())));
+        let at = |t: &str| locate_on(backend::Kind::Tmux, &panes, t).map(|(sid, p)| (sid.to_string(), p.map(|p| p.pane.clone())));
         assert_eq!(at("%2"), Ok(("$1".into(), Some("%2".into()))));
         assert_eq!(at("$2"), Ok(("$2".into(), None)));
         // A full name match wins over "contains this part"
@@ -594,7 +615,7 @@ mod tests {
         assert!(at("%9").unwrap_err().contains("%9"));
         // Tern: a block by its id; a tab nobody named isn't matched by an empty name, nor by part of one
         let tern = vec![pane("tab:2", "", "3", 0), pane("tab:4", "fun", "5", 0)];
-        let at = |t: &str| locate(&tern, t).map(|(sid, p)| (sid.to_string(), p.map(|p| p.pane.clone())));
+        let at = |t: &str| locate_on(backend::Kind::Tern, &tern, t).map(|(sid, p)| (sid.to_string(), p.map(|p| p.pane.clone())));
         assert_eq!(at("3"), Ok(("tab:2".into(), Some("3".into()))));
         assert_eq!(at("fun"), Ok(("tab:4".into(), None)));
         assert!(at("").is_err());
@@ -710,6 +731,7 @@ mod tests {
                 ..Default::default()
             },
             previous: None,
+            backend: backend::Kind::Tmux,
             sid: "$1".into(),
             tmux: "t".into(),
             pane: "%1".into(),

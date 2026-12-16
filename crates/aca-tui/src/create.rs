@@ -83,6 +83,8 @@ pub struct Draft {
     pub default_model: Option<ModelChoice>,
     pub model_override: Option<ModelChoice>,
     model_agent: String,
+    /// Target backend for the new session (`^B` toggles between Tern and Tmux); None = default for this environment
+    pub backend: Option<aca_core::backend::Kind>,
 }
 
 impl Draft {
@@ -139,7 +141,22 @@ impl Draft {
             default_model: None,
             model_override: None,
             model_agent: String::new(),
+            backend: s.and_then(|s| s.backend.or(s.last_backend)),
         }
+    }
+
+    /// The backend this draft will launch on (`^B` toggles between Tern and Tmux).
+    pub fn effective_backend(&self) -> aca_core::backend::Kind {
+        self.backend.unwrap_or_else(crate::data::default_new_backend)
+    }
+
+    /// Toggle target backend between Tern and Tmux.
+    pub fn toggle_backend(&mut self) {
+        let next = match self.effective_backend() {
+            aca_core::backend::Kind::Tern => aca_core::backend::Kind::Tmux,
+            _ => aca_core::backend::Kind::Tern,
+        };
+        self.backend = Some(next);
     }
 
     /// `^N`: go into the named group, picking from its default directory (the input box holds it; fzf has no query while the path is
@@ -219,6 +236,7 @@ impl Draft {
             bind: self.binds_dir() && !self.router,
             by_dir,
             router: self.router,
+            backend: self.backend,
         })
     }
 
@@ -764,14 +782,26 @@ pub enum Removed {
 /// so it runs in the background (`Job::Remove`)
 pub fn remove(t: &Target, pane: Option<&str>) -> Result<Removed, String> {
     // tmux closing a pane only sends SIGHUP; processes that ignore it stay running where nobody can find them: reap them first (see
-    // park.rs)
+    // park.rs). Tern panes are numeric block ids (never `%N`) and are closed directly via the Tern backend.
     if let Some(pane) = pane {
+        if !pane.is_empty() && pane.chars().all(|c| c.is_ascii_digit()) {
+            return aca_core::backend::of(aca_core::backend::Kind::Tern)
+                .kill_pane(pane)
+                .map(|()| Removed::Gone)
+                .map_err(|e| first_line(e.as_bytes()));
+        }
         return crate::park::close(pane).map(|()| Removed::Gone);
     }
     if t.id.is_empty() {
+        if let Some(block) = t.name.strip_prefix("tern:") {
+            return aca_core::backend::of(aca_core::backend::Kind::Tern)
+                .kill_pane(block)
+                .map(|()| Removed::Gone)
+                .map_err(|e| first_line(e.as_bytes()));
+        }
         // A plain tmux session's key is its session name
         crate::park::close_session(&t.name);
-        let b = aca_core::backend::get();
+        let b = aca_core::backend::of(aca_core::backend::Kind::Tmux);
         return b.kill_session(&b.session_named(&t.name)).map(|()| Removed::Gone).map_err(|e| first_line(e.as_bytes()));
     }
     let store = Store::open_scoped()?;
@@ -799,6 +829,8 @@ pub struct NewReq {
     /// The new session is its group's router: named after the group, told what a router does as it starts, and recorded as
     /// the group's router. The scratch group's is the desk: it has its own name and is told what the desk does
     pub router: bool,
+    /// Optional explicit backend override (None uses `data::default_new_backend()`).
+    pub backend: Option<aca_core::backend::Kind>,
 }
 
 impl NewReq {
@@ -845,6 +877,10 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
         std::fs::create_dir_all(&req.dir).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", tilde(&req.dir)))?;
     }
     let store = Store::open_scoped()?;
+    let target_backend = req.backend.or_else(|| {
+        let def = crate::data::default_new_backend();
+        (def != aca_core::backend::current_kind()).then_some(def)
+    });
     if let Some(agent) = router {
         let scratch = crate::groups::scratch(&store).unwrap_or_default();
         // The scratch group's router is the desk: it has a name and a brief of its own
@@ -858,6 +894,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
             parent: "-".into(),
             by_you: store.is_owner(),
             router: true,
+            backend: target_backend,
             ..Default::default()
         };
         if agent.name() == "claude" {
@@ -881,6 +918,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
         args: req.args.clone(),
         parent: "-".into(),
         by_you: store.is_owner(),
+        backend: target_backend,
         ..Default::default()
     };
     let s = session::create(&store, &cfg, n)?;
@@ -894,7 +932,17 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
 
 /// Start a registered session (⏎ after stopping it with D): if the pane is still there, start in place, continuing the old conversation
 pub fn start(id: &str) -> Result<(), String> {
-    session::start(&Store::open_scoped()?, &aca_core::config::load(), id).map(drop)
+    start_on(id, None)
+}
+
+/// Start a registered session on an explicit target backend when given (or the default backend when None).
+pub fn start_on(id: &str, target: Option<aca_core::backend::Kind>) -> Result<(), String> {
+    let store = Store::open_scoped()?;
+    let cfg = aca_core::config::load();
+    match target {
+        Some(k) => session::start_on(&store, &cfg, id, k).map(drop),
+        None => session::start(&store, &cfg, id).map(drop),
+    }
 }
 
 #[cfg(test)]
@@ -913,6 +961,7 @@ mod tests {
             bind: false,
             by_dir: false,
             router: false,
+            backend: None,
         };
         assert_eq!(r.spec(), "claude"); // nothing to carry over: the default tool
         assert_eq!(NewReq { tool: "codex".into(), account: "team".into(), ..r.clone() }.spec(), "codex:team");
@@ -951,6 +1000,7 @@ mod tests {
             default_model: None,
             model_override: None,
             model_agent: String::new(),
+            backend: None,
         }
     }
 

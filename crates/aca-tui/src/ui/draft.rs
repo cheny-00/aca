@@ -181,6 +181,7 @@ impl App {
             // A router is an agent, never a shell
             KeyCode::Char('t') if ctrl && !d.router => d.shell = !d.shell,
             KeyCode::Char('t') if ctrl => {}
+            KeyCode::Char('b') if ctrl => d.toggle_backend(),
             KeyCode::Char(c) if !ctrl => d.push(c),
             _ => {}
         }
@@ -345,7 +346,19 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
                 w,
             ));
         }
-        out.extend([Line::from(group_line), Line::raw("")]);
+        out.push(Line::from(group_line));
+        let backend_kind = d.effective_backend();
+        let backend_style = if backend_kind == aca_core::backend::Kind::Tern {
+            theme::accent().add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().add_modifier(Modifier::BOLD)
+        };
+        out.push(spread(
+            vec![lab(t!("后端", "backend")), Span::styled(backend_kind.as_str().to_string(), backend_style)],
+            vec![Span::styled(t!("^B 切换", "^B switch"), dim())],
+            w,
+        ));
+        out.push(Line::raw(""));
         let field = w.saturating_sub(7);
         let mut input = input_row(&d.text, mark, field);
         input.spans.insert(0, lab(t!("目录", "dir")));

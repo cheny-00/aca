@@ -304,6 +304,15 @@ impl App {
         Some(pane.unwrap_or_else(|| format!("={}:", r.name)))
     }
 
+    /// Which backend owns the pane currently shown in the full-screen reader.
+    pub fn reader_backend(&self) -> aca_core::backend::Kind {
+        self.reader
+            .as_ref()
+            .and_then(|r| self.all.iter().find(|s| s.name == r.name))
+            .and_then(|s| s.backend)
+            .unwrap_or_else(aca_core::backend::current_kind)
+    }
+
     /// History fetched back. While scrolled up, new content growing at the bottom doesn't push the view away
     pub fn set_reader_lines(&mut self, lines: Vec<String>) {
         let Some(r) = self.reader.as_mut().filter(|r| r.diff.is_none() && r.plugin.is_none()) else { return };

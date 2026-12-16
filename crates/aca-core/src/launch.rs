@@ -22,6 +22,12 @@ use crate::tr;
 /// the command is prefixed with `aca exec-saying <file>`, which reads it and appends it last ([`crate::agent::exec_saying`]); otherwise
 /// `Launch::said` is false
 pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<Launch> {
+    launch_on(cfg, s, how, say, crate::backend::get().kind())
+}
+
+/// [`launch`] targeting an explicit backend kind (so a multi-backend TUI can launch Tern or tmux sessions without
+/// changing the process-wide `ACA_BACKEND`).
+pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backend: &str) -> Res<Launch> {
     let (agent, mut tool) = of(cfg, s)?;
     let layer = account(cfg, &*agent, &s.account)?;
     let store = crate::store::Store::open()?;
@@ -35,7 +41,7 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
     }
     // A sandbox on this Mac starts like any account: the layer already carries its env and config directory
     if cfg.sandbox.get(&layer.sandbox).is_some_and(|b| b.cage()) {
-        return inside(cfg, s, how, &*agent, tool, &layer);
+        return inside_on(cfg, s, how, &*agent, tool, &layer, backend);
     }
     // The account's arguments go after the tool's; each tool includes them when building its command ([`extra`])
     if claude_role.is_some() {
@@ -127,7 +133,11 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
     // With another directory / another tmux server (tests) / another backend, the session's hooks must write to the same
     // place and ask the same backend too
     for k in PASSED {
-        if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
+        if k == "ACA_BACKEND" {
+            if backend != crate::backend::get().kind() || std::env::var(k).ok().is_some_and(|v| !v.is_empty()) {
+                env.push((k.to_string(), backend.to_string()));
+            }
+        } else if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
             env.push((k.to_string(), v));
         }
     }
@@ -135,12 +145,12 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
         env.push(("ACA_QUEUE_LAUNCH".into(), paths::uuid4()));
     }
     let argv = without(&[FOREIGN], &env, cmd);
-    Ok(Launch { argv: relayed(agent.name(), &tool, &aca, argv), env, said, handoff: opening })
+    Ok(Launch { argv: relayed_on(backend, agent.name(), &tool, &aca, argv), env, said, handoff: opening })
 }
 
 /// [`launch`] for an account bound to a cage (see [`crate::sandbox`]): the tool's own command, run inside over ssh. The
 /// opening message isn't passed as an argument (`said` is false): it's typed in once it's up
-fn inside(cfg: &Config, s: &Session, how: &How, agent: &dyn Agent, mut tool: Tool, layer: &Account) -> Res<Launch> {
+fn inside_on(cfg: &Config, s: &Session, how: &How, agent: &dyn Agent, mut tool: Tool, layer: &Account, backend: &str) -> Res<Launch> {
     let name = &layer.sandbox;
     let b = &cfg.sandbox[name];
     let shell = agent.name() == "shell";
@@ -169,12 +179,16 @@ fn inside(cfg: &Config, s: &Session, how: &How, agent: &dyn Agent, mut tool: Too
     let mut here =
         vec![("ACA_SESSION_ID".to_string(), s.id.clone()), ("ACA_TOOL".to_string(), s.tool.clone()), ("ACA_BIN".to_string(), aca.clone())];
     for k in PASSED {
-        if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
+        if k == "ACA_BACKEND" {
+            if backend != crate::backend::get().kind() || std::env::var(k).ok().is_some_and(|v| !v.is_empty()) {
+                here.push((k.to_string(), backend.to_string()));
+            }
+        } else if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
             here.push((k.to_string(), v));
         }
     }
     let argv = without(&[FOREIGN], &here, argv);
-    Ok(Launch { argv: relayed(agent.name(), &tool, &aca, argv), env: here, ..Default::default() })
+    Ok(Launch { argv: relayed_on(backend, agent.name(), &tool, &aca, argv), env: here, ..Default::default() })
 }
 
 /// What a session's agent (its hooks, its MCP servers) gets from the aca that starts it, when set: where aca keeps its things,
@@ -191,6 +205,7 @@ const REPORTING: &[&str] = &["claude", "codex", "omp"];
 /// it later), `false` none. Never shell: the list follows a shell's working directory through tmux, which would then only see
 /// the relay's. Never under Rex or Tern: there `aca rex-run` / `aca tern-run` runs every agent behind the relay already ([`crate::rex_run`],
 /// [`crate::tern_run`])
+#[cfg(test)]
 fn relayed(name: &str, tool: &Tool, aca: &str, argv: Vec<String>) -> Vec<String> {
     relayed_on(crate::backend::get().kind(), name, tool, aca, argv)
 }
