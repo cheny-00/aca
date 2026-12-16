@@ -254,7 +254,9 @@ fn parse(usage: &str) -> Form {
                         it if it.words.len() == 1 && it.kind.is_none() => Item { words: vec![], kind: Some(Kind::Free), ..it },
                         it => it,
                     });
-                    f.flags.push((name.to_string(), arg));
+                    for alias in name.split('|') {
+                        f.flags.push((alias.to_string(), arg.clone()));
+                    }
                 } else {
                     f.items.push(choice(inner, open == '[', many));
                 }
@@ -439,8 +441,11 @@ fn complete_with(words: &[String], values: &dyn Fn(Kind, &str) -> Vec<Cand>) -> 
             None | Some(Next::Rest) => {}
             Some(Next::Value(it)) => items.push((it, "")),
             Some(Next::At(at, filled)) => {
-                for (name, arg) in &f.flags {
-                    seen_flag(name, arg.as_ref());
+                // Before a history subcommand, only the default [ls] form applies to flags.
+                if cmd != "history" || at > 0 || f.items.first().is_some_and(|i| i.optional) {
+                    for (name, arg) in &f.flags {
+                        seen_flag(name, arg.as_ref());
+                    }
                 }
                 // Look ahead through the optional slots, up to the first required one; a repeating slot that already has
                 // something may be over, so what follows it is offered too
@@ -465,7 +470,8 @@ fn complete_with(words: &[String], values: &dyn Fn(Kind, &str) -> Vec<Cand>) -> 
                 ));
             }
             if let Some(k) = it.kind {
-                out.extend(values(k, cmd));
+                let target = if cmd == "history" && args.first().is_some_and(|s| s == "restore") { "history restore" } else { cmd };
+                out.extend(values(k, target));
             }
         }
     }
@@ -487,7 +493,7 @@ fn values(k: Kind, cmd: &str) -> Vec<Cand> {
     match k {
         Kind::Free => vec![],
         Kind::Dir => vec![("dirs", String::new(), String::new())],
-        Kind::Session => sessions(cmd == "unarchive"),
+        Kind::Session => sessions(cmd),
         Kind::Group { .. } => {
             let mut v = vec![];
             if let Ok(st) = Store::open_scoped() {
@@ -560,13 +566,20 @@ fn tool_note(cfg: &config::Config, name: &str) -> String {
 
 /// Registered sessions, most recently active first; the note is "title · group", so typing a title or a group name finds
 /// them in fzf
-fn sessions(archived: bool) -> Vec<Cand> {
+fn sessions(cmd: &str) -> Vec<Cand> {
     let Ok(st) = Store::open_scoped() else { return vec![] };
-    let mut rows: Vec<(u64, Cand)> = st
-        .sessions(true)
+    let sessions = match cmd {
+        "start" | "show" | "output" => st.main_and_history_sessions(),
+        "history restore" => st.history_sessions(),
+        "unarchive" => st.sessions(true).map(|mut all| {
+            all.retain(|s| s.archived > 0);
+            all
+        }),
+        _ => st.sessions(false),
+    };
+    let mut rows: Vec<(u64, Cand)> = sessions
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| (s.archived > 0) == archived)
         .map(|s| {
             let r = runtime::load(&s.id);
             let group = if s.group.is_empty() { tr!("未分组", "no group") } else { s.group.clone() };
@@ -857,6 +870,51 @@ mod tests {
                 assert!(!has(&format!("{cmd} --watch -"), "flag", flag));
             }
         }
+    }
+
+    #[test]
+    fn history_subcommands_and_flags_follow_the_selected_operation() {
+        for sub in ["ls", "search", "add", "restore"] {
+            assert!(has("history ", "sub", sub));
+        }
+        for cmd in ["history", "history ls", "history search two words"] {
+            for flag in ["-g", "--group", "-n", "--limit", "--json"] {
+                assert!(has(&format!("{cmd} -"), "flag", flag), "{cmd} {flag}");
+            }
+            for flag in ["-g", "--group"] {
+                assert_eq!(got(&format!("{cmd} {flag} ")), [("group".into(), "<分组>".into())]);
+            }
+            for flag in ["--all", "--full"] {
+                assert_eq!(has(&format!("{cmd} -"), "flag", flag), cmd.contains("search"));
+            }
+        }
+        assert!(has("history add a ", "session", "<会话>"));
+        assert!(has("history restore a ", "session", "<会话>"));
+        assert!(got("history add -").is_empty() && got("history restore -").is_empty());
+    }
+
+    #[test]
+    fn completion_uses_main_history_or_archive_by_command() {
+        crate::isolated(|st| {
+            for (id, history, archived) in [("main", 0, 0), ("past", 1, 0), ("old", 0, 1)] {
+                st.insert(&aca_core::store::Session { id: id.into(), group: "team".into(), history, archived, ..Default::default() })
+                    .unwrap();
+            }
+            let ids = |cmd: &str| {
+                let mut ids: Vec<_> = complete(&w(&format!("{cmd} "))).into_iter().filter(|c| c.0 == "session").map(|c| c.1).collect();
+                ids.sort();
+                ids
+            };
+            for cmd in ["start", "show", "output"] {
+                assert_eq!(ids(cmd), ["main", "past"], "{cmd}");
+            }
+            for cmd in ["history add", "stop", "send", "msg", "answer", "interrupt", "compact"] {
+                assert_eq!(ids(cmd), ["main"], "{cmd}");
+            }
+            assert_eq!(ids("history restore"), ["past"]);
+            assert_eq!(ids("unarchive"), ["old"]);
+            assert!(complete(&w("history search --group ")).iter().any(|c| c.0 == "group" && c.1 == "team"));
+        });
     }
 
     #[test]

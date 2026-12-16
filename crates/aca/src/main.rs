@@ -1,9 +1,5 @@
 //! `aca`: the command line. The session backend is in aca-core; this only parses arguments and prints results.
 
-mod cli;
-mod complete;
-mod help;
-
 fn main() {
     aca_core::agent::note_start();
     // The groups' letters for jumping in Rex are the interface's: aca-core asks for them through this
@@ -21,7 +17,7 @@ fn main() {
             }
         }
     }
-    std::process::exit(cli::main(args));
+    std::process::exit(aca::run(args));
 }
 
 /// Printing into a pipe whose reader has left (`aca ls | head -1`, quitting `aca help | less` before the end): exit quietly like

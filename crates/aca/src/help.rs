@@ -966,6 +966,47 @@ paste them to another session and it can find this one. An error for one that is
                 ),
             },
             Cmd {
+                names: &["history"],
+                short: Tr::same("history [ls|search|add|restore]"),
+                brief: Tr::new("列出、搜索、收起或找回历史会话", "list, search, close or restore sessions"),
+                usage: &[
+                    Tr::new(
+                        "history [ls] [-g|--group 分组名] [-n|--limit 条数] [--json]",
+                        "history [ls] [-g|--group GROUP-NAME] [-n|--limit N] [--json]",
+                    ),
+                    Tr::new(
+                        "history search <关键词>… [-g|--group 分组名] [--all] [--full] [-n|--limit 条数] [--json]",
+                        "history search <KEYWORD>… [-g|--group GROUP-NAME] [--all] [--full] [-n|--limit N] [--json]",
+                    ),
+                    Tr::same("history add <id>…"),
+                    Tr::same("history restore <id>…"),
+                ],
+                more: Tr::new(
+                    "  ls               按最近活动或收起时间列出历史会话(默认操作)
+  search           在历史卡片中搜索,每个关键词都要匹配。只在所有者调用时搜索本地便签
+  add              停止会话并收进历史,保留登记和对话
+  restore          移回主列表,保持停止。用 aca start <id> 启动,可续聊的会话会接着原对话
+  -g 分组名        只看这个分组
+  --group 分组名   同 -g
+  -n 条数          最多返回多少条(正整数,ls 默认 30,search 默认 20)
+  --limit 条数     同 -n
+  --all            同时搜索主列表和历史,不含旧归档
+  --full           逐轮搜索对话正文,显示命中轮次
+  --json           输出单行 JSON 数组,搜索结果还包括匹配字段、摘录和得分",
+                    "  ls                  list history by latest activity or closure (default)
+  search              match every keyword across card fields. Only the owner can search local notes
+  add                 stop sessions and move them to history, keeping their records and conversations
+  restore             return sessions to the main list, still stopped. Use aca start <id> to resume when possible
+  -g GROUP-NAME       show only this exact group
+  --group GROUP-NAME  same as -g
+  -n N                positive result limit (default 30 for ls, 20 for search)
+  --limit N           same as -n
+  --all               search both the main list and history, excluding legacy archives
+  --full              scan conversation text one turn at a time and show the matching turn
+  --json              print a one-line JSON array. Search includes matching fields, snippets and scores",
+                ),
+            },
+            Cmd {
                 names: &["archive", "unarchive"],
                 short: Tr::same("archive | unarchive <id>"),
                 brief: Tr::new(
@@ -2200,8 +2241,8 @@ pub fn overview() -> String {
     let pad = GROUPS.iter().flat_map(|g| g.1.iter()).map(|c| width(&c.short)).max().unwrap_or(0) + 3;
     let row = |left: &str, right: &str| format!("  {left}{}{right}\n", " ".repeat(pad.saturating_sub(width(left))));
     let mut out = tr!(
-        "aca — 在一个屏幕上管理所有 agent 会话(Claude Code / Codex …)。基于 tmux,tmux 会话名即标题\n\n",
-        "aca — every agent session (Claude Code / Codex …) on one screen, on tmux; session name = title\n\n"
+        "aca — 在一个屏幕上管理所有 agent 会话(Claude Code / Codex …)。基于 tmux,tmux 会话名即标题\n",
+        "aca — every agent session (Claude Code / Codex …) on one screen, on tmux; session name = title\n"
     );
     out += &row(
         "aca",
@@ -2221,8 +2262,8 @@ pub fn overview() -> String {
         }
     }
     out += &tr!(
-        "\n<id> 可以只写开头几位或标题。ls / show / new / adopt / group ls / note ls 加 --json 供程序读取。\n",
-        "\n<id>: its start, or the title. --json for programs: ls / show / new / adopt / group ls / note ls\n"
+        "\n<id> 可写前缀或标题。ls、show、new、adopt、group ls、note ls 和 history 查询可加 --json。\n",
+        "\n<id> accepts a prefix or title. Use --json with ls, show, new, adopt, group ls, note ls or history.\n"
     );
     out += &tr!(
         "输出到终端时排版并着色(配色跟随界面主题,设置了 NO_COLOR 时不着色);输出到管道时是不带颜色的原文。\n",
