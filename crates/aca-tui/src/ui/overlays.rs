@@ -61,6 +61,82 @@ impl App {
         self.open(Box::new(page));
     }
 
+    /// @: local workbench history & material staging basket (see basket.rs)
+    pub(super) fn open_basket(&mut self) {
+        let current_reg = self
+            .current()
+            .filter(|s| !self.on_rail() && !self.on_group_row() && s.sub.is_none() && !s.blank && !s.deck_id.is_empty());
+        let pinned_id = current_reg.map(|s| s.deck_id.clone());
+        let pinned_tool = current_reg.map(|s| (s.tool.clone(), s.account.clone()));
+        let pinned_group = current_reg.map(|s| s.group.clone());
+        let pinned_dir = current_reg.map(|s| s.dir.clone()).filter(|d| !d.is_empty());
+
+        let cfg = aca_core::config::load();
+        let draft = self.draft().ok();
+
+        let mut choices: Vec<crate::basket::ToolChoice> = Vec::new();
+        let mut push_choice = |tool: String, account: String| {
+            if tool.is_empty() || tool == "shell" || choices.iter().any(|c| c.tool == tool && c.account == account) {
+                return;
+            }
+            if aca_core::agent::pick(&cfg, &crate::tools::spec(&tool, &account)).is_err() {
+                return;
+            }
+            if let Ok((ag, _)) = aca_core::agent::resolve(&cfg, &tool)
+                && aca_core::sandbox::cage_of(&cfg, ag.name(), &account).is_some()
+            {
+                return;
+            }
+            choices.push(crate::basket::ToolChoice { tool, account });
+        };
+        if let Some((t, a)) = pinned_tool {
+            push_choice(t, a);
+        }
+        if let Some(d) = &draft {
+            push_choice(d.tool.clone(), d.account.clone());
+        }
+        for t in crate::tools::load() {
+            if t.problem.is_none() {
+                push_choice(t.tool, t.account);
+            }
+        }
+
+        let mut group_list: Vec<String> = Vec::new();
+        let mut push_group = |g: String| {
+            let g = g.trim_matches('/').to_string();
+            if g == "-" || g == crate::data::UNGROUPED {
+                return;
+            }
+            if !group_list.contains(&g) {
+                group_list.push(g);
+            }
+        };
+        if let Some(g) = pinned_group {
+            push_group(g);
+        } else if let Some(g) = self.group_row() {
+            push_group(g.to_string());
+        } else if let Some(d) = &draft {
+            push_group(d.group().0);
+        }
+        if let Ok(store) = aca_core::store::Store::open_scoped()
+            && let Ok(gs) = store.groups()
+        {
+            for g in gs {
+                push_group(g.path);
+            }
+        }
+
+        let dir = pinned_dir
+            .or_else(|| {
+                let d = self.here_dir();
+                (!d.is_empty()).then_some(d)
+            })
+            .or_else(|| draft.as_ref().map(|d| crate::create::expand(&d.text)).filter(|d| !d.is_empty()))
+            .unwrap_or_default();
+
+        self.open(Box::new(crate::basket::Basket::open(pinned_id, choices, group_list, dir)));
+    }
+
     /// Open a feature's own popup (see overlay.rs)
     pub(super) fn open(&mut self, o: Box<dyn Overlay>) {
         self.overlays.push(o);

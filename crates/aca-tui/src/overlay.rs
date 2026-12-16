@@ -47,6 +47,10 @@ pub trait Overlay {
     fn on_key(&mut self, k: KeyEvent, fx: &mut Fx) -> Flow;
     /// A background job finished, or back from the editor: reread the values shown
     fn reload(&mut self) {}
+    /// Normal session list refresh: lightweight visibility invalidation without re-reading full history/git or resetting scroll
+    fn on_sessions_refresh(&mut self, _sessions: &[crate::data::Session]) -> Flow {
+        Flow::Stay
+    }
     /// Back from a program the terminal was handed to (editor…): what to do next goes into fx (plugins page: sync if plugins.toml
     /// changed). Only the top layer is asked
     fn returned(&mut self, _fx: &mut Fx) {}

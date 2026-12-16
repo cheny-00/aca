@@ -2216,6 +2216,85 @@ pub fn say(store: &Store, cfg: &Config, key: &str, text: &str) -> Result<(), Uns
     }
 }
 
+fn paste_err(e: backend::PasteError) -> String {
+    match e {
+        backend::PasteError::InMode => t!("窗格处于 tmux 模式", "the pane is in a tmux mode").into(),
+        backend::PasteError::Failed(e) => e,
+    }
+}
+
+enum VerifiedPaste {
+    Local { id: String, kind: backend::Kind, loc: Box<LiveLoc> },
+    Fallback(String),
+}
+
+fn verify_paste_target(store: &Store, cfg: &Config, key: &str) -> Result<VerifiedPaste, Unsent> {
+    let s = store.get(key).map_err(Unsent::Failed)?;
+    if let Some((name, _)) = crate::sandbox::cage_of_session(cfg, &s) {
+        return Err(Unsent::Failed(tr!(
+            "目标会话 {} 在封闭沙箱 {name} 中,禁止本机上下文交接",
+            "target session {} is inside closed sandbox {name}; local context handoff is refused",
+            s.id
+        )));
+    }
+    let (ag, _) = agent::of(cfg, &s).map_err(Unsent::Failed)?;
+    if ag.name() == "shell" {
+        return Err(Unsent::Failed(tr!(
+            "{} 是 shell 会话,不能直接粘贴交接材料",
+            "{} is a shell session; cannot paste handoff context",
+            s.id
+        )));
+    }
+    let Some(kind) = local_kind() else {
+        let row = status::one(cfg, &s, true);
+        return match row.state {
+            State::Ask => Err(Unsent::Asking),
+            State::Stopped | State::Exited => Err(Unsent::Stopped),
+            _ => Ok(VerifiedPaste::Fallback(row.pane)),
+        };
+    };
+    let loc = match locate_local(&s.id, kind).map_err(Unsent::Failed)? {
+        LocalSlot::Live(loc) if loc.kind == kind => loc,
+        LocalSlot::Live(loc) => return Err(Unsent::Failed(already_elsewhere(&s.id, loc.kind.as_str()))),
+        LocalSlot::Stopped(_) => return Err(Unsent::Stopped),
+    };
+    let row = status::one_in(cfg, &s, backend::of(loc.kind), Some(&loc.pane), true);
+    match row.state {
+        State::Ask => Err(Unsent::Asking),
+        State::Stopped | State::Exited => Err(Unsent::Stopped),
+        _ => Ok(VerifiedPaste::Local { id: s.id, kind, loc: Box::new(loc) }),
+    }
+}
+
+/// Checks live ACL, sandbox, agent type, and running/idle state before writing a handoff file to paste.
+pub fn can_paste_verified(store: &Store, cfg: &Config, key: &str) -> Result<(), Unsent> {
+    verify_paste_target(store, cfg, key).map(drop)
+}
+
+/// Pastes `text` into a verified registered session's input box without sending Enter.
+pub fn paste_verified(store: &Store, cfg: &Config, key: &str, text: &str) -> Result<(), Unsent> {
+    let (id, kind, expected) = match verify_paste_target(store, cfg, key)? {
+        VerifiedPaste::Fallback(pane) => return backend::paste(&pane, backend::Paste::Text(text)).map_err(Unsent::Failed),
+        VerifiedPaste::Local { id, kind, loc } => (id, kind, loc),
+    };
+    let now = match locate_local(&id, kind).map_err(Unsent::Failed)? {
+        LocalSlot::Live(loc) => loc,
+        LocalSlot::Stopped(_) => return Err(Unsent::Stopped),
+    };
+    let same = now.kind == expected.kind
+        && now.server == expected.server
+        && now.pane.pane == expected.pane.pane
+        && now.pane.id == id
+        && now.pane.agent
+        && !now.pane.dead
+        && now.pane.pid == expected.pane.pid
+        && (now.kind != backend::Kind::Tern || now.pane.pid != 0);
+    if !same {
+        return Err(Unsent::Failed(location_conflict(&id)));
+    }
+    backend::of(now.kind).paste(&now.pane.pane, backend::Paste::Text(text)).map_err(|e| Unsent::Failed(paste_err(e)))
+}
+
 /// Pastes into the input box, then presses Enter ([`backend::Backend::paste_and_enter`])
 fn type_in(id: &str, pane: &str, source: backend::Paste<'_>) -> Res<()> {
     if let Some(kind) = local_kind() {

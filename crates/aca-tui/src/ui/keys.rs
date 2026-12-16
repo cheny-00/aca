@@ -333,6 +333,7 @@ impl App {
             KeyCode::Char('Q') if self.current().is_some() => self.pending = Some(Pending::Send),
             KeyCode::Char('S') => self.open_space_menu(),
             KeyCode::Char('c') => self.start_copy(),
+            KeyCode::Char('@') => self.open_basket(),
             KeyCode::Char(c @ ('v' | 'V')) => self.start_pick(c == 'V'),
             KeyCode::Char('L') => self.cycle_preview(),
             KeyCode::Char('r') if ctrl => self.refresh = true,

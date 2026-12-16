@@ -82,6 +82,8 @@ pub enum Job {
     Plugins(crate::plugins::Act),
     /// The tasks page: make a ticket, rewrite it, hand it over, mark it done, delete it. Not aimed at any session
     Task(TaskAct),
+    /// X2 context staging basket: paste verified handoff into pinned target (no Enter) or create one new session. Not aimed at any session
+    Basket(crate::basket::BasketAct),
     /// Done together after selecting several with v: the same job on several sessions (delete, stop, restart, move group; ^Z
     /// undoing them starts them again / moves them back), or on several trash entries (restore, delete for good), see `many`.
     /// Not aimed at any session
@@ -192,6 +194,7 @@ impl Job {
             | Job::Group(_)
             | Job::Plugins(_)
             | Job::Task(_)
+            | Job::Basket(_)
             | Job::Many(_) => {
                 return None;
             }
@@ -224,6 +227,7 @@ impl Job {
             Job::Group(a) => a.doing(),
             Job::Plugins(a) => a.doing(),
             Job::Task(a) => a.doing(),
+            Job::Basket(a) => a.doing(),
             Job::Many(jobs) => {
                 let n = jobs.len();
                 match jobs.first() {
@@ -451,6 +455,7 @@ pub fn run(job: &Job) -> Outcome {
         Job::Group(a) => crate::groups::job(a),
         Job::Plugins(a) => crate::plugins::job(a),
         Job::Task(a) => a.run(&store, &cfg),
+        Job::Basket(a) => a.run(&store, &cfg),
         Job::Many(jobs) => many(jobs),
     }
 }

@@ -1040,6 +1040,7 @@ impl App {
             self.group = None;
         }
         self.rebuild();
+        self.overlays.retain_mut(|o| o.on_sessions_refresh(&self.all) == crate::overlay::Flow::Stay);
     }
 
     /// Unfolded sessions (`agents_open`): each subagent it sent out gets a row hung under it (where it sorts is up to `sort_sessions`,

@@ -483,6 +483,18 @@ pub fn render_turn_range(d: &Dialog, agent: Agent, start: usize, end: usize, off
     Ok((out.trim_start_matches('\n').to_string(), total))
 }
 
+/// 1-based turn index and normalized single-line opening snippet for each selectable turn in `d`.
+pub fn turn_snippets(d: &Dialog) -> Vec<(usize, String)> {
+    turn_starts(d)
+        .into_iter()
+        .enumerate()
+        .map(|(i, start)| {
+            let line = d.said[start].text.split_whitespace().collect::<Vec<_>>().join(" ");
+            (i + 1, line)
+        })
+        .collect()
+}
+
 pub fn unix_now() -> i64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }

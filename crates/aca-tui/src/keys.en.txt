@@ -122,6 +122,15 @@ Opening, or just looking
             · s session id (Claude / Codex's own, for claude --resume) · p path · a all (the dir it really works in,
             the conversation id and the config dir, for pasting outside aca). Missing ones say why; Esc cancels. On a
             phone it goes via OSC 52 into the phone's clipboard
+  @         context staging basket (local only): pins the highlighted registered session as the receiving target on entry
+            (switching sources never changes the recipient), lists only local ACL-visible registered sources, and stages
+            selectors only (explicit turns/ranges and tracked Git diffs; never stale titles or snippets). ↑↓ / jk move,
+            h / l / ← / → / Tab switch across Sources, Turns, and Staged Order; Space toggles a turn, v sets a range
+            anchor then Space stages the range, d toggles the source's Diff; in Staged Order ⇧↑ / ⇧↓ (or K / J) reorder,
+            x / ⌫ remove; u undoes, c clears, - / + adjust the byte budget, r reloads live checks. Enter opens explicit
+            preview confirmation to paste only the verified handoff note into the pinned target (no auto-Enter); N opens
+            explicit preview confirmation to create one new session with explicit tool/account (t) and group (g); Esc
+            cancels with zero file writes, zero launches, and zero input; press ? inside the basket for all keys
   prefix b  insert a reference (the same key as inside a session): pick a session, its reference goes into the
             highlighted session's input box, no Enter; then back on that row. Esc cancels
 
