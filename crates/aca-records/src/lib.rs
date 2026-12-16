@@ -2,6 +2,7 @@
 //! session really works in. Nothing here draws: the interface (`aca-tui`) and the command line (`aca`) both read through it.
 
 pub mod agent;
+pub mod context;
 pub mod dialog;
 pub mod limits;
 pub mod paths;

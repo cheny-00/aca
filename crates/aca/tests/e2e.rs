@@ -13,6 +13,7 @@ mod compact;
 mod context;
 mod discord_threads;
 mod services;
+mod x1_context;
 
 struct Sandbox {
     home: PathBuf,
@@ -11051,4 +11052,14 @@ fn v03_a1_private_hidden() {
     v03_a1_eq_table("json", &with_private.0, &without_private.0);
     v03_a1_eq_table("text", &with_private.1, &without_private.1);
     v03_a1_eq_table("probe", &with_private.2, &without_private.2);
+}
+
+#[test]
+fn v03_x1_target_copy() {
+    x1_context::run_target_copy();
+}
+
+#[test]
+fn v03_x1_failed_write() {
+    x1_context::run_failed_write();
 }

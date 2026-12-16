@@ -89,6 +89,15 @@ impl Dialog {
 
 /// Conversation record → what was said (in order) and the files changed (by time of last change)
 pub fn dialog(log: &Path, agent: Agent) -> Result<Dialog, String> {
+    parse_dialog(log, agent, true)
+}
+
+/// Conversation record → only what was said (in order), without reading sibling subagent edit logs.
+pub fn dialog_turns_only(log: &Path, agent: Agent) -> Result<Dialog, String> {
+    parse_dialog(log, agent, false)
+}
+
+fn parse_dialog(log: &Path, agent: Agent, scan_subagents: bool) -> Result<Dialog, String> {
     let mut d = Dialog::default();
     if agent == Agent::Codex {
         each_line(log, |v| codex_line(v, &mut d))?;
@@ -97,16 +106,18 @@ pub fn dialog(log: &Path, agent: Agent) -> Result<Dialog, String> {
     } else {
         let mut agents = HashMap::new();
         each_line(log, |v| claude_line(v, &mut d, &mut agents))?;
-        // Subagents' own records are under <conversation id>/subagents/; only look at which files they changed
-        let subs = log.with_extension("").join("subagents");
-        for f in std::fs::read_dir(subs)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        {
-            let _ = each_line(&f, |v| claude_edits(v, &mut d));
+        if scan_subagents {
+            // Subagents' own records are under <conversation id>/subagents/; only look at which files they changed
+            let subs = log.with_extension("").join("subagents");
+            for f in std::fs::read_dir(subs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            {
+                let _ = each_line(&f, |v| claude_edits(v, &mut d));
+            }
         }
     }
     if d.said.is_empty() {
@@ -436,14 +447,40 @@ fn passage(o: &mut String, s: &Said, agent: Agent, off: i64, body: &str) {
     let _ = write!(o, "\n=== {who} · {} ===\n\n{body}\n", stamp(s.at, off));
 }
 
+fn turn_starts(d: &Dialog) -> Vec<usize> {
+    d.said.iter().enumerate().filter(|(_, s)| matches!(s.who, Who::User | Who::Peer(_) | Who::Timer)).map(|(i, _)| i).collect()
+}
+
 /// Where the last n turns start in `said`, and how many turns there are. A turn starts with something said to it (by the
 /// user, by another session or by a reminder it set itself); a compaction summary or a subagent report belongs to the turn
 /// it falls in; anything before the first turn goes with it
 fn last_turns(d: &Dialog, n: usize) -> (usize, usize) {
-    let starts: Vec<usize> =
-        d.said.iter().enumerate().filter(|(_, s)| matches!(s.who, Who::User | Who::Peer(_) | Who::Timer)).map(|(i, _)| i).collect();
+    let starts = turn_starts(d);
     let total = starts.len();
     (if n >= total { 0 } else { starts[total - n] }, total)
+}
+
+/// Render a 1-based inclusive turn window (`start..=end`) from a parsed [`Dialog`].
+/// Returns `(rendered_passages, total_turns)` and rejects empty or out-of-range windows.
+pub fn render_turn_range(d: &Dialog, agent: Agent, start: usize, end: usize, off: i64) -> Result<(String, usize), String> {
+    let starts = turn_starts(d);
+    let total = starts.len();
+    if total == 0 {
+        return Err(t!("对话记录中没有可选择的轮次", "no selectable turns in the conversation record").into());
+    }
+    if start == 0 || end < start || end > total {
+        return Err(tr!(
+            "轮次范围 {start}..{end} 超出有效范围(共 {total} 轮)",
+            "turn range {start}..{end} is out of bounds ({total} turns total)"
+        ));
+    }
+    let from = if start == 1 { 0 } else { starts[start - 1] };
+    let to = if end == total { d.said.len() } else { starts[end] };
+    let mut out = String::new();
+    for p in &d.said[from..to] {
+        passage(&mut out, p, agent, off, &p.text);
+    }
+    Ok((out.trim_start_matches('\n').to_string(), total))
 }
 
 pub fn unix_now() -> i64 {
