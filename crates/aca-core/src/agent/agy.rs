@@ -34,12 +34,20 @@ impl Limits {
         let mut windows = vec![];
         for (key, label) in [("gemini-5h", "5h"), ("gemini-weekly", "7d"), ("3p-5h", "3p 5h"), ("3p-weekly", "3p 7d")] {
             let Some(w) = quota.get(key) else { continue };
-            let reset = w["reset_time"].as_str()?;
+            // Newer agy versions omit reset_time on unused buckets (older builds emitted 1970-01-01).
+            let Some(reset) = w.get("reset_time").and_then(Value::as_str).filter(|r| !r.is_empty()) else {
+                continue;
+            };
             if key.starts_with("3p-") && reset.starts_with("1970-") {
                 continue;
             }
-            let remaining = w["remaining_fraction"].as_f64().filter(|n| (0.0..=1.0).contains(n))?;
-            windows.push((label, (1.0 - remaining) * 100.0, paths::iso(reset)? as i64));
+            let Some(remaining) = w.get("remaining_fraction").and_then(Value::as_f64).filter(|n| (0.0..=1.0).contains(n)) else {
+                continue;
+            };
+            let Some(reset_ts) = paths::iso(reset) else {
+                continue;
+            };
+            windows.push((label, (1.0 - remaining) * 100.0, reset_ts as i64));
         }
         (!windows.is_empty()).then(|| Self { plan: v["plan_tier"].as_str().unwrap_or_default().into(), windows })
     }
@@ -711,5 +719,23 @@ mod tests {
         assert_eq!(Agy.trust_keys(&lines(trust)), Some(vec![Key::Enter]));
         assert_eq!(Agy.trust_keys(&lines(&trust.replace("> Yes", "Yes"))), None);
         assert_eq!(Agy.trust_keys(&screen), None);
+    }
+
+    #[test]
+    fn from_title_skips_unused_buckets_without_reset_time() {
+        let v = json!({
+            "quota": {
+                "3p-5h": {"remaining_fraction": 1},
+                "3p-weekly": {"remaining_fraction": 1},
+                "gemini-5h": {"remaining_fraction": 0.94, "reset_time": "2026-12-15T16:37:56Z"},
+                "gemini-weekly": {"remaining_fraction": 0.80, "reset_time": "2026-12-20T14:17:27Z"}
+            }
+        });
+        let limits = Limits::from_title(&v).expect("valid gemini buckets should be preserved");
+        assert_eq!(limits.windows.len(), 2);
+        assert_eq!(limits.windows[0].0, "5h");
+        assert!((limits.windows[0].1 - 6.0).abs() < 1e-6);
+        assert_eq!(limits.windows[1].0, "7d");
+        assert!((limits.windows[1].1 - 20.0).abs() < 1e-6);
     }
 }

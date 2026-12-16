@@ -61,7 +61,7 @@ fn hook_flag(event: &str, matcher: Option<&str>, aca: &str) -> String {
     aca_harness::codex::hook_flag(event, matcher, &hook_command(aca))
 }
 
-const TERN_VARS: [&str; 3] = ["TERN_PANE", "TERN_WINDOW_KEY", "TERN_DAEMON_SOCKET"];
+const TERN_VARS: [&str; 5] = ["TERN_PANE", "TERN_PANE_SOCKET", "TERN_WINDOW_KEY", "TERN_WINDOW_SOCKET", "TERN_DAEMON_SOCKET"];
 
 fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
     let base = super::base(tool, "codex");
@@ -660,7 +660,9 @@ mod tests {
     fn tern_shell_flags_follow_the_destination_block() {
         let env = |k: &str| match k {
             "TERN_PANE" => Some("42".into()),
+            "TERN_PANE_SOCKET" => Some("/tmp/pane 42.sock".into()),
             "TERN_WINDOW_KEY" => Some(String::new()),
+            "TERN_WINDOW_SOCKET" => Some("/tmp/win.sock".into()),
             "TERN_DAEMON_SOCKET" => Some("/tmp/a b.sock".into()),
             _ => panic!("{k}"),
         };
@@ -676,7 +678,12 @@ mod tests {
                 .collect();
             assert_eq!(
                 flags,
-                [r#"shell_environment_policy.set.TERN_PANE="42""#, r#"shell_environment_policy.set.TERN_DAEMON_SOCKET="/tmp/a b.sock""#,]
+                [
+                    r#"shell_environment_policy.set.TERN_PANE="42""#,
+                    r#"shell_environment_policy.set.TERN_PANE_SOCKET="/tmp/pane 42.sock""#,
+                    r#"shell_environment_policy.set.TERN_WINDOW_SOCKET="/tmp/win.sock""#,
+                    r#"shell_environment_policy.set.TERN_DAEMON_SOCKET="/tmp/a b.sock""#,
+                ]
             );
         }
         let mut bare = plan(&Tool { bare: true, ..Default::default() }, &Session::default(), &How::Fresh, "aca");
@@ -795,6 +802,10 @@ mod tests {
             "shell_environment_policy.set.ACA_SESSION_ID=\"s1\"",
             "-c",
             r#"shell_environment_policy.set.TERN_PANE="17""#,
+            "-c",
+            r#"shell_environment_policy.set.TERN_PANE_SOCKET="/tmp/p.sock""#,
+            "-c",
+            r#"shell_environment_policy.set.TERN_WINDOW_SOCKET="/tmp/w.sock""#,
             "-c",
             "model=o3",
             "--dangerously-bypass-hook-trust",
