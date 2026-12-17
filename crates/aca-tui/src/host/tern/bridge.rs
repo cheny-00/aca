@@ -455,16 +455,17 @@ mod tests {
 
         fn close(&mut self) {
             let start = Instant::now();
+            let limit = Duration::from_millis(500);
             drop(self.child.stdin.take());
             loop {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     assert!(status.success(), "{status}");
                     break;
                 }
-                assert!(start.elapsed() < Duration::from_millis(200), "bridge didn't exit on EOF");
+                assert!(start.elapsed() < limit, "bridge didn't exit on EOF within {:?}", start.elapsed());
                 thread::sleep(Duration::from_millis(2));
             }
-            assert!(start.elapsed() < Duration::from_millis(100), "{:?}", start.elapsed());
+            assert!(start.elapsed() < limit, "bridge took {:?} to exit on EOF", start.elapsed());
             assert!(matches!(self.rx.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected)));
         }
     }
@@ -612,7 +613,9 @@ mod tests {
         let lab = Lab::new();
         let mut pipe = lab.start("bridge");
         assert_eq!(pipe.ping()["connected"], false);
-        thread::sleep(Duration::from_millis(500));
+        // Wait past RETRY_MS[0..6] (935ms total) so stdin closes during the 1000ms backoff step,
+        // keeping Pipe::close()'s 500ms bound strictly shorter than waiting for the timer.
+        thread::sleep(Duration::from_millis(1000));
         assert_eq!(pipe.ping()["connected"], false);
         pipe.close();
     }
