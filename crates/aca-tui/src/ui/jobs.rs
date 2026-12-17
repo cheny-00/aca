@@ -230,6 +230,17 @@ impl App {
             self.vanish.retain(|v| !fresh.iter().any(|s| s.deck_id == *id && v.hides(s)));
             self.refresh = true;
         }
+        if let (Job::Many(jobs), Outcome::Many(outs)) = (job, &out) {
+            for (j, o) in jobs.iter().zip(outs) {
+                if matches!(o, Outcome::Done(_))
+                    && let Job::Start { id, .. } | Job::PutBack { id, .. } | Job::DropHistory { id, .. } = j
+                {
+                    self.history.removed(id);
+                    self.vanish.retain(|v| !fresh.iter().any(|s| s.deck_id == *id && v.hides(s)));
+                    self.refresh = true;
+                }
+            }
+        }
         self.set_sessions(fresh);
         if let (Job::Start { id, .. }, Outcome::Done(_)) = (job, &out) {
             self.select_session_by_id(id);

@@ -11194,8 +11194,8 @@ fn v03_x2_revocation_clears_and_blocks() {
 
 /// End-to-end session history lifecycle: stop placeholder, move to History releasing tmux pane,
 /// ACL-scoped Chinese & file card search + `--full` search, warm-cache latency check, `aca start`
-/// resume clearing `history_at`, TUI `b` drop_history removing registration & card while keeping
-/// the native transcript, and lossless migration of a real v6 registry + legacy `ui/deleted` file.
+/// resume clearing `history_at`, TUI `b` refusing `d` removal (deferred to P3) and restoring via `r`,
+/// and lossless migration of a real v6 registry + legacy `ui/deleted` file.
 #[test]
 fn session_history_lifecycle_search_acl_and_legacy_migration() {
     let Some(sb) = Sandbox::new("history-e2e") else { return };
@@ -11300,18 +11300,20 @@ fn session_history_lifecycle_search_acl_and_legacy_migration() {
     let after_start_hist = sb.json(&["history", "ls", "--json"]);
     assert!(!after_start_hist.as_array().unwrap().iter().any(|r| r["id"] == pub_id), "{after_start_hist}");
 
-    // 6. Move back to History, then drop via TUI `b` History page (`d`, `y`): removes registration & card, keeps transcript.
+    // 6. Move back to History, verify TUI `b` refuses `d` (deferred to P3) and restores via `r`.
     sb.aca(&["history", "add", &pub_id]);
     assert!(card_path.is_file());
     let ui = Ui::open_sized(&sb, "", 150, 40);
     ui.send(&["b"]);
     assert!(sb.until(|| ui.screen().contains("历史") && ui.screen().contains("修复登录卡顿")), "{}", ui.screen());
-    // Filter to `pub_id` unambiguously, press `d` then `y` to drop_history.
     ui.send(&["/", "text:登录", "Enter"]);
     assert!(sb.until(|| ui.screen().contains("修复登录卡顿") && !ui.screen().contains("私有密钥审计")), "{}", ui.screen());
     ui.send(&["d", "y"]);
-    assert!(sb.until(|| !card_path.exists() && !sb.run(&["show", &pub_id]).status.success()), "{}", ui.screen());
-    assert!(pub_log.is_file(), "drop_history must preserve native transcript at {}", pub_log.display());
+    assert!(sb.until(|| ui.screen().contains("暂不支持在历史页移除")), "{}", ui.screen());
+    assert!(card_path.is_file() && sb.run(&["show", &pub_id]).status.success());
+    ui.send(&["r"]);
+    assert!(sb.until(|| sb.json(&["ls", "--json", "--no-screen"]).as_array().unwrap().iter().any(|r| r["id"] == pub_id)), "{}", ui.screen());
+    assert!(pub_log.is_file(), "restore must preserve native transcript at {}", pub_log.display());
 
     // 7. Real v6 SQLite database upgrade + legacy `ui/deleted` lossless migration into History.
     let Some(sb_v6) = Sandbox::new("history-v6-migrate") else { return };

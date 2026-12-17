@@ -2018,6 +2018,9 @@ impl App {
 
     /// c then a key: c the last reply, b a reference, i s p a one thing about the session (see copies.rs); any other key does nothing
     pub(super) fn copy_by(&mut self, key: char) {
+        if self.history.page.is_some() || (self.history.hit().is_some() && !self.on_rail() && !self.off_list()) {
+            return self.history_copy(key);
+        }
         match key {
             'c' => return self.ask_copy(true),
             'b' => return self.ask_copy(false),

@@ -209,7 +209,7 @@ impl App {
                 return;
             }
             match k.code {
-                KeyCode::Enter | KeyCode::Char('r' | 'Z' | 'd') => return self.history_action(k.code),
+                KeyCode::Enter | KeyCode::Char('r' | 'Z' | 'd' | 'c') => return self.history_action(k.code),
                 KeyCode::Up
                 | KeyCode::Down
                 | KeyCode::Esc
@@ -344,7 +344,7 @@ impl App {
             KeyCode::Char('/') => {
                 self.rail = None;
                 if self.insert_to.is_none() {
-                    self.history.reload(true);
+                    self.history.reload(true, false);
                 }
                 self.filtering = true
             }
@@ -460,9 +460,18 @@ impl App {
             return;
         }
         if let Some(page) = &mut self.history.page {
+            if page.filter_menu.is_some() {
+                return;
+            }
+            let pos = ratatui::layout::Position::new(m.column, m.row);
             match m.kind {
-                MouseEventKind::ScrollUp => page.step(&self.history.entries, -1),
-                MouseEventKind::ScrollDown => page.step(&self.history.entries, 1),
+                MouseEventKind::ScrollUp if page.preview_area.contains(pos) => page.scroll_preview(-3),
+                MouseEventKind::ScrollDown if page.preview_area.contains(pos) => page.scroll_preview(3),
+                MouseEventKind::ScrollUp => page.step(-1),
+                MouseEventKind::ScrollDown => page.step(1),
+                MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left) => {
+                    page.click_at(m.column, m.row);
+                }
                 _ => {}
             }
             return;

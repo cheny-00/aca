@@ -77,6 +77,8 @@ pub enum Job {
     Revive { t: Target },
     Start { id: String, title: String },
     PutBack { id: String, title: String },
+    /// Retained for the deferred History permanent-removal flow (P3 session-erase).
+    #[allow(dead_code)]
     DropHistory { id: String, title: String },
     /// Create, delete, edit a group (see groups.rs). Not aimed at any session
     Group(crate::groups::Act),
@@ -250,6 +252,8 @@ impl Job {
                 match jobs.first() {
                     Some(Job::Plugins(a)) => a.doing(),
                     Some(Job::ToHistory { .. } | Job::Remove { .. }) => tr!("正在删除 {n} 个…", "deleting {n}…"),
+                    Some(Job::PutBack { .. }) => tr!("正在恢复 {n} 个…", "restoring {n}…"),
+                    Some(Job::DropHistory { .. }) => tr!("正在移除 {n} 个历史登记…", "removing {n} from History…"),
                     Some(Job::Stop { .. }) => tr!("正在停止 {n} 个…", "stopping {n}…"),
                     Some(Job::Restart { .. }) => tr!("正在重启 {n} 个…", "restarting {n}…"),
                     Some(Job::Revive { .. }) => tr!("正在撤销停止 {n} 个…", "undoing the stop of {n}…"),
@@ -285,6 +289,8 @@ pub fn many_msg(jobs: &[Job], outs: &[Outcome]) -> String {
         Some(Job::Plugins(crate::plugins::Act::Enable(_, on))) if n == 0 => return crate::channels::switched(*on),
         Some(Job::Plugins(_)) => tr!("已修改 {ok} 个插件", "changed {ok} plugins"),
         Some(Job::Stop { .. }) => tr!("已停止 {ok} 个", "stopped {ok}"),
+        Some(Job::PutBack { .. }) => tr!("已将 {ok} 个放回主列表", "restored {ok} to the main list"),
+        Some(Job::DropHistory { .. }) => tr!("已移除 {ok} 个历史登记", "removed {ok} from History"),
         Some(Job::Restart { .. }) => tr!("已重启 {ok} 个", "restarted {ok}"),
         Some(Job::Revive { .. }) => tr!("已撤销停止:{ok} 个已重新启动", "undid the stop: {ok} started again"),
         Some(Job::Move { to, .. }) if jobs.iter().all(|j| matches!(j, Job::Move { to: x, .. } if x == to)) => {
@@ -609,7 +615,7 @@ fn many(jobs: &[Job]) -> Outcome {
         return history_result(HistoryMode::Manual, results);
     }
     // Plugin switches share the registry and plugins.toml, so write them in order.
-    if jobs.iter().any(|j| matches!(j, Job::Move { .. } | Job::Plugins(_))) {
+    if jobs.iter().any(|j| matches!(j, Job::Move { .. } | Job::Plugins(_) | Job::PutBack { .. } | Job::DropHistory { .. })) {
         return Outcome::Many(jobs.iter().map(run).collect());
     }
     Outcome::Many(std::thread::scope(|sc| {

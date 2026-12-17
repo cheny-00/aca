@@ -906,7 +906,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     // Session record: the first full read (the largest over a hundred MB, a fraction of a second) is in the background; later additions are
     // read in place on refresh
     let (history_tx, history_rx) = mpsc::channel();
-    let mut history_busy = false;
+    let history_gen = Arc::new(std::sync::atomic::AtomicU64::new(app.history.generation));
     let (trace_tx, trace_rx) = mpsc::channel::<(String, Result<crate::trace::Trace, String>)>();
     // Billing panel: the child process aca ui --cost-json does the reading (it needs a hundred-odd MB of memory while reading, returned
     // when the child exits); this thread waits for its result
@@ -1025,17 +1025,23 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     wake();
                 });
             }
+            history_gen.store(app.history.generation, Ordering::Relaxed);
             while let Ok((req, data)) = history_rx.try_recv() {
-                history_busy = false;
                 app.history_done(req, data);
             }
-            if !history_busy && let Some(req) = app.history.pending.take() {
-                history_busy = true;
+            if let Some(req) = app.history.pending.take() {
+                history_gen.store(req.generation, Ordering::Relaxed);
                 let tx = history_tx.clone();
+                let active_gen = Arc::clone(&history_gen);
                 thread::spawn(move || {
-                    let data = req.run();
-                    let _ = tx.send((req, data));
-                    wake();
+                    let out = req.run_stream(&active_gen, &|data| {
+                        let _ = tx.send((req.clone(), Ok(data)));
+                        wake();
+                    });
+                    if let Err(e) = out {
+                        let _ = tx.send((req, Err(e)));
+                        wake();
+                    }
                 });
             }
             while let Ok((name, r)) = trace_rx.try_recv() {
