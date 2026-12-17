@@ -114,7 +114,16 @@ fn socket_meta(path: &Path) -> io::Result<fs::Metadata> {
     Ok(m)
 }
 
-fn bind_locked(path: &Path) -> io::Result<Option<(File, UnixListener)>> {
+// A concurrent spawn can retain the open file description until exec, keeping flock held past close.
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn bind_locked(path: &Path) -> io::Result<Option<(LockFile, UnixListener)>> {
     private_dir(path.parent().unwrap())?;
     let lock = File::options()
         .create(true)
@@ -128,12 +137,12 @@ fn bind_locked(path: &Path) -> io::Result<Option<(File, UnixListener)>> {
     if !m.is_file() || m.uid() != uid() || m.nlink() != 1 {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    match lock.try_lock() {
-        Ok(()) => {}
+    let lock = match lock.try_lock() {
+        Ok(()) => LockFile(lock),
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(e)) => return Err(e),
-    }
-    lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+    };
+    lock.0.set_permissions(fs::Permissions::from_mode(0o600))?;
     match socket_meta(path) {
         Ok(_) => fs::remove_file(path)?,
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -535,7 +544,7 @@ fn listen(listener: UnixListener, stop: UnixStream, inbox: Arc<Inbox>) {
 }
 
 struct Registration {
-    _lock: File,
+    _lock: LockFile,
     socket: PathBuf,
     inode: u64,
     instance: String,
@@ -799,12 +808,12 @@ mod tests {
         let lab = Lab::new();
         let lock_path = lab.socket().with_extension("lock");
         let (lock, listener) = bind_locked(&lab.socket()).unwrap().unwrap();
-        let inode = lock.metadata().unwrap().ino();
-        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+        let inode = lock.0.metadata().unwrap().ino();
+        assert_eq!(lock.0.metadata().unwrap().mode() & 0o777, 0o600);
         assert_eq!(socket_meta(&lab.socket()).unwrap().mode() & 0o777, 0o600);
         assert!(lab.start().is_none());
         assert!(!lab.marker().exists());
-        // Simulate SIGKILL by closing kernel handles without running Registration::drop.
+        // Drop handles directly without running Registration::drop to exercise stale-socket reclamation.
         drop((listener, lock));
         assert!(lab.socket().exists());
         let server = lab.start().unwrap();
@@ -852,6 +861,20 @@ mod tests {
         assert!(ControlServer::bind_at(lab.socket(), "1", |_| Err(ErrorKind::PermissionDenied.into())).is_err());
         assert!(!lab.socket().exists());
         assert!(lab.start().is_some());
+    }
+
+    #[test]
+    fn dropping_lock_releases_it_even_with_an_inherited_descriptor() {
+        let lab = Lab::new();
+        let (lock, listener) = bind_locked(&lab.socket()).unwrap().unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+
+        assert!(lab.start().is_none());
+        drop((listener, lock));
+
+        let _next = lab.start().unwrap();
+        drop(inherited);
+        assert!(lab.start().is_none());
     }
 
     #[test]
