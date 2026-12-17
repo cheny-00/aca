@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aca"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aca-core",
  "aca-records",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "aca-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aca-harness",
  "libc",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "aca-harness"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "aca-records"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aca-core",
  "aca-harness",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "aca-tui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aca-core",
  "aca-records",
