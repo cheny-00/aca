@@ -82,8 +82,8 @@ pub fn reads() -> Reads {
 pub fn attach_json(store: &aca_core::store::Store, cfg: &aca_core::config::Config, s: &aca_core::store::Session, p: &Pane) -> Value {
     let b = backend::get();
     b.focus(&p.pane);
-    // Keep Rex's immediate-seen behavior; tmux only focuses here without marking the session read.
-    if b.kind() == aca_core::backend::rex::KIND {
+    // Keep backends that immediately mark focus as seen (e.g. Rex); tmux only focuses here without marking read.
+    if crate::host::adapter(backend::current_kind()).focus_marks_seen() {
         seen(store, &s.id);
     }
     let row = aca_core::status::one(cfg, s, false);
@@ -114,8 +114,8 @@ pub fn next_json(args: &[String]) -> i32 {
     };
     let here = opt("--session").or_else(|| b.self_pane().and_then(|p| b.pane(&p).ok()).map(|p| p.id)).unwrap_or_default();
     let mut reads = Reads::open(Reads::default_path());
-    let rex = b.kind() == aca_core::backend::rex::KIND;
-    if rex && !here.is_empty() && (store.is_owner() || store.get(&here).is_ok()) {
+    let marks_seen = crate::host::adapter(backend::current_kind()).focus_marks_seen();
+    if marks_seen && !here.is_empty() && (store.is_owner() || store.get(&here).is_ok()) {
         let _ = reads.mark_read(&here, aca_core::paths::now(), &|_| true);
     }
     let Some(r) = next(&rows, &reads, &here) else {
@@ -126,67 +126,25 @@ pub fn next_json(args: &[String]) -> i32 {
     if let Some(p) = pane {
         b.focus(&p.pane);
     }
-    if rex {
+    if marks_seen {
         seen(&store, &r.id);
     }
     println!("{}", listed(r, pane, &reads, b.kind(), &runtime::load(&r.id).last));
     0
 }
 
-// Letters for jumping in Rex (rex-aca's jump mode, see `aca_core::backend::rex::keys`)
+// Letters for jumping in backends that support jump mode (e.g. Rex)
 
-/// The rows of `aca ls --json` with each session's letter (`key`, "" for none) under Rex; the groups' Rex sessions get their
-/// letters written in as well (the overview is where they're seen to). Other backends: as they are
+/// The rows of `aca ls --json` with each session's jump letter (`key`, "" for none) when the active backend supports it.
 pub fn with_keys(rows: &mut [Value], panes: &[Pane]) {
-    use aca_core::backend::rex::{self, keys};
-    if backend::get().kind() != rex::KIND {
-        return;
-    }
-    let held = keys::sessions_in(panes);
-    for v in rows.iter_mut() {
-        let id = v["id"].as_str().unwrap_or_default().to_string();
-        v["key"] = json!(held.get(&id).map(|c| c.to_string()).unwrap_or_default());
-    }
-    if let Some(w) = rex::last_world() {
-        let _ = keys::relabel(&w);
-    }
+    crate::host::adapter(backend::current_kind()).annotate_jump_keys(rows, panes);
 }
 
-/// `aca attach --key <letter> --json`: who has this letter, and goes there as [`attach_json`] does. A lowercase one is a
-/// session's: brought up and counted as seen, given as [`listed`] with its `key`. A capital is a group's: given as its Rex
-/// session (`group`, `session`, `window` empty), the groups' names written again with their letters first. Null when no one
-/// has it (or not under Rex, or no jump mode configured there)
+/// `aca attach --key <letter> --json`: resolves and jumps to the session or group holding `key` when supported by the active backend.
 pub fn key_json(store: &aca_core::store::Store, cfg: &aca_core::config::Config, key: &str) -> Value {
-    use aca_core::backend::rex::{self, keys};
     let mut cs = key.chars();
     let (Some(c), None) = (cs.next(), cs.next()) else { return Value::Null };
-    if backend::get().kind() != rex::KIND {
-        return Value::Null;
-    }
-    let world = rex::world();
-    if c.is_ascii_lowercase() {
-        let Some(id) = keys::sessions(&world).into_iter().find(|(_, k)| *k == c).map(|(id, _)| id) else { return Value::Null };
-        let Ok(s) = store.get(&id) else { return Value::Null };
-        let panes = rex::panes_in(&world, &rex::marks(), &rex::alive);
-        let Some(p) = backend::agent_pane(&panes, &id) else { return Value::Null };
-        let mut v = attach_json(store, cfg, &s, p);
-        v["key"] = json!(c.to_string());
-        return v;
-    }
-    if !c.is_ascii_uppercase() {
-        return Value::Null;
-    }
-    let groups = if store.is_owner() {
-        keys::relabel(&world).unwrap_or_else(|_| keys::groups(&world))
-    } else {
-        keys::groups(&world)
-    };
-    match keys::group_of(&world, &groups, c) {
-        Some((group, held)) if store.can_see_group(&group).unwrap_or(false) => {
-            json!({ "key": c.to_string(), "group": group, "session": held, "window": "" })
-        }
-        _ => Value::Null,
-    }
+    crate::host::adapter(backend::current_kind()).jump_by_key(store, cfg, c)
 }
 
 #[cfg(test)]

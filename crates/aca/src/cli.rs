@@ -2008,6 +2008,7 @@ fn run(mut a: Args) -> Res<i32> {
                 args: pass,
                 by_you: false,
                 router: false,
+                backend: None,
             };
             let wt = !n.worktree.is_empty();
             let (s, unsaid) = match say.filter(|t| !t.trim().is_empty()) {

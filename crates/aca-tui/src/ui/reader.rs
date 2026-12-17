@@ -8,7 +8,17 @@ use crate::sheet::{Key, key, more, named};
 #[derive(Debug, PartialEq)]
 pub enum Clip {
     /// c: the last reply; for a registered session the one the hook recorded, falling back to the text on screen
-    Last { profile: String, id: String, title: String, screen: String },
+    Last {
+        profile: String,
+        id: String,
+        title: String,
+        screen: String,
+        agent: Agent,
+        asking: bool,
+        backend: Option<aca_core::backend::Kind>,
+        pane: String,
+        stale: bool,
+    },
     /// B on an unregistered or shell session (and `C`'s all): path / branch / session id / home
     Info { title: String, text: String },
     /// B on a registered agent session: the two-line reference another agent acts on (see `data::reference`)
@@ -215,6 +225,49 @@ impl App {
         self.glances.insert(name, g);
     }
 
+    /// Session currently targeted by the preview pane (excluding subagents and sessions without a live/dead pane).
+    fn preview_pane_session(&self) -> Option<&Session> {
+        if self.reader.is_some() || self.trace.is_some() || self.mode() == Preview::Off || self.on_notes() {
+            return None;
+        }
+        let s = if self.on_tasks() {
+            self.task_doer()?
+        } else {
+            self.current().filter(|_| !self.on_group_row() && !self.on_rail())?
+        };
+        (s.subagent.is_none() && !s.pane.is_empty()).then_some(s)
+    }
+
+    /// The `(backend, pane)` currently shown in the preview pane, used by periodic background refreshes so lazy-capture
+    /// backends always keep the active preview fresh.
+    pub fn preview_target(&self) -> Option<(aca_core::backend::Kind, String)> {
+        let s = self.preview_pane_session()?;
+        Some((s.backend?, s.pane.clone()))
+    }
+
+    /// On-demand single-pane capture request when the preview settles on a session whose screen was skipped during a lazy
+    /// background refresh. Skips while rapidly sliding across rows so intermediate panes aren't captured.
+    pub fn preview_capture_request(&self) -> Option<(String, aca_core::backend::Kind, String)> {
+        if self.sliding() {
+            return None;
+        }
+        let s = self.preview_pane_session()?;
+        (s.screen_stale).then(|| Some((s.name.clone(), s.backend?, s.pane.clone()))).flatten()
+    }
+
+    /// Stores the result of an on-demand single-pane preview capture and clears its stale flag.
+    pub fn set_preview_screen(&mut self, name: &str, pane: &str, lines: Vec<String>) {
+        let mut need_turn = false;
+        if let Some(s) = self.all.iter_mut().find(|s| s.name == name && s.pane == pane) {
+            s.screen = lines;
+            s.screen_stale = false;
+            need_turn = shows_turn(s);
+        }
+        if need_turn {
+            self.glance_for = None;
+        }
+    }
+
     pub(super) fn clear_glances(&mut self) {
         self.glances.clear();
         self.glance_for = None;
@@ -304,11 +357,21 @@ impl App {
         Some(pane.unwrap_or_else(|| format!("={}:", r.name)))
     }
 
+    /// Which backend owns the pane currently shown in the full-screen reader.
+    pub fn reader_backend(&self) -> aca_core::backend::Kind {
+        self.reader
+            .as_ref()
+            .and_then(|r| self.all.iter().find(|s| s.name == r.name))
+            .and_then(|s| s.backend)
+            .unwrap_or_else(aca_core::backend::current_kind)
+    }
+
     /// History fetched back. While scrolled up, new content growing at the bottom doesn't push the view away
     pub fn set_reader_lines(&mut self, lines: Vec<String>) {
         let Some(r) = self.reader.as_mut().filter(|r| r.diff.is_none() && r.plugin.is_none()) else { return };
-        let asking = self.all.iter().any(|s| s.name == r.name && s.state == State::Ask);
-        r.lines = strip_prompt(ansi::parse_lines(&lines), asking);
+        let (agent, asking) =
+            self.all.iter().find(|s| s.name == r.name).map_or((Agent::None, false), |s| (s.agent, s.state == State::Ask));
+        r.lines = strip_prompt_for(ansi::parse_lines(&lines), agent, asking);
         r.dirty = true;
     }
 
@@ -546,7 +609,7 @@ pub(super) fn draw_reader(f: &mut Frame, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::tests::{at, caps, ctrl, fixture, keys, press, reader_rows, select, shows};
+    use crate::ui::tests::{at, caps, ctrl, fixture, keys, mk, press, reader_rows, select, shows};
 
     #[test]
     fn copying_a_recorded_session_offers_the_folded_read_in_both_handoff_paths() {
@@ -930,5 +993,46 @@ mod tests {
         assert!(next.is_some() && next != first);
         press(&mut app, KeyCode::Char('z')); // Not read in full screen
         assert!(app.glance_request(true).is_none());
+    }
+
+    #[test]
+    fn lazy_preview_captures_on_demand_preserves_cached_screen_and_skips_while_sliding() {
+        let mk_tern = |title: &str, pane: &str, state: State| {
+            let mut s = mk(title, "work", state, 10);
+            s.pane = pane.into();
+            s.host = "local".into();
+            s.backend = Some(aca_core::backend::Kind::Tern);
+            s.last_backend = Some(aca_core::backend::Kind::Tern);
+            s.screen_stale = true;
+            s
+        };
+        let a = mk_tern("甲", "101", State::Idle);
+        let b = mk_tern("乙", "102", State::Dead);
+        let mut app = App::new(String::new(), vec![a.clone(), b.clone()]);
+        assert_eq!(app.preview_target(), Some((aca_core::backend::Kind::Tern, "101".into())));
+        assert_eq!(app.preview_capture_request(), Some(("甲".into(), aca_core::backend::Kind::Tern, "101".into())));
+
+        // Delivering the on-demand capture populates the screen and clears the stale flag
+        app.set_preview_screen("甲", "101", vec!["hello A".into()]);
+        assert_eq!(app.preview_capture_request(), None);
+        assert_eq!(app.all.iter().find(|s| s.name == "甲").unwrap().screen, ["hello A"]);
+
+        // A subsequent lazy refresh that skipped "甲" (A) keeps the cached screen (no blank flash) while marking it stale again
+        app.set_sessions(vec![a.clone(), b.clone()]);
+        assert_eq!(app.all.iter().find(|s| s.name == "甲").unwrap().screen, ["hello A"]);
+        assert!(app.all.iter().find(|s| s.name == "甲").unwrap().screen_stale);
+
+        // Moving onto the dead stale session (visible under 7-day scope) waits for capture before falling back to turn_lines
+        press(&mut app, KeyCode::Char('w'));
+        select(&mut app, "乙");
+        assert!(!shows_turn(app.all.iter().find(|s| s.name == "乙").unwrap()));
+        // While rapidly sliding, on-demand capture holds off
+        app.moved = Some((Instant::now(), Duration::ZERO));
+        assert_eq!(app.preview_capture_request(), None);
+        app.moved = None;
+        assert_eq!(app.preview_capture_request(), Some(("乙".into(), aca_core::backend::Kind::Tern, "102".into())));
+        // Once capture returns empty on the dead pane, shows_turn becomes true
+        app.set_preview_screen("乙", "102", vec![]);
+        assert!(shows_turn(app.all.iter().find(|s| s.name == "乙").unwrap()));
     }
 }

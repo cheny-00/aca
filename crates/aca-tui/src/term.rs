@@ -16,6 +16,12 @@ use ratatui::style::{Color, Modifier, Style};
 /// A terminal has new output: the run loop wakes early on this to redraw
 pub static DIRTY: AtomicBool = AtomicBool::new(false);
 
+fn dirty() {
+    if !DIRTY.swap(true, Ordering::Relaxed) {
+        crate::ui::wake();
+    }
+}
+
 pub struct Term {
     /// Where it was opened and for which session (shown on the terminal's top line)
     pub dir: String,
@@ -86,7 +92,7 @@ impl Term {
         let mut cmd = CommandBuilder::from_argv(argv.iter().map(Into::into).collect());
         cmd.cwd(dir);
         for (k, _) in std::env::vars_os() {
-            if k.to_str().is_some_and(|k| crate::data::session_id_var(k) || k == "TMUX_PANE") {
+            if k.to_str().is_some_and(|k| crate::data::session_id_var(k) || crate::host::is_pane_env_var(k)) {
                 cmd.env_remove(k);
             }
         }
@@ -113,9 +119,9 @@ impl Term {
                     if !reply.is_empty() {
                         let _ = writer.lock().unwrap().write_all(&reply);
                     }
-                    DIRTY.store(true, Ordering::Relaxed);
+                    dirty();
                 }
-                DIRTY.store(true, Ordering::Relaxed);
+                dirty();
             });
         }
         Ok(Term {

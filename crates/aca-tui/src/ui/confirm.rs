@@ -29,11 +29,17 @@ pub(super) enum Confirm {
         why: String,
         next: Option<String>,
     },
-    /// A: adopt this plain tmux session. plan: what was recognized and how it will be registered (that's what's shown, and what y
+    /// A: adopt this plain tmux session or Tern tab. plan: what was recognized and how it will be registered (that's what's shown, and what y
     /// carries out)
     Adopt {
         t: Target,
         plan: Box<aca_core::adopt::Plan>,
+    },
+    /// B: hop a registered session to another backend (Tern ↔ tmux)
+    Hop {
+        t: Target,
+        to: aca_core::backend::Kind,
+        why: String,
     },
     /// s on a row waiting for you (◆): answer it from the list. question: what the box says it asks; shown: that as answering reads
     /// it (None for an unregistered one: only its own screen answers it), checked against every refresh and once more before
@@ -284,6 +290,12 @@ impl App {
             self.flash(t!("已停止 · ⏎ 启动", "already stopped · ⏎ starts it"));
             return true;
         }
+        if s.deck_id.is_empty()
+            && let Some(msg) = s.backend.and_then(|k| crate::host::adapter(k).park_unregistered_blocked())
+        {
+            self.flash(msg);
+            return true;
+        }
         let p = self.pane_of(s);
         let why = match s.state {
             State::Running => t!("正在运行,将被中断", "it's running; this interrupts it"),
@@ -345,7 +357,7 @@ impl App {
         if s.state == State::Dead {
             return self.flash(t!("该窗格的程序已退出,无法接管", "the program in that pane has exited; nothing to adopt"));
         }
-        let target = if s.sub.is_some() { s.pane.clone() } else { s.tmux.clone() };
+        let target = crate::host::adapter(s.backend.unwrap_or_else(aca_core::backend::current_kind)).adopt_target(s);
         let t = Target { name: s.name.clone(), title: s.title.clone(), profile: s.profile.clone(), id: String::new() };
         match (self.adopt_planner)(&target) {
             Ok(plan) => self.confirm = Some(Confirm::Adopt { t, plan: Box::new(plan) }),
@@ -353,10 +365,57 @@ impl App {
         }
     }
 
+    /// B: migrate a registered session to another supported backend (asks first).
+    pub(super) fn ask_hop(&mut self) {
+        let Some(t) = self.deck_target(t!("切换后端", "switch backend")) else { return };
+        let Some(s) = self.current() else { return };
+        let to = match crate::host::hop_target(s.backend.or(s.last_backend)) {
+            Ok(to) => to,
+            Err(msg) => return self.flash(msg),
+        };
+        let why = match s.state {
+            State::Running => t!("正在运行,将重启并在新后端继续对话", "running; restarts and resumes on the new backend"),
+            State::Ask => t!("正在等待回应,将重启并在新后端继续对话", "waiting for your choice; restarts and resumes on the new backend"),
+            _ => t!("将在新后端重新启动并继续原对话", "restarts on the new backend and resumes the conversation"),
+        };
+        self.confirm = Some(Confirm::Hop { t, to, why: why.into() });
+    }
+
+    /// I on a group row: toggle group visibility between `share` and `private` (owner-only).
+    pub(super) fn ask_group_visibility(&mut self) {
+        if let Some(b) = self.doing() {
+            return self.flash(&tr!("请稍候:{b}", "still busy: {b}"));
+        }
+        let Some(g) = self.group_row().map(String::from) else { return };
+        if g == "-" || g == crate::data::UNGROUPED {
+            return self.flash(t!("该区域不能设置分组可见性", "group visibility can't be changed here"));
+        }
+        let cur_private = self.all.iter().any(|s| s.group == g && s.group_private);
+        let visibility = if cur_private {
+            aca_core::acl::Visibility::Share
+        } else {
+            aca_core::acl::Visibility::Private
+        };
+        self.job = Some(Job::Group(groups::Act::Visibility { group: g, visibility }));
+    }
+
     /// r: change the title in a popup, the old title pre-filled. On a group: edit the group (name, default directory)
     pub(super) fn ask_rename(&mut self) {
         if let Some(g) = self.group_row().map(String::from) {
             return self.ask_group_edit(g);
+        }
+        // Backends that support renaming unregistered tabs directly (e.g. Tern).
+        if let Some(s) = self.current()
+            && s.sub.is_none()
+            && s.deck_id.is_empty()
+            && s.backend.is_some_and(|k| crate::host::adapter(k).can_rename_unregistered())
+        {
+            if let Some(b) = self.doing() {
+                return self.flash(&tr!("请稍候:{b}", "still busy: {b}"));
+            }
+            let t = Target { name: s.name.clone(), title: s.title.clone(), profile: String::new(), id: String::new() };
+            self.prompt = Some(Prompt { text: t.title.clone(), ask: Ask::Rename(t), hint: String::new() });
+            return;
         }
         let Some(t) = self.deck_target(t!("重命名", "rename")) else { return };
         self.prompt = Some(Prompt { text: t.title.clone(), ask: Ask::Rename(t), hint: String::new() });
@@ -1180,9 +1239,9 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, t!("关闭", "close"))
         }
         Confirm::Remove(r) => {
-            // Say the result first: registered ones go to the Trash, recoverable; plain tmux sessions are really closed
+            // Say the result first: registered ones go to the Trash, recoverable; plain tmux sessions and Tern tabs are closed for good
             let mut notes = vec![if r.id.is_empty() {
-                t!("普通 tmux 会话:将直接关闭,无法撤销", "a plain tmux session: closed for good, no undo").to_string()
+                crate::host::adapter_for_key(&r.name).remove_unregistered_note().to_string()
             } else {
                 t!("移入回收站，保留 1 天 · b 恢复", "goes to the trash; b brings it back within a day").to_string()
             }];
@@ -1283,6 +1342,15 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             adopt_summary(plan),
             vec![],
             t!("接管", "adopt"),
+        ),
+        Confirm::Hop { t, to, why } => (
+            t.name.as_str(),
+            t.title.as_str(),
+            theme::pal().accent,
+            t!("切换后端？", "Switch backend?"),
+            tr!("目标后端：{}", "Target backend: {}", to.as_str()),
+            vec![why.clone()],
+            t!("切换", "switch"),
         ),
         Confirm::Many { act, ts, notes } => return draw_many(f, *act, ts, notes, all),
         Confirm::Note { name, .. } => (
@@ -1433,10 +1501,11 @@ fn draw_many(f: &mut Frame, act: Batch, ts: &[Target], notes: &[String], all: &[
     });
 }
 
-/// `A`: work out what adopting this tmux session would look like (look only, touch nothing)
+/// `A`: work out what adopting this unregistered session/tab would look like (look only, touch nothing)
 pub(super) fn adopt_plan(target: &str) -> Result<aca_core::adopt::Plan, String> {
     let store = aca_core::store::Store::open_scoped()?;
-    aca_core::adopt::plan(&store, &aca_core::config::load(), target, &aca_core::adopt::Opts::default())
+    let cfg = aca_core::config::load();
+    crate::host::adopt_plan(&store, &cfg, target)
 }
 
 /// In the adopt confirm: what it was recognized as, and what happens after adopting. One thing per line
@@ -1457,7 +1526,7 @@ fn adopt_summary(p: &aca_core::adopt::Plan) -> String {
         ),
     });
     if p.title() != p.tmux {
-        v.push(tr!("tmux 会话名改为「{}」", "tmux session renamed to “{}”", p.title()));
+        v.push(crate::host::adapter(p.backend).adopt_rename_note(p.title()));
     }
     if !p.s.args.is_empty() {
         v.push(tr!("每次启动时附带 {}", "every start adds {}", p.s.args.join(" ")));
@@ -2268,6 +2337,7 @@ mod tests {
                 ..Default::default()
             },
             previous: None,
+            backend: aca_core::backend::Kind::Tmux,
             sid: "$外".into(),
             tmux: "agentdeck_x".into(),
             pane: "%9".into(),
@@ -3179,5 +3249,81 @@ mod tests {
         app.burst = true;
         keys(&mut app, "yes");
         assert!(app.confirm.is_some() && app.take_job().is_none());
+    }
+
+    #[test]
+    fn backend_filter_hop_confirm_group_visibility_and_draft_backend_toggle() {
+        let mut s1 = mk("甲", "work", State::Idle, 10);
+        s1.host = "local".into();
+        s1.backend = Some(aca_core::backend::Kind::Tern);
+        let mut s2 = mk("乙", "work", State::Idle, 20);
+        s2.host = "local".into();
+        s2.backend = Some(aca_core::backend::Kind::Tmux);
+        let mut app = App::new(String::new(), vec![s1, s2]);
+
+        // F menu shows backend filter rows when mixed backends are present; `t` filters to Tern, `m` to tmux, Esc clears.
+        press(&mut app, KeyCode::Char('F'));
+        let menu = reader_rows(&mut app, 70, 20).join("\n");
+        assert!(menu.contains("Tern") && menu.contains("tmux"), "expected backend filter rows:\n{menu}");
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.backend_filter, Some(aca_core::backend::Kind::Tern));
+        assert_eq!(titles(&app), ["甲"]);
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.backend_filter, Some(aca_core::backend::Kind::Tmux));
+        assert_eq!(titles(&app), ["乙"]);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.backend_filter, None);
+        assert_eq!(titles(&app).len(), 2);
+
+        // B opens Confirm::Hop for the opposite backend and y produces Job::Hop.
+        select(&mut app, "甲");
+        press(&mut app, KeyCode::Char('B'));
+        assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Tmux, .. })));
+        press(&mut app, KeyCode::Char('y'));
+        let job = app.take_job().unwrap();
+        assert!(matches!(job, Job::Hop { to: aca_core::backend::Kind::Tmux, .. }), "{job:?}");
+        app.job_done(&job, Outcome::Done("ok".into()), app.all.clone());
+
+        // I on a group row toggles group visibility (`share` -> `private`).
+        app.select_head(0); // group header row for `work`
+        press(&mut app, KeyCode::Char('I'));
+        let job = app.take_job().unwrap();
+        assert!(
+            matches!(job, Job::Group(crate::groups::Act::Visibility { ref group, visibility }) if group == "work" && visibility == aca_core::acl::Visibility::Private),
+            "{job:?}"
+        );
+
+        // ^B in the new-session modal toggles Draft::backend between Tern and Tmux.
+        let sample = mk("甲", "work", State::Idle, 10);
+        let mut d = crate::create::Draft::in_group(&sample, "work", "/tmp", Default::default);
+        let before = d.effective_backend();
+        d.toggle_backend();
+        assert_ne!(d.effective_backend(), before);
+        d.toggle_backend();
+        assert_eq!(d.effective_backend(), before);
+
+        // focus_origin jumps straight to the source Tern block even when a backend filter, status filter, or text filter was hiding it.
+        let mut s1 = mk("甲", "work", State::Idle, 10);
+        s1.pane = "42".into();
+        let origin = crate::host::ReturnOrigin { kind: aca_core::backend::Kind::Tern, target: "42".into() };
+        s1.backend = Some(origin.kind);
+        let mut s2 = mk("乙", "fun", State::Running, 20);
+        s2.pane = "%9".into();
+        s2.backend = Some(aca_core::backend::Kind::Tmux);
+        let mut app = App::new(String::new(), vec![s1, s2]);
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('m')); // tmux-only filter hides s1
+        assert_eq!(app.current().map(|s| s.title.as_str()), Some("乙"));
+        assert_eq!(app.focus_origin(&origin), NavigateResult::Applied);
+        assert_eq!(app.current().map(|s| s.title.as_str()), Some("甲"));
+        assert_eq!(app.backend_filter, None);
+        // Also recovers when a text filter hid s1 (first rebuild must not clobber selected to s2).
+        app.filter = "乙".into();
+        app.rebuild();
+        assert_eq!(app.current().map(|s| s.title.as_str()), Some("乙"));
+        assert_eq!(app.focus_origin(&origin), NavigateResult::Applied);
+        assert_eq!(app.current().map(|s| s.title.as_str()), Some("甲"));
+        assert!(app.filter.is_empty());
     }
 }

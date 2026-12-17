@@ -1,9 +1,16 @@
 //! Running the interface: setting the terminal up and giving it back, the event loop, external programs it hands the screen
 //! to, and `aca ui --snapshot`.
 
-use ratatui::crossterm::queue;
+use std::io::{self, IsTerminal};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::OnceLock;
+
+use crossterm::queue;
+use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::host::ReturnOrigin;
+use crate::host::control::{ControlEvent, Status, Wake};
 
 /// How long the startup quiet period is. by_hand = opened by your own keypress (in a tmux popup, ^L restart): no Moshi is connecting then,
 /// the quiet period would only swallow the ⏎ pressed right after (keys pressed before the popup is drawn are read right after the first
@@ -85,10 +92,10 @@ fn config_bad() -> Vec<String> {
     [theme::problems(), crate::config::problems()].concat()
 }
 
-/// Focus events are needed only when managing the input method (desktop);
+/// Focus events are needed when managing the input method (desktop) or running resident inside a host tab;
 /// turned off before handing over the terminal, since programs inside don't know them
 fn focus_events(on: bool) {
-    if crate::ime::active() {
+    if crate::ime::active() || crate::host::is_resident() {
         let _ = if on { execute!(stdout(), EnableFocusChange) } else { execute!(stdout(), DisableFocusChange) };
     }
 }
@@ -230,20 +237,84 @@ pub(super) fn write_view(name: &str, text: &str, ext: &str) -> std::io::Result<S
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Wait for a key, up to max. With a terminal open, its output also wakes it to redraw
-fn wait_input(max: Duration, term: bool) -> std::io::Result<bool> {
-    if !term {
-        return event::poll(max);
+// Like the watchdog, the wake pipe lives for the lifetime of the UI process.
+static WAKE: OnceLock<Wake> = OnceLock::new();
+
+pub(crate) fn wake() {
+    if let Some(w) = WAKE.get() {
+        w.wake();
     }
-    let end = Instant::now() + max;
-    loop {
-        if event::poll(Duration::from_millis(8))? {
-            return Ok(true);
+}
+
+fn poll_input(tty: RawFd, home: Option<RawFd>, wake: Option<RawFd>, max: Duration) -> io::Result<bool> {
+    let mut fds = [tty, home.unwrap_or(-1), wake.unwrap_or(-1)].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    // SAFETY: poll borrows exactly the initialized entries of fds for this call.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, max.as_millis() as _) };
+    // macOS returns POLLNVAL for a working /dev/tty when stdin is redirected.
+    #[cfg(target_os = "macos")]
+    let ready = if ready > 0 && fds[0].revents & libc::POLLNVAL != 0 {
+        let highest = tty.max(home.unwrap_or(-1)).max(wake.unwrap_or(-1));
+        if highest >= libc::FD_SETSIZE as RawFd {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        if crate::term::DIRTY.swap(false, Ordering::Relaxed) || Instant::now() >= end {
-            return Ok(false);
+        let mut timeout = libc::timeval { tv_sec: max.as_secs() as _, tv_usec: max.subsec_micros() as _ };
+        // SAFETY: all set indices are nonnegative and below FD_SETSIZE. Both pointers live through select.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            for p in fds.iter().filter(|p| p.fd >= 0) {
+                libc::FD_SET(p.fd, &mut set);
+            }
+            let n = libc::select(highest + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut timeout);
+            for p in &mut fds {
+                p.revents = if n > 0 && p.fd >= 0 && libc::FD_ISSET(p.fd, &set) { libc::POLLIN } else { 0 };
+            }
+            n
         }
+    } else {
+        ready
+    };
+    if ready < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+        return Ok(false);
     }
+    // Never ask crossterm to read an EOF in a loop (see exitlog).
+    if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        crate::exitlog::mark_gone();
+        return Ok(false);
+    }
+    Ok(fds[0].revents & libc::POLLIN != 0 && fds[1].revents == 0)
+}
+
+// With use-dev-tty, a zero timeout checks the event queue but skips the parser's buffered bytes.
+fn input_ready() -> io::Result<bool> {
+    if event::poll(Duration::ZERO)? {
+        return Ok(true);
+    }
+    event::poll(Duration::from_micros(100))
+}
+
+fn wait_input(tty: RawFd, home: Option<RawFd>, max: Duration, term: bool) -> io::Result<bool> {
+    if input_ready()? {
+        return Ok(true);
+    }
+    let wake = WAKE.get().map(AsRawFd::as_raw_fd);
+    if wake.is_none() && term {
+        let end = Instant::now() + max.min(EVENT_TICK);
+        while !crate::term::DIRTY.load(Ordering::Relaxed) && Instant::now() < end {
+            if event::poll(Duration::from_millis(8))? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let max = if wake.is_some() { max } else { max.min(EVENT_TICK) };
+    if poll_input(tty, home, wake, max)? {
+        return input_ready();
+    }
+    Ok(false)
 }
 
 /// Why yazi can't open: directory gone, not installed
@@ -263,6 +334,7 @@ fn yazi_blocked(dir: &str) -> Option<String> {
 /// focus events and mouse, leave full screen and raw mode. Don't touch the input method: its lock may be held by the code that failed
 /// (ime::Guard switches back on exit)
 fn release_terminal() -> std::io::Result<()> {
+    crate::host::release_home();
     kbd(false);
     // A frame cut short by the error never sent its end of sync (see `frame`): end it, or the terminal keeps the screen frozen
     let _ = execute!(stdout(), EndSynchronizedUpdate, DisableFocusChange, DisableMouseCapture);
@@ -271,7 +343,8 @@ fn release_terminal() -> std::io::Result<()> {
 
 /// Hand over the terminal (go into a session / fzf / editor). Turn off the extended keyboard protocol first, else programs inside get key
 /// codes they don't know
-fn suspend() -> std::io::Result<()> {
+fn suspend(controls: &mut Controls) -> std::io::Result<()> {
+    controls.update(|a| a.suspended = true);
     kbd(false);
     focus_events(false);
     crate::ime::english(false);
@@ -288,7 +361,7 @@ fn suspend() -> std::io::Result<()> {
 /// resize, not clear: to put the cursor back, clear first asks the terminal where the cursor is and waits for the answer; on a phone over
 /// ssh, one stall (no answer for 2 seconds) is an error and aca exits with it. resize clears too and the next frame redraws the whole
 /// screen, but it doesn't ask
-fn resume(t: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+fn resume(t: &mut DefaultTerminal, app: &mut App, controls: &mut Controls) -> std::io::Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EndSynchronizedUpdate, BeginSynchronizedUpdate, EnterAlternateScreen, EnableMouseCapture)?;
     kbd(true);
@@ -297,13 +370,18 @@ fn resume(t: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let area = t.size()?.into();
     t.resize(area)?;
     t.draw(|f| draw(f, app))?;
-    execute!(stdout(), EndSynchronizedUpdate)
+    execute!(stdout(), EndSynchronizedUpdate)?;
+    controls.update(|a| a.suspended = false);
+    Ok(())
 }
 
 /// Draw one frame inside a synchronized update: the terminal shows it only once all of it has arrived. Paging rewrites nearly every
 /// cell, about 9 KB on a 200×50 screen (more with links: each link cell is wrapped in OSC 8); without this the terminal can show a
 /// frame it has only half read, half old page and half new, seen as a smear while paging. tmux 3.8 holds the pane's redraw the same way
-fn frame(t: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+fn frame(t: &mut DefaultTerminal, app: &mut App, activity: &Activity) -> std::io::Result<()> {
+    if !activity.is_active() {
+        return Ok(());
+    }
     queue!(stdout(), BeginSynchronizedUpdate)?;
     t.draw(|f| draw(f, app))?;
     execute!(stdout(), EndSynchronizedUpdate)
@@ -336,7 +414,7 @@ pub fn list_keys(key: &str, prefix: &str) -> Vec<(KeyCode, KeyModifiers)> {
         let c = rest.chars().next()?;
         Some((KeyCode::Char(if mods.contains(KeyModifiers::CONTROL) { c.to_ascii_lowercase() } else { c }), mods))
     }
-    let keys = match key.strip_prefix(aca_core::backend::tmux::PREFIX_KEY) {
+    let keys = match crate::host::strip_prefix_key(key) {
         Some(after) => vec![one(prefix.trim()), one(after.trim())],
         None => vec![one(key)],
     };
@@ -378,121 +456,20 @@ fn installed_at() -> Option<String> {
     Some(local_when(t.max(0) as u64, now.max(0) as u64))
 }
 
-/// Local tmux viewport receipt captured before switching or attaching and confirmed only on verified display.
-struct TmuxReceipt {
-    view: aca_core::backend::route::Viewport,
-    receipt: aca_core::marks::Receipt,
-    id: String,
-    sid: String,
-    pane: String,
-}
-
-/// Captures a read-only tmux receipt before switching or attaching for a registered session's live agent pane.
-///
-/// When `direct_pane` is true (in-tmux switch without a prior `focus_pane`), probes `focus` directly instead of assuming
-/// the session's active window already points at that pane.
-fn begin_tmux_receipt(app: &App, name: &str, target: &str, focus: Option<&str>, direct_pane: bool) -> Option<Result<TmuxReceipt, String>> {
-    let b = aca_core::backend::get();
-    if b.kind() != "tmux" || target.is_empty() {
-        return None;
+/// Applies host-reported side effects (confirmed receipt, legacy read mark, filled note, status flash) to `app`.
+fn apply_open_effects(app: &mut App, name: &str, effects: crate::host::OpenEffects) {
+    if let Some(id) = effects.confirmed_id {
+        app.note_confirmed(&id);
     }
-    let id = app.registered_id(name)?;
-    let focus = focus.filter(|p| !p.is_empty());
-    let probe = match focus {
-        Some(fp) if direct_pane => fp.to_owned(),
-        _ => b.session_pane(target),
-    };
-    let pane = b.pane(&probe).ok()?;
-    if pane.dead || !pane.agent || pane.id != id || pane.sid != target || focus.is_some_and(|fp| pane.pane != fp) {
-        return None;
+    if effects.mark_seen {
+        app.mark_seen(name);
     }
-    let (server, mut view) = if direct_pane {
-        let (server, client) = aca_core::backend::tmux::switch_origin(crate::data::client()).ok()?;
-        (Some(server), aca_core::backend::route::Viewport::new(&client.name))
-    } else {
-        (b.server(), aca_core::backend::route::Viewport::new("ui"))
-    };
-    let loc = aca_core::backend::route::Location {
-        session: aca_core::backend::route::SessionRef { host: "local", id: &id },
-        kind: aca_core::backend::Kind::Tmux,
-        server: server.as_deref(),
-        pane: &pane.pane,
-    };
-    Some(aca_core::marks::request(&mut view, loc).map(|receipt| TmuxReceipt { view, receipt, id, sid: target.to_owned(), pane: pane.pane }))
-}
-
-fn confirm_tmux_receipt(app: &mut App, mut rc: TmuxReceipt, pane: &aca_core::backend::Pane) -> (bool, Option<String>) {
-    if pane.id != rc.id || pane.sid != rc.sid || pane.pane != rc.pane || !pane.agent {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
+    if let Some(key) = effects.filled_key {
+        app.note_filled(&key);
     }
-    let observed_server = aca_core::backend::get().server();
-    let observed = aca_core::backend::route::Location {
-        session: aca_core::backend::route::SessionRef { host: "local", id: &rc.id },
-        kind: aca_core::backend::Kind::Tmux,
-        server: observed_server.as_deref(),
-        pane: &pane.pane,
-    };
-    match aca_core::marks::confirm(&mut rc.view, &rc.receipt, observed) {
-        Ok(true) => {
-            app.note_confirmed(&rc.id);
-            (true, None)
-        }
-        Ok(false) => {
-            rc.view.cancel(&rc.receipt.ticket);
-            (false, None)
-        }
-        Err(e) => (false, Some(e)),
+    if let Some(msg) = effects.flash {
+        app.flash(&msg);
     }
-}
-
-/// Confirms a foreground receipt after `go_in` returns on the same tmux session and verified foreground pane.
-fn finish_fg_receipt(app: &mut App, pending: Option<Result<TmuxReceipt, String>>, target: &str, left: Option<&str>) -> Option<String> {
-    let pending = pending?;
-    let Some(left_sid) = left else {
-        if let Ok(mut rc) = pending {
-            rc.view.cancel(&rc.receipt.ticket);
-        }
-        return None;
-    };
-    let mut rc = match pending {
-        Ok(rc) => rc,
-        Err(e) => return Some(e),
-    };
-    if left_sid != target {
-        rc.view.cancel(&rc.receipt.ticket);
-        return None;
-    }
-    let b = aca_core::backend::get();
-    let Ok(pane) = b.pane(&b.session_pane(&rc.sid)) else {
-        rc.view.cancel(&rc.receipt.ticket);
-        return None;
-    };
-    confirm_tmux_receipt(app, rc, &pane).1
-}
-
-/// Confirms an in-tmux switch receipt only when the target client is actually displaying the verified target pane.
-fn finish_client_receipt(app: &mut App, pending: Option<Result<TmuxReceipt, String>>) -> (bool, Option<String>) {
-    let mut rc = match pending {
-        Some(Ok(rc)) => rc,
-        Some(Err(e)) => return (false, Some(e)),
-        None => return (false, None),
-    };
-    let b = aca_core::backend::get();
-    let client_ok = b.clients().iter().any(|c| !c.control && c.name == rc.view.client() && c.session == rc.sid && c.pane == rc.pane);
-    if !client_ok {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
-    }
-    let Ok(pane) = b.pane(&rc.pane) else {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
-    };
-    if pane.dead {
-        rc.view.cancel(&rc.receipt.ticket);
-        return (false, None);
-    }
-    confirm_tmux_receipt(app, rc, &pane)
 }
 
 /// Stop idle sessions on the timer from config.toml's `[idle] stop_after` (see `session::stop_idle`), sending the stopped ones back to the
@@ -520,6 +497,7 @@ fn idle_watch(tx: mpsc::Sender<IdleTick>) {
         if tx.send(IdleTick { stopped, remove }).is_err() {
             return;
         }
+        wake();
     }
 }
 
@@ -573,9 +551,192 @@ fn scratch_group(dir: &str) -> Result<String, String> {
     aca_core::store::Store::open_scoped().and_then(|s| crate::groups::ensure_scratch(&s, dir))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RefreshCmd {
+    Pause,
+    Resume,
+    Refresh,
+    Stop,
+}
+
+fn refresh_loop<T: PartialEq>(req_rx: mpsc::Receiver<RefreshCmd>, mut stamp: impl FnMut() -> T, mut refresh: impl FnMut() -> bool) {
+    let (mut seen, mut last) = (stamp(), Instant::now());
+    let mut paused = false;
+    loop {
+        let cmd = if paused {
+            let Ok(cmd) = req_rx.recv() else { break };
+            cmd
+        } else {
+            match req_rx.recv_timeout(EVENT_TICK) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if last.elapsed() < REFRESH && (last.elapsed() < EVENT_GAP || stamp() == seen) {
+                        continue;
+                    }
+                    RefreshCmd::Refresh
+                }
+            }
+        };
+        // A burst of requests needs one read. While paused, the next Resume covers all of them.
+        for cmd in std::iter::once(cmd).chain(req_rx.try_iter()) {
+            match cmd {
+                RefreshCmd::Pause => paused = true,
+                RefreshCmd::Resume => paused = false,
+                RefreshCmd::Refresh => {}
+                RefreshCmd::Stop => return,
+            }
+        }
+        if !paused {
+            (seen, last) = (stamp(), Instant::now());
+            if !refresh() {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    host_focused: Option<bool>,
+    terminal_focused: Option<bool>,
+    suspended: bool,
+}
+
+impl Activity {
+    fn is_active(&self) -> bool {
+        !self.suspended && self.host_focused != Some(false) && self.terminal_focused != Some(false)
+    }
+
+    fn input(&mut self) {
+        if self.host_focused == Some(false) {
+            self.host_focused = Some(true);
+        }
+        if self.terminal_focused == Some(false) {
+            self.terminal_focused = Some(true);
+        }
+    }
+}
+
+struct Controls {
+    activity: Activity,
+    req_tx: mpsc::Sender<RefreshCmd>,
+    pending_origin: Option<ReturnOrigin>,
+    returns: VecDeque<[u8; 32]>,
+}
+
+impl Controls {
+    const RECENT: usize = 32;
+
+    fn new(req_tx: mpsc::Sender<RefreshCmd>) -> Self {
+        Self { activity: Activity::default(), req_tx, pending_origin: None, returns: VecDeque::new() }
+    }
+
+    // A reconnect can replay the last return across exec. Only fixed-size hashes go in argv.
+    fn relaunch_state(&self, page: String) -> String {
+        if self.returns.is_empty() { page } else { serde_json::to_string(&(&page, &self.returns)).unwrap_or(page) }
+    }
+
+    fn restore(&mut self, state: &str) -> String {
+        match serde_json::from_str::<(String, VecDeque<[u8; 32]>)>(state) {
+            Ok((page, ids)) if ids.len() <= Self::RECENT => {
+                self.returns = ids;
+                page
+            }
+            _ => state.into(),
+        }
+    }
+
+    fn update(&mut self, change: impl FnOnce(&mut Activity)) {
+        let was_active = self.activity.is_active();
+        change(&mut self.activity);
+        if was_active != self.activity.is_active() {
+            let _ = self.req_tx.send(if was_active { RefreshCmd::Pause } else { RefreshCmd::Resume });
+        }
+    }
+
+    fn refresh(&self) {
+        let _ = self.req_tx.send(RefreshCmd::Refresh);
+    }
+
+    fn origin(&mut self, app: &mut App, origin: ReturnOrigin) {
+        self.pending_origin = (app.focus_origin(&origin) != NavigateResult::Applied).then_some(origin);
+    }
+
+    fn control(&mut self, app: &mut App, event: ControlEvent) {
+        let (reply, result) = match event {
+            ControlEvent::Focus { active, origin, return_id, .. } => {
+                let was_active = self.activity.is_active();
+                self.update(|a| a.host_focused = Some(active));
+                let Some(origin) = origin.filter(|_| active) else { return };
+                if let Some(id) = return_id {
+                    let id = Sha256::digest(id).into();
+                    if self.returns.contains(&id) {
+                        return;
+                    }
+                    if self.returns.len() == Self::RECENT {
+                        self.returns.pop_front();
+                    }
+                    self.returns.push_back(id);
+                }
+                self.origin(app, origin);
+                if was_active {
+                    self.refresh();
+                }
+                return;
+            }
+            ControlEvent::HostDisconnected => return self.update(|a| a.host_focused = None),
+            ControlEvent::Refresh => return self.refresh(),
+            ControlEvent::SelectSession { session, reply } => (reply, app.select_session_by_id(&session)),
+            ControlEvent::SelectGroup { group, reply } => (reply, app.select_group_by_name(&group)),
+        };
+        let status = match result {
+            NavigateResult::Applied => {
+                self.pending_origin = None;
+                Status::Applied
+            }
+            NavigateResult::Busy => Status::Busy,
+            NavigateResult::Missing => Status::Missing,
+        };
+        let _ = reply.send(status);
+    }
+
+    fn input(&mut self, app: &mut App, event: Event) {
+        let cursor = |app: &App| (app.space, app.group.clone(), app.rail, app.head.clone(), app.selected.clone());
+        let before = self.pending_origin.as_ref().map(|_| cursor(app));
+        match event {
+            Event::FocusLost => return self.update(|a| a.terminal_focused = Some(false)),
+            Event::FocusGained => return self.update(|a| a.terminal_focused = Some(true)),
+            Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
+            Event::Mouse(m) => app.on_mouse(m),
+            _ => return,
+        }
+        self.update(Activity::input);
+        if before.is_some_and(|old| old != cursor(app)) {
+            self.pending_origin = None;
+        }
+    }
+}
+
+fn view_file(key: Option<&str>) -> Option<std::path::PathBuf> {
+    match key {
+        Some(key) => aca_records::paths::state_file(&format!("view-{key}")),
+        None => aca_records::paths::state_file("view"),
+    }
+}
+
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
+    let host = crate::host::current();
+    let tui_home = host.enter_home(accounts.is_some() || !owner);
+    let tty = (!io::stdin().is_terminal()).then(|| std::fs::File::open("/dev/tty")).transpose()?;
+    let tty_fd = tty.as_ref().map_or(libc::STDIN_FILENO, AsRawFd::as_raw_fd);
+    if let Ok(w) = Wake::new() {
+        // Window changes and worker completions share one nonblocking self-pipe.
+        signal_hook::low_level::pipe::register(libc::SIGWINCH, w.writer()?)?;
+        let _ = WAKE.set(w);
+    }
     // Before the first read, so its group is in it. Not having one is no reason not to open: the list just has no scratch group
     let scratch = crate::config::scratch_dir();
     if owner && accounts.is_none() && !scratch.is_empty() {
@@ -590,7 +751,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let _ime = crate::ime::Guard;
     // Opened with keywords: show only the matches, don't restore the group it was last on
     // An account tab or non-owner session has no list selection to restore or save over the owner's workspace.
-    let view_file = if accounts.is_some() || !owner { None } else { aca_records::paths::state_file("view") };
+    let view_key = tui_home.view_key();
+    let view_file = if accounts.is_some() || !owner { None } else { view_file(view_key.as_deref()) };
     let restore = filter.is_empty();
     let sessions = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     let mut pins = Pins::open(Pins::default_path());
@@ -634,12 +796,13 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     if owner && accounts.is_none() {
         // Sessions a killed / crashed interface deleted but didn't get to really delete
         thread::spawn(crate::trash::purge);
-        // Upgraded without running install.sh (brew and the like): rewrite aca's tmux settings for this version
-        thread::spawn(crate::tmuxconf::refresh);
+        // Upgraded without running install.sh (brew and the like): let adapters refresh their host config for this version
+        thread::spawn(crate::host::refresh_configs);
         thread::spawn(aca_core::plugin::timer::refresh_locales);
     }
     if let (true, Some(p)) = (restore, &view_file) {
-        app = app.restore(View::load(p));
+        let legacy = (view_key.is_some() && !p.exists()).then(|| p.with_file_name("view"));
+        app = app.restore(View::load(legacy.as_ref().unwrap_or(p)));
     }
     if let Some((session, pane)) = crate::data::client_at() {
         app.highlight_here(&session, &pane);
@@ -653,15 +816,17 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     // On this machine's terminal the preview keeps up with the highlight; a phone over mosh keeps SETTLE's hold. Read once: a popup
     // belongs to one client
     app.preview_follows = crate::data::local_term();
-    // The reference key works in the list too (no tmux in between: its prefix key arrives here as is)
+    // The reference key works in the list too (no multiplexer in between: its prefix key arrives here as is)
     if let Ok(Some(k)) = aca_core::config::load().keys.ref_key() {
-        let prefix = aca_core::backend::tmux::prefix();
+        let prefix = crate::host::key_prefix();
         app.ref_keys = list_keys(&k, &prefix);
     }
     // config.toml is broken: treat accounts and tools as unset; the settings page's Problems says where
     app.sync_failed = aca_core::config::problem().into_iter().collect();
+    let (req_tx, req_rx) = mpsc::channel();
+    let mut controls = Controls::new(req_tx);
     if let Some(state) = &restarted {
-        app.resume(state, installed_at());
+        app.resume(&controls.restore(state), installed_at());
     }
     if let Some(id) = accounts {
         let opening = App::account_for(app.all.iter().find(|s| !id.is_empty() && s.deck_id == id));
@@ -669,41 +834,34 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     } else if let Some(m) = crate::exitlog::take_notice() {
         app.flash_for(&m, NOTICE);
     }
+    // Consume the legacy cold-start handoff once. Live returns arrive over the control socket.
+    if let Some(origin) = host.take_return_origin() {
+        controls.origin(&mut app, origin);
+    }
     let mut saved = app.view_state();
     let mut lang = i18n::lang();
 
-    // The background rereads every 2 seconds; paused while attached
+    // The background rereads every 2 seconds; paused while attached. Track the active preview `(backend, pane)` so lazy-capture
+    // backends refresh the visible preview pane without spawning a capture subprocess for every background tab.
     let (tx, rx) = mpsc::channel::<Vec<Session>>();
     // Whether plugins have errors: reread along with the list (the ⚠ cell in the top bar)
     let (alert_tx, alert_rx) = mpsc::channel::<Vec<aca_core::plugin::health::Problem>>();
-    let (req_tx, req_rx) = mpsc::channel::<()>();
-    let paused = Arc::new(AtomicBool::new(false));
+    let preview_target: Arc<std::sync::Mutex<Option<(aca_core::backend::Kind, String)>>> =
+        Arc::new(std::sync::Mutex::new(app.preview_target()));
     {
-        let paused = paused.clone();
+        let preview_target = preview_target.clone();
         thread::spawn(move || {
-            // Reread when it's time, when someone asks, or when a hook just reported (the event stream file changed); stop once the
-            // interface is gone. However dense the events, refreshes they trigger stay EVENT_GAP apart
             let stamp = || std::fs::metadata(aca_core::paths::events_log()).and_then(|m| m.modified()).ok();
-            let (mut seen, mut last) = (stamp(), Instant::now());
-            loop {
-                match req_rx.recv_timeout(EVENT_TICK) {
-                    Ok(()) => {}
-                    Err(RecvTimeoutError::Timeout) => {
-                        let due = last.elapsed() >= REFRESH || (stamp() != seen && last.elapsed() >= EVENT_GAP);
-                        if !due {
-                            continue;
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => break,
+            refresh_loop(req_rx, stamp, || {
+                let target = preview_target.lock().ok().and_then(|g| g.clone());
+                if tx.send(crate::data::collect_with_preview(target.as_ref())).is_err() {
+                    return false;
                 }
-                (seen, last) = (stamp(), Instant::now());
-                if !paused.load(Ordering::Relaxed)
-                    && (tx.send(collect()).is_err()
-                        || alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_err())
-                {
-                    break;
-                }
-            }
+                wake();
+                let sent = alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_ok();
+                wake();
+                sent
+            });
         });
     }
 
@@ -726,6 +884,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let mut diff_busy = false;
     let (glance_tx, glance_rx) = mpsc::channel::<(u64, String, Glance)>();
     let mut glance_busy = false;
+    // On-demand single-pane screen capture for lazy-capture backends when selection moves onto an uncaptured pane.
+    let (preview_cap_tx, preview_cap_rx) = mpsc::channel::<(String, String, Vec<String>)>();
+    let mut preview_cap_busy = false;
     // Session record: the first full read (the largest over a hundred MB, a fraction of a second) is in the background; later additions are
     // read in place on refresh
     let (trace_tx, trace_rx) = mpsc::channel::<(String, Result<crate::trace::Trace, String>)>();
@@ -738,6 +899,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if bill_tx.send(read_bill(&only)).is_err() {
                 break;
             }
+            wake();
         }
     });
 
@@ -748,8 +910,6 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     crate::exitlog::install(std_hook, release_terminal);
     execute!(stdout(), EnableMouseCapture)?;
     focus_events(true);
-    // In a tmux pane / opened directly in kitty: switching to another pane or app gives the input method back (popups get no focus events)
-    let mut focused = true;
     // Ask only in terminals known to support it: asking waits for the terminal's answer, and with a phone behind mosh that never answers,
     // every open would wait 2 seconds for nothing
     let env = |k: &str| std::env::var(k).unwrap_or_default();
@@ -765,6 +925,11 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let mut told = (String::new(), String::new());
     let res = (|| -> anyhow::Result<()> {
         loop {
+            // Drain before inspecting flags and queues, so a concurrent completion wakes the next wait.
+            if let Some(w) = WAKE.get() {
+                w.drain();
+            }
+            crate::term::DIRTY.store(false, Ordering::Relaxed);
             // Terminal gone (window closed, ssh dropped): don't wait for a read / write error, clean up and exit (see exitlog.rs)
             if crate::exitlog::gone() {
                 return Ok(());
@@ -780,8 +945,17 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(v) = pending.take_if(|_| !app.just_moved()) {
                 app.set_sessions(v);
+                if let Some(origin) = controls.pending_origin.take()
+                    && app.focus_origin(&origin) == NavigateResult::Busy
+                {
+                    controls.pending_origin = Some(origin);
+                }
                 refreshed = true;
             }
+            for event in tui_home.drain_events() {
+                controls.control(&mut app, event);
+            }
+            let activity = &controls.activity;
             while let Ok(a) = alert_rx.try_recv() {
                 app.plugin_alerts = a;
             }
@@ -792,7 +966,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             while let Ok(t) = idle_rx.try_recv() {
                 if !t.stopped.is_empty() {
                     app.flash_for(&idle_note(&t.stopped, app.scope), NOTICE);
-                    let _ = req_tx.send(());
+                    controls.refresh();
                 }
                 if let Some((after, archived)) = t.remove {
                     app.sweep(after, aca_core::paths::now(), archived);
@@ -801,7 +975,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             // Full-screen reader: just opened / session changed / every timed refresh, refetch the history
             // (even 3000 lines take only a few ms)
             if let Some(target) = app.reader_target().filter(|_| std::mem::take(&mut app.reader_load) || refreshed) {
-                app.set_reader_lines(crate::data::capture_history(&target));
+                app.set_reader_lines(crate::data::capture_history_on(app.reader_backend(), &target));
             }
             // Plugin capabilities / views / panes: one thread each, sent back when done
             for req in std::mem::take(&mut app.plugin_q) {
@@ -809,6 +983,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 thread::spawn(move || {
                     let (ok, out) = crate::caps::run(&req);
                     let _ = tx.send((req, ok, out));
+                    wake();
                 });
             }
             while let Ok((req, ok, out)) = plug_rx.try_recv() {
@@ -824,6 +999,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 let tx = diff_tx.clone();
                 thread::spawn(move || {
                     let _ = tx.send((name, mode, diff::load(&w, mode)));
+                    wake();
                 });
             }
             while let Ok((name, r)) = trace_rx.try_recv() {
@@ -834,6 +1010,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 thread::spawn(move || {
                     let r = crate::trace::load(&s);
                     let _ = tx.send((s.name.clone(), r));
+                    wake();
                 });
             }
             if refreshed {
@@ -846,7 +1023,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     app.set_glance(name, g);
                 }
             }
-            if !glance_busy && let Some((name, w, turn)) = app.glance_request(refreshed) {
+            if activity.is_active()
+                && !glance_busy
+                && let Some((name, w, turn)) = app.glance_request(refreshed)
+            {
                 glance_busy = true;
                 let tx = glance_tx.clone();
                 let generation = app.glance_generation;
@@ -854,22 +1034,45 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 thread::spawn(move || {
                     let g = read_glance(&name, &w, turn.as_deref(), session.as_ref());
                     let _ = tx.send((generation, name, g));
+                    wake();
+                });
+            }
+            while let Ok((name, pane, lines)) = preview_cap_rx.try_recv() {
+                preview_cap_busy = false;
+                app.set_preview_screen(&name, &pane, lines);
+            }
+            if let Ok(mut slot) = preview_target.lock() {
+                *slot = app.preview_target();
+            }
+            if activity.is_active()
+                && !preview_cap_busy
+                && let Some((name, kind, pane)) = app.preview_capture_request()
+            {
+                preview_cap_busy = true;
+                let tx = preview_cap_tx.clone();
+                thread::spawn(move || {
+                    let lines = crate::data::capture_screen_on(kind, &pane);
+                    let _ = tx.send((name, pane, lines));
+                    wake();
                 });
             }
             while let Ok(r) = bill_rx.try_recv() {
                 app.set_bill(r);
             }
-            if let Some(only) = app.bill_request() {
+            if activity.is_active()
+                && let Some(only) = app.bill_request()
+            {
                 let _ = bill_req_tx.send(only);
             }
-            crate::ime::english(focused && !app.typing());
+            crate::ime::english(activity.is_active() && !app.typing());
             // Colors changed in config.toml get swapped in; so does the input method switch
             // (changes in the settings page take effect at once)
-            let cfg_changed = theme::refresh();
+            let cfg_changed = activity.is_active() && theme::refresh();
             if cfg_changed || std::mem::take(&mut app.ime_changed) {
                 let was = crate::ime::active();
                 crate::ime::reconfigure();
-                match (was, crate::ime::active()) {
+                let resident = crate::host::is_resident();
+                match (was || resident, crate::ime::active() || resident) {
                     (false, true) => execute!(stdout(), EnableFocusChange)?,
                     (true, false) => execute!(stdout(), DisableFocusChange)?,
                     _ => {}
@@ -890,8 +1093,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 lang = i18n::lang();
                 app.lang_changed();
             }
-            frame(&mut terminal, &mut app)?;
-            if tell {
+            frame(&mut terminal, &mut app, activity)?;
+            if activity.is_active() && tell {
                 let here = (app.here_dir(), app.here_sid());
                 if here.0 != told.0 {
                     tell_var("aca_dir", &here.0);
@@ -901,20 +1104,19 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 told = here;
             }
-            // While sliding, wake up at the time the preview should switch, so it switches on time once you stop
-            let mut wait =
-                app.settle_left().map_or(Duration::from_millis(150), |d| d.min(Duration::from_millis(150)) + Duration::from_millis(5));
-            // Billing is loading: it's back in tens of milliseconds, don't wait the full 150 ms to swap it in
-            if app.bill_loading {
-                wait = wait.min(Duration::from_millis(15));
-            }
-            if wait_input(wait, app.term_on.is_some())? {
+            // Background work wakes the pipe on completion, even during the long idle wait.
+            let wait = if activity.is_active() {
+                app.settle_left().map_or(EVENT_TICK, |d| d.min(EVENT_TICK) + Duration::from_millis(5))
+            } else {
+                Duration::from_secs(2)
+            };
+            if wait_input(tty_fd, tui_home.wake_fd(), wait, app.term_on.is_some())? {
                 // Read all the events that have arrived at once. 3 or more keys arriving together = not typed by hand: after connecting,
                 // Moshi types commands into the shell for you (like cd to the latest directory), but aca is what's taking input then — the
                 // "/" in it enters filter mode, the path becomes the filter, Enter confirms it, and the list is filtered to empty, looking
                 // like a stuck fzf. Pastes likewise. Drop the whole batch.
                 let mut batch = vec![event::read()?];
-                while batch.len() < 4096 && event::poll(Duration::ZERO)? {
+                while batch.len() < 4096 && input_ready()? {
                     batch.push(event::read()?);
                 }
                 // The sequence kitty sends back when a desktop notification is clicked isn't keys: pick it out first (else the whole
@@ -945,12 +1147,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 // Kept while typing: three or more keys together are a paste
                 app.burst = keys.len() >= 3;
                 for e in batch {
-                    match e {
-                        Event::Key(k) if k.kind == KeyEventKind::Press && !drop => app.on_key(k),
-                        Event::Mouse(m) => app.on_mouse(m),
-                        Event::FocusLost => focused = false,
-                        Event::FocusGained => focused = true,
-                        _ => {}
+                    if !drop || !matches!(e, Event::Key(_)) {
+                        controls.input(&mut app, e);
                     }
                     // Ignore any remaining keystrokes after the last popup closes.
                     if accounts.is_some() && app.overlays.is_empty() {
@@ -960,19 +1158,22 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.burst = false;
             }
             if std::mem::take(&mut app.refresh) {
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if let Some(job) = app.take_job() {
                 let tx = job_tx.clone();
+                let target = preview_target.lock().ok().and_then(|g| g.clone());
                 thread::spawn(move || {
                     let out = ops::run(&job);
-                    let _ = tx.send((job, out, collect()));
+                    let _ = tx.send((job, out, crate::data::collect_with_preview(target.as_ref())));
+                    wake();
                 });
             }
             // Picked: into the pane. Opened by `aca ui --ref`: close (the popup goes with it); started in the list: back to the row it
             // went into, its preview shows it
             if let (Some((text, of)), Some(pane)) = (app.put.take(), app.insert_to.clone()) {
-                match crate::data::paste_into(&pane, &text) {
+                let paste_kind = crate::host::adapter_for_pane(&pane).kind();
+                match crate::data::paste_into_on(paste_kind, &pane, &text) {
                     Ok(()) if app.insert_back.is_none() => return Ok(()),
                     Ok(()) => {
                         app.end_insert();
@@ -983,11 +1184,18 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(c) = app.clip.take() {
                 let (_, what, text) = match c {
-                    Clip::Last { id, title, screen, .. } => {
+                    Clip::Last { id, title, screen, agent, asking, backend, pane, stale, .. } => {
                         let got = (!id.is_empty()).then(|| create::last_response(&id)).flatten();
                         let what =
                             if got.is_some() { t!("最后一条回复", "the last reply") } else { t!("屏幕上的内容", "the screen") };
-                        (title, what, got.unwrap_or(screen))
+                        let fallback = if got.is_none() && stale && !pane.is_empty() {
+                            let kind = backend.unwrap_or_else(aca_core::backend::current_kind);
+                            let lines = crate::data::capture_screen_on(kind, &pane);
+                            clean_screen(&lines, agent, asking).iter().map(ansi::plain).collect::<Vec<_>>().join("\n")
+                        } else {
+                            screen
+                        };
+                        (title, what, got.unwrap_or(fallback))
                     }
                     Clip::Info { title, text } => (title, t!("会话信息", "session info"), text),
                     Clip::Ref { title, text } => (title, t!("引用", "the reference"), text),
@@ -1017,7 +1225,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 && let Err(e) = crate::data::show(&to.session, &to.pane)
             {
                 app.follow_failed(&to, &e);
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if app.quit {
                 app.follow_done();
@@ -1027,17 +1235,15 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if std::mem::take(&mut app.pick) {
                 let size = terminal.size()?;
                 if let Some(p) = app.dir_pick(size.width, size.height) {
-                    paused.store(true, Ordering::Relaxed);
-                    suspend()?;
+                    suspend(&mut controls)?;
                     let got = create::pick_dir(&p);
                     app.picked(got);
-                    resume(&mut terminal, &mut app)?;
-                    paused.store(false, Ordering::Relaxed);
+                    resume(&mut terminal, &mut app, &mut controls)?;
                 }
             }
             if let Some(req) = app.create.take() {
                 app.flash(t!("正在新建…", "creating…"));
-                frame(&mut terminal, &mut app)?;
+                frame(&mut terminal, &mut app, &controls.activity)?;
                 match create::create(&req) {
                     Ok(made) => {
                         app.adopt(&made.id);
@@ -1047,22 +1253,31 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     Err(e) => app.flash(&tr!("新建失败:{e}", "creating failed: {e}")),
                 }
                 // Keys held up while waiting weren't meant for the new session
-                while event::poll(Duration::ZERO)? {
+                while input_ready()? {
                     let _ = event::read()?;
                 }
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if let Some(t) = app.start.take() {
                 app.flash(&tr!("正在启动「{}」…", "starting “{}”…", clip(&t.title, 16).trim_end()));
-                frame(&mut terminal, &mut app)?;
-                match create::start(&t.id) {
+                frame(&mut terminal, &mut app, &controls.activity)?;
+                let start_backend = app
+                    .all
+                    .iter()
+                    .find(|s| s.sub.is_none() && s.deck_id == t.id)
+                    .and_then(|s| s.last_backend)
+                    .or_else(|| {
+                        let def = crate::data::default_new_backend();
+                        (def != aca_core::backend::current_kind()).then_some(def)
+                    });
+                match create::start_on(&t.id, start_backend) {
                     Ok(()) => app.attach = Some(t.name),
                     Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
                 }
-                while event::poll(Duration::ZERO)? {
+                while input_ready()? {
                     let _ = event::read()?;
                 }
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if let Some((family, p)) = app.respawn.take() {
                 match crate::park::respawn(&p) {
@@ -1072,18 +1287,16 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     }
                     Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
                 }
-                let _ = req_tx.send(());
+                controls.refresh();
             }
             if std::mem::take(&mut app.purge) && owner {
                 thread::spawn(crate::trash::purge);
             }
             if let Some(ed) = app.edit_note.take() {
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
+                suspend(&mut controls)?;
                 let got = notes::edit_in_editor(&ed.text);
                 app.note_editor_done(ed, got);
-                resume(&mut terminal, &mut app)?;
-                paused.store(false, Ordering::Relaxed);
+                resume(&mut terminal, &mut app, &mut controls)?;
             }
             // yazi in a tmux popup: it detects tmux and passes through to ask the outer terminal, the popup doesn't forward that, and every
             // exit waits 5 seconds for nothing (no images either) → instead run it in a zoomed split in the session; q quits and closes
@@ -1094,24 +1307,19 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.split = Some(sp);
             }
             if let Some(x) = app.external.take() {
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
+                suspend(&mut controls)?;
                 let err = run_external(&x);
                 app.external_done(err);
-                resume(&mut terminal, &mut app)?;
-                paused.store(false, Ordering::Relaxed);
-                let _ = req_tx.send(());
+                resume(&mut terminal, &mut app, &mut controls)?;
             }
             if let Some(p) = app.pick_group.take() {
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
+                suspend(&mut controls)?;
                 match ops::pick_group(&p.rows, &p.what(), &p.here, &p.under, &p.dirs) {
                     // Tab on a new name: its directory is asked before anything is created
                     Ok(Some((name, true))) => app.ask_move_home(p, &name),
                     got => app.group_picked(p, got.map(|g| g.map(|(g, _)| g))),
                 }
-                resume(&mut terminal, &mut app)?;
-                paused.store(false, Ordering::Relaxed);
+                resume(&mut terminal, &mut app, &mut controls)?;
             }
             if let Some(r) = app.term_req.take() {
                 let dir = aca_records::workdir::find(&r.w).dir;
@@ -1178,106 +1386,70 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
             }
             if let Some(name) = app.attach.take() {
-                // name is the session's key; tmux looks it up by session number (the session name is the title, which changes)
+                // name is the session's key; target is its backend session handle (session titles can change)
                 let target = app.tmux_of(&name);
                 let focus = app.focus.take();
                 let fill = app.fill.take();
-                let backend = aca_core::backend::get();
-                if backend.here() != aca_core::backend::Here::Outside {
-                    if backend.kind() == "tmux" {
-                        // Already in tmux: switch this client directly to the target pane without mutating global focus,
-                        // read state, or drafts before the switch is verified.
-                        if target.is_empty() {
-                            app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
-                            let _ = req_tx.send(());
-                            continue;
+                let reg_id = app.registered_id(&name);
+                let target_backend = app.backend_of(&name);
+                let row_pane = app.pane_of_key(&name);
+                let req = crate::host::OpenRequest {
+                    name: &name,
+                    target: &target,
+                    reg_id: reg_id.as_deref(),
+                    target_backend,
+                    focus: focus.as_deref(),
+                    row_pane: row_pane.as_deref(),
+                    fill: fill.as_ref().map(|(k, t)| (k.as_str(), t.as_str())),
+                };
+                match host.open_session(&req) {
+                    crate::host::OpenOutcome::Stayed { effects, refresh } => {
+                        apply_open_effects(&mut app, &name, effects);
+                        if refresh {
+                            controls.refresh();
                         }
-                        let receipt = begin_tmux_receipt(&app, &name, &target, focus.as_deref(), true);
-                        backend.ensure_keys(&aca_core::plugin::hotkey_binds);
-                        if let Err(e) = crate::data::switch_to_pane(&target, focus.as_deref()) {
-                            if let Some(Ok(mut rc)) = receipt {
-                                rc.view.cancel(&rc.receipt.ticket);
-                            }
-                            app.flash(&tr!("无法进入:{e}", "can't go in: {e}"));
-                            let _ = req_tx.send(());
-                            continue;
-                        }
-                        let reg_id = app.registered_id(&name);
-                        let (confirmed, confirm_err) = finish_client_receipt(&mut app, receipt);
-                        match reg_id {
-                            None => app.mark_seen(&name),
-                            Some(id) if confirmed && !aca_core::runtime::try_load(&id).is_ok_and(|r| r.is_migrated()) => {
-                                app.mark_seen(&name);
-                            }
-                            Some(_) => {}
-                        }
-                        if let Some((key, text)) = fill {
-                            let dst = focus.as_deref().filter(|p| !p.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("{target}:"));
-                            if crate::data::paste_into(&dst, &text).is_ok() {
-                                app.note_filled(&key);
-                            }
-                        }
-                        if let Some(e) = confirm_err {
-                            app.flash(&tr!("已读状态保存失败:{e}", "failed to save read state: {e}"));
-                        }
-                        suspend()?;
+                    }
+                    crate::host::OpenOutcome::Exit { effects } => {
+                        apply_open_effects(&mut app, &name, effects);
+                        suspend(&mut controls)?;
                         return Ok(());
                     }
-                    // Other backends keep their original direct-switch path.
-                    if let Some(p) = &focus {
-                        crate::data::focus_pane(p);
-                    }
-                    if let Some((key, text)) = fill {
-                        let dst = focus.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{target}:"));
-                        if crate::data::paste_into(&dst, &text).is_ok() {
-                            app.note_filled(&key);
+                    crate::host::OpenOutcome::Foreground { effects, entry, receipt } => {
+                        apply_open_effects(&mut app, &name, effects);
+                        suspend(&mut controls)?;
+                        let left = crate::data::go_in(&entry);
+                        let confirm_err = match receipt {
+                            Some(Ok(rc)) => {
+                                let out = rc.finish_foreground(&target, left.as_deref());
+                                if let Some(id) = out.confirmed_id {
+                                    app.note_confirmed(&id);
+                                }
+                                out.err
+                            }
+                            Some(Err(e)) => Some(e),
+                            None => None,
+                        };
+                        if let Some(left_sid) = left.as_deref() {
+                            app.came_back(&name, left_sid);
+                            if let Some(e) = confirm_err {
+                                app.flash(&tr!("已读状态保存失败:{e}", "failed to save read state: {e}"));
+                            }
+                        } else {
+                            app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
+                        }
+                        // Draw the first frame back with the list from before going in;
+                        // the new one is read in the background (tens of ms) and swapped in
+                        resume(&mut terminal, &mut app, &mut controls)?;
+                        quiet_until = Instant::now() + BACK_QUIET;
+                        if let Some(left) = left {
+                            crate::data::remember_left(&entry, &left);
                         }
                     }
-                    app.mark_seen(&name);
-                    backend.ensure_keys(&aca_core::plugin::hotkey_binds);
-                    crate::data::switch_to(&target)?;
-                    suspend()?;
-                    return Ok(());
-                }
-                // Switch to that pane first: the session itself lands on the main pane (where the agent is),
-                // a child row on that window / pane
-                if let Some(p) = &focus {
-                    crate::data::focus_pane(p);
-                }
-                // E: paste the note into its input box first (no Enter), so you see it on entering
-                if let Some((key, text)) = fill {
-                    let dst = focus.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{target}:"));
-                    if crate::data::paste_into(&dst, &text).is_ok() {
-                        app.note_filled(&key);
-                    }
-                }
-                // Prepare before handing over the terminal (the interface is still on screen), so tmux comes up showing it
-                let entry = crate::data::prepare(&target);
-                let fg_receipt = begin_tmux_receipt(&app, &name, &target, focus.as_deref(), false);
-                paused.store(true, Ordering::Relaxed);
-                suspend()?;
-                let left = crate::data::go_in(&entry);
-                let confirm_err = finish_fg_receipt(&mut app, fg_receipt, &target, left.as_deref());
-                if let Some(left_sid) = left.as_deref() {
-                    app.came_back(&name, left_sid);
-                    if let Some(e) = confirm_err {
-                        app.flash(&tr!("已读状态保存失败:{e}", "failed to save read state: {e}"));
-                    }
-                } else {
-                    app.flash(t!("无法进入:会话可能刚结束", "can't go in: the session may have just ended"));
-                }
-                // Draw the first frame back with the list from before going in;
-                // the new one is read in the background (tens of ms) and swapped in
-                resume(&mut terminal, &mut app)?;
-                quiet_until = Instant::now() + BACK_QUIET;
-                paused.store(false, Ordering::Relaxed);
-                let _ = req_tx.send(());
-                if let Some(left) = left {
-                    crate::data::remember_left(&entry, &left);
                 }
             }
         }
     })();
+    let _ = controls.req_tx.send(RefreshCmd::Stop);
     kbd(false);
     focus_events(false);
     if !told.0.is_empty() {
@@ -1308,7 +1480,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         if let Some(p) = &view_file {
             let _ = app.view_state().save(p);
         }
-        return Err(relaunch(&app.relaunch_state()));
+        let state = controls.relaunch_state(app.relaunch_state());
+        let _ = tui_home.prepare_relaunch();
+        return Err(relaunch(&state));
     }
     res
 }
@@ -1435,4 +1609,199 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         out.push_str(&format!("[新建 → aca new {} {}{flags}]\n", r.spec(), words::tilde(&r.dir)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{FakePage, fixture, mk, sessions, target};
+
+    fn focus(active: bool) -> ControlEvent {
+        ControlEvent::Focus { seq: 1, active, origin: None, return_id: None }
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn scroll() -> Event {
+        Event::Mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 1, row: 1, modifiers: KeyModifiers::NONE })
+    }
+
+    #[test]
+    fn activity_requires_both_focus_sources_and_the_terminal() {
+        for host in [None, Some(false), Some(true)] {
+            for terminal in [None, Some(false), Some(true)] {
+                for suspended in [false, true] {
+                    let mut a = Activity { host_focused: host, terminal_focused: terminal, suspended };
+                    assert_eq!(a.is_active(), host.unwrap_or(true) && terminal.unwrap_or(true) && !suspended);
+                    a.input();
+                    assert_eq!(a.is_active(), !suspended);
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut c = Controls::new(tx);
+        let mut app = fixture();
+        c.control(&mut app, focus(false));
+        c.input(&mut app, Event::FocusLost);
+        c.control(&mut app, ControlEvent::HostDisconnected);
+        assert_eq!(c.activity.host_focused, None);
+        assert!(!c.activity.is_active());
+        c.input(&mut app, Event::FocusGained);
+        c.control(&mut app, focus(false));
+        c.control(&mut app, ControlEvent::HostDisconnected);
+        c.update(|a| a.suspended = true);
+        c.input(&mut app, Event::FocusGained);
+        c.update(|a| a.suspended = false);
+        for event in [key(KeyCode::Down), scroll()] {
+            c.control(&mut app, focus(false));
+            c.input(&mut app, Event::FocusLost);
+            c.input(&mut app, event);
+            assert!(c.activity.is_active());
+        }
+        for _ in 0..5 {
+            assert_eq!(rx.try_recv().unwrap(), RefreshCmd::Pause);
+            assert_eq!(rx.try_recv().unwrap(), RefreshCmd::Resume);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn wakes_interrupt_a_blocked_poll_in_under_20ms() {
+        let home = Wake::new().unwrap();
+        let worker = Wake::new().unwrap();
+        let tty = Wake::new().unwrap();
+        for source in [&home, &worker, &tty] {
+            thread::scope(|s| {
+                let writer = s.spawn(|| {
+                    thread::sleep(Duration::from_millis(5));
+                    let sent = Instant::now();
+                    source.wake();
+                    sent
+                });
+                let input = poll_input(tty.as_raw_fd(), Some(home.as_raw_fd()), Some(worker.as_raw_fd()), Duration::from_secs(2)).unwrap();
+                let returned = Instant::now();
+                let sent = writer.join().unwrap();
+                assert_eq!(input, std::ptr::eq(source, &tty));
+                assert!(returned >= sent && returned - sent < Duration::from_millis(20), "{sent:?} -> {returned:?}");
+                source.drain();
+            });
+        }
+    }
+
+    #[test]
+    fn paused_refresh_blocks_without_stat_or_collection_then_resumes_once() {
+        let (tx, rx) = mpsc::channel();
+        let (stat, stamps) = mpsc::channel();
+        let (collect, reads) = mpsc::channel();
+        tx.send(RefreshCmd::Pause).unwrap();
+        let worker = thread::spawn(move || {
+            refresh_loop(
+                rx,
+                || {
+                    stat.send(()).unwrap();
+                    Instant::now()
+                },
+                || collect.send(()).is_ok(),
+            );
+        });
+        stamps.recv_timeout(Duration::from_secs(1)).unwrap();
+        tx.send(RefreshCmd::Refresh).unwrap();
+        assert_eq!(stamps.recv_timeout(EVENT_GAP + EVENT_TICK * 2), Err(RecvTimeoutError::Timeout));
+        assert!(reads.try_recv().is_err());
+        tx.send(RefreshCmd::Resume).unwrap();
+        reads.recv_timeout(EVENT_TICK).unwrap();
+        tx.send(RefreshCmd::Pause).unwrap();
+        tx.send(RefreshCmd::Stop).unwrap();
+        worker.join().unwrap();
+        assert_eq!(stamps.try_iter().count(), 1);
+        assert_eq!(reads.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn navigation_only_targets_loaded_rows_and_respects_busy_ui() {
+        let mut rows = sessions();
+        rows.push(mk("old", "archive", State::Stopped, WEEK + 1));
+        rows.push(crate::data::blank_row("empty", 5));
+        let mut app = App::new("work".into(), rows);
+        let origin = ReturnOrigin { kind: aca_core::backend::current_kind(), target: String::new() };
+        assert_eq!(app.select_session_by_id("unknown"), NavigateResult::Missing);
+        assert_eq!(app.select_session_by_id(""), NavigateResult::Missing);
+        assert_eq!(app.select_group_by_name("unknown"), NavigateResult::Missing);
+        assert_eq!(app.focus_origin(&origin), NavigateResult::Missing);
+        app.filtering = true;
+        assert_eq!(app.select_session_by_id("id-old"), NavigateResult::Busy);
+        app.filtering = false;
+        app.confirm = Some(Confirm::Stop { t: target("闲"), attached: false });
+        assert_eq!(app.select_group_by_name("fun"), NavigateResult::Busy);
+        app.confirm = None;
+        app.open(Box::new(FakePage(0)));
+        assert_eq!(app.focus_origin(&origin), NavigateResult::Busy);
+        app.overlays.clear();
+        assert_eq!(app.filter, "work");
+        assert_eq!(app.select_group_by_name("empty"), NavigateResult::Applied);
+        assert_eq!(app.group_row(), Some("empty"));
+        assert_eq!(app.select_session_by_id("id-old"), NavigateResult::Applied);
+        assert_eq!(app.here_sid(), "id-old");
+    }
+
+    #[test]
+    fn replay_updates_focus_without_moving_the_cursor_and_manual_moves_cancel_a_pending_origin() {
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Controls::new(tx);
+        let mut app = fixture();
+        let kind = aca_core::backend::current_kind();
+        app.all[0].backend = Some(kind);
+        app.all[0].pane = "42".into();
+        let origin = ReturnOrigin { kind, target: "42".into() };
+        let back = || ControlEvent::Focus { seq: 2, active: true, origin: Some(origin.clone()), return_id: Some("r1".into()) };
+        c.control(&mut app, back());
+        assert_eq!(app.here_sid(), "id-问");
+        let (reply, results) = mpsc::channel();
+        let reply = Arc::new(reply);
+        c.control(&mut app, ControlEvent::SelectSession { session: "id-闲".into(), reply: reply.clone() });
+        assert_eq!(results.try_recv().unwrap(), Status::Applied);
+        c.control(&mut app, focus(false));
+        c.control(&mut app, back());
+        assert!(c.activity.is_active());
+        assert_eq!(app.here_sid(), "id-闲");
+        let state = c.relaunch_state("bill:1\taccount".into());
+        let mut c = Controls::new(c.req_tx);
+        assert_eq!(c.restore(&state), "bill:1\taccount");
+        c.control(&mut app, back());
+        assert_eq!(app.here_sid(), "id-闲");
+        c.control(&mut app, ControlEvent::SelectGroup { group: "missing".into(), reply: reply.clone() });
+        assert_eq!(results.try_recv().unwrap(), Status::Missing);
+        app.filtering = true;
+        c.control(&mut app, ControlEvent::SelectGroup { group: "work".into(), reply });
+        assert_eq!(results.try_recv().unwrap(), Status::Busy);
+        app.filtering = false;
+        app.list_area = Rect::new(0, 0, 20, 10);
+        for event in [key(KeyCode::Up), scroll()] {
+            app.filtering = true;
+            c.origin(&mut app, origin.clone());
+            app.filtering = false;
+            c.input(&mut app, Event::FocusGained);
+            assert_eq!(c.pending_origin.as_ref(), Some(&origin));
+            c.input(&mut app, event);
+            assert_eq!(c.pending_origin, None);
+        }
+        app.select_head(0);
+        c.pending_origin = Some(origin);
+        c.input(&mut app, key(KeyCode::Down));
+        assert_eq!(app.here_sid(), "id-问");
+        assert!(c.pending_origin.is_none());
+    }
+
+    #[test]
+    fn resident_windows_save_separate_views() {
+        let key =
+            |window: &str| crate::host::control::EndpointKey::new(aca_core::backend::current_kind(), None, Some(window.into())).hash();
+        let first = view_file(Some(&key("one"))).unwrap();
+        let second = view_file(Some(&key("two"))).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(view_file(None), aca_records::paths::state_file("view"));
+        assert_ne!(Some(first), view_file(None));
+    }
 }

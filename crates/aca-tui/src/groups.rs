@@ -113,6 +113,8 @@ pub enum Act {
     Delete { profile: String, group: String },
     /// `r` on a group: group becomes to (the same = no rename); dir: the default directory (old, new), empty = none; None = unchanged
     Edit { profile: String, group: String, to: String, dir: Option<(String, String)> },
+    /// `I` on a group: toggle visibility between `share` and `private` (owner-only, see `aca-core::acl`)
+    Visibility { group: String, visibility: aca_core::acl::Visibility },
 }
 
 impl Act {
@@ -122,6 +124,7 @@ impl Act {
             Act::Create { group } => tr!("正在创建分组 {group}…", "creating group {group}…"),
             Act::Delete { group, .. } => tr!("正在删除分组 {group}…", "deleting group {group}…"),
             Act::Edit { group, .. } => tr!("正在修改分组 {group}…", "changing group {group}…"),
+            Act::Visibility { group, .. } => tr!("正在修改分组 {group} 可见性…", "changing visibility of group {group}…"),
         }
     }
 
@@ -129,7 +132,7 @@ impl Act {
     pub fn covers(&self, profile: &str, group: &str) -> bool {
         match self {
             Act::Delete { profile: p, group: top, .. } => p == profile && within(group, top),
-            Act::Create { .. } | Act::Edit { .. } => false,
+            Act::Create { .. } | Act::Edit { .. } | Act::Visibility { .. } => false,
         }
     }
 
@@ -142,6 +145,13 @@ impl Act {
                 group: to.clone(),
                 to: group.clone(),
                 dir: dir.as_ref().map(|(was, now)| (now.clone(), was.clone())),
+            }),
+            Act::Visibility { group, visibility } => Some(Act::Visibility {
+                group: group.clone(),
+                visibility: match visibility {
+                    aca_core::acl::Visibility::Private => aca_core::acl::Visibility::Share,
+                    aca_core::acl::Visibility::Share => aca_core::acl::Visibility::Private,
+                },
             }),
         }
     }
@@ -156,6 +166,16 @@ pub fn job(a: &Act) -> Outcome {
         Act::Create { group } => match Store::open_scoped().and_then(|s| s.group_create(group, "")) {
             Ok(()) => Outcome::Done(String::new()),
             Err(e) => Outcome::Failed(tr!("创建分组失败:{e}", "creating the group failed: {e}")),
+        },
+        Act::Visibility { group, visibility } => match Store::open_scoped().and_then(|s| s.group_set_visibility(group, *visibility)) {
+            Ok(()) => {
+                let label = match visibility {
+                    aca_core::acl::Visibility::Private => t!("私有 (private)", "private"),
+                    aca_core::acl::Visibility::Share => t!("共享 (share)", "share"),
+                };
+                Outcome::Done(tr!("分组 {group} 已设为{label}", "group {group} set to {label}"))
+            }
+            Err(e) => Outcome::Failed(tr!("修改可见性失败:{e}", "changing visibility failed: {e}")),
         },
     }
 }

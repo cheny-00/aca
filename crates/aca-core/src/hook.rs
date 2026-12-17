@@ -66,7 +66,11 @@ fn retitle_gen(id: &str, source_gen: SourceGen, check_shift: bool, pick: impl Fn
     .ok()??;
     let events = match title {
         Some(t) => {
-            let name = backend::get().rename(id, &t).unwrap_or_default();
+            let owner = after.backend.as_ref().and_then(|b| backend::Kind::parse(&b.kind)).unwrap_or_else(backend::current_kind);
+            let name = backend::of(owner)
+                .rename(id, &t)
+                .or_else(|| (owner != backend::current_kind()).then(|| backend::get().rename(id, &t)).flatten())
+                .unwrap_or_default();
             vec![("session.titled", json!({ "title": t, "tmux": name }))]
         }
         None => vec![],

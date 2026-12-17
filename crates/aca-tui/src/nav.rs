@@ -210,7 +210,7 @@ pub struct ListSnapshot {
     pub rows: Vec<ListRow>,
 }
 
-/// One row of [`ListSnapshot`], with its first-screen jump key and normalized attention state.
+/// One row of [`ListSnapshot`], with its first-screen jump key, normalized attention state, host and backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ListRow {
     pub id: String,
@@ -218,6 +218,8 @@ pub struct ListRow {
     pub key: String,
     pub pin: bool,
     pub state: &'static str,
+    pub host: String,
+    pub backend: &'static str,
 }
 
 /// Projects a visible list view into a read-only JSON snapshot using the TUI's first-screen jump hints
@@ -236,7 +238,15 @@ pub(crate) fn list_snapshot(view: &[&Session], sectioned: bool, selected: Option
         .zip(hints)
         .map(|(pos, key)| {
             let s = view[pos];
-            ListRow { id: s.name.clone(), title: s.title.clone(), key, pin: s.pinned, state: Attention::of_ui(s.state).name() }
+            ListRow {
+                id: s.name.clone(),
+                title: s.title.clone(),
+                key,
+                pin: s.pinned,
+                state: Attention::of_ui(s.state).name(),
+                host: if s.host.is_empty() { "local".into() } else { s.host.clone() },
+                backend: s.backend.map_or("stopped", |k| k.as_str()),
+            }
         })
         .collect();
     let selected = selected.filter(|id| rows.iter().any(|r| r.id == *id)).map(str::to_string);
@@ -323,15 +333,37 @@ mod tests {
         assert_eq!(
             snap.rows,
             vec![
-                ListRow { id: "a".into(), title: "ZuluDesk".into(), key: "d".into(), pin: true, state: "idle" },
-                ListRow { id: "b".into(), title: "AlphaDesk".into(), key: "s".into(), pin: false, state: "unread" },
+                ListRow {
+                    id: "a".into(),
+                    title: "ZuluDesk".into(),
+                    key: "d".into(),
+                    pin: true,
+                    state: "idle",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
+                ListRow {
+                    id: "b".into(),
+                    title: "AlphaDesk".into(),
+                    key: "s".into(),
+                    pin: false,
+                    state: "unread",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
             ]
         );
         // Serialized shape matches the public JSON contract.
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(v["selected"], "a");
-        assert_eq!(v["rows"][0], serde_json::json!({ "id": "a", "title": "ZuluDesk", "key": "d", "pin": true, "state": "idle" }));
-        assert_eq!(v["rows"][1], serde_json::json!({ "id": "b", "title": "AlphaDesk", "key": "s", "pin": false, "state": "unread" }));
+        assert_eq!(
+            v["rows"][0],
+            serde_json::json!({ "id": "a", "title": "ZuluDesk", "key": "d", "pin": true, "state": "idle", "host": "local", "backend": "stopped" })
+        );
+        assert_eq!(
+            v["rows"][1],
+            serde_json::json!({ "id": "b", "title": "AlphaDesk", "key": "s", "pin": false, "state": "unread", "host": "local", "backend": "stopped" })
+        );
 
         // Single filtered row uses jump_hints(1) == ["s"].
         let filtered = list_snapshot(&[&unread], true, Some("b"));

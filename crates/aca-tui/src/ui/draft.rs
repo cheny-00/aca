@@ -181,6 +181,7 @@ impl App {
             // A router is an agent, never a shell
             KeyCode::Char('t') if ctrl && !d.router => d.shell = !d.shell,
             KeyCode::Char('t') if ctrl => {}
+            KeyCode::Char('b') if ctrl => d.toggle_backend(),
             KeyCode::Char(c) if !ctrl => d.push(c),
             _ => {}
         }
@@ -190,7 +191,7 @@ impl App {
 fn router_choices(tools: Vec<Tool>, cfg: &aca_core::config::Config) -> Vec<Tool> {
     tools
         .into_iter()
-        .filter(|t| matches!(t.agent, Agent::Claude | Agent::Codex))
+        .filter(|t| matches!(t.agent, Agent::Claude | Agent::Codex | Agent::Agy))
         .map(|mut t| {
             if t.agent == Agent::Claude
                 && let Ok(p) = aca_core::agent::pick(cfg, &crate::tools::spec(&t.tool, &t.account))
@@ -208,7 +209,12 @@ pub(super) fn draw_router_choices(f: &mut Frame, tools: &[Tool], selected: usize
         let mut out = vec![modal_title(t!("router 工具", "Router tools"), theme::accent(), esc_hint(t!("返回", "back")), w)];
         for (i, t) in tools.iter().enumerate().skip((selected + 1).saturating_sub(visible)).take(visible) {
             let mut name = clip(&t.name, w / 2).trim_end().to_string();
-            let kind = if t.agent == Agent::Claude { "Claude" } else { "Codex" };
+            let kind = match t.agent {
+                Agent::Claude => "Claude",
+                Agent::Codex => "Codex",
+                Agent::Agy => "Antigravity",
+                _ => t.tool.as_str(),
+            };
             if !name.eq_ignore_ascii_case(kind) {
                 name.push_str(&format!("  {kind}"));
             }
@@ -345,7 +351,19 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
                 w,
             ));
         }
-        out.extend([Line::from(group_line), Line::raw("")]);
+        out.push(Line::from(group_line));
+        let backend_kind = d.effective_backend();
+        let backend_style = if crate::host::adapter(backend_kind).accent_badge() {
+            theme::accent().add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().add_modifier(Modifier::BOLD)
+        };
+        out.push(spread(
+            vec![lab(t!("后端", "backend")), Span::styled(backend_kind.as_str().to_string(), backend_style)],
+            vec![Span::styled(t!("^B 切换", "^B switch"), dim())],
+            w,
+        ));
+        out.push(Line::raw(""));
         let field = w.saturating_sub(7);
         let mut input = input_row(&d.text, mark, field);
         input.spans.insert(0, lab(t!("目录", "dir")));
@@ -406,7 +424,8 @@ mod tests {
             ],
             &cfg,
         );
-        assert_eq!(menu.len(), 3);
+        // Claude, Codex, and Antigravity (agy) are eligible router tools; pi and opencode remain excluded.
+        assert_eq!(menu.len(), 4);
         let why = aca_core::router::check_account(&cfg, "claude", "remote").unwrap_err();
         assert_eq!(menu[0].problem.as_deref(), Some(why.as_str()));
         assert!(menu[1..].iter().all(|t| t.problem.is_none()));

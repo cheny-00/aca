@@ -68,6 +68,7 @@ impl App {
             let go = move || {
                 let got = ask(agent, &account);
                 logins.lock().unwrap_or_else(|e| e.into_inner()).insert(spec, got);
+                wake();
             };
             if self.rehome_background {
                 std::thread::spawn(go);

@@ -320,8 +320,10 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
     let keys = agent
         .interrupt_keys()
         .ok_or(t!("尚不支持中止该工具:请在它的界面中操作", "this tool can't be interrupted yet; do it in its own screen"))?;
-    let pane = backend::find(&s.id).filter(|p| !p.dead).ok_or(t!("会话未运行", "the session isn't running"))?;
-    match status::one(cfg, &s, true).state {
+    let (kind, pane) = session::locate_live(&s.id)?
+        .filter(|(_, p)| p.agent && !p.dead && !p.pane.is_empty())
+        .ok_or(t!("会话未运行", "the session isn't running"))?;
+    match status::one_in(cfg, &s, backend::of(kind), Some(&pane), true).state {
         State::Running => {}
         State::Ask => {
             return Err(t!(
@@ -336,7 +338,7 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        backend::get().keys(&pane.pane, &[*k])?;
+        backend::of(kind).keys(&pane.pane, &[*k])?;
     }
     if !agent.reports_interrupt() {
         // agy's idle redraw can beat this write. Only the first one to close the turn reports it.
@@ -391,12 +393,10 @@ fn still(saw: &Asking, now: &Asking) -> Result<(), Unanswered> {
     if saw == now { Ok(()) } else { Err(Unanswered::Changed) }
 }
 
-fn live_pane(id: &str) -> Result<Pane, Unanswered> {
-    let pane = match session::local_kind() {
-        Some(kind) => session::locate_current(id, kind).map_err(Unanswered::Failed)?.filter(|p| p.pid != 0),
-        None => backend::find(id),
-    };
-    pane.filter(|p| p.agent && !p.dead && p.id == id && !p.pane.is_empty())
+fn live_pane(id: &str) -> Result<(backend::Kind, Pane), Unanswered> {
+    let found = session::locate_live(id).map_err(Unanswered::Failed)?;
+    found
+        .filter(|(_, p)| p.pid != 0 && p.agent && !p.dead && p.id == id && !p.pane.is_empty())
         .ok_or_else(|| Unanswered::Failed(t!("会话未运行", "the session isn't running").into()))
 }
 
@@ -454,8 +454,8 @@ fn press(store: &Store, cfg: &Config, s: &Session, reply: &str, me: Option<Strin
     let (agent, _) = agent::of(cfg, s).map_err(Unanswered::Failed)?;
     // Even a CLI request without a picker must not follow the previous caller to the next question.
     let r = runtime::try_load(&s.id).map_err(Unanswered::Failed)?;
-    let pane = live_pane(&s.id)?;
-    let screen = backend::capture(&pane.pane);
+    let (kind, pane) = live_pane(&s.id)?;
+    let screen = backend::capture_in(kind, &pane.pane);
     if !waiting(&*agent, &pane, &r, &screen) {
         return Err(match saw {
             Some(_) => Unanswered::Changed,
@@ -481,10 +481,10 @@ fn press(store: &Store, cfg: &Config, s: &Session, reply: &str, me: Option<Strin
     };
 
     let _guard = crate::router::lock_shift(&s.id).map_err(Unanswered::Failed)?;
-    let screen = backend::capture(&pane.pane);
-    let verified = live_pane(&s.id)?;
+    let (verified_kind, verified) = live_pane(&s.id)?;
+    let screen = backend::capture_in(verified_kind, &verified.pane);
     let current = store.get(&s.id).map_err(Unanswered::Failed)?;
-    if current.id != s.id || current.archived != 0 || verified.pane != pane.pane || verified.pid != pane.pid {
+    if current.id != s.id || current.archived != 0 || verified_kind != kind || verified.pane != pane.pane || verified.pid != pane.pid {
         return Err(Unanswered::Changed);
     }
     if me.is_some() && caller(store, &current, t!("回答", "answer for")).map_err(Unanswered::Failed)? != me {
@@ -500,9 +500,9 @@ fn press(store: &Store, cfg: &Config, s: &Session, reply: &str, me: Option<Strin
     if !claimed {
         return Err(Unanswered::Changed);
     }
-    backend::get().keys(&pane.pane, &keys).map_err(Unanswered::Failed)?;
+    backend::of(verified_kind).keys(&verified.pane, &keys).map_err(Unanswered::Failed)?;
     if asks.gate.is_none() {
-        box_gone(&*agent, &pane.pane);
+        box_gone(verified_kind, &*agent, &verified.pane);
         // agy's next title update resumes or closes the turn. Claude may send no hook after a denial.
         if r.agy.is_none() {
             let refused = (r.ask_kind == "permission" && reply.starts_with('n')) || reply == DISMISS;
@@ -524,9 +524,10 @@ fn press(store: &Store, cfg: &Config, s: &Session, reply: &str, me: Option<Strin
 /// screen, and until the prompt is redrawn away they still take it as asking (opencode redraws slowly, so `aca wait` right
 /// after answering would read it as waiting for a confirmation again). Tools whose prompts can't be recognized on the
 /// screen don't wait
-fn box_gone(agent: &dyn Agent, pane: &str) {
+fn box_gone(kind: backend::Kind, agent: &dyn Agent, pane: &str) {
     let t = std::time::Instant::now();
-    while t.elapsed() < std::time::Duration::from_millis(1500) && matches!(agent.screen(&backend::capture(pane)), crate::screen::Seen::Ask(_))
+    while t.elapsed() < std::time::Duration::from_millis(1500)
+        && matches!(agent.screen(&backend::capture_in(kind, pane)), crate::screen::Seen::Ask(_))
     {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

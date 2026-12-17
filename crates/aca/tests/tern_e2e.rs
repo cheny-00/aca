@@ -1867,3 +1867,353 @@ exec "$REAL_TERN" "$@"
     }
     assert_eq!(std::fs::read_to_string(lab.home.join("focus-attempts")).unwrap(), "refused\nrefused\nnoop\nlate\nmark\n");
 }
+
+fn out_said(o: &std::process::Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+#[test]
+fn ui_ctl_navigates_a_live_home_and_only_consumes_the_startup_origin() {
+    use aca_core::agent::sh_quote;
+
+    let Some(lab) = Lab::new("ctl") else { return };
+    let id = lab.aca(&["new", "fake", lab.home.join("proj").to_str().unwrap(), "-g", "work/app", "-t", "CtlTarget"]);
+    let (pane, _) = lab.at(&id);
+    let window = [("TERN_WINDOW_KEY", "")];
+    let refresh = || lab.aca_with(&window, &["ui", "ctl", "refresh"]);
+
+    // A restricted TUI can display its own session but must leave this window's home available to the owner.
+    let line = format!(
+        "exec env ACA_HOME={} ACA_BACKEND=tern ACA_TMUX_SOCKET={} ACA_SESSION_ID={id} TERN_WINDOW_KEY='' {} ui",
+        sh_quote(lab.home.to_str().unwrap()),
+        sh_quote(&lab.tmux),
+        sh_quote(env!("CARGO_BIN_EXE_aca"))
+    );
+    let restricted = lab.tern(&["new", "session", "restricted", "--json", "--", &line]);
+    assert!(restricted.status.success(), "{}", out_said(&restricted));
+    let block = serde_json::from_slice::<Value>(&restricted.stdout).unwrap()["block"].to_string();
+    wait_for("the restricted TUI to draw", || String::from_utf8_lossy(&lab.tern(&["capture", &block]).stdout).contains("CtlTarget"));
+    assert!(!refresh().status.success());
+
+    let home = lab.aca_with(&window, &["tern", "tui", "--from", &pane]);
+    assert!(home.status.success(), "{}", out_said(&home));
+    let home: Value = serde_json::from_slice(&home.stdout).unwrap();
+    wait_for("the resident control socket", || refresh().status.success());
+    assert_eq!(refresh().stdout, b"accepted\n");
+    let select = |cmd: &str, target: &str, expected: &str| {
+        let out = lab.aca_with(&window, &["ui", "ctl", cmd, target, "--json"]);
+        assert!(out.status.success(), "{}", out_said(&out));
+        let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["pane"], home["pane"]);
+        assert_eq!(receipt["status"], expected);
+        receipt["instance"].as_str().unwrap().to_string()
+    };
+    let instance = select("select-session", &id[..6], "applied");
+    let dir = std::fs::read_dir(lab.home.join("state/tern"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("tern-tui"))
+        .find(|dir| dir.join("win-main.json").is_file())
+        .unwrap();
+    let marker: Value = serde_json::from_slice(&std::fs::read(dir.join("win-main.json")).unwrap()).unwrap();
+    assert_eq!(marker["instance"], instance);
+    let origin = dir.join("from-main.json");
+    assert!(!origin.exists(), "the cold-start handoff was not consumed");
+    std::fs::write(&origin, serde_json::json!({"pane": pane, "window": "", "ts": aca_core::paths::now()}).to_string()).unwrap();
+    assert_eq!(select("select-group", "work/app", "applied"), instance);
+    assert_eq!(select("select-session", "absent", "missing"), instance);
+    assert!(origin.exists(), "a live TUI must not poll the handoff file");
+}
+
+#[test]
+fn tern_tui_home_creates_home_aca_tab_and_reuses_live_marker() {
+    let Some(lab) = Lab::new("tuihome") else { return };
+    // Works even when caller's ACA_BACKEND is tmux (e.g. from Ctrl+Q or a default-tmux shell inside Tern).
+    let first_out = lab.aca_with(&[("ACA_BACKEND", "tmux")], &["tern", "tui"]);
+    assert!(first_out.status.success(), "{}", out_said(&first_out));
+    let first: Value = serde_json::from_slice(&first_out.stdout).unwrap();
+    let pane1 = first["pane"].as_str().unwrap().to_string();
+    assert_eq!(first["created"].as_bool(), Some(true), "{first}");
+    let (sess, tab, _) = lab.block(&pane1).expect("ACA tab must exist in Tern");
+    assert_eq!((sess.as_str(), tab.as_str()), ("home", "ACA"));
+
+    // Simulate a resident aca-tui marker pointing to a live block (with our own live test PID) and a second tab elsewhere.
+    let other_out = lab.tern(&["new", "session", "other", "--json", "--", "exec cat"]);
+    assert!(other_out.status.success(), "{}", String::from_utf8_lossy(&other_out.stderr));
+    let other_block = serde_json::from_slice::<Value>(&other_out.stdout).unwrap()["block"].to_string();
+    assert!(lab.tern(&["focus", &other_block]).status.success());
+    assert_eq!(lab.shown(), "other");
+
+    let live_out = lab.tern(&["new", "tab", "home", "--json", "--", "exec cat"]);
+    assert!(live_out.status.success(), "{}", String::from_utf8_lossy(&live_out.stderr));
+    let live_block = serde_json::from_slice::<Value>(&live_out.stdout).unwrap()["block"].to_string();
+    assert!(lab.tern(&["focus", &other_block]).status.success());
+
+    let marker_dir = lab.home.join("state/tern-tui");
+    std::fs::create_dir_all(&marker_dir).unwrap();
+    let marker = serde_json::json!({
+        "pid": std::process::id(),
+        "pane": live_block,
+        "window": "",
+        "server": lab.socket().display().to_string(),
+        "ts": 1
+    });
+    std::fs::write(marker_dir.join("win-main.json"), marker.to_string()).unwrap();
+
+    // Second `aca tern tui` focuses the live marker instead of creating a duplicate tab.
+    let count_before = lab.blocks().len();
+    let second_out = lab.aca_with(&[], &["tern", "tui"]);
+    assert!(second_out.status.success(), "{}", out_said(&second_out));
+    let second: Value = serde_json::from_slice(&second_out.stdout).unwrap();
+    assert_eq!((second["pane"].as_str(), second["created"].as_bool()), (Some(live_block.as_str()), Some(false)), "{second}");
+    assert_eq!(lab.blocks().len(), count_before, "must reuse live resident tab without creating another");
+    assert_eq!(lab.shown(), "home");
+}
+
+#[test]
+fn tern_op_group_visibility_and_jump_metadata() {
+    let Some(lab) = Lab::new("vis") else { return };
+    let dir = lab.home.join("proj").display().to_string();
+    let s_tern = lab.aca(&["new", "fake", &dir, "-t", "InTern", "-g", "secret"]);
+    wait_for("InTern to start", || lab.lines(&format!("starts-{s_tern}")).len() == 1);
+    let out_tmux = lab.aca_with(&[("ACA_BACKEND", "tmux")], &["new", "fake", &dir, "-t", "InTmux", "-g", "secret/sub"]);
+    assert!(out_tmux.status.success(), "{}", out_said(&out_tmux));
+    let s_tmux = String::from_utf8_lossy(&out_tmux.stdout).trim().to_string();
+    wait_for("InTmux to start", || lab.lines(&format!("starts-{s_tmux}")).len() == 1);
+
+    // Owner toggles `secret` to private; child `secret/sub` inherits effective_visibility=private.
+    let op = lab.aca_json(&["tern", "op", "group-visibility", "--group", "secret", "--to", "private"]);
+    assert!(op["msg"].as_str().is_some(), "{op}");
+
+    let jump = lab.aca_json(&["tern", "jump"]);
+    assert_eq!(jump["is_owner"].as_bool(), Some(true), "{jump}");
+    let row = |id: &str| jump["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!((row(&s_tern)["host"].as_str(), row(&s_tern)["backend"].as_str()), (Some("local"), Some("tern")));
+    assert_eq!((row(&s_tmux)["host"].as_str(), row(&s_tmux)["backend"].as_str()), (Some("local"), Some("tmux")));
+
+    let grp = |path: &str| jump["groups"].as_array().unwrap().iter().find(|g| g["path"] == path).unwrap().clone();
+    assert_eq!(
+        (grp("secret")["visibility"].as_str(), grp("secret")["effective_visibility"].as_str(), grp("secret")["inherited_private"].as_bool()),
+        (Some("private"), Some("private"), Some(false)),
+        "{jump}"
+    );
+    assert_eq!(
+        (
+            grp("secret/sub")["visibility"].as_str(),
+            grp("secret/sub")["effective_visibility"].as_str(),
+            grp("secret/sub")["inherited_private"].as_bool()
+        ),
+        (Some("share"), Some("private"), Some(true)),
+        "{jump}"
+    );
+
+    // Non-owner agent actor is refused from mutating group visibility and jump reports is_owner=false.
+    let denied = lab.aca_with(&[("ACA_SESSION_ID", &s_tern)], &["tern", "op", "group-visibility", "--group", "secret", "--to", "share"]);
+    assert!(!denied.status.success(), "non-owner must not toggle group visibility");
+    let non_owner_jump_out = lab.aca_with(&[("ACA_SESSION_ID", &s_tern)], &["tern", "jump"]);
+    assert!(non_owner_jump_out.status.success(), "{}", out_said(&non_owner_jump_out));
+    let non_owner_jump: Value = serde_json::from_slice(&non_owner_jump_out.stdout).unwrap();
+    assert_eq!(non_owner_jump["is_owner"].as_bool(), Some(false));
+
+    // Owner toggles back to share.
+    let _ = lab.aca_json(&["tern", "op", "group-visibility", "--group", "secret", "--to", "share"]);
+    let after = lab.aca_json(&["tern", "jump"]);
+    let g_after = after["groups"].as_array().unwrap().iter().find(|g| g["path"] == "secret/sub").unwrap();
+    assert_eq!((g_after["effective_visibility"].as_str(), g_after["inherited_private"].as_bool()), (Some("share"), Some(false)));
+}
+
+#[test]
+fn tern_context_staging_end_to_end() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(lab) = Lab::new("ctx") else { return };
+    let acct_dir = lab.home.join("claude-home");
+    std::fs::create_dir_all(&acct_dir).unwrap();
+    let cfg_path = lab.home.join("config/config.toml");
+    let mut cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg_text.push_str(&format!("\n[accounts.claude]\nlab = \"{}\"\n", acct_dir.display()));
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+
+    let dir = lab.home.join("proj").display().to_string();
+    let src = lab.aca(&["new", "fake:lab", &dir, "-t", "SourceSess", "-g", "alpha"]);
+    let dst = lab.aca(&["new", "fake:lab", &dir, "-t", "TargetSess", "-g", "beta"]);
+    wait_for("both sessions up", || {
+        lab.lines(&format!("starts-{src}")).len() == 1 && lab.lines(&format!("starts-{dst}")).len() == 1
+    });
+
+    // Attach a real Claude JSONL transcript inside the synthetic account directory so X1's account containment holds.
+    let proj_canon = lab.home.join("proj").canonicalize().unwrap();
+    let proj_key: String = proj_canon.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let transcript = acct_dir.join("projects").join(&proj_key).join("conv-src.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let lines = [
+        serde_json::json!({
+            "type": "user", "sessionId": "conv-src", "cwd": proj_canon, "isSidechain": false,
+            "timestamp": "2026-12-16T01:00:00Z",
+            "message": { "role": "user", "content": "Check the database lock timeout" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "assistant", "sessionId": "conv-src", "cwd": proj_canon, "isSidechain": false,
+            "timestamp": "2026-12-16T01:01:00Z",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "Busy timeout set to 5000ms in sqlite.rs" }] }
+        })
+        .to_string(),
+    ];
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+    let common = format!("\"session_id\":\"conv-src\",\"transcript_path\":\"{}\"", transcript.display());
+    lab.hook(&src, &format!("{{\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",{common}}}"));
+    lab.hook(&src, &format!("{{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"Busy timeout set to 5000ms\",{common}}}"));
+
+    let aca_stdin = |env: &[(&str, &str)], args: &[&str], body: &str| -> std::process::Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
+        scrub(&mut c)
+            .env("ACA_HOME", &lab.home)
+            .env("ACA_BACKEND", "tern")
+            .env("ACA_TMUX_SOCKET", &lab.tmux)
+            .env("TERN_EXE", &lab.tern)
+            .env("TERN_DAEMON_SOCKET", lab.socket())
+            .envs(env.iter().copied())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Sources & turns
+    let sources = lab.aca_json(&["tern", "context", "sources", "--to", &dst]);
+    assert_eq!(sources["pinned"]["id"].as_str(), Some(dst.as_str()), "{sources}");
+    assert_eq!(sources["pinned"]["can_paste"].as_bool(), Some(true), "{sources}");
+    assert!(sources["sources"].as_array().unwrap().iter().any(|s| s["id"] == src.as_str()), "{sources}");
+
+    let turns = lab.aca_json(&["tern", "context", "turns", "--source", &src, "--to", &dst]);
+    let t_arr = turns["turns"].as_array().unwrap();
+    assert_eq!(t_arr.len(), 1, "{turns}");
+    assert!(t_arr[0]["snippet"].as_str().unwrap().contains("database lock"), "{turns}");
+
+    let ctx_dir = lab.home.join("state/context");
+    let bundle_count = || -> usize {
+        std::fs::read_dir(&ctx_dir).map(|d| d.flatten().count()).unwrap_or(0)
+    };
+
+    // 2. Read-only preview writes zero files.
+    let preview_req = serde_json::json!({
+        "target": { "kind": "session", "id": dst },
+        "items": [{ "kind": "turns", "session": src, "start": 1, "end": 1 }],
+        "budget": 32768
+    });
+    let pv_out = aca_stdin(&[], &["tern", "context", "preview"], &preview_req.to_string());
+    assert!(pv_out.status.success(), "{}", out_said(&pv_out));
+    let pv: Value = serde_json::from_slice(&pv_out.stdout).unwrap();
+    let token = pv["token"].as_str().unwrap().to_string();
+    assert!(!token.is_empty(), "{pv}");
+    assert!(pv["content"].as_str().unwrap().contains("5000ms"), "{pv}");
+    assert_eq!(bundle_count(), 0, "preview must be strictly read-only");
+
+    // 3. Paste without token or with wrong token fails and writes zero files.
+    let no_tok = aca_stdin(&[], &["tern", "context", "paste"], &preview_req.to_string());
+    assert!(!no_tok.status.success(), "paste without token must fail");
+    let mut bad_req = preview_req.clone();
+    bad_req["token"] = serde_json::json!("wrong-token");
+    let bad_tok = aca_stdin(&[], &["tern", "context", "paste"], &bad_req.to_string());
+    assert!(!bad_tok.status.success(), "paste with mismatched token must fail");
+    assert_eq!(bundle_count(), 0, "failed paste must leave zero bundle files");
+
+    // 4. Paste with valid token writes 0600 bundle and pastes into Tern target WITHOUT Enter.
+    let mut ok_req = preview_req.clone();
+    ok_req["token"] = serde_json::json!(token);
+    let pasted_out = aca_stdin(&[], &["tern", "context", "paste"], &ok_req.to_string());
+    assert!(pasted_out.status.success(), "{}", out_said(&pasted_out));
+    let pasted: Value = serde_json::from_slice(&pasted_out.stdout).unwrap();
+    let bundle_path = PathBuf::from(pasted["path"].as_str().unwrap());
+    assert!(bundle_path.is_file(), "{pasted}");
+    let mode = std::fs::metadata(&bundle_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "context bundle must have 0600 permissions");
+    let (dst_block, _) = lab.at(&dst);
+    wait_for("pasted handoff note to appear on Tern pane screen", || {
+        let cap = String::from_utf8_lossy(&lab.tern(&["capture", &dst_block]).stdout).into_owned();
+        cap.contains(bundle_path.file_name().unwrap().to_str().unwrap())
+    });
+    // Because Enter was NOT sent, `cat >> typed-<dst>` must not have received a submitted line yet.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(lab.lines(&format!("typed-{dst}")).is_empty(), "paste must NOT press Enter: {:?}", lab.lines(&format!("typed-{dst}")));
+
+    // 5. Stopped target refuses paste and leaves no orphan file.
+    lab.aca(&["stop", &dst]);
+    wait_for("dst to stop", || matches!(lab.row(&dst)["state"].as_str(), Some("stopped" | "exited")));
+    let before_stop_count = bundle_count();
+    let pv2_out = aca_stdin(&[], &["tern", "context", "preview"], &preview_req.to_string());
+    assert!(pv2_out.status.success(), "{}", out_said(&pv2_out));
+    let pv2: Value = serde_json::from_slice(&pv2_out.stdout).unwrap();
+    let mut stopped_req = preview_req.clone();
+    stopped_req["token"] = pv2["token"].clone();
+    let stopped_paste = aca_stdin(&[], &["tern", "context", "paste"], &stopped_req.to_string());
+    assert!(!stopped_paste.status.success(), "pasting into stopped target must fail");
+    assert_eq!(bundle_count(), before_stop_count, "refused paste must not leave orphan bundle");
+
+    // 6. Deliver to a new session with valid token.
+    let new_req = serde_json::json!({
+        "target": { "kind": "new", "tool": "fake", "account": "lab", "group": "beta", "dir": dir, "title": "SpawnedCtx" },
+        "items": [{ "kind": "turns", "session": src, "start": 1, "end": 1 }],
+        "budget": 32768
+    });
+    let pv_new_out = aca_stdin(&[], &["tern", "context", "preview"], &new_req.to_string());
+    assert!(pv_new_out.status.success(), "{}", out_said(&pv_new_out));
+    let pv_new: Value = serde_json::from_slice(&pv_new_out.stdout).unwrap();
+    let mut deliver_new = new_req.clone();
+    deliver_new["token"] = pv_new["token"].clone();
+    let made_out = aca_stdin(&[], &["tern", "context", "new"], &deliver_new.to_string());
+    assert!(made_out.status.success(), "{}", out_said(&made_out));
+    let made: Value = serde_json::from_slice(&made_out.stdout).unwrap();
+    let new_id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(made["title"].as_str(), Some("SpawnedCtx"));
+    wait_for("new session to start", || lab.lines(&format!("starts-{new_id}")).len() == 1);
+
+    // 7. Live ACL check: flipping `alpha` to private hides `src` from an agent actor in `beta`.
+    let _ = lab.aca_json(&["tern", "op", "group-visibility", "--group", "alpha", "--to", "private"]);
+    let chk_out = lab.aca_with(&[("ACA_SESSION_ID", &new_id)], &["tern", "context", "check", "--to", &new_id]);
+    assert!(chk_out.status.success(), "{}", out_said(&chk_out));
+    let chk: Value = serde_json::from_slice(&chk_out.stdout).unwrap();
+    let visible_ids: Vec<&str> = chk["sources"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+    assert!(!visible_ids.contains(&src.as_str()), "revoked private source must vanish from live check: {chk}");
+}
+
+#[test]
+fn multi_backend_dynamic_routing_controls_tern_session_from_tmux_backend() {
+    let Some(lab) = Lab::new("mbroute") else { return };
+    let dir = lab.home.join("proj").display().to_string();
+    let s_tern = lab.aca(&["new", "fake", &dir, "-t", "TernTarget", "-g", "work"]);
+    let (block, runner) = lab.at(&s_tern);
+    wait_for("TernTarget up", || lab.lines(&format!("starts-{s_tern}")).len() == 1);
+
+    let out_tmux = lab.aca_with(&[("ACA_BACKEND", "tmux")], &["new", "fake", &dir, "-t", "TmuxTarget", "-g", "work"]);
+    assert!(out_tmux.status.success(), "{}", out_said(&out_tmux));
+    let s_tmux = String::from_utf8_lossy(&out_tmux.stdout).trim().to_string();
+    wait_for("TmuxTarget up", || lab.lines(&format!("starts-{s_tmux}")).len() == 1);
+
+    // From default tmux backend, `aca rename` still renames the live Tern tab!
+    let ren = lab.aca_with(&[("ACA_BACKEND", "tmux")], &["rename", &s_tern, "RenamedViaTmux"]);
+    assert!(ren.status.success(), "{}", out_said(&ren));
+    wait_for("Tern tab renamed", || lab.block(&block).is_some_and(|(_, t, _)| t == "RenamedViaTmux"));
+
+    // From default tmux backend, `aca stop` cleanly stops the live Tern session!
+    let stp = lab.aca_with(&[("ACA_BACKEND", "tmux")], &["stop", &s_tern]);
+    assert!(stp.status.success(), "{}", out_said(&stp));
+    wait_for("Tern runner stopped", || !alive(runner));
+
+    // From Tern backend, `aca stop` cleanly stops the live tmux session!
+    let stp2 = lab.aca_with(&[("ACA_BACKEND", "tern")], &["stop", &s_tmux]);
+    assert!(stp2.status.success(), "{}", out_said(&stp2));
+    wait_for("tmux session stopped", || {
+        let o = lab.aca_with(&[("ACA_BACKEND", "tmux")], &["ls", "--json"]);
+        let rows: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+        rows.as_array()
+            .and_then(|a| a.iter().find(|r| r["id"] == s_tmux.as_str()))
+            .and_then(|r| r["state"].as_str())
+            .is_some_and(|s| matches!(s, "stopped" | "exited"))
+    });
+}

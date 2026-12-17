@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::stdout;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +43,7 @@ use crate::ansi::{self, Styled};
 use crate::book::Book;
 use crate::tickets::Tickets;
 use crate::create::{self, DirPick, DirRow, Draft, NewReq, Picked, Removal, Src};
-use crate::data::{DEEP, Fork, Session, State, Sub, Up, collect, hangs, sort_sessions};
+use crate::data::{DEEP, Fork, Session, State, Sub, Up, hangs, sort_sessions};
 use crate::diff::{self, Glance, Mode};
 use crate::follow::{Follow, Place};
 use crate::groups;
@@ -97,7 +97,7 @@ use jobs::{Vanish, target_of};
 use list::{
     AGENT_SEP, Boxed, HintMatch, Jump, Pen, TALLY_MARKS, agent_icon, agent_row, agents_line, group_letters, group_pane, hint_badge,
     jump_hints, jump_targets, list_rows_keyed, local_when, match_hint, menu_bar, menu_bar_in, page_bar, pinned_lines, preview_head,
-    preview_lines, preview_name, row_keys, session_icon, shows_turn, space_of, split_bar, starts, state_word, strip_prompt, turn_lines,
+    clean_screen, preview_lines, preview_name, row_keys, session_icon, shows_turn, space_of, split_bar, starts, state_word, strip_prompt_for, turn_lines,
 };
 use notes_page::{draw_notes, note_body, note_head, notes_bar, page_cells};
 use tasks_page::{draw_give, draw_tasks, task_block, task_head, tasks_bar};
@@ -107,11 +107,12 @@ use router::{RouterPane, pen_lines, router_pane};
 use run::{cant_fill, closes_popup, key_is, write_view};
 use screen::{draw, input_row, input_rule, modal, modal_beside, side_panel, side_width, title_rule};
 use settings::{Set, Settings, ThemeMenu, draw_settings, draw_themes};
+use term::NavigateResult;
 use tools::draw_tools;
 use trace::{TraceView, below_tag, draw_trace};
 
 pub(crate) use list::list_rows;
-pub(crate) use run::{run, snapshot};
+pub(crate) use run::{run, snapshot, wake};
 
 const REFRESH: Duration = Duration::from_secs(2);
 /// How long the bottom bar's message stays
@@ -402,6 +403,8 @@ pub struct App {
     space_menu: Option<usize>,
     /// `F`'s small one-state list: highlighted row (0 = all)
     only_menu: Option<usize>,
+    /// Backend filter picked in `F` (`t` = Tern only, `m` = tmux only); cleared on Esc
+    pub(super) backend_filter: Option<aca_core::backend::Kind>,
     /// `m` on the tasks page: whom the ticket under the cursor can go to (see tasks_page.rs)
     give_menu: Option<tasks_page::GiveMenu>,
     /// The palette list (see `open_themes`)
@@ -705,6 +708,7 @@ impl App {
             pending: None,
             space_menu: None,
             only_menu: None,
+            backend_filter: None,
             give_menu: None,
             theme_menu: None,
             settings: None,
@@ -1013,6 +1017,22 @@ impl App {
                 s.idle_for = epoch().saturating_sub(at);
             }
         }
+        // Preserve previously captured screens for lazy-backend panes whose screen was skipped on this refresh so switching
+        // back to a previously viewed session doesn't flash empty while the fresh on-demand capture runs.
+        let prev_screens: HashMap<(String, String), Vec<String>> = self
+            .all
+            .drain(..)
+            .filter(|s| !s.pane.is_empty() && !s.screen.is_empty())
+            .map(|s| ((s.name, s.pane), s.screen))
+            .collect();
+        for s in &mut v {
+            if s.screen_stale
+                && s.screen.is_empty()
+                && let Some(old) = prev_screens.get(&(s.name.clone(), s.pane.clone()))
+            {
+                s.screen = old.clone();
+            }
+        }
         self.all = v;
         self.lay_agents();
         self.drop_vanished();
@@ -1224,6 +1244,35 @@ impl App {
         self
     }
 
+    /// Session key → live backend (falling back to last known backend or live probe across local backends).
+    pub(super) fn backend_of(&self, key: &str) -> Option<aca_core::backend::Kind> {
+        if let Some(k) = crate::host::kind_from_key(key) {
+            return Some(k);
+        }
+        if let Some(s) = self.all.iter().find(|s| s.sub.is_none() && s.name == key) {
+            if let Some(k) = s.backend {
+                return Some(k);
+            }
+            if let Some(k) = s.last_backend {
+                return Some(k);
+            }
+        }
+        if let Ok(Some((k, _))) = aca_core::session::locate_live(key) {
+            return Some(k);
+        }
+        None
+    }
+
+    /// Session key → pane id if currently known in the list.
+    pub(super) fn pane_of_key(&self, key: &str) -> Option<String> {
+        self.all
+            .iter()
+            .find(|s| s.sub.is_none() && s.name == key)
+            .map(|s| s.pane.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| crate::host::unregistered_pane_from_key(key).map(str::to_string))
+    }
+
     /// Session key → tmux session id (`$3`; going in and splitting look it up by this: the tmux session name is the title, which changes).
     /// Already a session id (^` back to the previous session) = as is; just created / started ones not yet in the list are looked up now
     pub fn tmux_of(&self, key: &str) -> String {
@@ -1231,7 +1280,10 @@ impl App {
             return key.to_string();
         }
         let listed = self.all.iter().find(|s| s.sub.is_none() && s.name == key).map(|s| s.tmux.clone()).filter(|t| !t.is_empty());
-        listed.or_else(|| aca_core::backend::find(key).map(|p| p.sid)).unwrap_or_default()
+        listed
+            .or_else(|| aca_core::session::locate_live(key).ok().flatten().map(|(_, p)| p.sid))
+            .or_else(|| aca_core::backend::find(key).map(|p| p.sid))
+            .unwrap_or_default()
     }
 
     /// Canonical registered session id for `name` (handles newly created sessions not yet refreshed into `self.all`).
@@ -1415,6 +1467,27 @@ impl App {
         self.rebuild();
     }
 
+    /// Picked in `F`: only sessions live on backend `k`, again (or Esc) clears the backend filter
+    pub(super) fn toggle_backend_filter(&mut self, k: aca_core::backend::Kind) {
+        self.backend_filter = if self.backend_filter == Some(k) { None } else { Some(k) };
+        self.rebuild();
+    }
+
+    /// True when backend filter rows (`t` Tern / `m` tmux) should appear in `F`
+    pub(super) fn has_backend_choices(&self) -> bool {
+        self.backend_filter.is_some() || self.all.iter().any(|s| s.backend.is_some())
+    }
+
+    /// How many sessions in this workspace are live on backend `k`
+    pub(super) fn backend_pick_count(&self, k: aca_core::backend::Kind) -> usize {
+        self.all.iter().filter(|s| counted(s) && s.space == self.space && s.backend == Some(k)).count()
+    }
+
+    /// How many sessions in the current group/view are live on backend `k`
+    pub(super) fn backend_count(&self, k: aca_core::backend::Kind) -> usize {
+        self.in_view().filter(|s| counted(s) && s.backend == Some(k)).count()
+    }
+
     /// Sessions of the current workspace and group (empty groups only when sectioned, they're just a heading)
     fn in_view(&self) -> impl Iterator<Item = &Session> + '_ {
         self.in_group(self.group.as_ref())
@@ -1455,12 +1528,16 @@ impl App {
             base.iter().copied().filter(|&i| keep.contains(self.all[i].family())).collect()
         };
         // Search ignores the scope and the picked state; the picked state ignores the scope. While searching, an empty group is
-        // listed only if its name matches; with a state picked, it isn't listed (with all picked it is, as in the scopes)
+        // listed only if its name matches; with a state or backend filter picked, empty groups aren't listed (with all picked they are)
         let scope = self.scope;
+        let bf = self.backend_filter;
+        let on_backend = |s: &Session| bf.is_none_or(|k| !s.blank && s.backend == Some(k));
         let view = match self.status {
             _ if !kw.is_empty() => families(&|s| matches_word(s, &kw)),
-            Some(Pick::Every) => base.clone(),
-            Some(p) => families(&|s| !s.blank && p.hit(s)),
+            Some(Pick::Every) if bf.is_none() => base.clone(),
+            Some(Pick::Every) => families(&on_backend),
+            Some(p) => families(&|s| !s.blank && p.hit(s) && on_backend(s)),
+            None if bf.is_some() => families(&|s| in_scope(scope, s) && on_backend(s)),
             None => families(&|s| in_scope(scope, s)),
         };
         (base, view)
@@ -1493,7 +1570,11 @@ impl App {
         self.view = view;
         // For `aca ui -l`'s count: sessions only (child panes and empty groups don't count)
         let heads = |v: &[usize]| v.iter().filter(|&&i| self.all[i].sub.is_none() && !self.all[i].blank).count();
-        self.hidden = if kw.is_empty() && self.status.is_none() { heads(&base) - heads(&self.view) } else { 0 };
+        self.hidden = if kw.is_empty() && self.status.is_none() && self.backend_filter.is_none() {
+            heads(&base) - heads(&self.view)
+        } else {
+            0
+        };
         // After a refresh the highlight follows the session, not the old row number
         let pos = self.selected.as_ref().and_then(|n| self.view.iter().position(|&i| &self.all[i].name == n));
         let idx = match pos {
@@ -1878,7 +1959,17 @@ impl App {
         self.clip = Some(if last {
             // When unavailable (plain tmux session, no finished turn yet) use the text on screen
             let screen = preview_lines(s).iter().map(ansi::plain).collect::<Vec<_>>().join("\n");
-            Clip::Last { profile: s.profile.clone(), id: s.deck_id.clone(), title, screen }
+            Clip::Last {
+                profile: s.profile.clone(),
+                id: s.deck_id.clone(),
+                title,
+                screen,
+                agent: s.agent,
+                asking: s.state == State::Ask,
+                backend: s.backend,
+                pane: s.pane.clone(),
+                stale: s.screen_stale,
+            }
         } else {
             match crate::data::reference(s) {
                 Some(text) => Clip::Ref { title, text },
@@ -1989,9 +2080,11 @@ mod tests {
             ran: 0,
             attached: false,
             screen: vec![],
+            screen_stale: false,
             pinned: false,
             noted: false,
             group_noted: false,
+            group_private: false,
             space: spaces::HOME,
             dir: format!("/p/{group}"),
             profile: "default".into(),
@@ -2022,6 +2115,9 @@ mod tests {
             scratch: 0,
             ticket: String::new(),
             thread: vec![],
+            host: String::new(),
+            backend: None,
+            last_backend: None,
             blank: false,
         }
     }

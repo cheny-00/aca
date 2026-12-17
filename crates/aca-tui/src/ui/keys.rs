@@ -123,6 +123,8 @@ impl App {
                 Confirm::Answer { .. } => {}
                 Confirm::Adopt { t, plan } if yes => self.job = Some(Job::Adopt { t, plan }),
                 Confirm::Adopt { .. } => said = no(t!("未接管", "not adopted")),
+                Confirm::Hop { t, to, .. } if yes => self.job = Some(Job::Hop { t, to }),
+                Confirm::Hop { .. } => said = no(t!("未切换", "not switched")),
                 Confirm::Note { id, name } if yes => self.note_gone(&id, &name),
                 Confirm::Note { .. } => said = no(t!("未删除", "not deleted")),
                 Confirm::Task { n, .. } if yes => self.job = Some(Job::Task(TaskAct::Remove { n })),
@@ -276,6 +278,10 @@ impl App {
                 self.rebuild();
             }
             KeyCode::Esc if let Some(p) = self.status => self.toggle_status(p),
+            KeyCode::Esc if self.backend_filter.is_some() => {
+                self.backend_filter = None;
+                self.rebuild();
+            }
             // Inside a group Esc first steps out of it: onto the rail, or back to all groups on a screen with no rail
             KeyCode::Esc if self.group.is_some() && !self.on_rail() => match rail_shown(self.screen) {
                 true => self.out_to_rail(),
@@ -346,6 +352,8 @@ impl App {
             KeyCode::Char('F') => self.open_only_menu(),
             KeyCode::Char('H') => self.ask_handoff(),
             KeyCode::Char('X') => self.ask_rehome(),
+            KeyCode::Char('B') => self.ask_hop(),
+            KeyCode::Char('I') if self.on_group_row() => self.ask_group_visibility(),
             KeyCode::Char('A') => self.ask_adopt(),
             KeyCode::Char('M') => self.open_mcp(),
             KeyCode::Char('P') => self.open_plugins(),

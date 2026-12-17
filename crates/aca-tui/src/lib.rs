@@ -10,7 +10,6 @@ mod accounts;
 mod acts;
 mod acctpage;
 mod ansi;
-mod bar;
 mod basket;
 mod bill;
 mod book;
@@ -31,6 +30,7 @@ mod gwpage;
 mod handoff;
 mod help;
 mod hl;
+pub mod host;
 mod ime;
 pub mod jump;
 mod kit;
@@ -49,8 +49,8 @@ pub mod print;
 mod reads;
 mod refer;
 mod rehome;
-pub mod rexkeys;
-pub mod ternui;
+pub use host::rex::keys as rexkeys;
+pub use host::tern::cli as ternui;
 mod setup;
 mod sheet;
 mod spaces;
@@ -59,7 +59,6 @@ mod subagent;
 mod term;
 mod theme;
 mod tickets;
-mod tmuxconf;
 mod tools;
 mod trace;
 mod trace_page;
@@ -93,16 +92,6 @@ pub use book::adopt_file as adopt_group_notes;
 pub use config::new_group_dir;
 pub use groups::scratch as scratch_group;
 pub use groups::within as group_within;
-
-/// Go into this tmux session (`tmux` is the session id): if already inside tmux, switch this client to it
-fn attach_now(tmux: &str) -> bool {
-    if aca_core::backend::get().here() != aca_core::backend::Here::Outside {
-        aca_core::backend::get().ensure_keys(&aca_core::plugin::hotkey_binds);
-        let _ = crate::data::switch_to(tmux);
-        std::process::exit(0);
-    }
-    crate::data::attach(tmux)
-}
 
 /// Take out `--flag value` (both are removed from args so the value isn't taken as a keyword)
 fn take_opt(args: &mut Vec<String>, flag: &str) -> Option<String> {
@@ -309,14 +298,13 @@ fn take_only(args: &mut Vec<String>) -> Vec<String> {
 /// The commands outside the interface that share its code: `aca cost | setup | account | theme | tmux | next …`. Anything
 /// else = None
 pub fn command(name: &str, args: &[String]) -> Option<i32> {
+    if name == "next" && args.iter().any(|a| a == "--json") {
+        return Some(jump::next_json(args));
+    }
+    if let Some(code) = host::command(name, args) {
+        return Some(code);
+    }
     Some(match name {
-        // tmux's status bar runs it every few seconds: read-only, which sessions need you
-        "tmux-status" => bar::run(args),
-        // The sessions the status bar's two numbers count: go to the next one (bound to a key, or typed yourself)
-        "next" if args.iter().any(|a| a == "--json") => jump::next_json(args),
-        "next" => bar::next(args),
-        // The switcher keys and the status bar segment go into aca's own tmux config; your tmux.conf only gains one source-file line
-        "tmux" => tmuxconf::run(args),
         // What to decide after installing: register accounts, whether to wire Claude's status bar (a table in the terminal)
         "setup" => setup::run(args),
         "account" => setup::account(args),
@@ -331,8 +319,63 @@ pub fn command(name: &str, args: &[String]) -> Option<i32> {
     })
 }
 
+fn ctl(args: &[String]) -> Result<(), String> {
+    use host::control::{ControlClient, Message, Role, Status};
+
+    // A navigation receipt alone can reveal whether a private session or group exists.
+    let store = aca_core::store::Store::open_scoped()?;
+    if !store.is_owner() {
+        return Err(tr!("只有所有者可以控制常驻界面", "only the owner can control the resident TUI"));
+    }
+    let (args, json) = match args {
+        [rest @ .., flag] if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(tr!("aca ui ctl 缺少子命令", "missing an aca ui ctl subcommand"));
+    };
+    let id = aca_core::paths::short_id();
+    let target = |s: &str| !s.trim().is_empty() && !s.starts_with('-');
+    let request = match (cmd.as_str(), rest) {
+        ("refresh", []) => Message::Refresh { id },
+        ("select-session", [key]) if target(key) => {
+            let session = store.find(key)?.map_or_else(|| key.clone(), |s| s.id);
+            Message::SelectSession { id, session }
+        }
+        ("select-group", [group]) if target(group) => Message::SelectGroup { id, group: group.clone() },
+        ("refresh", _) => return Err(tr!("refresh 不接受参数", "refresh takes no arguments")),
+        ("select-session", _) => return Err(tr!("select-session 需要一个会话 id", "select-session requires exactly one session id")),
+        ("select-group", _) => return Err(tr!("select-group 需要一个分组名", "select-group requires exactly one group name")),
+        _ => return Err(tr!("未知的 aca ui ctl 子命令 {cmd}", "unknown aca ui ctl subcommand {cmd}")),
+    };
+    let key = host::current()
+        .control_endpoint()
+        .ok_or_else(|| tr!("当前宿主不支持控制常驻界面", "this host doesn't support resident TUI control"))?;
+    let mut client = ControlClient::connect(&key, Role::Ctl)
+        .map_err(|e| tr!("无法连接当前窗口的常驻界面:{e}", "can't connect to this window's resident TUI: {e}"))?;
+    let reply = client.send(&request).map_err(|e| tr!("常驻界面控制请求失败:{e}", "resident TUI request failed: {e}"))?;
+    let status = match reply {
+        Some(Status::Accepted) => "accepted",
+        Some(Status::Applied) => "applied",
+        Some(Status::Busy) => "busy",
+        Some(Status::Missing) => "missing",
+        None => return Err(tr!("常驻界面没有返回状态", "the resident TUI returned no status")),
+    };
+    if json {
+        println!("{}", serde_json::json!({ "status": status, "pane": client.pane, "instance": client.instance }));
+    } else {
+        println!("{status}");
+    }
+    Ok(())
+}
+
 /// `aca ui …` (plain `aca` with no arguments too)
 pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
+    if let [cmd, rest @ ..] = args.as_slice()
+        && cmd == "ctl"
+    {
+        return ctl(rest).map_err(anyhow::Error::msg);
+    }
     if let Some(c) = take_opt(&mut args, "--client") {
         data::set_client(c);
     }
@@ -439,8 +482,11 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
             return Ok(());
         }
         if let [one] = hits.as_slice() {
-            attach_now(&one.tmux);
-            filter.clear(); // back from detach, show the full list
+            match host::current().direct_open(one) {
+                host::DirectOpen::Handled => return Ok(()),
+                host::DirectOpen::Returned => filter.clear(), // back from detach, show the full list
+                host::DirectOpen::Fallback => {}
+            }
         }
     }
     ui::run(filter, restarted, None)
@@ -610,9 +656,33 @@ mod tests {
         assert_eq!(
             home.rows,
             vec![
-                nav::ListRow { id: "a".into(), title: "ZuluDesk".into(), key: "d".into(), pin: true, state: "idle" },
-                nav::ListRow { id: "b".into(), title: "AlphaDesk".into(), key: "f".into(), pin: false, state: "unread" },
-                nav::ListRow { id: "c".into(), title: "BetaDesk".into(), key: "s".into(), pin: false, state: "unread" },
+                nav::ListRow {
+                    id: "a".into(),
+                    title: "ZuluDesk".into(),
+                    key: "d".into(),
+                    pin: true,
+                    state: "idle",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
+                nav::ListRow {
+                    id: "b".into(),
+                    title: "AlphaDesk".into(),
+                    key: "f".into(),
+                    pin: false,
+                    state: "unread",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
+                nav::ListRow {
+                    id: "c".into(),
+                    title: "BetaDesk".into(),
+                    key: "s".into(),
+                    pin: false,
+                    state: "unread",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
             ]
         );
 
@@ -621,7 +691,15 @@ mod tests {
         assert_eq!(filtered.selected.as_deref(), Some("b"));
         assert_eq!(
             filtered.rows,
-            vec![nav::ListRow { id: "b".into(), title: "AlphaDesk".into(), key: "s".into(), pin: false, state: "unread" }]
+            vec![nav::ListRow {
+                id: "b".into(),
+                title: "AlphaDesk".into(),
+                key: "s".into(),
+                pin: false,
+                state: "unread",
+                host: "local".into(),
+                backend: "stopped",
+            }]
         );
 
         // Filtering ignores Scope::Open, so a stopped session in this workspace appears as state "stopped".
@@ -629,7 +707,15 @@ mod tests {
         assert_eq!(stopped.selected.as_deref(), Some("e"));
         assert_eq!(
             stopped.rows,
-            vec![nav::ListRow { id: "e".into(), title: "StoppedOne".into(), key: "s".into(), pin: false, state: "stopped" }]
+            vec![nav::ListRow {
+                id: "e".into(),
+                title: "StoppedOne".into(),
+                key: "s".into(),
+                pin: false,
+                state: "stopped",
+                host: "local".into(),
+                backend: "stopped",
+            }]
         );
 
         // Workspace 2 only includes sessions assigned to workspace 2.
@@ -637,7 +723,15 @@ mod tests {
         assert_eq!(ws2.selected.as_deref(), Some("d"));
         assert_eq!(
             ws2.rows,
-            vec![nav::ListRow { id: "d".into(), title: "OtherSpace".into(), key: "s".into(), pin: false, state: "running" }]
+            vec![nav::ListRow {
+                id: "d".into(),
+                title: "OtherSpace".into(),
+                key: "s".into(),
+                pin: false,
+                state: "running",
+                host: "local".into(),
+                backend: "stopped",
+            }]
         );
 
         // Unmatched filter returns null selected and empty rows.

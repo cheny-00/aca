@@ -1,6 +1,8 @@
 //! What aca's Tern plugin (`tern-aca`, kept outside this repository as rex-aca is) asks aca for, as `aca tern <verb>`. The plugin draws and takes keys; which
 //! sessions there are, their letters, what's pinned and where a new one goes are worked out here, printed as JSON.
 //!
+//! - `aca tern bridge`: stream this window's focus and return requests to its resident TUI over the control socket.
+//! - `aca tern tui [--from PANE]`: show the resident TUI, creating its tab if needed.
 //! - `aca tern jump [--visit PANE] [--from PANE]`: the jump page ([`page`]). Pinned sessions first (always there, running or
 //!   not), then the ones you went to most recently among those running, each with a letter that stays its own while it's
 //!   on the page ([`letters`]); then every other session without a letter, for searching. `--visit` first counts the
@@ -43,7 +45,10 @@
 //!   ([`session::rehome`]).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use aca_core::backend::rex::keys::LOWER;
 use aca_core::backend::{self, Backend, Pane, tern, tmux};
@@ -54,6 +59,8 @@ use aca_core::store::Store;
 use aca_core::{adopt, session, t, tr};
 use serde_json::{Value, json};
 
+use super::bridge;
+use crate::host::control::{ControlClient, EndpointKey, Role};
 use crate::jump::{self, Attention};
 use crate::pins::Pins;
 use crate::reads::Reads;
@@ -152,11 +159,20 @@ pub fn page(
     let mut rest: Vec<&Row> = rows.iter().filter(|r| !on_page.contains(&r.id.as_str())).collect();
     rest.sort_by_key(|r| (jump::attention(r, reads), !away.contains(&r.id), std::cmp::Reverse(r.active)));
     let row = |r: &Row, part: &str| {
+        let pane = live_pane(panes, &r.id).map(|p| p.pane.clone()).unwrap_or_default();
+        let backend = if away.contains(&r.id) {
+            "tmux"
+        } else if !pane.is_empty() {
+            "tern"
+        } else {
+            "stopped"
+        };
         json!({
             "id": r.id, "title": r.title, "part": part,
             "key": keys.get(&r.id).filter(|_| part != "rest").map(|c| c.to_string()).unwrap_or_default(),
-            "state": state_of(r, panes, reads, away).name(), "pane": live_pane(panes, &r.id).map(|p| p.pane.clone()).unwrap_or_default(),
+            "state": state_of(r, panes, reads, away).name(), "pane": pane,
             "at": if away.contains(&r.id) { "tmux" } else { "" },
+            "host": "local", "backend": backend,
             "tool": r.tool, "account": r.account, "group": r.group,
             "pin": pins.rank(&r.id).is_some(), "since": r.active, "ask": r.ask, "err": error_of(r), "dir": r.dir,
             "order": r.order,
@@ -180,10 +196,28 @@ fn error_of(r: &Row) -> String {
     aca_core::runtime::load(&r.id).error.lines().next().unwrap_or_default().chars().take(200).collect()
 }
 
-/// Every group in its order, with its default directory, for the sidebar (one with no session in it shows too)
+/// Every group in its order, with its default directory and visibility policy, for the sidebar and overview.
 fn groups_json(store: &Store) -> Value {
     let groups = store.groups().unwrap_or_default();
-    Value::Array(groups.into_iter().map(|g| json!({ "path": g.path, "order": g.order, "dir": g.default_path })).collect())
+    let policy = store.visibility_policy().unwrap_or_default();
+    Value::Array(
+        groups
+            .into_iter()
+            .map(|g| {
+                let direct = policy.direct_visibility(&g.path);
+                let effective = policy.effective_visibility(&g.path);
+                let inherited_private = policy.private_ancestor(&g.path).is_some();
+                json!({
+                    "path": g.path,
+                    "order": g.order,
+                    "dir": g.default_path,
+                    "visibility": direct.as_str(),
+                    "effective_visibility": effective.as_str(),
+                    "inherited_private": inherited_private,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn live_pane<'a>(panes: &'a [Pane], id: &str) -> Option<&'a Pane> {
@@ -428,6 +462,41 @@ fn visit_block(store: &Store, block: &str) -> String {
     if ok { id } else { String::new() }
 }
 
+#[derive(Default)]
+pub(super) struct Visited {
+    pub seen: String,
+    pub id: Option<String>,
+    pub title: Option<String>,
+}
+
+pub(super) fn visit_pane(block: &str) -> Res<Visited> {
+    if block.is_empty() || !block.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Visited::default());
+    }
+    let store = Store::open_scoped()?;
+    let seen = visit_block(&store, block);
+    if seen.is_empty() {
+        return Ok(Visited::default());
+    }
+    // Report native Tern session identity so the plugin can remember `in_block` for ⌥⌘T reopen without `aca tern jump`.
+    let native = tern::marks().iter().any(|(id, m)| id == &seen && m.pane == block);
+    let (id, title) = if native && let Ok(s) = store.get(&seen) {
+        (Some(s.id), Some(s.title))
+    } else {
+        (None, None)
+    };
+    Ok(Visited { seen, id, title })
+}
+
+fn visit_cmd(args: &[String]) -> Res<Value> {
+    let block = args.first().map(String::as_str).unwrap_or("");
+    let v = visit_pane(block)?;
+    Ok(match (v.id, v.title) {
+        (Some(id), Some(title)) => json!({ "seen": v.seen, "pane": block, "id": id, "title": title }),
+        _ => json!({ "seen": v.seen }),
+    })
+}
+
 fn jump_json(args: &[String]) -> Res<Value> {
     let store = Store::open_scoped()?;
     let visit = opt(args, "--visit").unwrap_or_default();
@@ -453,6 +522,7 @@ fn jump_json(args: &[String]) -> Res<Value> {
     }
     let mut out = page(&rows, &w.panes, &pins, &reads, &keys, &here, &away);
     out["groups"] = groups_json(&w.store);
+    out["is_owner"] = json!(w.store.is_owner());
     if let Some(from) = from.filter(|_| here.is_empty()) {
         out["adopt"] = adopt::offer(&w.store, &w.cfg, &from).map_or(Value::Null, |p| offered(&p));
     }
@@ -641,6 +711,11 @@ fn show_here(id: &str) -> Res<Value> {
     if backend::get().kind() != tern::KIND {
         return Err(t!("当前后端不是 Tern", "the current backend is not Tern").into());
     }
+    show_here_in_tern(id)
+}
+
+/// Verified focus + visit confirmation for a native Tern session, usable even when the caller's default backend is tmux.
+pub(crate) fn show_here_in_tern(id: &str) -> Res<Value> {
     let (expected, before_run) = session::verify_tern(id, false)?;
     let client = tern::viewport_key(expected.server.as_deref(), tern::window().as_deref());
     let mut view = backend::route::Viewport::new(&client);
@@ -714,6 +789,11 @@ fn show_tmux(id: &str, from: &str) -> Res<Value> {
     if backend::get().kind() != tern::KIND {
         return Err(t!("当前后端不是 Tern", "the current backend is not Tern").into());
     }
+    show_tmux_in_tern(id, from)
+}
+
+/// Verified tmux-viewer reuse/attach inside Tern, usable even when the caller's default backend is tmux.
+pub(crate) fn show_tmux_in_tern(id: &str, from: &str) -> Res<Value> {
     let server_tern = tern::server();
     let window_tern = tern::window();
     let world = tern::try_world()?;
@@ -750,6 +830,124 @@ fn show_tmux(id: &str, from: &str) -> Res<Value> {
     };
     confirm_tern_visit(id, &mut view, &receipt, observed.location(id)?, &before_run, &after_run)?;
     Ok(json!({ "id": id, "pane": block, "at": "tmux" }))
+}
+
+/// Shows an unregistered tmux session/pane inside a Tern viewer tab (reusing an existing tmux viewer block in this window
+/// when present, otherwise opening a new Tern tab attaching to that tmux pane).
+pub(crate) fn show_unregistered_tmux_in_tern(sid: &str, pane: Option<&str>, from: &str) -> Res<String> {
+    let server_tern = tern::server();
+    let world = tern::try_world()?;
+    let blocks = live_blocks(&world);
+    let all = window_viewings(&blocks, server_tern.as_deref())?;
+    let pane = pane.filter(|p| !p.is_empty());
+    if let Some(v) = viewer(&all, &blocks, from, server_tern.as_deref()) {
+        let to = backend::Target { session: sid, pane };
+        tmux::Tmux.go(&to, &backend::Viewer { client: Some(&v.tty), ..Default::default() })?;
+        tern::try_focus(&v.block).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", v.block, e))?;
+        return Ok(v.block.clone());
+    }
+    let attach_target = pane.map(str::to_string).unwrap_or_else(|| tmux::Tmux.session_pane(sid));
+    let block = tern::open_tab(&world, Some(from).filter(|f| !f.is_empty()), &tern::shell_line(&tmux::attach_words(&attach_target)))?;
+    tern::try_focus(&block).map_err(|e| tr!("无法切到 Tern 格子 {}: {}", "couldn't focus Tern block {}: {}", block, e))?;
+    Ok(block)
+}
+
+/// Returns `(tmux_session_id, tmux_pane_id)` if Tern block `block` currently hosts a live tmux client.
+pub(crate) fn tmux_session_in_tern_block(block: &str) -> Option<(String, String)> {
+    if block.is_empty() {
+        return None;
+    }
+    let ours = tern::server();
+    for c in tmux::try_live_clients().ok()? {
+        let Some(im) = aca_core::proc::image(c.pid) else { continue };
+        let Some(b) = im.var("TERN_PANE").filter(|v| !v.is_empty()) else { continue };
+        if b != block {
+            continue;
+        }
+        let im_server = im.var("TERN_DAEMON_SOCKET").filter(|v| !v.is_empty());
+        let server_ok = match (im_server, ours.as_deref()) {
+            (Some(a), Some(s)) => a == s || paths::real(a) == paths::real(s),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if server_ok && !c.session.is_empty() {
+            return Some((c.session, c.pane));
+        }
+    }
+    None
+}
+
+// The new TUI must be able to register while its launcher still holds this lock.
+fn launch_lock(key: &EndpointKey) -> std::io::Result<File> {
+    let dir = key.state_root.join("tern-tui");
+    std::fs::create_dir_all(&dir)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(format!("launch-{}.lock", key.hash())))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+// Tern can return the new block before the child publishes its marker.
+fn launching(file: &File, world: &tern::World) -> Option<String> {
+    let meta = file.metadata().ok()?;
+    if !(1..=20).contains(&meta.len()) || meta.modified().ok()?.elapsed().ok()? >= Duration::from_secs(15) {
+        return None;
+    }
+    let pane = std::io::read_to_string(file).ok()?;
+    live_blocks(world).contains(&pane).then_some(pane)
+}
+
+/// Focuses this Tern window's live resident `aca-tui` tab if present, or opens a new tab named `ACA` in Tern's `home`
+/// session (creating `home` if missing) and focuses it.
+fn tui_home(args: &[String]) -> Res<Value> {
+    let key = super::endpoint().map_err(|e| tr!("无法定位 ACA 界面:{e}", "couldn't locate ACA TUI: {e}"))?;
+    let lock = launch_lock(&key).map_err(|e| tr!("无法锁定 ACA 标签页启动:{e}", "couldn't lock ACA tab launch: {e}"))?;
+    let from = opt(args, "--from");
+    let focus = |pane: &str| {
+        tern::try_focus(pane).map_err(|e| tr!("无法切到 ACA 格子 {pane}: {e}", "couldn't focus ACA block {pane}: {e}"))?;
+        Ok(json!({ "pane": pane, "created": false }))
+    };
+    if let Ok(mut client) = ControlClient::connect(&key, Role::Ctl) {
+        let result = focus(&client.pane)?;
+        if let Some(from) = from
+            && client.send(&bridge::return_focus(1, &from, &paths::short_id())).is_err()
+        {
+            tern::write_tui_origin(&from);
+        }
+        return Ok(result);
+    }
+    if let Some(from) = from {
+        tern::write_tui_origin(&from);
+    }
+    let world = tern::try_world()?;
+    if let Some(pane) = tern::live_tui_home(&world).map(|home| home.pane).or_else(|| launching(&lock, &world)) {
+        return focus(&pane);
+    }
+    let mut words: Vec<String> = vec!["env".into()];
+    for var in ["ACA_HOME", "ACA_TMUX_SOCKET", "TERN_DAEMON_SOCKET", "ACA_LANG"] {
+        if let Ok(v) = std::env::var(var)
+            && !v.is_empty()
+        {
+            words.push(format!("{var}={v}"));
+        }
+    }
+    words.push(aca_core::agent::self_exe());
+    let cmd = tern::shell_line(&words);
+    let block = tern::open_home_tab("ACA", &cmd)?;
+    lock.set_len(0)
+        .and_then(|()| lock.write_all_at(block.as_bytes(), 0))
+        .map_err(|e| tr!("已打开 ACA 格子 {block},但无法记录启动信息:{e}", "opened ACA block {block} but couldn't record its launch: {e}"))?;
+    Ok(json!({ "pane": block, "created": true }))
 }
 
 /// `aca tern hop <id>`: the key for where a session runs. One in tmux comes here ([`session::take`]) and is shown. One
@@ -1201,6 +1399,13 @@ fn op(args: &[String]) -> Res<Value> {
             }
             Job::GroupOrder { group, by, after }
         }
+        "group-visibility" => {
+            let group = need("--group")?;
+            let to = need("--to")?;
+            let visibility = aca_core::acl::Visibility::parse(&to)
+                .map_err(|_| tr!("可见性只能是 share 或 private:{to}", "visibility must be share or private: {to}"))?;
+            Job::Group(Act::Visibility { group, visibility })
+        }
         "undo" => {
             let id = need("--item")?;
             let mut trash = Trash::open(Trash::default_path());
@@ -1214,8 +1419,8 @@ fn op(args: &[String]) -> Res<Value> {
         }
         _ => {
             return Err(tr!(
-                "aca tern op rename | move | read | unread | stop | restart | rm | order | group-new | group-edit | group-rm | group-order | undo",
-                "aca tern op rename | move | read | unread | stop | restart | rm | order | group-new | group-edit | group-rm | group-order | undo"
+                "aca tern op rename | move | read | unread | stop | restart | rm | order | group-new | group-edit | group-rm | group-order | group-visibility | undo",
+                "aca tern op rename | move | read | unread | stop | restart | rm | order | group-new | group-edit | group-rm | group-order | group-visibility | undo"
             ));
         }
     };
@@ -1237,19 +1442,294 @@ fn op(args: &[String]) -> Res<Value> {
     }
 }
 
+/// X2 context staging basket JSON endpoints for `tern-aca-side`:
+/// `aca tern context sources|turns|check|preview|paste|new`.
+/// Delegates all ACL, sandbox, token, 0600 file, and verified delivery checks to `aca_records::context` and `aca_core::session`.
+fn context_cmd(args: &[String]) -> Res<Value> {
+    use aca_records::context::{self, DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET, Request, Selection, Target};
+    use std::io::Read;
+
+    let store = Store::open_scoped()?;
+    let cfg = aca_core::config::load();
+    let (verb, rest) = args.split_first().map(|(v, r)| (v.as_str(), r)).unwrap_or(("", &[]));
+
+    let read_json = || -> Res<Value> {
+        let mut raw = String::new();
+        std::io::stdin().take(256 * 1024 + 1).read_to_string(&mut raw).map_err(|e| e.to_string())?;
+        if raw.len() > 256 * 1024 {
+            return Err(t!("请求过大", "request too large").into());
+        }
+        serde_json::from_str(&raw).map_err(|e| tr!("请求 JSON 无效:{e}", "invalid request JSON: {e}"))
+    };
+
+    let parse_items = |v: &Value| -> Res<Vec<Selection>> {
+        let arr = v.get("items").and_then(Value::as_array).ok_or_else(|| t!("缺少 items", "missing items").to_string())?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let session = item.get("session").and_then(Value::as_str).unwrap_or("").to_string();
+            match kind {
+                "turns" => {
+                    let start = item.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let end = item.get("end").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    out.push(Selection::Turns { session, start, end });
+                }
+                "diff" => out.push(Selection::Diff { session }),
+                _ => return Err(tr!("未知的暂存项类型:{kind}", "unknown staged item kind: {kind}")),
+            }
+        }
+        Ok(out)
+    };
+
+    let parse_budget = |v: &Value| -> usize { v.get("budget").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(DEFAULT_BUDGET) };
+
+    let parse_target = |v: &Value| -> Res<(Target, String)> {
+        let t = v.get("target").ok_or_else(|| t!("缺少 target", "missing target").to_string())?;
+        let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "session" => {
+                let id = t.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                if id.is_empty() {
+                    return Err(t!("目标会话 id 不能为空", "target session id is empty").into());
+                }
+                Ok((Target::Session(id), String::new()))
+            }
+            "new" => {
+                let tool = t.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
+                let account = t.get("account").and_then(Value::as_str).unwrap_or("").to_string();
+                let group = t.get("group").and_then(Value::as_str).unwrap_or("").to_string();
+                let dir = t.get("dir").and_then(Value::as_str).unwrap_or("").to_string();
+                let title = t.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+                Ok((Target::NewSession { group, tool, account, title }, dir))
+            }
+            _ => Err(tr!("未知的目标类型:{kind}", "unknown target kind: {kind}")),
+        }
+    };
+
+    let unsent_text = |err: session::Unsent, cleaned: bool| -> String {
+        match (err, cleaned) {
+            (session::Unsent::Asking, false) => t!("目标会话正在等待确认，未粘贴上下文", "target session is waiting for confirmation; context not pasted").into(),
+            (session::Unsent::Asking, true) => {
+                t!("目标会话正在等待确认，已取消粘贴并清理临时文件", "target session is waiting for confirmation; paste cancelled and bundle removed").into()
+            }
+            (session::Unsent::Stopped, false) => t!("目标会话未运行，未粘贴上下文", "target session is not running; context not pasted").into(),
+            (session::Unsent::Stopped, true) => {
+                t!("目标会话未运行，已取消粘贴并清理临时文件", "target session is not running; paste cancelled and bundle removed").into()
+            }
+            (session::Unsent::Failed(e), false) => e,
+            (session::Unsent::Failed(e), true) => tr!("粘贴上下文失败，已清理未交付文件:{e}", "failed to paste context (undelivered bundle removed): {e}"),
+        }
+    };
+
+    match verb {
+        "sources" => {
+            let to = opt(rest, "--to");
+            let target = to.as_deref().map(|id| Target::Session(id.to_string()));
+            let sources = context::list_sources(&store, &cfg, target.as_ref())?;
+            let pinned = if let Some(ref id) = to {
+                match store.get(id) {
+                    Ok(s) => {
+                        let (can_paste, why) = match session::can_paste_verified(&store, &cfg, &s.id) {
+                            Ok(()) => (true, String::new()),
+                            Err(err) => (false, unsent_text(err, false)),
+                        };
+                        json!({
+                            "id": s.id,
+                            "title": status::title(&s, &aca_core::runtime::load(&s.id)),
+                            "group": s.group,
+                            "dir": s.dir,
+                            "can_paste": can_paste,
+                            "why": why,
+                        })
+                    }
+                    Err(why) => json!({ "id": id, "title": "", "group": "", "dir": "", "can_paste": false, "why": why }),
+                }
+            } else {
+                Value::Null
+            };
+            let tools: Vec<Value> = crate::tools::load()
+                .into_iter()
+                .filter(|t| t.tool != "shell" && t.within.is_empty() && t.problem.is_none())
+                .map(|t| {
+                    let spec = crate::tools::spec(&t.tool, &t.account);
+                    json!({ "label": t.name, "tool": t.tool, "account": t.account, "spec": spec })
+                })
+                .collect();
+            let groups: Vec<Value> = store
+                .groups()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| json!({ "path": g.path, "dir": g.default_path }))
+                .collect();
+            Ok(json!({
+                "sources": sources.into_iter().map(|s| json!({
+                    "id": s.id, "title": s.title, "group": s.group,
+                    "tool": s.tool, "account": s.account, "dir": s.dir,
+                })).collect::<Vec<_>>(),
+                "groups": groups,
+                "tools": tools,
+                "pinned": pinned,
+                "default_budget": DEFAULT_BUDGET,
+                "min_budget": MIN_BUDGET,
+                "max_budget": MAX_BUDGET,
+            }))
+        }
+        "turns" => {
+            let source = opt(rest, "--source").ok_or_else(|| tr!("需要 --source 会话 id", "needs --source session id"))?;
+            let target = match opt(rest, "--to") {
+                Some(id) => Target::Session(id),
+                None => Target::NewSession { group: String::new(), tool: "claude".into(), account: String::new(), title: String::new() },
+            };
+            let turns = context::list_turns(&store, &cfg, &target, &source)?;
+            Ok(json!({
+                "source": source,
+                "turns": turns.into_iter().map(|t| json!({ "index": t.index, "snippet": t.snippet })).collect::<Vec<_>>(),
+            }))
+        }
+        "check" => {
+            let target = opt(rest, "--to").map(Target::Session);
+            let live = context::live_access(&store, &cfg, target.as_ref())?;
+            Ok(json!({
+                "target_ok": live.target_ok,
+                "sources": live.sources.into_iter().map(|(id, group)| json!({ "id": id, "group": group })).collect::<Vec<_>>(),
+                "groups": live.groups,
+            }))
+        }
+        "preview" => {
+            let v = read_json()?;
+            let (target, _) = parse_target(&v)?;
+            let req = Request { target, items: parse_items(&v)?, budget: parse_budget(&v) };
+            let pv = context::preview(&store, &cfg, &req)?;
+            Ok(json!({
+                "token": pv.token,
+                "target": pv.target,
+                "budget": pv.budget,
+                "bytes": pv.bytes,
+                "truncated": pv.truncated,
+                "items": pv.items,
+                "content": pv.content,
+            }))
+        }
+        "paste" => {
+            let v = read_json()?;
+            let token = v
+                .get("token")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| t!("缺少预览确认 token", "missing preview confirmation token").to_string())?;
+            let (target, _) = parse_target(&v)?;
+            let target_id = match &target {
+                Target::Session(id) => id.clone(),
+                Target::NewSession { .. } => return Err(t!("paste 需要已登记的会话目标", "paste requires a session target").into()),
+            };
+            if let Err(err) = session::can_paste_verified(&store, &cfg, &target_id) {
+                return Err(unsent_text(err, false));
+            }
+            let req = Request { target, items: parse_items(&v)?, budget: parse_budget(&v) };
+            let delivered = context::deliver(&store, &cfg, &req, Some(token))?;
+            if let Err(err) = session::paste_verified(&store, &cfg, &target_id, &delivered.handoff_note) {
+                let _ = std::fs::remove_file(&delivered.path);
+                return Err(unsent_text(err, true));
+            }
+            Ok(json!({
+                "msg": tr!(
+                    "已粘贴上下文({} 项，{} 字节，未发送回车)",
+                    "pasted context ({} items, {} bytes; Enter not sent)",
+                    delivered.items.len(),
+                    delivered.bytes
+                ),
+                "path": delivered.path.display().to_string(),
+                "bytes": delivered.bytes,
+                "items": delivered.items.len(),
+            }))
+        }
+        "new" => {
+            let v = read_json()?;
+            let token = v
+                .get("token")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| t!("缺少预览确认 token", "missing preview confirmation token").to_string())?;
+            let (target, dir) = parse_target(&v)?;
+            let (group, tool, account, title) = match &target {
+                Target::NewSession { group, tool, account, title } => (group.clone(), tool.clone(), account.clone(), title.clone()),
+                Target::Session(_) => return Err(t!("new 需要新建会话目标", "new requires a new-session target").into()),
+            };
+            let expanded_dir = paths::expand(&dir);
+            if dir.trim().is_empty() || !std::path::Path::new(&expanded_dir).is_dir() {
+                return Err(tr!("新建会话目录无效:{dir}", "invalid directory for new session: {dir}"));
+            }
+            if !group.is_empty() {
+                store.can_create_in_group(&group)?;
+            }
+            let req = Request { target, items: parse_items(&v)?, budget: parse_budget(&v) };
+            let delivered = context::deliver(&store, &cfg, &req, Some(token))?;
+            let n = session::New {
+                tool: crate::tools::spec(&tool, &account),
+                dir,
+                title,
+                group,
+                parent: "-".into(),
+                by_you: store.is_owner(),
+                ..Default::default()
+            };
+            match session::create_saying(&store, &cfg, n, &delivered.handoff_note) {
+                Ok((s, None)) => Ok(json!({
+                    "id": s.id,
+                    "title": s.title,
+                    "msg": tr!(
+                        "已新建会话「{}」并交付上下文({} 项，{} 字节)",
+                        "created session “{}” with context ({} items, {} bytes)",
+                        s.title,
+                        delivered.items.len(),
+                        delivered.bytes
+                    ),
+                    "bytes": delivered.bytes,
+                    "items": delivered.items.len(),
+                })),
+                Ok((_, Some(why))) => {
+                    let _ = std::fs::remove_file(&delivered.path);
+                    Err(tr!(
+                        "新会话已启动但上下文未送达，已清理未交付文件:{why}",
+                        "new session started but context was not delivered (bundle removed): {why}"
+                    ))
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&delivered.path);
+                    Err(tr!(
+                        "新建会话失败，已清理未交付文件:{e}",
+                        "failed to create session (undelivered bundle removed): {e}"
+                    ))
+                }
+            }
+        }
+        _ => Err(tr!(
+            "aca tern context sources | turns | check | preview | paste | new",
+            "aca tern context sources | turns | check | preview | paste | new"
+        )),
+    }
+}
+
 /// `aca tern <verb> …`: prints what the verb gives as one line of JSON; an error goes to standard error, status 1
 pub fn run(args: &[String]) -> i32 {
     let (verb, rest) = args.split_first().map(|(v, r)| (v.as_str(), r)).unwrap_or(("", &[]));
-    let worker = backend::get().kind() == tmux::Tmux.kind()
-        && (matches!(verb, "info" | "diff" | "reply")
-            || (verb == "op" && matches!(rest.first().map(String::as_str), Some("stop" | "restart" | "rm"))));
+    let worker = matches!(verb, "tui" | "bridge" | "visit")
+        || (backend::get().kind() == tmux::Tmux.kind()
+            && (matches!(verb, "info" | "diff" | "reply")
+                || (verb == "op" && matches!(rest.first().map(String::as_str), Some("stop" | "restart" | "rm")))));
     if backend::get().kind() != tern::KIND && !worker {
         eprintln!("{}", tr!("aca tern 只在 Tern 后端下用(ACA_BACKEND=tern)", "aca tern works only on the Tern backend (ACA_BACKEND=tern)"));
         return 1;
     }
     let out = match verb {
         "jump" => jump_json(rest),
+        "visit" => visit_cmd(rest),
         "next" => next(rest),
+        "tui" => tui_home(rest),
+        "bridge" => match bridge::run() {
+            Ok(()) => return 0,
+            Err(e) => Err(e),
+        },
         "trash" => trash_list(),
         "info" | "reply" | "diff" => inspect(verb, rest),
         "go" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| go(id, &opt(rest, "--from").unwrap_or_default())),
@@ -1266,9 +1746,10 @@ pub fn run(args: &[String]) -> i32 {
         "handoff" => handoff(rest),
         "switch" => switch(rest),
         "op" => op(rest),
+        "context" => context_cmd(rest),
         _ => Err(tr!(
-            "aca tern jump | next | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op …",
-            "aca tern jump | next | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op …"
+            "aca tern jump | visit <格子> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
+            "aca tern jump | visit <block> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
         )),
     };
     match out {
@@ -1579,5 +2060,34 @@ mod tests {
         assert_eq!(got[0].seen, 500);
         assert!(!dir.join("ui/read").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_exposes_host_and_backend_and_groups_json_exposes_visibility_inheritance() {
+        let mut reads = Reads::open(None);
+        let pins = Pins::open(None);
+        let away = HashSet::from(["in-tmux".to_owned()]);
+        let rows = [mid_turn("in-tern"), mid_turn("in-tmux"), mid_turn("stopped-one")];
+        let panes = [Pane { id: "in-tern".into(), pane: "42".into(), ..Default::default() }];
+        reads.mark_read("in-tmux", 10, &|_| true).unwrap();
+        let keys = letters(&BTreeMap::new(), &entries(&rows, &panes, &pins, &reads, &away));
+        let data = page(&rows, &panes, &pins, &reads, &keys, "", &away);
+        let by = |id: &str| data["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+        assert_eq!((by("in-tern")["host"].as_str(), by("in-tern")["backend"].as_str()), (Some("local"), Some("tern")));
+        assert_eq!((by("in-tmux")["host"].as_str(), by("in-tmux")["backend"].as_str()), (Some("local"), Some("tmux")));
+        assert_eq!((by("stopped-one")["host"].as_str(), by("stopped-one")["backend"].as_str()), (Some("local"), Some("stopped")));
+
+        // Verify groups_json visibility inheritance with an in-memory SQLite store.
+        let store = Store::memory();
+        store.group_create("secret", "").unwrap();
+        store.group_create("secret/child", "").unwrap();
+        store.group_create("public", "").unwrap();
+        store.group_set_visibility("secret", aca_core::acl::Visibility::Private).unwrap();
+        let gs = groups_json(&store);
+        let arr = gs.as_array().unwrap();
+        let g = |p: &str| arr.iter().find(|x| x["path"] == p).unwrap();
+        assert_eq!((g("secret")["visibility"].as_str(), g("secret")["effective_visibility"].as_str(), g("secret")["inherited_private"].as_bool()), (Some("private"), Some("private"), Some(false)));
+        assert_eq!((g("secret/child")["visibility"].as_str(), g("secret/child")["effective_visibility"].as_str(), g("secret/child")["inherited_private"].as_bool()), (Some("share"), Some("private"), Some(true)));
+        assert_eq!((g("public")["visibility"].as_str(), g("public")["effective_visibility"].as_str(), g("public")["inherited_private"].as_bool()), (Some("share"), Some("share"), Some(false)));
     }
 }

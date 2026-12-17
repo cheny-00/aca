@@ -33,6 +33,10 @@ fn scope_cells(app: &App, all: bool) -> Vec<Span<'static>> {
         let mut v = vec![Span::styled(t!("仅 ", "only "), on)];
         v.extend(icons.into_iter().map(|(ic, st)| Span::styled(ic, st)));
         v.push(Span::styled(format!(" {name} {}", app.status_count(p)), on));
+        if let Some(bf) = app.backend_filter {
+            v.push(Span::raw("   "));
+            v.push(Span::styled(tr!("仅 {}", "only {}", bf.as_str()), on));
+        }
         return v;
     }
     let mut cells: Vec<(&str, usize, bool)> =
@@ -46,6 +50,12 @@ fn scope_cells(app: &App, all: bool) -> Vec<Span<'static>> {
             v.push(Span::raw("   "));
         }
         v.extend(crate::kit::tab(name, n, lit));
+    }
+    if let Some(bf) = app.backend_filter {
+        if !v.is_empty() {
+            v.push(Span::raw("   "));
+        }
+        v.push(Span::styled(tr!("仅 {} {}", "only {} {}", bf.as_str(), app.backend_count(bf)), on));
     }
     v
 }
@@ -527,6 +537,8 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
             tr!(" 没有匹配「{}」的会话", " nothing matches “{}”", app.filter)
         } else if let Some(p) = app.status {
             tr!(" {} · Esc 清除", " {} · Esc clear", p.label().1)
+        } else if let Some(bf) = app.backend_filter {
+            tr!(" 暂无 {} 会话 · Esc 清除", " no {} sessions · Esc clear", bf.as_str())
         } else if app.hidden == 0 && app.group.is_some() {
             t!(" 这一组没有会话", " nothing in this group").into()
         } else if app.hidden == 0 {
@@ -826,7 +838,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
                     f.render_widget(Paragraph::new(turn_lines(t, body.width as usize, body.height as usize)), body);
                     (app.preview_for, app.preview_up, app.preview_max) = (s.name.clone(), 0, 0);
                 } else {
-                    let lines = ansi::wrap(&preview_lines(s), body.width as usize);
+                    let lines = ansi::wrap_preview(&preview_lines(s), body.width as usize);
                     let h = body.height as usize;
                     // Show the bottom of the screen (latest at the bottom), moved up by what the wheel scrolled back; a subagent that
                     // has reported back shows from the top (its report comes first)
@@ -1127,7 +1139,7 @@ fn list_bar(app: &App, w: usize) -> Line<'static> {
         return tasks_bar(app, w);
     }
     let mut left: Vec<(&str, &str)> = vec![];
-    if !app.filter.is_empty() || app.status.is_some() {
+    if !app.filter.is_empty() || app.status.is_some() || app.backend_filter.is_some() {
         left.push(("Esc", t!("清除", "clear")));
     } else if app.following.is_some() {
         left.push(("Esc", t!("返回", "go back")));
@@ -1259,6 +1271,7 @@ pub(super) fn only_keys() -> Vec<crate::sheet::Key> {
         key("⏎", t!("筛选", "only")),
         key("0", t!("所有", "every")),
         more("1-6", t!("只看这一种", "only this state")),
+        more("t m", t!("按后端筛选", "by backend")),
         more("↑↓", t!("选择", "select")),
         more("Esc", t!("关闭", "close")),
     ]
@@ -1338,10 +1351,27 @@ fn draw_only(f: &mut Frame, app: &App, sel: usize) {
             spans.push(Span::styled(name.to_string(), Style::new().add_modifier(Modifier::BOLD)));
             spread(spans, vec![Span::styled(n.to_string(), dim())], w)
         };
-        let rows = PICKS.map(|p| {
-            let (icons, name) = pick_look(p);
-            row(&p.label().0.to_string(), app.status == Some(p), icons, name, app.pick_count(p), p == Pick::Reaped)
-        });
+        let mut rows: Vec<Line<'static>> = PICKS
+            .into_iter()
+            .map(|p| {
+                let (icons, name) = pick_look(p);
+                row(&p.label().0.to_string(), app.status == Some(p), icons, name, app.pick_count(p), p == Pick::Reaped)
+            })
+            .collect();
+        if app.has_backend_choices() {
+            for a in crate::host::filter_adapters(&app.all, app.backend_filter) {
+                let kind = a.kind();
+                let ic_style = if a.accent_badge() { Style::new().fg(theme::pal().accent) } else { dim() };
+                rows.push(row(
+                    &a.filter_key().to_string(),
+                    app.backend_filter == Some(kind),
+                    vec![("▪", ic_style)],
+                    a.filter_only_label(),
+                    app.backend_pick_count(kind),
+                    false,
+                ));
+            }
+        }
         for (i, mut line) in rows.into_iter().enumerate() {
             if i == sel {
                 let pad = w.saturating_sub(line.width());

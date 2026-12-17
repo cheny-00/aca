@@ -34,12 +34,20 @@ impl Limits {
         let mut windows = vec![];
         for (key, label) in [("gemini-5h", "5h"), ("gemini-weekly", "7d"), ("3p-5h", "3p 5h"), ("3p-weekly", "3p 7d")] {
             let Some(w) = quota.get(key) else { continue };
-            let reset = w["reset_time"].as_str()?;
+            // Newer agy versions omit reset_time on unused buckets (older builds emitted 1970-01-01).
+            let Some(reset) = w.get("reset_time").and_then(Value::as_str).filter(|r| !r.is_empty()) else {
+                continue;
+            };
             if key.starts_with("3p-") && reset.starts_with("1970-") {
                 continue;
             }
-            let remaining = w["remaining_fraction"].as_f64().filter(|n| (0.0..=1.0).contains(n))?;
-            windows.push((label, (1.0 - remaining) * 100.0, paths::iso(reset)? as i64));
+            let Some(remaining) = w.get("remaining_fraction").and_then(Value::as_f64).filter(|n| (0.0..=1.0).contains(n)) else {
+                continue;
+            };
+            let Some(reset_ts) = paths::iso(reset) else {
+                continue;
+            };
+            windows.push((label, (1.0 - remaining) * 100.0, reset_ts as i64));
         }
         (!windows.is_empty()).then(|| Self { plan: v["plan_tier"].as_str().unwrap_or_default().into(), windows })
     }
@@ -222,6 +230,38 @@ const VALUED: &[&str] = &[
     "--input-format",
     "--output-format",
 ];
+
+fn strip_valued_flag(args: &mut Vec<String>, flag: &str) {
+    let prefix = format!("{flag}=");
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            i += if i + 1 < args.len() && !args[i + 1].starts_with('-') { 2 } else { 1 };
+            continue;
+        }
+        if args[i].starts_with(&prefix) {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    *args = out;
+}
+
+/// Applies `[router]` model and effort overrides for an Antigravity (`agy`) router session,
+/// replacing any worker-level `--model` / `--effort` inherited from `[tools.agy]`.
+pub(crate) fn configure_router(tool: &mut Tool, cfg: &crate::config::Router) {
+    if let Some(model) = cfg.raw_model() {
+        strip_valued_flag(&mut tool.args, "--model");
+        tool.args.extend(["--model".into(), model.to_string()]);
+    }
+    if let Some(effort) = cfg.raw_effort() {
+        strip_valued_flag(&mut tool.args, "--effort");
+        tool.args.extend(["--effort".into(), effort.to_string()]);
+    }
+}
 
 impl Agent for Agy {
     fn name(&self) -> &str {
@@ -456,6 +496,18 @@ mod tests {
         let args = Agy.argv(&tool, &s, &Agy.resume("c1", &Run::default()), "/it's aca").unwrap();
         assert_eq!(args[..5], ["wrapper", "agy", "--conversation", "c1", "--settings"]);
         assert_eq!(args[6..], ["--model", "Gemini", "--foo"]);
+
+        // Router overrides replace inherited worker model/effort without dropping other tool flags.
+        let mut rtool = Tool {
+            args: strings(&["--dangerously-skip-permissions", "--effort", "xhigh", "--model=old"]),
+            ..Default::default()
+        };
+        let rcfg = crate::config::parse("[router]\ntool='agy'\nmodel='gemini-4-hydrogen-high'\neffort='high'").router;
+        configure_router(&mut rtool, &rcfg);
+        assert_eq!(
+            rtool.args,
+            strings(&["--dangerously-skip-permissions", "--model", "gemini-4-hydrogen-high", "--effort", "high"])
+        );
         let settings: Value = serde_json::from_str(&args[5]).unwrap();
         assert_eq!(
             settings,
@@ -711,5 +763,23 @@ mod tests {
         assert_eq!(Agy.trust_keys(&lines(trust)), Some(vec![Key::Enter]));
         assert_eq!(Agy.trust_keys(&lines(&trust.replace("> Yes", "Yes"))), None);
         assert_eq!(Agy.trust_keys(&screen), None);
+    }
+
+    #[test]
+    fn from_title_skips_unused_buckets_without_reset_time() {
+        let v = json!({
+            "quota": {
+                "3p-5h": {"remaining_fraction": 1},
+                "3p-weekly": {"remaining_fraction": 1},
+                "gemini-5h": {"remaining_fraction": 0.94, "reset_time": "2026-12-15T16:37:56Z"},
+                "gemini-weekly": {"remaining_fraction": 0.80, "reset_time": "2026-12-20T14:17:27Z"}
+            }
+        });
+        let limits = Limits::from_title(&v).expect("valid gemini buckets should be preserved");
+        assert_eq!(limits.windows.len(), 2);
+        assert_eq!(limits.windows[0].0, "5h");
+        assert!((limits.windows[0].1 - 6.0).abs() < 1e-6);
+        assert_eq!(limits.windows[1].0, "7d");
+        assert!((limits.windows[1].1 - 20.0).abs() < 1e-6);
     }
 }

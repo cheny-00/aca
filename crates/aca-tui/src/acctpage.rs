@@ -729,6 +729,7 @@ impl Page {
             let go = move || {
                 let got = ask(a, &name);
                 logins.lock().unwrap_or_else(|e| e.into_inner()).insert(spec, got);
+                crate::ui::wake();
             };
             if self.env.background {
                 std::thread::spawn(go);
@@ -745,6 +746,7 @@ impl Page {
         let go = move || {
             let got = get();
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
+            crate::ui::wake();
         };
         if self.env.background {
             std::thread::spawn(go);

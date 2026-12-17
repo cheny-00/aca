@@ -83,6 +83,8 @@ pub struct Draft {
     pub default_model: Option<ModelChoice>,
     pub model_override: Option<ModelChoice>,
     model_agent: String,
+    /// Target backend for the new session (`^B` toggles between Tern and Tmux); None = default for this environment
+    pub backend: Option<aca_core::backend::Kind>,
 }
 
 impl Draft {
@@ -91,7 +93,12 @@ impl Draft {
         self.router = true;
         self.shell = false;
         let cfg = aca_core::config::load();
-        if !self.tool.is_empty() && !aca_core::agent::tool(&cfg, &self.tool).is_some_and(|t| matches!(t.kind.as_str(), "claude" | "codex"))
+        if let Some((tool, account)) = aca_core::router::configured_tool(&cfg) {
+            self.label = if account.is_empty() { tool.clone() } else { format!("{tool}:{account}") };
+            self.tool = tool;
+            self.account = account;
+        } else if !self.tool.is_empty()
+            && !aca_core::agent::tool(&cfg, &self.tool).is_some_and(|t| matches!(t.kind.as_str(), "claude" | "codex" | "agy"))
         {
             (self.tool, self.account, self.label) = Default::default();
         }
@@ -139,7 +146,18 @@ impl Draft {
             default_model: None,
             model_override: None,
             model_agent: String::new(),
+            backend: s.and_then(|s| s.backend.or(s.last_backend)),
         }
+    }
+
+    /// The backend this draft will launch on (`^B` toggles between Tern and Tmux).
+    pub fn effective_backend(&self) -> aca_core::backend::Kind {
+        self.backend.unwrap_or_else(crate::data::default_new_backend)
+    }
+
+    /// Cycle target backend via the active adapter (`^B`).
+    pub fn toggle_backend(&mut self) {
+        self.backend = Some(crate::host::adapter(self.effective_backend()).next_create_backend());
     }
 
     /// `^N`: go into the named group, picking from its default directory (the input box holds it; fzf has no query while the path is
@@ -179,9 +197,20 @@ impl Draft {
     }
 
     fn check_router_account(&self, cfg: &aca_core::config::Config) -> Result<(), String> {
-        let tool = if self.tool.is_empty() { "claude" } else { self.tool.as_str() };
+        let configured = aca_core::router::configured_tool(cfg);
+        let (tool, account_default) = if self.tool.is_empty() {
+            configured.as_ref().map_or(("claude", ""), |(t, a)| (t.as_str(), a.as_str()))
+        } else {
+            (self.tool.as_str(), "")
+        };
         if let Some(def) = aca_core::agent::tool(cfg, tool) {
-            let account = if self.account.is_empty() { &def.account } else { &self.account };
+            let account = if !self.account.is_empty() {
+                self.account.as_str()
+            } else if !account_default.is_empty() {
+                account_default
+            } else {
+                def.account.as_str()
+            };
             aca_core::router::check_account(cfg, &def.kind, account)?;
         }
         Ok(())
@@ -219,6 +248,7 @@ impl Draft {
             bind: self.binds_dir() && !self.router,
             by_dir,
             router: self.router,
+            backend: self.backend,
         })
     }
 
@@ -763,16 +793,11 @@ pub enum Removed {
 /// Other tmux sessions are kill-session'd directly. Waits for the processes in the session to exit cleanly (a few seconds at most),
 /// so it runs in the background (`Job::Remove`)
 pub fn remove(t: &Target, pane: Option<&str>) -> Result<Removed, String> {
-    // tmux closing a pane only sends SIGHUP; processes that ignore it stay running where nobody can find them: reap them first (see
-    // park.rs)
     if let Some(pane) = pane {
-        return crate::park::close(pane).map(|()| Removed::Gone);
+        return crate::host::adapter_for_pane(pane).close_pane(pane).map(|()| Removed::Gone);
     }
     if t.id.is_empty() {
-        // A plain tmux session's key is its session name
-        crate::park::close_session(&t.name);
-        let b = aca_core::backend::get();
-        return b.kill_session(&b.session_named(&t.name)).map(|()| Removed::Gone).map_err(|e| first_line(e.as_bytes()));
+        return crate::host::adapter_for_key(&t.name).close_unregistered(&t.name).map(|()| Removed::Gone);
     }
     let store = Store::open_scoped()?;
     let (was, group) = store.get(&t.id).map(|s| (s.archived > 0, s.group)).unwrap_or_default();
@@ -799,6 +824,8 @@ pub struct NewReq {
     /// The new session is its group's router: named after the group, told what a router does as it starts, and recorded as
     /// the group's router. The scratch group's is the desk: it has its own name and is told what the desk does
     pub router: bool,
+    /// Optional explicit backend override (None uses `data::default_new_backend()`).
+    pub backend: Option<aca_core::backend::Kind>,
 }
 
 impl NewReq {
@@ -831,10 +858,15 @@ pub struct Created {
 /// Register + start
 pub fn create(req: &NewReq) -> Result<Created, String> {
     let cfg = aca_core::config::load();
+    let router_spec = if req.router && req.tool.is_empty() {
+        aca_core::router::configured_tool(&cfg).map(|(t, a)| crate::tools::spec(&t, &a)).unwrap_or_else(|| req.spec())
+    } else {
+        req.spec()
+    };
     let router = if req.router {
-        let p = aca_core::agent::pick(&cfg, &req.spec())?;
-        if !matches!(p.agent.name(), "claude" | "codex") {
-            return Err(t!("router 需要 Claude 或 Codex", "a router needs Claude or Codex").into());
+        let p = aca_core::agent::pick(&cfg, &router_spec)?;
+        if !matches!(p.agent.name(), "claude" | "codex" | "agy") {
+            return Err(t!("router 需要 Claude、Codex 或 Antigravity (agy)", "a router needs Claude, Codex, or Antigravity (agy)").into());
         }
         aca_core::router::check_account(&cfg, p.agent.name(), &p.account)?;
         Some(p.agent)
@@ -845,19 +877,24 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
         std::fs::create_dir_all(&req.dir).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", tilde(&req.dir)))?;
     }
     let store = Store::open_scoped()?;
+    let target_backend = req.backend.or_else(|| {
+        let def = crate::data::default_new_backend();
+        (def != aca_core::backend::current_kind()).then_some(def)
+    });
     if let Some(agent) = router {
         let scratch = crate::groups::scratch(&store).unwrap_or_default();
         // The scratch group's router is the desk: it has a name and a brief of its own
         let desk = scratch == req.group;
         let title = if desk { aca_core::router::desk_title() } else { aca_core::router::title(&req.group) };
         let n = session::New {
-            tool: req.spec(),
+            tool: router_spec,
             dir: req.dir.clone(),
             title,
             group: req.group.clone(),
             parent: "-".into(),
             by_you: store.is_owner(),
             router: true,
+            backend: target_backend,
             ..Default::default()
         };
         if agent.name() == "claude" {
@@ -881,6 +918,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
         args: req.args.clone(),
         parent: "-".into(),
         by_you: store.is_owner(),
+        backend: target_backend,
         ..Default::default()
     };
     let s = session::create(&store, &cfg, n)?;
@@ -894,7 +932,17 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
 
 /// Start a registered session (⏎ after stopping it with D): if the pane is still there, start in place, continuing the old conversation
 pub fn start(id: &str) -> Result<(), String> {
-    session::start(&Store::open_scoped()?, &aca_core::config::load(), id).map(drop)
+    start_on(id, None)
+}
+
+/// Start a registered session on an explicit target backend when given (or the default backend when None).
+pub fn start_on(id: &str, target: Option<aca_core::backend::Kind>) -> Result<(), String> {
+    let store = Store::open_scoped()?;
+    let cfg = aca_core::config::load();
+    match target {
+        Some(k) => session::start_on(&store, &cfg, id, k).map(drop),
+        None => session::start(&store, &cfg, id).map(drop),
+    }
 }
 
 #[cfg(test)]
@@ -913,6 +961,7 @@ mod tests {
             bind: false,
             by_dir: false,
             router: false,
+            backend: None,
         };
         assert_eq!(r.spec(), "claude"); // nothing to carry over: the default tool
         assert_eq!(NewReq { tool: "codex".into(), account: "team".into(), ..r.clone() }.spec(), "codex:team");
@@ -951,6 +1000,7 @@ mod tests {
             default_model: None,
             model_override: None,
             model_agent: String::new(),
+            backend: None,
         }
     }
 

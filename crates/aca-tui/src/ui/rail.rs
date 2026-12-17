@@ -59,6 +59,8 @@ pub(super) struct RailRow {
     pub scratch: bool,
     /// A group with task tickets: how many are done, and how many it has, written after its name (6/11)
     pub tasks: Option<(usize, usize)>,
+    /// True when the group is effectively private (directly marked private or under a private ancestor)
+    pub private: bool,
 }
 
 /// The order marks are written in: what waits for you first (◆ ◐ ✕), running ones last. Indexes into [`TALLY_MARKS`]
@@ -66,7 +68,7 @@ const MARK_ORDER: [usize; 4] = [0, 2, 3, 1];
 
 impl RailRow {
     fn plain(kind: RailKind, name: &str) -> Self {
-        Self { kind, depth: 0, name: name.to_string(), n: 0, marks: [0; 4], router: None, scratch: false, tasks: None }
+        Self { kind, depth: 0, name: name.to_string(), n: 0, marks: [0; 4], router: None, scratch: false, tasks: None, private: false }
     }
 }
 
@@ -120,7 +122,8 @@ impl App {
             let name = parts.last().copied().unwrap_or(g).to_string();
             let (kind, depth) = (RailKind::Group(g.to_string()), parts.len() - 1 - base);
             let tasks = Some(self.tickets.tally(g)).filter(|t| t.1 > 0);
-            rows.push(RailRow { kind, depth, name, n, marks, router, scratch: scratch == Some(g), tasks });
+            let private = self.all.iter().any(|s| s.group == g && s.group_private);
+            rows.push(RailRow { kind, depth, name, n, marks, router, scratch: scratch == Some(g), tasks, private });
         };
         // The scratch group and what's under it come right after all groups, before the pinned ones (the list's order too)
         let under_scratch = |g: &str| scratch.is_some_and(|s| groups::within(g, s));
@@ -264,8 +267,8 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => {
                 self.rail_back();
             }
-            // A search or a state picked goes first, as in the list; then a rail laid over is put away
-            KeyCode::Esc if self.filter.is_empty() && self.status.is_none() && self.rail_back() => {}
+            // A search or a state/backend filter goes first, as in the list; then a rail laid over is put away
+            KeyCode::Esc if self.filter.is_empty() && self.status.is_none() && self.backend_filter.is_none() && self.rail_back() => {}
             KeyCode::Esc => return false,
             KeyCode::Char(c) if c.is_ascii_digit() || " i/?qwFaSb$MPLnN".contains(c) => {
                 // The ones that act on the list of sessions: on a group showing another of its pages, its sessions come back
@@ -276,8 +279,8 @@ impl App {
                 }
                 return false;
             }
-            // Rename, delete, note, a terminal in its directory, send it to a workspace; its router: open it, reply to it
-            KeyCode::Char('r' | 'd' | 'e' | 't' | 'Q' | 'o' | 's') if on_group => return false,
+            // Rename, delete, visibility toggle, note, a terminal in its directory, send it to a workspace; its router: open it, reply to it
+            KeyCode::Char('r' | 'd' | 'I' | 'e' | 't' | 'Q' | 'o' | 's') if on_group => return false,
             // The desk: open it, reply to it
             KeyCode::Char('o' | 's') if on_all => return false,
             // On any row ` shows the groups' letters
@@ -392,12 +395,26 @@ fn rail_line(r: &RailRow, here: bool, lit: bool, key: Option<char>, w: usize) ->
         Some(st) => v.extend([Span::raw(" ".repeat(indent - 2)), at(st)]),
         None => v.push(Span::raw(" ".repeat(indent))),
     }
-    // A group with tickets: how many are done of how many, after its name — when the name still has room beside it
-    let tally = r.tasks.map(|(done, all)| format!("  {done}/{all}")).filter(|t| r.name.width() + t.width() <= room);
+    // Private group badge + task ticket tally after the group name when room allows
+    let lock = if r.private { " 🔒" } else { "" };
+    let name_room = room.saturating_sub(lock.width());
+    let tally = r.tasks.map(|(done, all)| format!("  {done}/{all}")).filter(|t| r.name.width() + t.width() <= name_room);
     match tally {
         // Right after the name: the name fits whole (see the filter above)
-        Some(t) => v.extend([Span::styled(r.name.clone(), name_st), Span::styled(t, dim())]),
-        None => v.push(Span::styled(clip_mid(&r.name, room), name_st)),
+        Some(t) => {
+            v.push(Span::styled(r.name.clone(), name_st));
+            if !lock.is_empty() {
+                v.push(Span::styled(lock, dim()));
+            }
+            v.push(Span::styled(t, dim()));
+        }
+        None => {
+            let shown = if lock.is_empty() { clip_mid(&r.name, room) } else { clip_mid(&r.name, name_room).trim_end().to_string() };
+            v.push(Span::styled(shown, name_st));
+            if !lock.is_empty() {
+                v.push(Span::styled(lock, dim()));
+            }
+        }
     }
     let used: usize = v.iter().map(|s| s.content.width()).sum();
     v.push(Span::raw(" ".repeat(w.saturating_sub(used + right_w))));

@@ -36,7 +36,9 @@ pub fn letters(store: &Store) -> BTreeMap<String, char> {
         sessions: store.sessions(false).unwrap_or_default(),
         groups: store.groups().unwrap_or_default(),
         panes: vec![],
+        pane_kinds: vec![],
         screens: vec![],
+        captured: vec![],
         attached: Default::default(),
         kids: Default::default(),
     };

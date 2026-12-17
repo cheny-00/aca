@@ -104,6 +104,8 @@ pub const ACTS: &[Act] = &[
     act(3, "f", "分叉", "fork", S),
     act(3, "H", "交接", "hand off", S),
     act(3, "X", "切换账号", "switch account", S),
+    act(3, "B", "切换后端", "switch backend", S),
+    act(3, "I", "分组可见性", "group visibility", &["group"]),
     act(3, "A", "接管", "adopt", &[]),
     act(3, "M", "MCP", "MCP", S),
     act(3, "d", "删除", "delete", SG),
@@ -128,6 +130,7 @@ pub const ACTS: &[Act] = &[
     act(6, "↓ ^F", "查找目录", "find a directory", &[]),
     act(6, "^W ^U", "删除一级 / 清空", "del level / clear", &[]),
     act(6, "^T", "shell / 切回", "shell / back", &[]),
+    act(6, "^B", "切换后端", "switch backend", &[]),
     act(6, "+", "添加账号(n 菜单中)", "add account (n menu)", &[]),
 ];
 
