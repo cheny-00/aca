@@ -538,18 +538,18 @@ mod tests {
         let mut app = App::new(String::new(), life_and_work());
         let shown = |app: &mut App| reader_rows(app, 80, 24);
         // No rail of its own at this width
-        assert!(!shown(&mut app).iter().any(|r| r.contains("回收站")));
+        assert!(!shown(&mut app).iter().any(|r| r.contains("历史")));
         // h at the list's outermost level: the rail, over the left, the cursor on the row of where the list is
         keys(&mut app, "h");
         let rows = shown(&mut app);
-        assert!(app.on_rail() && rows[0].starts_with("▌   全部") && rows.iter().any(|r| r.contains("回收站")), "{rows:#?}");
+        assert!(app.on_rail() && rows[0].starts_with("▌   全部") && rows.iter().any(|r| r.contains("历史")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains(&caps("⏎ 进入"))), "{rows:#?}");
         // j: the next place, the list behind follows at once; ⏎ goes in, and the rail is put away
         keys(&mut app, "j");
         assert_eq!((app.group.as_deref(), app.on_rail()), (Some("fun"), true));
         keys(&mut app, "j⏎");
         assert_eq!((app.group.as_deref(), app.on_rail(), titles(&app)), (Some("work"), false, vec!["工作".to_string()]));
-        assert!(!shown(&mut app).iter().any(|r| r.contains("回收站")));
+        assert!(!shown(&mut app).iter().any(|r| r.contains("历史")));
         // Esc on the rail: put away, and the list back where it was when the rail was called out; h does the same
         keys(&mut app, "hk");
         assert_eq!((app.group.as_deref(), app.on_rail()), (Some("fun"), true));

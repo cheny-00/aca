@@ -23,6 +23,7 @@ create table if not exists task_refs(
 create index if not exists task_refs_mine on task_refs(assignee,submitted_at);
 ";
 const PROJECT_GUARD: &str = include_str!("ref_keep_project.sql");
+const WORK: &str = include_str!("ref_work.sql");
 const DENIED: &str = "reference unavailable for this session or project";
 const INVALID: &str = "invalid or inconsistent task reference";
 const STALE: &str = "wrong revision or digest";
@@ -96,17 +97,59 @@ impl Store {
         self.conn.query_row("select exists(select 1 from sqlite_schema where type='view' and name=?1)", [name], |r| r.get(0)).map_err(e)
     }
 
+    fn add_revocation_columns(&self) -> Res<()> {
+        self.conn
+            .execute_batch(
+                "alter table task_refs add column revoked_at integer;
+                 alter table task_refs add column revoked_by text;",
+            )
+            .map_err(e)
+    }
+
+    // Registry v7 changes only the projection. Never replay the prototype ticket repair.
+    pub(super) fn upgrade_history_references(&self) -> Res<()> {
+        let installed: bool = self
+            .conn
+            .query_row(
+                "select exists(select 1 from sqlite_master where name in
+                 ('task_refs','ref_work','ref_required','ref_keep_session','ref_keep_scope'))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
+        if !installed {
+            return Ok(());
+        }
+        if !self.conn.table_exists(None, "task_refs").map_err(e)? {
+            self.conn.execute_batch(TABLE).map_err(e)?;
+        }
+        if !self.conn.column_exists(None, "task_refs", "revoked_at").map_err(e)? {
+            self.add_revocation_columns()?;
+        }
+        self.conn
+            .execute_batch(
+                "drop trigger if exists ref_keep_scope;
+                 drop trigger if exists ref_keep_session;
+                 drop view if exists ref_required;
+                 drop view if exists ref_work;",
+            )
+            .map_err(e)?;
+        self.conn.execute_batch(WORK).map_err(e)
+    }
+
     // Called under the same immediate transaction as initial publication, or
     // at registry open for databases written by the preceding prototype.
     pub(super) fn install_lifecycle(&self) -> Res<()> {
         if !self.has_view("ref_work")? {
+            self.add_revocation_columns()?;
+            self.conn.execute_batch(WORK).map_err(e)?;
+            // Only the original prototype finished the task on submission.
             self.conn
                 .execute_batch(
-                    "alter table task_refs add column revoked_at integer;
-                                     alter table task_refs add column revoked_by text;",
+                    "update tasks set done_at=0, result='', session=(select owner from ref_work where task_id=n)
+                     where n in (select task_id from ref_work where phase in ('submitted','redo','orphaned'));",
                 )
                 .map_err(e)?;
-            self.conn.execute_batch(include_str!("ref_work.sql")).map_err(e)?;
         }
         if !self.has_view("ref_projects")? {
             self.conn.execute_batch(include_str!("ref_history.sql")).map_err(e)?;
@@ -130,7 +173,7 @@ impl Store {
 
     pub(super) fn upgrade_references(&self) -> Res<()> {
         if self.conn.table_exists(None, "task_refs").map_err(e)? && !self.has_view("ref_projects")? {
-            self.edit_tasks(|| self.install_lifecycle())?;
+            self.edit(|| self.install_lifecycle())?;
         }
         Ok(())
     }
@@ -172,7 +215,7 @@ impl Store {
 
     fn participant(&self, id: &str, group: &str, dir: &str) -> Res<Session> {
         let s = self.get(id).map_err(|_| DENIED)?;
-        if id != s.id || s.archived != 0 || s.group != group || root(&s.dir)? != dir {
+        if id != s.id || s.archived != 0 || s.history != 0 || s.group != group || root(&s.dir)? != dir {
             return Err(DENIED.into());
         }
         Ok(s)
@@ -185,7 +228,7 @@ impl Store {
         if !policy.can_see_group(&self.viewer, group) {
             return Err(crate::tr!("没有分组 {group}", "no group {group}"));
         }
-        self.edit_tasks(|| {
+        self.edit(|| {
             if !self.has_view("ref_projects")? {
                 return self.group_set_dir(group, dir);
             }
@@ -373,7 +416,7 @@ impl Store {
     pub(crate) fn reference(&self, id: &str, n: i64, rev: i64, action: Action<'_>) -> Res<Applied> {
         let mut changed = None;
         let mut wake = None;
-        let info = self.edit_tasks(|| {
+        let info = self.edit(|| {
             let actor = self.get(id).map_err(|_| DENIED)?;
             let group = self.groups()?.into_iter().find(|g| g.path == actor.group && !g.path.is_empty()).ok_or(DENIED)?;
             let dir = root(&group.default_path)?;
@@ -568,6 +611,48 @@ mod tests {
         if phase == "revoked" {
             db.conn.execute("update task_refs set revoked_by='source',revoked_at=3 where revision=?1", [rev]).unwrap();
         }
+    }
+
+    #[test]
+    fn v6_rebuilds_installed_guards_without_replaying_ticket_repair() {
+        use super::super::{ADD_WATCH, NOTES, SCHEMA_V6, TASKS};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let old_work = WORK
+            .replace(" and s.history_at=0", "")
+            .replace(" and w.history_at=0", "")
+            .replace("history_at,", "")
+            .replace(" or new.history_at<>0", "");
+        assert!(!old_work.contains("history_at"));
+        conn.execute_batch(&format!(
+            "{SCHEMA_V6} {NOTES} {TASKS} {ADD_WATCH}; {TABLE}
+             alter table task_refs add column revoked_at integer;
+             alter table task_refs add column revoked_by text;
+             {old_work} {} {PROJECT_GUARD}
+             pragma user_version=6;
+             insert into groups(path,router) values('p','source');
+             insert into sessions(id,title,group_path,tool,dir,created_at)
+             values ('source','s','p','fake','/',1),('worker','w','p','fake','/',1),('reviewer','r','p','fake','/',1);
+             insert into tasks(n,group_path,title,session,created_at,done_at,result) values(1,'p','fixture','worker',1,88,'keep');",
+            include_str!("ref_history.sql")
+        ))
+        .unwrap();
+        let db = Store { conn, viewer: crate::acl::Actor::Owner, disk: false };
+        revision(&db, 1, "submitted");
+        let db = Store::at(db.conn).unwrap();
+        let t = db.task(1).unwrap();
+        assert_eq!((t.done, t.result.as_str(), t.session.as_str()), (88, "keep", "worker"));
+        assert!(db.set_history("reviewer", 9).is_err());
+        assert!(db.remove("reviewer").is_err());
+        db.set_history("source", 9).unwrap();
+        db.set_history("worker", 9).unwrap();
+        assert!(db.participant("worker", "p", "/").is_err());
+        revision(&db, 2, "assigned");
+        let work: (String, String) = db.conn.query_row("select phase,publisher from ref_work", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(work, ("orphaned".into(), "reviewer".into()));
+        db.set_history("worker", 0).unwrap();
+        assert!(db.set_history("worker", 10).is_err());
+        assert!(db.set_archived("worker", 10).is_err());
+        assert!(db.group_drop("p").is_err());
     }
 
     #[test]

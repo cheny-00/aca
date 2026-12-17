@@ -212,9 +212,12 @@ fn router_of(store: &Store, group: &str, me: Option<&Session>) -> Option<String>
     routers.into_iter().find(|(g, id)| g == group && id != id_of(me)).map(|(_, id)| id)
 }
 
-/// The session a ticket can be handed to: registered and not archived
+/// Only sessions on the main list can receive a ticket.
 fn doer(store: &Store, key: &str) -> Res<Session> {
     let s = store.get(key)?;
+    if s.history > 0 {
+        return Err(tr!("会话 {} 在历史中", "session {} is in history", s.id));
+    }
     if s.archived > 0 {
         return Err(tr!("会话 {} 已归档", "session {} is archived", s.id));
     }
@@ -348,7 +351,7 @@ fn mine(store: &Store, s: &Session) -> Res<Task> {
 /// Mark a ticket done, with what there is to say of the result. `n` None: the one the session acting is doing. Word goes
 /// to the group's router, or with none to the session that handed the ticket over: what comes next is theirs to decide
 pub fn done(store: &Store, cfg: &Config, me: Option<&Session>, n: Option<i64>, result: &str) -> Res<Task> {
-    let (t, outs) = store.edit_tasks(|| done_in(store, me, n, result))?;
+    let (t, outs) = store.edit(|| done_in(store, me, n, result))?;
     send(store, cfg, me, &t, outs).map(|()| t)
 }
 
@@ -391,7 +394,7 @@ pub(crate) fn recipient(store: &Store, t: &Task) -> Option<String> {
     let worker_group = if t.session.is_empty() { None } else { Some(store.raw_get_exact(&t.session).ok()??.group) };
     let visible_to = |id: &str| -> bool {
         let Some(dest) = store.raw_get_exact(id).ok().flatten() else { return false };
-        if dest.archived != 0 || !policy.can_deliver_notice(&dest.group, &t.group) {
+        if dest.archived != 0 || dest.history != 0 || !policy.can_deliver_notice(&dest.group, &t.group) {
             return false;
         }
         worker_group.as_deref().is_none_or(|wg| policy.can_deliver_notice(&dest.group, wg))

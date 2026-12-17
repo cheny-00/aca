@@ -472,9 +472,27 @@ fn apply_open_effects(app: &mut App, name: &str, effects: crate::host::OpenEffec
     }
 }
 
+fn spare(reads: &Reads, pins: &Pins, notes: &Notes, id: &str) -> bool {
+    (!reads.is_migrated(id) && reads.unread(id)) || pins.rank(id).is_some() || notes.get(id).is_some()
+}
+
+/// Read persisted stop times only after a complete main-list observation. The core checks again under lock.
+fn stop_times(store: &aca_core::store::Store, snapshot: &crate::data::Snapshot, now: u64) -> Option<StopTimes> {
+    if !snapshot.healthy || !aca_core::paths::clock_sane(now, snapshot.sessions.iter().map(|s| s.active_at).max().unwrap_or(0)) {
+        return None;
+    }
+    let mut times = StopTimes::new();
+    for s in snapshot.sessions.iter().filter(|s| s.stopped_placeholder()) {
+        let id = &s.deck_id;
+        let Ok(run) = aca_core::runtime::try_load(id) else { continue };
+        let at = if run.stopped_at == 0 { aca_core::session::observe_stopped(store, id, now).unwrap_or(0) } else { run.stopped_at };
+        times.insert(id.clone(), (at, run.restored));
+    }
+    Some(times)
+}
+
 /// Stop idle sessions on the timer from config.toml's `[idle] stop_after` (see `session::stop_idle`), sending the stopped ones back to the
-/// interface. The config is read fresh each time, so changes need no reopen; missing or invalid (listed in the settings page) = no
-/// stopping. Ones marked unread with u are kept: core's "seen" doesn't know about that
+/// interface. Re-read settings and legacy unread marks on each tick.
 fn idle_watch(tx: mpsc::Sender<IdleTick>) {
     let mut wait = IDLE_FIRST;
     loop {
@@ -485,41 +503,31 @@ fn idle_watch(tx: mpsc::Sender<IdleTick>) {
         let after = cfg.idle.stop_after().ok().flatten();
         let stopped = if after.is_some() || cfg.router.idle().is_some() {
             let reads = Reads::open(Reads::default_path());
-            aca_core::session::stop_idle(&store, &cfg, after, &|id| !reads.is_migrated(id) && reads.unread(id)).unwrap_or_default()
+            let pins = Pins::open(Pins::default_path());
+            let notes = Notes::open(Notes::default_path());
+            aca_core::session::stop_idle(&store, &cfg, after, &|id| spare(&reads, &pins, &notes, id)).unwrap_or_default()
         } else {
             vec![]
         };
-        // Note which are running, for `aca restore` after a restart (after stopping: those stopped now aren't brought back)
-        if let Ok(rows) = aca_core::status::collect(&store, &cfg, false) {
+        let snapshot = crate::data::collect_first();
+        let times = stop_times(&store, &snapshot, aca_core::paths::now());
+        if snapshot.healthy
+            && let Ok(rows) = aca_core::status::collect(&store, &cfg, false)
+        {
             aca_core::boot::note(&rows);
         }
-        let remove = cfg.idle.remove_after().ok().flatten().map(|after| (after, archived_sessions(&store)));
-        if tx.send(IdleTick { stopped, remove }).is_err() {
+        let history = cfg.idle.history_after().ok().flatten().zip(times);
+        if tx.send(IdleTick { stopped, history }).is_err() {
             return;
         }
         wake();
     }
 }
 
-/// What `idle_watch` hands back each round: which ones were auto-stopped; if `[idle] remove_after` is set, it and the archived sessions
-/// (see `App::sweep`)
+/// What `idle_watch` hands back each round.
 struct IdleTick {
     stopped: Vec<aca_core::session::Idled>,
-    remove: Option<(u64, Vec<(Target, u64)>)>,
-}
-
-/// Archived registered sessions (not listed) and their last activity: when archived, the hook's last report, the latest in the registry
-fn archived_sessions(store: &aca_core::store::Store) -> Vec<(Target, u64)> {
-    let all = store.sessions(true).unwrap_or_default();
-    all.into_iter()
-        .filter(|s| s.archived > 0)
-        .map(|s| {
-            let r = aca_core::runtime::load(&s.id);
-            let title = aca_core::status::title(&s, &r);
-            let at = s.archived.max(r.ts).max(s.created);
-            (Target { name: s.id.clone(), title, profile: crate::data::REGISTERED.into(), id: s.id }, at)
-        })
-        .collect()
+    history: Option<(u64, StopTimes)>,
 }
 
 /// The bottom bar's line after auto-stopping some idle sessions: which ones (only the first three if many), and the next key: ⏎ starts
@@ -687,6 +695,15 @@ impl Controls {
             }
             ControlEvent::HostDisconnected => return self.update(|a| a.host_focused = None),
             ControlEvent::Refresh => return self.refresh(),
+            ControlEvent::OpenHistory { reply } => {
+                let status = if app.modal_open() || app.typing() || app.insert_to.is_some() {
+                    NavigateResult::Busy
+                } else {
+                    app.open_history();
+                    NavigateResult::Applied
+                };
+                (reply, status)
+            }
             ControlEvent::SelectSession { session, reply } => (reply, app.select_session_by_id(&session)),
             ControlEvent::SelectGroup { group, reply } => (reply, app.select_group_by_name(&group)),
         };
@@ -728,6 +745,9 @@ fn view_file(key: Option<&str>) -> Option<std::path::PathBuf> {
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
+    if owner {
+        let _ = aca_core::trash::migrate_legacy_deleted(&store);
+    }
     let host = crate::host::current();
     let tui_home = host.enter_home(accounts.is_some() || !owner);
     let tty = (!io::stdin().is_terminal()).then(|| std::fs::File::open("/dev/tty")).transpose()?;
@@ -754,27 +774,23 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let view_key = tui_home.view_key();
     let view_file = if accounts.is_some() || !owner { None } else { view_file(view_key.as_deref()) };
     let restore = filter.is_empty();
-    let sessions = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    let crate::data::Snapshot { sessions, healthy, history } = first.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     let mut pins = Pins::open(Pins::default_path());
     let mut notes = Notes::open(Notes::default_path());
     notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
     let mut reads = Reads::open(Reads::default_path());
     let mut spaces = Spaces::open(Spaces::default_path());
-    let mut trash = Trash::open(Trash::default_path());
-    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
     if !owner {
         pins = pins.detached();
         notes = notes.detached();
         reads = reads.detached();
         spaces = spaces.detached();
-        trash = trash.detached();
     }
     let mut app = App::new(filter, sessions)
         .with_pins(pins)
         .with_notes(notes)
         .with_book(crate::book::Book::open_scoped().map_err(anyhow::Error::msg)?)
         .with_marks(reads, spaces)
-        .with_trash(trash)
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
@@ -794,8 +810,6 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     app = app.with_setting(Box::new(crate::trust::TrustRow::real()));
     app = app.with_setting(Box::new(crate::channels::Channels::real()));
     if owner && accounts.is_none() {
-        // Sessions a killed / crashed interface deleted but didn't get to really delete
-        thread::spawn(crate::trash::purge);
         // Upgraded without running install.sh (brew and the like): let adapters refresh their host config for this version
         thread::spawn(crate::host::refresh_configs);
         thread::spawn(aca_core::plugin::timer::refresh_locales);
@@ -821,6 +835,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         let prefix = crate::host::key_prefix();
         app.ref_keys = list_keys(&k, &prefix);
     }
+    app.healthy = healthy;
+    app.observe_history(history);
     // config.toml is broken: treat accounts and tools as unset; the settings page's Problems says where
     app.sync_failed = aca_core::config::problem().into_iter().collect();
     let (req_tx, req_rx) = mpsc::channel();
@@ -843,7 +859,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
 
     // The background rereads every 2 seconds; paused while attached. Track the active preview `(backend, pane)` so lazy-capture
     // backends refresh the visible preview pane without spawning a capture subprocess for every background tab.
-    let (tx, rx) = mpsc::channel::<Vec<Session>>();
+    let (tx, rx) = mpsc::channel::<crate::data::Snapshot>();
     // Whether plugins have errors: reread along with the list (the ⚠ cell in the top bar)
     let (alert_tx, alert_rx) = mpsc::channel::<Vec<aca_core::plugin::health::Problem>>();
     let preview_target: Arc<std::sync::Mutex<Option<(aca_core::backend::Kind, String)>>> =
@@ -874,9 +890,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
 
     // Restart / rename / move group / delete run in the background and come back when done along with the reread sessions (rereading takes
     // tens of milliseconds too, kept off the interface)
-    let (job_tx, job_rx) = mpsc::channel::<(Job, Outcome, Vec<Session>)>();
+    let (job_tx, job_rx) = mpsc::channel::<(Job, Outcome, crate::data::Snapshot)>();
     // Background refreshes held back while sliding
-    let mut pending: Option<Vec<Session>> = None;
+    let mut pending: Option<crate::data::Snapshot> = None;
     let mut plugins_stamp = None;
     // Diff view: git diff finished in the background
     let (diff_tx, diff_rx) = mpsc::channel::<(String, Mode, diff::Diff)>();
@@ -889,6 +905,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let mut preview_cap_busy = false;
     // Session record: the first full read (the largest over a hundred MB, a fraction of a second) is in the background; later additions are
     // read in place on refresh
+    let (history_tx, history_rx) = mpsc::channel();
+    let mut history_busy = false;
     let (trace_tx, trace_rx) = mpsc::channel::<(String, Result<crate::trace::Trace, String>)>();
     // Billing panel: the child process aca ui --cost-json does the reading (it needs a hundred-odd MB of memory while reading, returned
     // when the child exits); this thread waits for its result
@@ -940,11 +958,14 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             let mut refreshed = false;
             // Just moved: hold it and swap in once you stop: a full redraw in the middle of a slide is a stutter on a phone
-            while let Ok(v) = rx.try_recv() {
+            while let Ok(mut v) = rx.try_recv() {
+                // Invalidate private cards even while scrolling delays a list redraw.
+                app.observe_history(v.history.take());
                 pending = Some(v);
             }
             if let Some(v) = pending.take_if(|_| !app.just_moved()) {
-                app.set_sessions(v);
+                app.healthy = v.healthy;
+                app.set_sessions(v.sessions);
                 if let Some(origin) = controls.pending_origin.take()
                     && app.focus_origin(&origin) == NavigateResult::Busy
                 {
@@ -960,7 +981,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.plugin_alerts = a;
             }
             while let Ok((job, out, fresh)) = job_rx.try_recv() {
-                app.job_done(&job, out, fresh);
+                app.healthy = fresh.healthy;
+                app.observe_history(fresh.history);
+                app.job_done(&job, out, fresh.sessions);
                 refreshed = true;
             }
             while let Ok(t) = idle_rx.try_recv() {
@@ -968,8 +991,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     app.flash_for(&idle_note(&t.stopped, app.scope), NOTICE);
                     controls.refresh();
                 }
-                if let Some((after, archived)) = t.remove {
-                    app.sweep(after, aca_core::paths::now(), archived);
+                if let Some((after, times)) = t.history {
+                    app.sweep(after, aca_core::paths::now(), &times);
                 }
             }
             // Full-screen reader: just opened / session changed / every timed refresh, refetch the history
@@ -1002,8 +1025,23 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     wake();
                 });
             }
+            while let Ok((req, data)) = history_rx.try_recv() {
+                history_busy = false;
+                app.history_done(req, data);
+            }
+            if !history_busy && let Some(req) = app.history.pending.take() {
+                history_busy = true;
+                let tx = history_tx.clone();
+                thread::spawn(move || {
+                    let data = req.run();
+                    let _ = tx.send((req, data));
+                    wake();
+                });
+            }
             while let Ok((name, r)) = trace_rx.try_recv() {
-                app.set_trace(&name, r);
+                if app.trace.as_ref().is_some_and(|v| v.history.is_none()) {
+                    app.set_trace(&name, r);
+                }
             }
             if let Some(s) = app.trace_request() {
                 let tx = trace_tx.clone();
@@ -1289,9 +1327,6 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 controls.refresh();
             }
-            if std::mem::take(&mut app.purge) && owner {
-                thread::spawn(crate::trash::purge);
-            }
             if let Some(ed) = app.edit_note.take() {
                 suspend(&mut controls)?;
                 let got = notes::edit_in_editor(&ed.text);
@@ -1467,12 +1502,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let gone = restored.is_err() || crate::exitlog::gone();
     if gone {
         crate::exitlog::term_gone(res.as_ref().err(), restored.as_ref().err());
-    }
-    // Trash entries that are due: really delete (in a separate process, so exit isn't delayed; deleted even if the terminal is gone)
-    if owner && accounts.is_none() && app.trash.due(epoch()) {
-        crate::trash::purge_detached();
-    }
-    if gone {
+        // `Terminal::drop` calls `show_cursor()` and `eprintln!`s on error, which panics on a closed PTY.
+        std::mem::forget(terminal);
         return Ok(());
     }
     if accounts.is_none() && app.relaunch && res.is_ok() {
@@ -1504,8 +1535,6 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let mut notes = Notes::open(Notes::default_path()).detached();
     notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
-    let mut trash = Trash::open(Trash::default_path()).detached();
-    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
     // Shows the real pinned ones, but p only changes memory, doesn't write the file
     let mut app = App::new(String::new(), crate::data::collect_for(&store, true, store.is_owner()))
         .with_pins(Pins::open(Pins::default_path()).detached())
@@ -1513,7 +1542,6 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         // The notebooks as they are, copied: writing a note here changes memory only
         .with_book(crate::book::Book::copy_from(&store))
         .with_marks(Reads::open(Reads::default_path()).detached(), Spaces::open(Spaces::default_path()).detached())
-        .with_trash(trash)
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
@@ -1525,6 +1553,7 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         .with_handoff(crate::handoff::source)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true)
         .with_plugin_menu(aca_core::plugin::menu);
+    app.observe_history(history::Stamp::read(&store).ok());
     let mut t = Terminal::new(TestBackend::new(w, h))?;
     // The top of the preview is read in the background in the interface; here on the spot, before each frame
     let glance = |app: &mut App| {
@@ -1549,6 +1578,15 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
             c => KeyCode::Char(c),
         };
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        if let Some(req) = app.history.pending.take() {
+            let (req, data) = thread::spawn(move || {
+                let data = req.run();
+                (req, data)
+            })
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            app.history_done(req, data);
+        }
         // Read in the background in the interface; here it's read on the spot, so the following keys (n / o / →) land on the record
         if let Some(s) = app.trace_request() {
             app.set_trace(&s.name, crate::trace::load(&s));
@@ -1615,6 +1653,98 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::ui::tests::{FakePage, fixture, mk, sessions, target};
+
+    #[test]
+    fn idle_spares_unread_pinned_and_noted_sessions() {
+        let mut reads = Reads::default();
+        let mut pins = Pins::default();
+        let mut notes = Notes::default();
+        reads.mark_unread("unread", &|_| true).unwrap();
+        pins.toggle("pin").unwrap();
+        notes.set("draft", "unfinished").unwrap();
+        for id in ["pin", "draft", "unread"] {
+            assert!(spare(&reads, &pins, &notes, id));
+        }
+        assert!(!spare(&reads, &pins, &notes, "idle"));
+    }
+
+    #[test]
+    fn healthy_observations_start_the_stop_clock_and_auto_history_skips_restarts() {
+        if crate::host::isolated_history() {
+            return;
+        }
+        use aca_core::{paths, runtime, store::Store};
+        let store = Store::open().unwrap();
+        let now = paths::now();
+        let after = 7 * 86_400;
+        for id in ["old", "restarted"] {
+            store
+                .insert(&aca_core::store::Session {
+                    id: id.into(),
+                    title: id.into(),
+                    tool: "shell".into(),
+                    dir: "/".into(),
+                    created: now - 20 * 86_400,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let offline = paths::home().join("offline");
+        std::fs::write(&offline, "").unwrap();
+        let snapshot = crate::data::collect_first();
+        assert!(!snapshot.healthy);
+        assert!(stop_times(&store, &snapshot, now).is_none());
+        assert_eq!(runtime::load("old").stopped_at, 0);
+        std::fs::remove_file(offline).unwrap();
+        let snapshot = crate::data::collect_first();
+        assert!(snapshot.healthy);
+        let times = stop_times(&store, &snapshot, now).unwrap();
+        assert_eq!(times["old"], (now, 0));
+        assert_eq!(runtime::load("old").stopped_at, now);
+        assert_eq!(stop_times(&store, &snapshot, now + 10).unwrap(), times);
+        let mut app = App::new(String::new(), snapshot.sessions);
+        app.healthy = true;
+        app.sweep(after, now, &times);
+        assert!(app.job.is_none());
+        for id in ["old", "restarted"] {
+            runtime::update(id, |run| run.stopped_at = now - after);
+        }
+        let times = stop_times(&store, &crate::data::collect_first(), now).unwrap();
+        app.sweep(after, now, &times);
+        let job = app.take_job().unwrap();
+        assert!(matches!(&job, Job::AutoHistory { ts, .. } if ts.len() == 2));
+        std::fs::write(paths::home().join("live"), "restarted\t1\t$1\tname\t%9\t0\tsh\t0\t0\t0\t0\t1\t0\t/\t0\t1\tname\t\ttitle\n")
+            .unwrap();
+        let out = ops::run(&job);
+        assert!(matches!(&out, Outcome::Historied { moved, .. } if moved.len() == 1 && moved[0].0.id == "old"), "{out:?}");
+        assert!(!paths::home().join("killed").exists());
+        assert_eq!(store.get("restarted").unwrap().history, 0);
+        assert!(store.get("old").unwrap().history > 0);
+        app.job_done(&job, out, vec![]);
+        app.undo_last();
+        let job = app.take_job().unwrap();
+        assert!(matches!(ops::run(&job), Outcome::Done(_)));
+        assert_eq!(store.get("old").unwrap().history, 0);
+        assert!(!paths::state_dir().join("ui/deleted").exists());
+    }
+
+    #[test]
+    fn open_history_command_has_a_navigation_receipt_and_respects_busy_ui() {
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Controls::new(tx);
+        let mut app = fixture();
+        let (reply, results) = mpsc::channel();
+        let reply = Arc::new(reply);
+        let event = || ControlEvent::OpenHistory { reply: reply.clone() };
+        app.filtering = true;
+        c.control(&mut app, event());
+        assert_eq!(results.recv().unwrap(), Status::Busy);
+        assert!(app.history.page.is_none());
+        app.filtering = false;
+        c.control(&mut app, event());
+        assert_eq!(results.recv().unwrap(), Status::Applied);
+        assert!(app.history.page.is_some() && app.history.loading);
+    }
 
     fn focus(active: bool) -> ControlEvent {
         ControlEvent::Focus { seq: 1, active, origin: None, return_id: None }

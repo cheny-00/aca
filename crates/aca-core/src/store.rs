@@ -41,16 +41,17 @@ pub struct Session {
     pub fork_of: String,
     pub created: u64,
     pub archived: u64,
+    pub history: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Group {
     pub path: String,
     pub order: i64,
     pub default_path: String,
     /// The session named to route this group's work, as recorded (empty = nobody). Whether it still counts is
     /// [`Store::routers`]'s to say
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub router: String,
 }
 
@@ -141,7 +142,7 @@ pub struct Store {
     disk: bool,
 }
 
-const SCHEMA: &str = "
+const SCHEMA_V6: &str = "
 create table if not exists sessions(
   id text primary key,
   title text not null,
@@ -203,7 +204,7 @@ create table if not exists tasks(
 ";
 
 const COLS: &str =
-    "id, title, title_locked, group_path, sort_order, tool, account, dir, args, conv, parent, created_at, archived_at, fork_of";
+    "id, title, title_locked, group_path, sort_order, tool, account, dir, args, conv, parent, created_at, archived_at, fork_of, history_at";
 
 const NOTE_COLS: &str = "id, group_path, body, author, created_at, updated_at, pinned, gone_at";
 
@@ -211,8 +212,10 @@ const TASK_COLS: &str =
     "n, group_path, title, criteria, note, session, author, given_by, given_at, say, result, created_at, done_at, watch";
 
 /// Registry version (`pragma user_version`). 2: adds `fork_of`. 3: adds the notes table. 4: adds a group's `router`.
-/// 5: adds the tasks table. 6: opt-in notifications for individual tickets.
-const VERSION: i64 = 6;
+/// 5: adds the tasks table. 6: opt-in notifications for individual tickets. 7: session history.
+const VERSION: i64 = 7;
+const ADD_HISTORY: &str = "alter table sessions add column history_at integer not null default 0
+    check (history_at >= 0 and (history_at = 0 or archived_at = 0))";
 const ADD_WATCH: &str = "alter table tasks add column watch integer not null default 0";
 const GROUP_VISIBILITY: &str = "
 create table if not exists group_visibility(
@@ -241,6 +244,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
         created: r.get::<_, i64>(11)? as u64,
         archived: r.get::<_, i64>(12)? as u64,
         fork_of: r.get(13)?,
+        history: r.get::<_, i64>(14)? as u64,
     })
 }
 
@@ -258,8 +262,9 @@ impl Store {
         let n = self
             .conn
             .execute(
-                "update groups set router = ?2 where path = ?1 and not exists
-            (select 1 from sessions where id = groups.router and group_path = groups.path and archived_at = 0)",
+                "update groups set router = ?2 where path = ?1
+                 and exists (select 1 from sessions where id = ?2 and group_path = groups.path and archived_at = 0 and history_at = 0)
+                 and not exists (select 1 from sessions where id = groups.router and group_path = groups.path and archived_at = 0 and history_at = 0)",
                 [&s.group, &s.id],
             )
             .map_err(e)?;
@@ -271,12 +276,23 @@ impl Store {
 
     pub fn router_role(&self, id: &str) -> Res<Option<RouterRole>> {
         let Some((group, _)) = self.routers()?.into_iter().find(|(_, router)| router == id) else { return Ok(None) };
+        self.role_for_group(&group).map(Some)
+    }
+
+    pub(crate) fn start_role(&self, s: &Session) -> Res<Option<RouterRole>> {
+        if s.history > 0 && self.groups()?.iter().any(|g| g.path == s.group && g.router == s.id) {
+            return self.role_for_group(&s.group).map(Some);
+        }
+        self.router_role(&s.id)
+    }
+
+    fn role_for_group(&self, group: &str) -> Res<RouterRole> {
         let scratch = crate::config::scratch_dir();
         let desk = !scratch.is_empty()
             && self.groups()?.iter().any(|g| {
                 g.path == group && !g.default_path.is_empty() && crate::paths::real(&g.default_path) == crate::paths::real(&scratch)
             });
-        Ok(Some(if desk { RouterRole::Desk } else { RouterRole::Project }))
+        Ok(if desk { RouterRole::Desk } else { RouterRole::Project })
     }
 
     pub fn open() -> Res<Store> {
@@ -425,15 +441,18 @@ impl Store {
     }
 
     pub(crate) fn raw_sessions(&self, archived: bool) -> Res<Vec<Session>> {
-        let sql =
-            format!("select {COLS} from sessions {} order by sort_order, created_at", if archived { "" } else { "where archived_at = 0" });
+        self.query_sessions(if archived { "" } else { "where archived_at = 0 and history_at = 0" }, "sort_order, created_at")
+    }
+
+    fn query_sessions(&self, filter: &str, order: &str) -> Res<Vec<Session>> {
+        let sql = format!("select {COLS} from sessions {filter} order by {order}");
         let mut st = self.conn.prepare_cached(&sql).map_err(e)?;
         st.query_map([], row).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)
     }
 
     /// Raw registered session ids without visibility filtering (used to keep hidden registered sessions out of foreign-pane lists).
     pub fn raw_session_ids(&self, archived: bool) -> Res<HashSet<String>> {
-        let sql = if archived { "select id from sessions" } else { "select id from sessions where archived_at = 0" };
+        let sql = if archived { "select id from sessions" } else { "select id from sessions where archived_at = 0 and history_at = 0" };
         let mut st = self.conn.prepare_cached(sql).map_err(e)?;
         st.query_map([], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<HashSet<_>>>().map_err(e)
     }
@@ -797,7 +816,7 @@ impl Store {
                 conn.execute_batch("pragma journal_mode = wal")?;
                 let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
                 if version(&tx)? == 0 {
-                    tx.execute_batch(&format!("{SCHEMA} {NOTES} {TASKS} {ADD_WATCH}; pragma user_version = {VERSION}"))?;
+                    tx.execute_batch(&format!("{SCHEMA_V6} {NOTES} {TASKS} {ADD_WATCH}; {ADD_HISTORY}; pragma user_version = {VERSION}"))?;
                 }
                 tx.commit()
             };
@@ -812,13 +831,11 @@ impl Store {
             }
         }
         let store = Store { conn, viewer: Actor::Owner, disk: false };
+        let mut moved = vec![];
         if v < 2 {
             // Forks used to be recorded in parent, indistinguishable from delegated workers; the recognizable ones are those whose runtime
             // records which conversation they forked from (`Run::fork_from`, written at fork time and kept)
-            let moved = add_fork_of(&store.conn, |id| !crate::runtime::load(id).fork_from.is_empty())?;
-            for (id, from) in moved {
-                let _ = store.place_after(&id, &from);
-            }
+            moved = add_fork_of(&store.conn, |id| !crate::runtime::load(id).fork_from.is_empty())?;
         }
         if v < 3 {
             add_notes(&store.conn)?;
@@ -836,14 +853,37 @@ impl Store {
             }
             tx.commit().map_err(e)?;
         }
+        if v < 7 {
+            let tx = rusqlite::Transaction::new_unchecked(&store.conn, rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+            if version(&tx).map_err(e)? < 7 {
+                tx.execute_batch(ADD_HISTORY).map_err(e)?;
+                store.upgrade_history_references()?;
+                tx.execute_batch("pragma user_version = 7").map_err(e)?;
+            }
+            tx.commit().map_err(e)?;
+        }
+        for (id, from) in moved {
+            let _ = store.place_after(&id, &from);
+        }
         store.upgrade_references()?;
         Ok(store)
     }
 
-    /// Not archived, in their order within the group
+    /// Main, or all registered sessions when requested, in group order.
     pub fn sessions(&self, archived: bool) -> Res<Vec<Session>> {
+        self.visible_sessions(self.raw_sessions(archived)?)
+    }
+
+    pub fn history_sessions(&self) -> Res<Vec<Session>> {
+        self.visible_sessions(self.query_sessions("where archived_at = 0 and history_at > 0", "history_at desc, created_at desc")?)
+    }
+
+    pub fn main_and_history_sessions(&self) -> Res<Vec<Session>> {
+        self.visible_sessions(self.query_sessions("where archived_at = 0", "sort_order, created_at")?)
+    }
+
+    fn visible_sessions(&self, mut v: Vec<Session>) -> Res<Vec<Session>> {
         let policy = self.visibility_policy()?;
-        let mut v = self.raw_sessions(archived)?;
         if !self.viewer.is_owner() {
             v.retain(|s| policy.can_see_session(&self.viewer, &s.group));
             let sgroups = self.raw_session_groups()?;
@@ -881,7 +921,7 @@ impl Store {
             hit = filter(one(&format!("select {COLS} from sessions where substr(id, 1, length(?1)) = ?1"), key)?);
         }
         if hit.is_empty() {
-            hit = filter(one(&format!("select {COLS} from sessions where title = ?1 and archived_at = 0"), key)?);
+            hit = filter(one(&format!("select {COLS} from sessions where title = ?1 and archived_at = 0 and history_at = 0"), key)?);
         }
         match hit.len() {
             0 => Ok(None),
@@ -911,7 +951,7 @@ impl Store {
         }
         self.conn
             .execute(
-                &format!("insert into sessions({COLS}) values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),
+                &format!("insert into sessions({COLS}) values(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
                 params![
                     s.id,
                     s.title,
@@ -926,7 +966,8 @@ impl Store {
                     s.parent,
                     s.created as i64,
                     s.archived as i64,
-                    s.fork_of
+                    s.fork_of,
+                    s.history as i64
                 ],
             )
             .map_err(e)?;
@@ -958,6 +999,7 @@ impl Store {
         self.set_conv(&s.id, &s.conv)?;
         self.set_args(&s.id, &s.args)?;
         self.set_archived(&s.id, 0)?;
+        self.set_history(&s.id, 0)?;
         tx.commit().map_err(e)
     }
 
@@ -981,6 +1023,18 @@ impl Store {
 
     pub fn set_archived(&self, id: &str, at: u64) -> Res<()> {
         self.set(id, "archived_at", &(at as i64))
+    }
+
+    pub fn set_history(&self, id: &str, at: u64) -> Res<()> {
+        self.set(id, "history_at", &(at as i64))
+    }
+
+    pub fn migrate_archived_to_history(&self, id: &str, at: u64) -> Res<bool> {
+        if !self.is_owner() || at == 0 {
+            return Ok(false);
+        }
+        let sql = "update sessions set archived_at = 0, history_at = ?2 where id = ?1 and archived_at > 0 and history_at = 0";
+        self.conn.execute(sql, params![id, at as i64]).map(|n| n == 1).map_err(e)
     }
 
     /// Move to another group (created if missing), placed last in that group
@@ -1064,7 +1118,7 @@ impl Store {
             return if n == 1 { Ok(()) } else { Err(tr!("没有分组 {path}", "no group {path}")) };
         }
         let s = self.get(id)?;
-        if s.group != path || s.archived > 0 {
+        if s.group != path || s.archived > 0 || s.history > 0 {
             return Err(tr!("{} 不在分组 {path} 中", "{} isn't in group {path}", s.id));
         }
         self.group_create(path, "")?;
@@ -1079,7 +1133,7 @@ impl Store {
             .conn
             .prepare_cached(
                 "select g.path, s.id from groups g join sessions s on s.id = g.router
-                 where g.router != '' and s.group_path = g.path and s.archived_at = 0 order by g.sort_order, g.path",
+                 where g.router != '' and s.group_path = g.path and s.archived_at = 0 and s.history_at = 0 order by g.sort_order, g.path",
             )
             .map_err(e)?;
         let mut v: Vec<(String, String)> =
@@ -1124,24 +1178,16 @@ impl Store {
         if n == 1 { Ok(()) } else { Err(tr!("没有分组 {path}", "no group {path}")) }
     }
 
-    /// Remove a group: its sessions (including those in subgroups) move up one level
-    pub fn group_remove(&self, path: &str) -> Res<usize> {
+    /// Check the whole subtree, including History and archived registrations, before stopping anything.
+    pub fn can_remove_group_to(&self, path: &str) -> Res<()> {
         let path = acl::normalize_group(path);
-        let policy = self.visibility_policy()?;
-        let tx = self.conn.unchecked_transaction().map_err(e)?;
-        if !tx.query_row("select exists(select 1 from groups where path=?1)", [&path], |r| r.get::<_, bool>(0)).map_err(e)?
-            || !policy.can_see_group(&self.viewer, &path)
-        {
-            return Err(tr!("没有分组 {path}", "no group {path}"));
-        }
-        if self.has_hidden_under(&policy, &path)? {
-            return Err(tr!("无法删除分组 {path}", "cannot remove group {path}"));
-        }
+        self.check_group_remove(&path)?;
         self.may_remove_group(&path)?;
         let prefix = format!("{path}/");
         let up = path.rsplit_once('/').map_or("", |x| x.0);
         let session_groups: Vec<String> = {
-            let mut st = tx
+            let mut st = self
+                .conn
                 .prepare("select distinct group_path from sessions where group_path=?1 or substr(group_path,1,length(?2))=?2")
                 .map_err(e)?;
             st.query_map(params![&path, &prefix], |r| r.get(0))
@@ -1150,12 +1196,22 @@ impl Store {
                 .map_err(e)?
         };
         let refs: Vec<&str> = session_groups.iter().map(String::as_str).collect();
-        if !policy.can_remove_group_to(&refs, up) {
+        if !self.visibility_policy()?.can_remove_group_to(&refs, up) {
             return Err(tr!(
                 "分组 {path} 包含 private 会话,删除会将其回迁到更公开的上级分组;请先手动移动或删除会话,或显式修改可见性",
                 "group {path} has private sessions; removing it would expose them in a less-private parent; move/remove them or change visibility explicitly first"
             ));
         }
+        Ok(())
+    }
+
+    /// Remove a group: its sessions (including those in subgroups) move up one level
+    pub fn group_remove(&self, path: &str) -> Res<usize> {
+        let path = acl::normalize_group(path);
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        self.can_remove_group_to(&path)?;
+        let prefix = format!("{path}/");
+        let up = path.rsplit_once('/').map_or("", |x| x.0);
         let dropped: Vec<String> = {
             let mut st = tx
                 .prepare("select path from groups where path=?1 or substr(path,1,length(?2))=?2")
@@ -1550,7 +1606,7 @@ impl Store {
         let worker_group = self.raw_get_exact(worker)?.map(|s| s.group);
         let mut st = self.conn.prepare_cached(
             "select distinct g.router, g.path, t.group_path from tasks t join groups g on g.path = t.group_path or g.router = t.given_by
-             join sessions s on s.id = g.router and s.group_path = g.path and s.archived_at = 0
+             join sessions s on s.id = g.router and s.group_path = g.path and s.archived_at = 0 and s.history_at = 0
              where t.n = ?2 or (?2 is null and t.session = ?1 and t.done_at = 0) order by g.router"
         ).map_err(e)?;
         let rows: Vec<(String, String, String)> = st
@@ -1663,7 +1719,7 @@ impl Store {
 
     /// A watch change belongs to the assignment or edit that requested it. A rejected edit rolls both back.
     pub(crate) fn with_watch<T>(&self, n: i64, watch: Option<bool>, edit: impl FnOnce() -> Res<T>) -> Res<T> {
-        self.edit_tasks(|| {
+        self.edit(|| {
             self.set_watch(n, watch)?;
             edit()
         })
@@ -1677,7 +1733,8 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn edit_tasks<T>(&self, edit: impl FnOnce() -> Res<T>) -> Res<T> {
+    /// Commit a registry-only edit atomically. Never acquire session locks inside this transaction.
+    pub fn edit<T>(&self, edit: impl FnOnce() -> Res<T>) -> Res<T> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(e)?;
         let result = edit()?;
         tx.commit().map_err(e)?;
@@ -1688,7 +1745,7 @@ impl Store {
     /// you), `say`: what they said doing so. One that was done is open again
     pub fn task_give(&self, n: i64, session: &str, by: &str, say: &str) -> Res<()> {
         if self.conn.is_autocommit() {
-            return self.edit_tasks(|| self.task_give(n, session, by, say));
+            return self.edit(|| self.task_give(n, session, by, say));
         }
         self.task(n)?;
         if !self.viewer.is_owner() && !session.is_empty() {
@@ -1704,7 +1761,7 @@ impl Store {
     }
 
     pub(crate) fn assign_start(&self, n: i64, id: &str, by: &str, say: &str, watch: Option<bool>) -> Res<(Task, Task)> {
-        self.edit_tasks(|| {
+        self.edit(|| {
             let old = self.task(n)?;
             self.task_give(n, id, by, say)?;
             self.set_watch(n, watch)?;
@@ -1726,7 +1783,7 @@ impl Store {
 
     pub fn task_done(&self, n: i64, result: &str) -> Res<()> {
         if self.conn.is_autocommit() {
-            return self.edit_tasks(|| self.task_done(n, result));
+            return self.edit(|| self.task_done(n, result));
         }
         self.task(n)?;
         self.ordinary_task(n)?;
@@ -1745,7 +1802,7 @@ impl Store {
     /// Rewrite what's given of a ticket's title, what counts as done, and its line
     pub fn task_set(&self, n: i64, title: Option<&str>, criteria: Option<&str>, note: Option<&str>) -> Res<()> {
         if self.conn.is_autocommit() {
-            return self.edit_tasks(|| self.task_set(n, title, criteria, note));
+            return self.edit(|| self.task_set(n, title, criteria, note));
         }
         self.task(n)?;
         self.ordinary_task(n)?;
@@ -1756,7 +1813,7 @@ impl Store {
     /// Delete a ticket for good
     pub fn task_remove(&self, n: i64) -> Res<()> {
         if self.conn.is_autocommit() {
-            return self.edit_tasks(|| self.task_remove(n));
+            return self.edit(|| self.task_remove(n));
         }
         self.task(n)?;
         self.ordinary_task(n)?;
@@ -2115,8 +2172,8 @@ mod tests {
 
     /// The tables as they were through version 3: a group had no router
     fn v3_schema() -> String {
-        let old = SCHEMA.replace(",\n  router text not null default ''", "");
-        assert_ne!(old, SCHEMA);
+        let old = SCHEMA_V6.replace(",\n  router text not null default ''", "");
+        assert_ne!(old, SCHEMA_V6);
         old
     }
 
@@ -2138,15 +2195,74 @@ mod tests {
     }
 
     #[test]
+    fn v6_without_references_upgrades_once_and_keeps_installation_lazy() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "{SCHEMA_V6} {NOTES} {TASKS} {ADD_WATCH}; pragma user_version=6;
+             insert into sessions(id,title,tool,dir,created_at) values('one','a','shell','/',1)"
+        ))
+        .unwrap();
+        assert!(!conn.column_exists(None, "sessions", "history_at").unwrap());
+        let db = Store::at(conn).unwrap();
+        assert_eq!(db.get("one").unwrap().history, 0);
+        db.set_history("one", 4).unwrap();
+        let db = Store::at(db.conn).unwrap();
+        assert_eq!(db.get("one").unwrap().history, 4);
+        assert!(!db.conn.table_exists(None, "task_refs").unwrap());
+        assert_eq!(db.conn.query_row("select count(*) from sqlite_master where name like 'ref_%'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn history_is_exclusive_and_scoped_and_only_main_routes_work() {
+        let db = Store::memory();
+        db.insert(&s("worker", "same", "team")).unwrap();
+        db.insert(&s("hidden", "secret", "private")).unwrap();
+        db.group_set_visibility("private", Visibility::Private).unwrap();
+        let router = Session { parent: "hidden".into(), fork_of: "hidden".into(), ..s("router", "same", "team") };
+        db.insert(&router).unwrap();
+        db.claim_router(&router).unwrap();
+        db.task_add(&Task { group: "team".into(), session: "worker".into(), ..Default::default() }).unwrap();
+        assert_eq!(db.task_routers("worker", None).unwrap(), ["router"]);
+        db.set_history("router", 8).unwrap();
+        db.set_history("hidden", 12).unwrap();
+        assert!(db.set_archived("router", 3).is_err());
+        assert!(db.insert(&Session { history: 1, archived: 2, ..s("both", "both", "") }).is_err());
+        db.insert(&Session { archived: 9, ..s("old", "same", "team") }).unwrap();
+        assert!(db.set_history("old", 2).is_err());
+        assert_eq!(db.get("same").unwrap().id, "worker");
+        assert!(db.group_set_router("team", "router").is_err());
+        assert!(db.routers().unwrap().is_empty() && db.task_routers("worker", None).unwrap().is_empty());
+        assert!(db.claim_router(&router).is_err());
+        db.claim_router(&db.get("worker").unwrap()).unwrap();
+        assert_eq!(db.routers().unwrap(), [("team".to_owned(), "worker".to_owned())]);
+        db.insert(&Session { history: 8, created: 2, ..s("newer", "new", "team") }).unwrap();
+        db.insert(&Session { history: 5, created: 6, ..s("older", "old", "team") }).unwrap();
+        let db = db.with_actor(Actor::session("worker", "team"));
+        let ids = |v: Vec<Session>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.sessions(false).unwrap()), ["worker"]);
+        assert_eq!(db.raw_session_ids(false).unwrap(), HashSet::from(["worker".to_string()]));
+        assert_eq!(db.raw_session_ids(true).unwrap().len(), 6);
+        assert_eq!(db.sessions(true).unwrap().len(), 5);
+        assert_eq!(ids(db.history_sessions().unwrap()), ["newer", "router", "older"]);
+        assert!(db.set_history("hidden", 0).is_err());
+        let all = db.main_and_history_sessions().unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(!all.iter().any(|s| s.id == "old" || s.id == "hidden"));
+        for row in all.into_iter().chain(db.history_sessions().unwrap()) {
+            assert!(row.parent.is_empty() && row.fork_of.is_empty());
+        }
+    }
+
+    #[test]
     fn v5_tickets_gain_watch_once_with_false_as_the_default() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!(
-            "{SCHEMA} {NOTES} {TASKS} pragma user_version=5;
+            "{SCHEMA_V6} {NOTES} {TASKS} pragma user_version=5;
             insert into tasks(group_path,title,created_at) values('p','keep me',1)"
         ))
         .unwrap();
         let store = Store::at(conn).unwrap();
-        assert_eq!(store.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
+        assert_eq!(store.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
         let t = store.task(1).unwrap();
         assert_eq!(t.title, "keep me");
         assert!(!t.watch);
@@ -2159,7 +2275,7 @@ mod tests {
     #[test]
     fn a_registry_from_before_tickets_gains_their_table_and_keeps_what_it_held() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&format!("{SCHEMA} {NOTES} pragma user_version = 4;")).unwrap();
+        conn.execute_batch(&format!("{SCHEMA_V6} {NOTES} pragma user_version = 4;")).unwrap();
         conn.execute("insert into groups(path, sort_order, router) values('work', 2, 'a1')", []).unwrap();
         conn.execute("insert into sessions(id, title, group_path, tool, dir, created_at) values('a1', 'a', 'work', 'claude', '/p', 1)", [])
             .unwrap();
@@ -2537,7 +2653,7 @@ mod tests {
     /// column comes the first time a Rex session is asked about; the version doesn't change
     #[test]
     fn an_older_registry_gets_rex_session_on_first_use_and_keeps_what_it_held() {
-        let old = SCHEMA.replace(",\n  rex_session text not null default ''", "");
+        let old = SCHEMA_V6.replace(",\n  rex_session text not null default ''", "");
         assert!(!old.contains("rex_session"));
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!(
@@ -2548,7 +2664,7 @@ mod tests {
         .unwrap();
         let st = Store::at(conn).unwrap();
         let version = |st: &Store| st.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(version(&st), 6);
+        assert_eq!(version(&st), 7);
         let was = st.groups().unwrap();
         assert_eq!(was, [Group { path: "work".into(), order: 3, default_path: "/w".into(), router: "a1".into() }]);
         // Not there until asked for: opening adds nothing
@@ -2561,7 +2677,7 @@ mod tests {
         // Everything else as it was, the version too
         assert_eq!(st.groups().unwrap(), was);
         assert_eq!(st.get("a1").unwrap().title, "keep me");
-        assert_eq!(version(&st), 6);
+        assert_eq!(version(&st), 7);
         // Opened again (and by a second process): nothing added twice
         let again = Store::at(st.conn).unwrap();
         again.rex_column().unwrap();

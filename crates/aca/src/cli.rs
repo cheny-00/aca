@@ -21,6 +21,7 @@ use aca_core::status::{self, Row};
 use aca_core::store::{Store, Task, TaskState};
 use aca_core::backend::{self, Going, Here, Target, Viewer};
 use aca_core::{adopt, agent, answer, config, gateway, hook, import, inbox, t, task, tr};
+use aca_records::history::{self, Card, Query, Scope};
 use aca_tui::print;
 
 use crate::help;
@@ -863,6 +864,172 @@ fn real_dir(d: &str) -> Res<String> {
         return Err(tr!("{} 不是目录", "{} is not a directory", p.display()));
     }
     Ok(p.to_string_lossy().into_owned())
+}
+
+// Keep the on-disk fingerprint and transcript identity out of the public result.
+fn history_json(c: &Card, tasks: &[String], note: &str) -> serde_json::Value {
+    json!({
+        "id": c.id, "title": c.title, "group": c.group, "dir": c.dir, "branch": c.branch,
+        "tool": c.tool, "account": c.account, "resumable": c.resumable,
+        "active_at": c.active_at, "history_at": c.history_at, "turn_count": c.turn_count,
+        "first_prompt": c.first_prompt, "last_reply": c.last_reply, "files": c.files, "tasks": tasks, "note": note,
+    })
+}
+
+fn history_line(c: &Card, now: u64) -> String {
+    let time = aca_core::schedule::clock(c.history_at.max(c.active_at), now);
+    let group = if c.group.is_empty() { t!("未分组", "no group") } else { &c.group };
+    let resume = if c.resumable { t!("可续聊", "resumable") } else { t!("不可续聊", "cannot resume") };
+    let branch = if c.branch.is_empty() { String::new() } else { format!(" ({})", c.branch) };
+    format!("{}  {time}  {}  {group}  {}  {}{branch}  [{resume}]", c.id, c.tool, one_line(&c.title, 60), c.dir)
+}
+
+fn history_field(field: &str) -> &str {
+    match field {
+        "title" => t!("标题", "title"),
+        "files" => t!("文件", "files"),
+        "branch" => t!("分支", "branch"),
+        "dir" => t!("目录", "directory"),
+        "group" => t!("分组", "group"),
+        "tasks" => t!("任务", "tasks"),
+        "note" => t!("便签", "note"),
+        "first_prompt" => t!("首句", "first prompt"),
+        "last_reply" => t!("最后回复", "last reply"),
+        "transcript" => t!("对话正文", "transcript"),
+        _ => field,
+    }
+}
+
+fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool, json_out: bool) -> Res<String> {
+    let (mut group, mut limit) = (None, None);
+    let (mut scope, mut full) = (Scope::History, false);
+    let mut words = vec![];
+    while let Some(arg) = a.maybe() {
+        match arg.as_str() {
+            "-g" | "--group" if group.is_none() => {
+                let name = a.next(GROUP_PATH)?;
+                if name.starts_with('-') {
+                    return Err(tr!("{arg} 后面需要分组名", "{arg} needs a group name"));
+                }
+                group = Some(name);
+            }
+            "-n" | "--limit" if limit.is_none() => {
+                let n = a.next(Tr::new("条数", "a limit"))?;
+                limit = Some(
+                    n.parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| tr!("{arg} 要一个正整数", "{arg} needs a positive whole number"))?,
+                );
+            }
+            "--all" if search => scope = Scope::MainAndHistory,
+            "--full" if search => full = true,
+            _ if search && !arg.starts_with('-') => words.push(arg),
+            _ => return Err(tr!("无法识别的参数 {arg}", "unrecognized argument {arg}")),
+        }
+    }
+    let text = words.join(" ");
+    if search && text.trim().is_empty() {
+        return Err(t!("请提供搜索关键词", "provide a search keyword").into());
+    }
+    let notes = if store.is_owner() {
+        aca_records::paths::state_file("notes")
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let group = group.as_deref();
+    let now = paths::now();
+    let mut rows = vec![];
+    let mut lines = vec![];
+    if search {
+        let q = Query { text: &text, scope, group, full, limit: limit.or(Some(20)) };
+        for hit in history::search(store, cfg, &q, &notes)? {
+            if json_out {
+                let mut row = history_json(&hit.card, &hit.tasks, &hit.note);
+                row["score"] = json!(hit.score);
+                row["matched_fields"] = json!(hit.matched_fields);
+                row["snippet"] = json!(hit.snippet);
+                row["full_turn"] = json!(hit.full_turn);
+                rows.push(row);
+            } else {
+                lines.push(history_line(&hit.card, now));
+                let fields = hit.matched_fields.into_iter().map(history_field).collect::<Vec<_>>().join(t!("、", ", "));
+                let turn = hit.full_turn.map(|n| tr!(" · 第 {n} 轮", " · turn {n}")).unwrap_or_default();
+                lines.push(tr!("  匹配 {fields}{turn}  {}", "  matched {fields}{turn}  {}", hit.snippet));
+            }
+        }
+    } else {
+        for entry in history::list(store, cfg, Scope::History, group, limit.or(Some(30)), &notes)? {
+            let c = &entry.card;
+            if json_out {
+                rows.push(history_json(c, &entry.tasks, &entry.note));
+            } else {
+                lines.push(history_line(c, now));
+                let summary =
+                    [&c.first_prompt, &c.last_reply].into_iter().filter(|s| !s.is_empty()).map(|s| one_line(s, 64)).collect::<Vec<_>>();
+                if !summary.is_empty() {
+                    lines.push(format!("  {}", summary.join(" → ")));
+                }
+            }
+        }
+    }
+    Ok(if json_out { serde_json::Value::Array(rows).to_string() } else { lines.join("\n") })
+}
+
+fn history_add(store: &Store, cfg: &config::Config, key: &str) -> Res<String> {
+    let session::ToHistoryOutcome::Moved { id, .. } = session::to_history(store, cfg, key, session::HistoryMode::Manual)? else {
+        return Err(t!("未移入历史", "not moved to history").into());
+    };
+    match history::refresh_card(store, cfg, &id) {
+        Ok(Some(_)) => {}
+        Ok(None) => eprintln!("{}", tr!("警告 {id} 登记已变更,未建卡", "warning: registration changed, no card for {id}")),
+        Err(e) => eprintln!("{}", tr!("警告 {id} 的历史卡片更新失败 {e}", "warning: couldn't refresh history card for {id}: {e}")),
+    }
+    Ok(tr!("{id} 已移入历史", "moved {id} to history"))
+}
+
+fn history_cmd(store: &Store, cfg: &config::Config, mut a: Args, json_out: bool) -> Res<i32> {
+    let sub = if a.0.first().is_some_and(|w| !w.starts_with('-')) { a.next(SUB)? } else { "ls".into() };
+    match sub.as_str() {
+        "ls" | "search" => {
+            let output = history_query(store, cfg, a, sub == "search", json_out)?;
+            if !output.is_empty() {
+                println!("{output}");
+            }
+            Ok(0)
+        }
+        "add" | "restore" => {
+            if json_out || a.0.iter().any(|k| k.starts_with('-')) {
+                return Err(tr!("history {sub} 只接受会话 id", "history {sub} takes only session ids"));
+            }
+            let first = a.next(ID)?;
+            let mut code = 0;
+            for key in std::iter::once(first).chain(a.0) {
+                let result = if sub == "add" {
+                    history_add(store, cfg, &key)
+                } else {
+                    session::from_history(store, &key, None).map(|()| {
+                        tr!(
+                            "{key} 已恢复到主列表,用 aca start {key} 继续对话",
+                            "restored {key} to the main list, use aca start {key} to continue"
+                        )
+                    })
+                };
+                match result {
+                    Ok(line) => println!("{line}"),
+                    Err(e) => {
+                        eprintln!("{key}: {e}");
+                        code = 1;
+                    }
+                }
+            }
+            Ok(code)
+        }
+        _ => Err(tr!("没有 history 子命令 {sub}", "unknown history subcommand {sub}")),
+    }
 }
 
 /// `json`: `--json` (already taken out of the arguments before getting here)
@@ -2253,6 +2420,7 @@ fn run(mut a: Args) -> Res<i32> {
                 }
             }
         }
+        "history" => return history_cmd(&store, &cfg, a, json_out),
         "archive" => session::archive(&store, &a.next(ID)?, true)?,
         "unarchive" => session::archive(&store, &a.next(ID)?, false)?,
         "rm" => {
@@ -2619,6 +2787,189 @@ pub fn main(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(words: &str) -> Args {
+        Args(words.split_whitespace().map(str::to_owned).collect())
+    }
+
+    fn history_rows(st: &Store, words: &str) -> Vec<serde_json::Value> {
+        let mut a = args(words);
+        let search = a.flag("search");
+        let json = a.flag("--json");
+        let output = history_query(st, &config::load(), a, search, json).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        serde_json::from_str(&output).unwrap()
+    }
+
+    #[test]
+    fn history_list_search_and_full_turns_have_flat_json() {
+        crate::isolated(|st| {
+            let home = paths::home();
+            let dir = home.display().to_string();
+            let record = home.join(".claude/projects/test/conv-abcd.jsonl");
+            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+            let turns = [
+                json!({"type":"user","sessionId":"conv-abcd","cwd":dir,"message":{"content":"first"}}),
+                json!({"type":"assistant","message":{"content":"middle"}}),
+                json!({"type":"user","message":{"content":"查找\n锁竞争"}}),
+                json!({"type":"assistant","message":{"content":"last"}}),
+            ];
+            std::fs::write(&record, turns.map(|line| line.to_string()).join("\n")).unwrap();
+            st.insert(&aca_core::store::Session {
+                id: "abcd".into(),
+                title: "CLI".into(),
+                group: "team".into(),
+                dir: dir.clone(),
+                tool: "claude".into(),
+                conv: "conv-abcd".into(),
+                created: 1,
+                history: 5,
+                ..Default::default()
+            })
+            .unwrap();
+            runtime::try_update("abcd", |r| {
+                r.ts = 4;
+                r.transcript = record.display().to_string();
+            })
+            .unwrap();
+            let card = json!({
+                "id":"abcd", "title":"CLI", "group":"team", "dir":dir, "branch":"", "tool":"claude", "account":"",
+                "resumable":true, "active_at":4, "history_at":5, "turn_count":2, "first_prompt":"first", "last_reply":"last",
+                "files":[], "tasks":[], "note":""
+            });
+            assert_eq!(history_rows(&st, "--group team --json"), std::slice::from_ref(&card));
+            assert!(history_rows(&st, "search 查找 锁竞争 --json").is_empty());
+            assert!(history_rows(&st, "search 查找 锁竞争 --full -g other --json").is_empty());
+            let mut hit = card;
+            hit["score"] = json!(2);
+            hit["matched_fields"] = json!(["transcript"]);
+            hit["snippet"] = json!("查找 锁竞争");
+            hit["full_turn"] = json!(2);
+            assert_eq!(history_rows(&st, "search 查找 --full 锁竞争 -g team -n 1 --json"), [hit]);
+            let cfg = config::load();
+            let list = history_query(&st, &cfg, args(""), false, false).unwrap();
+            assert!(list.contains("first → last") && list.contains("可续聊"), "{list}");
+            let text = history_query(&st, &cfg, args("--full 锁竞争"), true, false).unwrap();
+            assert!(text.contains("匹配 对话正文 · 第 2 轮"), "{text}");
+            let text = i18n::with(Lang::En, || history_query(&st, &cfg, args("--full 锁竞争"), true, false).unwrap());
+            for word in ["abcd", "team", "CLI", "resumable", "transcript", "turn 2", "查找 锁竞争"] {
+                assert!(text.contains(word), "{text}");
+            }
+        });
+    }
+
+    #[test]
+    fn history_scope_and_notes_follow_the_caller() {
+        crate::isolated(|st| {
+            for (id, group, history, archived) in
+                [("caller", "team", 0, 0), ("past", "team", 3, 0), ("hidden", "private", 2, 0), ("old", "team", 0, 1)]
+            {
+                st.insert(&aca_core::store::Session {
+                    id: id.into(),
+                    title: format!("topic {id}"),
+                    group: group.into(),
+                    tool: "shell".into(),
+                    history,
+                    archived,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            st.group_set_visibility("private", aca_core::acl::Visibility::Private).unwrap();
+            let notes = aca_records::paths::state_file("notes").unwrap();
+            std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+            std::fs::write(notes, r#"{"past":"owner draft"}"#).unwrap();
+            let ids = |st: &Store, words| history_rows(st, words).into_iter().map(|r| r["id"].clone()).collect::<Vec<_>>();
+            assert_eq!(ids(&st, "--json"), ["past", "hidden"]);
+            assert_eq!(ids(&st, "search topic --all --json"), ["past", "hidden", "caller"]);
+            assert_eq!(ids(&st, "search topic --group private --json"), ["hidden"]);
+            let hits = history_rows(&st, "search draft --json");
+            assert_eq!(hits[0]["note"], "owner draft");
+            assert_eq!(hits[0]["matched_fields"], json!(["note"]));
+            assert_eq!(hits[0]["full_turn"], json!(null));
+            let restricted = st.scoped_to_session("caller").unwrap();
+            let rows = history_rows(&restricted, "--json");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "past");
+            assert_eq!(rows[0]["note"], "");
+            assert!(!rows[0]["resumable"].as_bool().unwrap());
+            assert_eq!(ids(&restricted, "search topic --all --full --json"), ["past", "caller"]);
+            for words in ["--group private --json", "search hidden --full --json", "search draft --all --json"] {
+                assert!(history_rows(&restricted, words).is_empty(), "{words}");
+            }
+        });
+    }
+
+    #[test]
+    fn history_defaults_limits_and_invalid_arguments() {
+        crate::isolated(|st| {
+            for i in 1..=31 {
+                st.insert(&aca_core::store::Session {
+                    id: format!("id{i}"),
+                    title: "match".into(),
+                    tool: "shell".into(),
+                    history: i,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            for (words, n) in [("--json", 30), ("search match --json", 20), ("-n 2 --json", 2), ("search match --limit 21 --json", 21)] {
+                let rows = history_rows(&st, words);
+                assert_eq!(rows.len(), n);
+                assert_eq!(rows[0]["id"], "id31");
+            }
+            for words in ["history --json", "history ls -n 2 --json", "history search match --all --limit 1 --json"] {
+                assert_eq!(run(args(words)), Ok(0), "{words}");
+            }
+            for words in [
+                "ls -n 0",
+                "--limit -1",
+                "ls --limit x",
+                "search x -n -2",
+                "search x --limit 0",
+                "search x -n",
+                "ls --all",
+                "ls --full",
+                "ls -g",
+                "search --full",
+                "search x --bad",
+                "unknown",
+                "add",
+                "restore",
+            ] {
+                assert!(run(args(&format!("history {words}"))).is_err(), "{words}");
+            }
+        });
+    }
+
+    #[test]
+    fn history_moves_refresh_canonical_cards_and_continue_past_failures() {
+        crate::isolated(|st| {
+            for id in ["first", "second"] {
+                st.insert(&aca_core::store::Session {
+                    id: id.into(),
+                    tool: "shell".into(),
+                    dir: paths::home().display().to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            assert_eq!(run(args("history add missing fir second")), Ok(1));
+            assert_eq!(st.history_sessions().unwrap().len(), 2);
+            assert!(st.sessions(false).unwrap().is_empty());
+            let cache = paths::state_dir().join("history/first.json");
+            assert!(cache.is_file());
+            assert_eq!(run(args("history restore first missing second")), Ok(1));
+            assert_eq!(st.sessions(false).unwrap().len(), 2);
+            assert!(st.history_sessions().unwrap().is_empty());
+            std::fs::remove_file(&cache).unwrap();
+            std::fs::create_dir(&cache).unwrap();
+            assert_eq!(run(args("history add first")), Ok(0));
+            assert!(st.get("first").unwrap().history > 0);
+            assert_eq!(run(args("history restore first")), Ok(0));
+            assert_eq!(st.get("first").unwrap().history, 0);
+        });
+    }
 
     #[test]
     fn a_wait_line_follows_the_interface_language() {

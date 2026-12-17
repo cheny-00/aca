@@ -31,7 +31,11 @@ pub fn find(s: &Session) -> Result<PathBuf, String> {
 
 /// Find and read this session's whole record
 pub fn load(s: &Session) -> Result<Trace, String> {
-    let t = Trace::open(find(s)?, s.agent).map_err(|_| t!("无法读取记录", "can't read the record").to_string())?;
+    load_record(find(s)?, s.agent)
+}
+
+pub fn load_record(path: PathBuf, agent: Agent) -> Result<Trace, String> {
+    let t = Trace::open(path, agent).map_err(|_| t!("无法读取记录", "can't read the record").to_string())?;
     if t.cx.old {
         // The format before Codex 0.107
         return Err(t!("记录格式过旧,无法查看", "the record's format is too old to read").into());

@@ -1,6 +1,5 @@
 //! `^Z` undo (anything that can be taken back is): one step at a time backwards, at most `KEEP` steps, only while this aca is
-//! open, no redo. Deleting a session or group can be undone because what `d` deletes goes to the trash and is only really
-//! deleted after 1 day (see trash.rs); steps pushed out of these 10 are still in the trash.
+//! open, no redo. History entries outlive this stack.
 //! Restart, sending a note, fork can't be taken back once done, so they aren't recorded; a closed pane / plain tmux session
 //! whose processes are already killed is still recorded as a step (`Gone`), and `^Z` there only says it can't be undone,
 //! so it doesn't skip past it to undo an earlier step.
@@ -15,9 +14,16 @@ pub const KEEP: usize = 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Undo {
-    /// A registered session / group deleted with d: its entry (id) in the trash, label is its name; start: sessions that were
-    /// running before the delete, started again after the undo
-    Bin { id: String, label: String, start: Vec<String> },
+    /// Only successful moves, each with its previous running state and unique transition token.
+    ToHistory {
+        entries: Vec<(Target, bool, String)>,
+    },
+    GroupDelete(Box<crate::groups::Deleted>),
+    NoteDelete {
+        id: String,
+        name: String,
+        group: String,
+    },
     /// A pane closed / plain tmux session deleted with d: can't be undone
     Gone { title: String },
     /// Stopped with D: undo = start again
@@ -51,7 +57,7 @@ pub enum Undo {
     /// r on a group: change it back (name, default folder), i.e. change it again the other way
     Group(crate::groups::Act),
     /// Done together after selecting with v (stop, move group, pin, mark seen / unread): all undone in one step. Deleted
-    /// together is one entry in the trash, recorded as `Bin`
+    /// together is a single `ToHistory` step
     Many(Vec<Undo>),
 }
 

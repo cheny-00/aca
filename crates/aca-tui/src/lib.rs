@@ -29,6 +29,7 @@ mod groups;
 mod gwpage;
 mod handoff;
 mod help;
+mod history;
 mod hl;
 pub mod host;
 mod ime;
@@ -62,7 +63,6 @@ mod tickets;
 mod tools;
 mod trace;
 mod trace_page;
-mod trash;
 mod trust;
 mod ui;
 mod undo;
@@ -111,14 +111,11 @@ fn loaded(kw: &str, readonly: bool) -> anyhow::Result<ui::App> {
     notes.retain_visible(&store).map_err(anyhow::Error::msg)?;
     let mut reads = reads::Reads::open(reads::Reads::default_path());
     let mut spaces = spaces::Spaces::open(spaces::Spaces::default_path());
-    let mut trash = trash::Trash::open(trash::Trash::default_path());
-    trash.retain_visible(&store).map_err(anyhow::Error::msg)?;
     if restricted {
         pins = pins.detached();
         notes = notes.detached();
         reads = reads.detached();
         spaces = spaces.detached();
-        trash = trash.detached();
     }
     let mut view = aca_records::paths::state_file("view").map(|p| state::View::load(&p)).unwrap_or_default();
     if !store.is_owner() {
@@ -139,7 +136,6 @@ fn loaded(kw: &str, readonly: bool) -> anyhow::Result<ui::App> {
         // A copy: printing writes nothing (a group's note still in the notes file shows, and stays there)
         .with_book(book::Book::copy_from(&store))
         .with_marks(reads, spaces)
-        .with_trash(trash)
         // The scratch group's sessions come first here as in the interface. Only found, never made: printing writes nothing
         .with_group_hints(data::group_hints)
         .with_scratch(config::scratch_dir, |_| Err(String::new()));
@@ -338,11 +334,13 @@ fn ctl(args: &[String]) -> Result<(), String> {
     let target = |s: &str| !s.trim().is_empty() && !s.starts_with('-');
     let request = match (cmd.as_str(), rest) {
         ("refresh", []) => Message::Refresh { id },
+        ("open-history", []) => Message::OpenHistory { id },
         ("select-session", [key]) if target(key) => {
             let session = store.find(key)?.map_or_else(|| key.clone(), |s| s.id);
             Message::SelectSession { id, session }
         }
         ("select-group", [group]) if target(group) => Message::SelectGroup { id, group: group.clone() },
+        ("open-history", _) => return Err(tr!("open-history 不接受参数", "open-history takes no arguments")),
         ("refresh", _) => return Err(tr!("refresh 不接受参数", "refresh takes no arguments")),
         ("select-session", _) => return Err(tr!("select-session 需要一个会话 id", "select-session requires exactly one session id")),
         ("select-group", _) => return Err(tr!("select-group 需要一个分组名", "select-group requires exactly one group name")),
@@ -371,6 +369,12 @@ fn ctl(args: &[String]) -> Result<(), String> {
 
 /// `aca ui …` (plain `aca` with no arguments too)
 pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
+    if let [flag, ids @ ..] = args.as_slice()
+        && flag == "--refresh-history-cards"
+    {
+        ops::refresh_now(ids);
+        return Ok(());
+    }
     if let [cmd, rest @ ..] = args.as_slice()
         && cmd == "ctl"
     {
@@ -399,16 +403,12 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
         let _ = write!(std::io::stdout(), "{}", ops::typed_says(args.get(i + 1).is_some_and(|a| a == "tab")));
         return Ok(());
     }
-    // On exit the interface starts this child process to really delete what has expired in the trash (see trash.rs)
+    // Older interfaces may still invoke this flag. Nothing expires.
     if args.iter().any(|a| a == "--purge") {
-        let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
-        if store.is_owner() {
-            trash::purge();
-        }
         return Ok(());
     }
     // $ in the interface starts this child process to do the reading (it takes a lot of memory, freed when done); the result
-        // comes back as JSON
+    // comes back as JSON
     if args.iter().any(|a| a == "--cost-json") {
         let _store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
         // An older binary ignores the flag. Let clients distinguish that response without guessing from model names.

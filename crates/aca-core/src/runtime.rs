@@ -167,8 +167,12 @@ pub struct Run {
     /// Cleared when it's started again or a person stops it again
     #[serde(skip_serializing_if = "is_zero")]
     pub idle_stopped: u64,
-    /// When it was brought back from the trash / unarchived ([`crate::session::archive`]): also counts for how long a stopped one has
-    /// been untouched, so one brought back isn't auto-deleted again on the next round (`[idle] remove_after`)
+    /// Actual stop or first verified observation of an exit, independent of last activity.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stopped_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub history_token: String,
+    /// When the session was restored or restarted.
     #[serde(skip_serializing_if = "is_zero")]
     pub restored: u64,
     /// When compacting the conversation started (Claude's PreCompact; manual /compact, a full context, and the compaction it does
@@ -319,6 +323,13 @@ pub struct Move {
 }
 
 impl Run {
+    pub(crate) fn mark_started(&mut self, now: u64) {
+        self.idle_stopped = 0;
+        self.stopped_at = 0;
+        self.restored = now;
+        self.history_token.clear();
+    }
+
     pub(crate) fn current_shift(&self) -> bool {
         self.shift.is_empty() || std::env::var("ACA_ROUTER_SHIFT").map_or(true, |generation| generation == self.shift)
     }
@@ -452,7 +463,7 @@ pub(crate) fn safe_id(id: &str) -> bool {
         && !id.chars().any(|c| matches!(c, '/' | '\\' | '@' | '\0') || c.is_whitespace() || c.is_control())
 }
 
-pub(crate) fn check_id(id: &str) -> paths::Res<()> {
+pub fn check_id(id: &str) -> paths::Res<()> {
     if safe_id(id) { Ok(()) } else { Err(crate::tr!("会话 id 无效:{id}", "invalid session id: {id}")) }
 }
 
@@ -496,6 +507,7 @@ impl Run {
             &mut self.native_seen,
             &mut self.started,
             &mut self.idle_stopped,
+            &mut self.stopped_at,
             &mut self.restored,
             &mut self.compacting,
             &mut self.compacted,
@@ -508,6 +520,16 @@ impl Run {
             f(&mut ps.at);
         }
     }
+}
+
+/// Call only after confirming the session has stopped. Failed writes leave the age unknown.
+pub fn ensure_stopped_at(id: &str, now: u64) -> u64 {
+    try_update(id, |r| {
+        if r.stopped_at == 0 {
+            r.stopped_at = now;
+        }
+    })
+    .map_or(0, |(_, r)| r.stopped_at)
 }
 
 /// Take the lock, strictly read, change, and write back atomically if changed; returns `(before, after)`.

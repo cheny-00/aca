@@ -279,6 +279,7 @@ fn draft(
         fork_of: String::new(),
         created: rec.map_or_else(paths::now, |r| r.created),
         archived: 0,
+        history: 0,
     };
     (s, notes)
 }
@@ -398,7 +399,7 @@ fn plan_in(store: &Store, cfg: &Config, kind: backend::Kind, w: &World, target: 
         if opts.spec.is_empty() && o.tool != "shell" {
             s.tool.clone_from(&o.tool);
         }
-        s = Session { tool: s.tool, account: s.account, conv: s.conv, args: s.args, archived: 0, ..o.clone() };
+        s = Session { tool: s.tool, account: s.account, conv: s.conv, args: s.args, archived: 0, history: 0, ..o.clone() };
     } else {
         s.id = hooked.clone().or_else(|| record.as_ref().map(|r| r.s.id.clone())).unwrap_or_else(|| session::fresh_id(store));
         if rows.iter().any(|o| o.id == s.id) || store.raw_session_exists(&s.id)? {
@@ -557,7 +558,8 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     }
     drop(claim);
     b.ensure_keys(&crate::plugin::hotkey_binds);
-    let (_, r) = runtime::update(&s.id, |r| {
+    let (_, r) = runtime::try_update(&s.id, |r| {
+        r.mark_started(paths::now());
         r.locked = s.title_locked;
         r.note_conv(&s.conv);
         r.transcript = p.transcript.clone();
@@ -573,7 +575,7 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
         if r.status == "ended" {
             r.status = "idle".into();
         }
-    });
+    })?;
     let title = status::title(&s, &r);
     let name = b.rename(&s.id, &title).unwrap_or_else(|| p.tmux.clone());
     event::emit(

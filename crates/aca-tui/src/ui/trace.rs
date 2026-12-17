@@ -12,6 +12,7 @@ use super::*;
 pub(super) struct TraceView {
     /// tmux session name
     pub(super) name: String,
+    pub(super) history: Option<String>,
     t: Option<crate::trace::Trace>,
     /// Why it couldn't be read
     err: Option<String>,
@@ -243,9 +244,14 @@ impl Blocks {
 }
 
 impl TraceView {
+    pub(super) fn history(id: String, title: String) -> Self {
+        Self { history: Some(title), want: false, ..Self::new(id) }
+    }
+
     pub(super) fn new(name: String) -> Self {
         TraceView {
             name,
+            history: None,
             t: None,
             err: None,
             want: true,
@@ -327,7 +333,7 @@ impl TraceView {
     fn set(&mut self, t: crate::trace::Trace) {
         let name = std::mem::take(&mut self.name);
         let goto = self.goto.take();
-        *self = TraceView::new(name);
+        *self = TraceView { history: self.history.take(), ..TraceView::new(name) };
         self.loading = false;
         self.want = false;
         self.t = Some(t);
@@ -462,14 +468,16 @@ impl App {
 
     /// Periodic refresh: if the record grew, read the new tail (usually a few KB, a few ms)
     pub fn trace_tail(&mut self) {
-        if let Some(v) = self.trace.as_mut() {
+        if let Some(v) = self.trace.as_mut().filter(|v| v.history.is_none()) {
             v.tail();
         }
     }
 
     /// Whether the record's session is running (a running turn and tools with no result yet count up to now)
     fn trace_live(&self) -> bool {
-        self.trace.as_ref().is_some_and(|v| self.all.iter().any(|s| s.name == v.name && matches!(s.state, State::Running | State::Ask)))
+        self.trace.as_ref().is_some_and(|v| {
+            v.history.is_none() && self.all.iter().any(|s| s.name == v.name && matches!(s.state, State::Running | State::Ask))
+        })
     }
 
     /// e: view the selected item read-only in the editor — tools that read / change a file show the file itself, others are
@@ -546,6 +554,7 @@ impl App {
             KeyCode::Esc if !v.in_steps && v.home > 0 && v.path.len() == v.home => return self.trace = None,
             KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') if !v.in_steps && v.leave_sub() => return,
             KeyCode::Esc if !v.in_steps => return self.trace = None,
+            KeyCode::Char('z' | 'x' | 'J' | 'K') | KeyCode::Tab if v.history.is_some() => return,
             KeyCode::Char('z') | KeyCode::Tab => return self.open_reader(),
             KeyCode::Char('x') => return self.open_diff(),
             KeyCode::Char('e') => return self.trace_open_view(),
@@ -692,9 +701,9 @@ pub(super) fn draw_trace(f: &mut Frame, app: &mut App) {
             d.wrap_w = 0;
         }
     }
-    let s = app.all.iter().find(|s| s.name == v.name);
+    let s = app.all.iter().find(|s| v.history.is_none() && s.name == v.name);
     let ic = s.map_or(("·", dim()), session_icon);
-    let mut title = s.map_or(v.name.as_str(), |s| s.title.as_str()).to_string();
+    let mut title = v.history.clone().unwrap_or_else(|| s.map_or(v.name.as_str(), |s| s.title.as_str()).to_string());
     // Inside a subagent: the title says who it is; running or not goes by its own
     let live = v.live(live, now);
     if let (Some(t), Some((&tool, up))) = (v.t.as_ref(), v.path.split_last())
@@ -813,7 +822,7 @@ fn trace_bar(v: &TraceView) -> Vec<Vec<MenuItem<'static>>> {
             vec![("Esc", t!("返回", "back"), 0)],
         ];
     }
-    match (v.wide, v.in_steps) {
+    let mut groups = match (v.wide, v.in_steps) {
         (true, false) => vec![
             vec![("↑↓", t!("移动", "move"), 3), ("→", t!("查看过程", "steps"), 0), ("o", t!("全文", "full text"), 4)],
             vec![("n p", t!("切换轮次", "turn"), 2), ("J K", t!("切换会话", "session"), 5), ("Tab", t!("输出", "output"), 6)],
@@ -834,7 +843,13 @@ fn trace_bar(v: &TraceView) -> Vec<Vec<MenuItem<'static>>> {
             vec![("n p", t!("切换轮次", "turn"), 2), (t!("空格 b", "Space b"), t!("翻页", "page"), 3)],
             vec![("Esc", t!("返回", "back"), 0)],
         ],
+    };
+    if v.history.is_some() {
+        for group in &mut groups {
+            group.retain(|(key, ..)| !matches!(*key, "J K" | "Tab"));
+        }
     }
+    groups
 }
 
 /// `?` on the trace page: the bottom bar's keys, then the ones it has no room for
@@ -853,6 +868,9 @@ fn trace_keys(v: &TraceView) -> Vec<crate::sheet::Key> {
         ("g G", t!("顶部 / 底部", "top / bottom")),
     ];
     for (k, w) in extra {
+        if v.history.is_some() && matches!(k, "z" | "x" | "J K") {
+            continue;
+        }
         if !has(&keys, k) && (v.detail.is_none() || k == "e" || k == "g G") {
             keys.push(more(k, w));
         }

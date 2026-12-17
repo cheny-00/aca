@@ -14,12 +14,12 @@ Moving around
             A session that sent out subagents (a +N after its title, or the line atop the preview): l unfolds them
             into rows, l again enters the first; h on a session with them unfolded folds them back first. On a
             session with none, l does nothing.
-  Rail      down the left of a screen 130 columns or wider: All, Pinned, every group (subgroups further in), the Trash;
+  Rail      down the left of a screen 130 columns or wider: All, Pinned, every group (subgroups further in), History;
             at the right of each row how many sessions going there lists (by what w is on, or the state picked), and
             how many of them are ◆ ◐ ✕ ●. With the
             cursor on it: ↑↓ j k go to the next place (the list shows it at once, beside it the group's directory and
             pinned notes), g / G first, last; Enter / l / → go in: the cursor is back in the list, on the row it was
-            on when that place was left; on the Trash, Enter opens it. On a group's row N, r, d, e, t, Q, ⇧↑ ⇧↓ work
+            on when that place was left; on History, Enter opens it. On a group's row N, r, d, e, t, Q, ⇧↑ ⇧↓ work
             as on its heading, Tab turns the middle to the group's other page, and o, s open and reply to its
             router (see “A group's router” below); on the All row those two open and reply to the desk; keys that
             act on a session do nothing there. Click a row to go there, click again to go in.
@@ -51,8 +51,8 @@ Moving around
             it changed; then how it goes on), pinned ones first, then the most recently changed; beside it the one
             under the cursor in full. ↑↓ j k, digits, g / G pick; e rewrites it, n writes a new one (written at the
             right, its first line is its name; saved as you type, Enter is a newline, Esc finishes, an empty one
-            isn't kept, ^G writes it in $EDITOR); p pins / unpins; d then y deletes (into the trash: ^Z / b bring
-            it back); h / Esc go out onto the rail. Keys that act on a session do nothing there. Agents read and
+            isn't kept, ^G writes it in $EDITOR). p pins / unpins. d then y deletes. ^Z brings it back.
+            h / Esc go out onto the rail. Session keys do nothing there. Agents read and
             write the same notebook with aca note (see aca help note)
   Space     jump: the number of each session on screen turns into yellow letters, press them to open that one; Space
             again or Esc cancels. Each group has a capital letter of its own while they show, before its name on the
@@ -73,7 +73,9 @@ Moving around
   i         open the next one to look at: ◆ needs you first, then ◐ unread, within a kind the most recently active first
             (the order Ctrl+Alt+N goes in); come back and press i again for the next (ones you've seen with no new
             output since are skipped)
-  /         filter; the highlight goes to the match with the most recent activity (open ones first)
+  /         search the main list and visible History cards. Main matches come first, with the most recently active
+            open match highlighted. Results marked “history” follow. Press Enter to finish typing, then on a history
+            result press ⏎ to restore and start, r to restore stopped, or Z to read the record. Use b to confirm removal.
 
 Opening, or just looking
   ⏎         open. Not running (■): start it again in place. A Claude router starts fresh; other sessions resume
@@ -198,17 +200,16 @@ Creating, taking over
             afterwards: aca help adopt). Once adopted it can be renamed, moved, restarted, forked
 
 On sessions
-  D         stop (asks first, y): the agent exits, its pane stays with the last screen (other windows inside are unaffected), the
-            registration stays, the list shows ■; ⏎ starts it again in place (a Claude router starts fresh; Codex
+  D         stop in place after confirming with y. The registration and a stopped placeholder (■) stay in the list.
+            The pane keeps its last screen and other windows stay open. ⏎ restarts it in place (a Claude router starts fresh, Codex
             only has a conversation id once it has talked; one that never did starts fresh).
             Sessions gone from tmux entirely (after a reboot) and restored archived ones are listed the same way, ⏎
             recreates them; one whose last turn ended in an error shows ✕.
-            One aca stopped for idling shows ☾ and "auto-stopped" on its row; ⏎ starts it the same way. For ordinary sessions, put
-            [idle] stop_after = "3h" in config.toml and while the interface is open, every 5 minutes it stops the
-            sessions idle that long; never one mid-turn, attached, with background tasks, with unsent text in its
+            Auto-stopped sessions show ☾. While the interface is open, sessions stop after 3 idle days by default
+            ([idle] stop_after = "3d"). The check skips sessions mid-turn, attached, with background tasks, with unsent text in the
             input box or with something scheduled not yet due (CronCreate, /loop, aca msg --in) (see aca help stop).
-            [idle] remove_after = "30d": ones stopped that long are deleted into the trash like d while the
-            interface is open, as one entry that ^Z / b brings back; not pinned ones or ones with a draft
+            After 7 days stopped, sessions move to History by default ([idle] history_after = "7d").
+            Pinned sessions and those with drafts stay in the main list.
             D on a window / pane opened inside a session, or on an ordinary tmux session: stops only that pane (the
             program stops, the pane stays, shows ■), ⏎ starts its original command again in place
   R         restart in place (a Claude router starts fresh; other sessions resume by default): asks first if it's running / needs you
@@ -225,23 +226,21 @@ On sessions
             (made if missing; none when that group has no directory); this is written above the list before you press
             Enter, and Tab changes the directory first. A name with a / in it is the whole path from the top (/name = at the top)
   ⇧↑ ⇧↓     move up / down within the group; on a group it moves the group
-  d         delete the selected session; only y deletes, any other key cancels. A registered session goes to the trash
-            (tmux session closed, registration kept) and is really deleted a day later; until then ^Z / b bring it
-            back; windows opened inside close with it (the confirmation says how many). Ordinary tmux sessions / panes
+  d         move a registered session to History. Only y confirms. The registration and conversation are kept.
+            ^Z undoes the move. b opens History. Windows inside close with it (the confirmation says how many).
+            Ordinary tmux sessions / panes
             are killed directly, no undo; if an ordinary tmux session has other windows, only the first pane closes and
             the rest move up; d on the last one closes the whole session.
             Before closing, the processes inside are cleaned up (SIGHUP + SIGTERM, SIGKILL after two seconds).
             On a group (its heading / its rail row / an empty group) d deletes the group: the confirmation says how many sessions
-            and subgroups go with it, y deletes. Subgroups and the sessions inside (archived ones too) go to the trash
-            as one entry: ^Z / b bring the whole group back, with its order, default directory, workspace and notes
-  b         trash: what d deleted stays a day, one row per delete (a deleted group with its sessions is one row), newest
-            first. ⏎ brings it back (sessions come back stopped, ⏎ again starts it), d then y deletes it
-            for good now. A note deleted on its own (d on the notes page, aca note rm) is a row too (✎ name): ⏎ puts
-            it back in its group (a group deleted meanwhile comes back with it).
-            Selects as in the list (v range, V range unselect, Space one row, Esc unselects all, then
-            closes), and ⏎ / d act on the selected rows together. Entries older than a day are deleted when an
-            interface opens, refreshes or exits
-  ^Z        undo the last step (step by step, up to 10, cleared on exit): d delete (what was open starts again) / D stop
+            and subgroups go with it. Confirm with y. Main sessions move to History. History and archived sessions
+            keep their state. ^Z restores the group, its order, default directory, workspace and notes.
+  b         History. Use ↑↓ / j k to move, g G for first and last, / to search the cards and Esc to clear the filter.
+            ⏎ restores and starts a session. If the conversation cannot resume, it starts fresh in the original directory.
+            r returns it to the main list stopped. Z opens its record read-only. b / Esc / q returns to the list.
+            d then y permanently removes the ACA registration and card. The tool’s local conversation and project
+            directory are kept. Removal cannot be undone.
+  ^Z        undo the last step (up to 10, cleared on exit). d moves to History (what was open starts again) / D stop
             (starts again) / m move / r rename / M attach-detach MCP / p pin / u seen-unread /
             Q send to workspace / e draft / r on a group / a batch done with v (all in one step); R restart, s reply,
             f fork, A adopt aren't undone
@@ -265,9 +264,9 @@ On sessions
             Space selects / unselects one and moves down (on a group heading: the sessions listed in it; in a range
             too, which then stretches). Not in a range, Esc unselects all.
             Selected rows turn green with a green mark in front, and the bottom bar says how many and what you can
-            press: d delete / D stop / R restart (asks first, listing which ones and how many are running and would
+            press: d move to History / D stop / R restart (asks first, listing which ones and how many are running and would
             be interrupted; restart doesn't ask when none is running) · m move · u read / unread · p pin / unpin ·
-            Q+key send to a workspace. Done = no longer selected; deleted together = one trash entry, and ^Z undoes
+            Q+key send to a workspace. The selection clears afterwards. ^Z undoes
             the whole batch in one step. Only registered sessions (not windows, subagents,
             or ordinary tmux sessions); filtered-out ones stay selected. With just one selected
             it's the same as pressing the key on it
@@ -282,7 +281,7 @@ Drafts (the next thing to say to this session)
             On a group (its heading / its rail row) e writes a new note in the group's notebook instead (see the
             notes page under Tab above): ✎ after the group name when it has notes, the pinned ones named under its
             directory in the preview (★ name); never filled into or sent to a session, they follow the group when
-            it's renamed and go to the trash with it
+            it is renamed. Undo a group deletion with ^Z to restore its notes too
   E         open with the draft: filled into its input box, not sent, then deleted, like Claude Code's stash;
             when it needs you (◆), is stopped, or isn't Claude / Codex, it doesn't open and says why
   s         reply: say something to it without going in. Written where e writes, under 「↩ Reply」, its draft already

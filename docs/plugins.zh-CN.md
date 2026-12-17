@@ -365,6 +365,8 @@ plugins.toml 里不用写它(sync 不会安装它,也不会删除它);要关闭�
 | `session.moved` | `group` `from`(原来的分组)`by`(在哪个会话里跑的 `aca move`;你自己移的为 null) | 移到别的分组 |
 | `session.rehomed` | `tool` `account` `from`(原来的「工具:账号」) | 切换账号(`aca restart --as`、界面的 `X`)。普通会话按需把对话记录复制到新账号,在原地继续。Claude router 在新账号上开新一班,不复制上一班的对话记录 |
 | `session.archived` / `session.removed` | 删除的带 `title`;`aca release` 移出 aca 的多一个 `released`(tmux 会话保留) | |
+| `session.historied` | `history_at`(Unix 时间戳,秒) | 会话释放资源后移入历史 |
+| `session.restored` | | 会话从历史恢复到主列表 |
 | `turn.started` | `prompt` | 你发送了一句话。别的 Claude 会话发来的消息、后台任务的通知也会让 Claude 开始一轮,这时也发这一条,`prompt` 是那段话:谁开的这一轮要等这一轮结束才在对话记录里查得到(到时会话的 `prompt` 改回你上一次说的) |
 | `turn.done` | `last`(最后一条回复)`bg`(仍在运行的后台任务数)`secs` `routers`(往来里显示这条结果的 router id 列表,有时才有) `via`（本轮开头的用户消息来自外部渠道时才有） | 一轮结束 |
 | `turn.failed` | `error` `kind`(transient = 限流、过载、连接中断,过一会儿继续多半就好;account = 额度、登录、欠费;fatal = 重试也无效) `routers`(往来里显示这条结果的 router id 列表,有时才有) `via`（本轮开头的用户消息来自外部渠道时才有） | 一轮失败(Codex 不报这个 hook:aca 查看状态时从它的对话记录中读出来补上) |

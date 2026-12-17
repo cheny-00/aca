@@ -114,16 +114,20 @@ fn go(id: &str) -> Res<i32> {
     let term = Term::open(Mode::Pass).retouched(Box::new(lettered(&s, &mut out)));
     let cfg = config::load();
     let (status, last_gen) = loop {
-        let sp = match rex::take_spawn(&s.id) {
-            Some(sp) => sp,
+        let (sp, started) = match rex::take_spawn(&s.id) {
+            Some(sp) => (sp, None),
             None => {
-                let (now, l) = crate::session::relaunch(&cfg, &store.get(id)?)?;
-                Spawned { dir: now.dir.clone(), env: l.env, argv: l.argv }
+                let (dir, l, started) = crate::session::relaunch(&store, &cfg, id)?;
+                (Spawned { dir, env: l.env, argv: l.argv }, Some(started))
             }
         };
         let run_gen =
             runtime::SourceGen::from_pairs(sp.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap_or(runtime::SourceGen::Legacy);
-        let ran = term.run(command(&sp), &s.id, Some(&AGAIN));
+        let ran = term.run_with_start(command(&sp), &s.id, Some(&AGAIN), || {
+            if let Some(started) = started {
+                started();
+            }
+        });
         if AGAIN.swap(false, Ordering::Relaxed) {
             let _ = out.write_all(RESET.as_bytes());
             // Paused for a change in between (another account): wait here for the next command, or end as stopped

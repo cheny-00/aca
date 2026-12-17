@@ -118,14 +118,8 @@ fn watch(out: std::fs::File) {
     mark_gone();
     std::thread::sleep(GRACE);
     // The main thread still hasn't quit: it's stuck (most likely reading 0 bytes forever inside crossterm). Finish up for it:
-    // write an entry, really delete what's due in the trash in a separate process, quit. The input method isn't switched
-    // back: that has to happen on the main thread
+    // write the exit entry. Only the main thread can switch the input method back.
     log_gone(None, None, true);
-    if aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner())
-        && crate::trash::Trash::open(crate::trash::Trash::default_path()).due(aca_core::paths::now())
-    {
-        crate::trash::purge_detached();
-    }
     std::process::exit(0);
 }
 

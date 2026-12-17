@@ -119,18 +119,16 @@ impl App {
         }
     }
 
-    /// y in that box: delete it; the cursor goes to the one after it (the one before, at the end). ^Z brings it back, as it
-    /// undoes an edit: by writing its text again under its key
+    /// Soft delete by id so undo never overwrites an intervening edit.
     pub(super) fn note_gone(&mut self, id: &str, name: &str) {
-        let key = notes::note_key(id);
-        let Some(text) = self.book.text(&key).map(String::from) else { return };
+        let Some(group) = self.book.get(id).map(|n| n.group.clone()) else { return };
         let ids: Vec<String> = self.notes_listed().iter().map(|n| n.id.clone()).collect();
         let at = ids.iter().position(|x| x == id);
         let next = at.and_then(|p| ids.get(p + 1).or_else(|| p.checked_sub(1).and_then(|q| ids.get(q)))).cloned();
         match self.book.bin(id) {
             Ok(()) => {
                 self.note_at = next;
-                self.remember(Undo::Note { key, title: name.to_string(), text });
+                self.remember(Undo::NoteDelete { id: id.into(), name: name.into(), group });
                 self.apply_pins();
                 self.flash(&tr!("已删除笔记「{}」 · ^Z 撤销", "deleted note “{}” · ^Z undoes", clip(name, 16).trim_end()));
             }
@@ -516,29 +514,36 @@ mod tests {
         assert_eq!((names(&app).len(), cur(&app).as_str()), (3, "回放数据"));
     }
 
-    /// A note deleted with d is on the trash page, with the deleted sessions and groups, and Enter there brings it back
+    /// The notebook owns the text. Undo restores by id without rewriting it.
     #[test]
-    fn a_deleted_note_is_on_the_trash_page_and_enter_there_brings_it_back() {
+    fn a_deleted_note_skips_the_history_page_and_ctrl_z_brings_it_back() {
+        let finish_history = |app: &mut App| {
+            let req = app.history.pending.take().unwrap();
+            assert!(req.id.is_none() && app.history.loading);
+            assert!(app.book.store().history_sessions().unwrap().is_empty());
+            app.history_done(req, Ok(history::Data::Cards(vec![])));
+        };
         let mut app = on_notes();
         keys(&mut app, "jj");
         let id = app.note_cur().unwrap().id.clone();
         keys(&mut app, "d");
-        shows(&reader_rows(&mut app, 150, 40), &["删除笔记？", "移入回收站，保留 1 天 · b 恢复"]);
+        shows(&reader_rows(&mut app, 150, 40), &["删除笔记？", "本次界面关闭前可按 ^Z 撤销"]);
         keys(&mut app, "yb");
         assert!(app.modal_open());
-        shows(&reader_rows(&mut app, 150, 40), &["回收站", " ✎ 回放数据  work", "⏎ 恢复"]);
-        shows(&reader_rows(&mut app, 46, 30), &["回收站", " ✎ 回放数据  work"]);
-        press(&mut app, KeyCode::Enter);
+        finish_history(&mut app);
+        shows(&reader_rows(&mut app, 150, 40), &["暂无历史会话"]);
+        shows(&reader_rows(&mut app, 46, 30), &["暂无历史会话"]);
+        press(&mut app, KeyCode::Esc);
         assert!(!app.modal_open());
-        let job = app.take_job().unwrap();
-        assert!(matches!(&job, Job::Restore { item, .. } if item.note.as_ref().is_some_and(|n| n.id == id && n.group == "work")));
-        // What the job does in the registry; done, the note is listed again with the cursor on it
+        assert_eq!(app.undo.last(), Some(&Undo::NoteDelete { id: id.clone(), name: "回放数据".into(), group: "work".into() }));
+        assert_eq!(app.book.store().notes_gone().unwrap()[0].id, id);
         keys(&mut app, "g");
-        app.book.unbin(&id).unwrap();
-        app.job_done(&job, Outcome::Done("已恢复笔记「回放数据」".into()), crate::ui::tests::sessions());
+        ctrl(&mut app, 'z');
+        assert_eq!(app.note_cur().unwrap().id, id);
         assert_eq!((names(&app).len(), cur(&app).as_str(), said(&app)), (3, "回放数据", "已恢复笔记「回放数据」"));
         keys(&mut app, "b");
-        shows(&reader_rows(&mut app, 150, 40), &["回收站为空"]);
+        finish_history(&mut app);
+        shows(&reader_rows(&mut app, 150, 40), &["暂无历史会话"]);
     }
 
     #[test]

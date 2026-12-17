@@ -2217,3 +2217,47 @@ fn multi_backend_dynamic_routing_controls_tern_session_from_tmux_backend() {
             .is_some_and(|s| matches!(s, "stopped" | "exited"))
     });
 }
+
+#[test]
+fn tern_history_lifecycle_releases_block_and_sidebar_undo() {
+    let Some(lab) = Lab::new("history") else { return };
+    let dir = lab.home.join("proj").display().to_string();
+    let id = lab.aca(&["new", "fake", &dir, "-t", "TernHistSession", "-g", "work"]);
+    let (block, runner) = lab.at(&id);
+    wait_for("session started", || lab.lines(&format!("starts-{id}")).len() == 1);
+    assert!(alive(runner) && lab.block(&block).is_some());
+
+    // 1. `aca stop` keeps the stopped placeholder in main `aca ls --json`.
+    lab.aca(&["stop", &id]);
+    wait_for("runner stopped", || !alive(runner));
+    assert!(matches!(lab.row(&id)["state"].as_str(), Some("stopped" | "exited")));
+
+    // 2. `aca history add` closes the Tern block, removes from main list, and lists in History.
+    lab.aca(&["history", "add", &id]);
+    wait_for("Tern block closed on history add", || lab.block(&block).is_none());
+    let main_rows = lab.aca_json(&["ls", "--json"]);
+    assert!(!main_rows.as_array().unwrap().iter().any(|r| r["id"] == id.as_str()), "{main_rows}");
+    let hist_rows = lab.aca_json(&["history", "ls", "--json"]);
+    assert!(hist_rows.as_array().unwrap().iter().any(|r| r["id"] == id.as_str()), "{hist_rows}");
+
+    // 3. `aca start` resumes from History into a new Tern block and clears History.
+    lab.aca(&["start", &id]);
+    wait_for("session restarted from history", || lab.lines(&format!("starts-{id}")).len() == 2);
+    let (block2, runner2) = lab.at(&id);
+    assert!(alive(runner2) && lab.block(&block2).is_some());
+    assert!(!lab.aca_json(&["history", "ls", "--json"]).as_array().unwrap().iter().any(|r| r["id"] == id.as_str()));
+
+    // 4. Tern sidebar `op rm` moves to History, closes block2, returns history undo token; `op undo` restores once.
+    let rm_out = lab.aca_json(&["tern", "op", "rm", "--id", &id]);
+    let undo_token = rm_out["undo"].as_str().expect("sidebar rm must return undo token").to_string();
+    assert!(undo_token.starts_with(&format!("history:{id}:")), "{rm_out}");
+    wait_for("runner2 exited and block2 closed", || !alive(runner2) && lab.block(&block2).is_none());
+    assert!(lab.aca_json(&["history", "ls", "--json"]).as_array().unwrap().iter().any(|r| r["id"] == id.as_str()));
+
+    let _undo_out = lab.aca_json(&["tern", "op", "undo", "--item", &undo_token]);
+    assert!(!lab.aca_json(&["history", "ls", "--json"]).as_array().unwrap().iter().any(|r| r["id"] == id.as_str()));
+    assert!(lab.aca_json(&["ls", "--json"]).as_array().unwrap().iter().any(|r| r["id"] == id.as_str()));
+    // Replaying the consumed undo token must fail.
+    let replay = lab.aca_with(&[], &["tern", "op", "undo", "--item", &undo_token]);
+    assert!(!replay.status.success(), "replaying undo token must fail: {}", out_said(&replay));
+}

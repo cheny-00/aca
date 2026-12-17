@@ -287,16 +287,17 @@ impl BackendAdapter for TernAdapter {
         false
     }
 
-    fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> (Vec<Pane>, HashSet<String>) {
+    fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
         let self_pane = std::env::var("TERN_PANE").ok().filter(|v| !v.is_empty());
-        let (mut panes, viewers) = thread::scope(|s| {
-            let p = s.spawn(|| backend::of(Kind::Tern).panes());
+        let (world, viewers) = thread::scope(|s| {
+            let p = s.spawn(backend::tern::try_world);
             let v = s.spawn(viewer_blocks);
-            (p.join().unwrap_or_default(), v.join().unwrap_or_default())
+            (p.join().unwrap(), v.join().unwrap_or_default())
         });
+        let mut panes = backend::tern::panes_in(&world?, &backend::tern::marks(), &backend::tern::alive);
         filter_hidden_panes(&mut panes, hidden);
         filter_unregistered(&mut panes, self_pane.as_deref(), &viewers);
-        (panes, HashSet::new())
+        Ok((panes, HashSet::new()))
     }
 
     fn lazy_screen_capture(&self) -> bool {

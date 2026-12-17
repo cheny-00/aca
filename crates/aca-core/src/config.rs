@@ -40,13 +40,11 @@
 //!                              # first time in a folder); unset = don't answer for you
 //!
 //! [idle]                       # idle sessions
-//! stop_after = "3h"            # stop after idle this long (the agent exits, the pane stays, marked ☾ in the list;
-//!                              # ⏎ / aca start resumes). Write 30m, 3h, 1d, 1h30m; never or unset = no auto-stop.
+//! stop_after = "3d"            # default idle limit (the agent exits, the pane stays, marked ☾ in the list;
+//!                              # ⏎ / aca start resumes). Write 30m, 3h, 1d, 1h30m or never.
 //!                              # Checked every 5 minutes while the aca interface is open; not stopped: mid-turn,
 //!                              # someone attached, background tasks running, etc. (see session::stop_idle)
-//! remove_after = "30d"         # delete after stopped (■ ☾, archived ones too) and untouched this long; into the trash
-//!                              # like d, b brings it back within a day. never or unset = keep. Pinned ones and ones
-//!                              # with a note are kept (see aca-tui's `App::stale`)
+//! history_after = "7d"         # time stopped before moving to History. Accepts the legacy remove_after key.
 //!
 //! [keys]                       # keys aca binds in tmux itself (no prefix, only caught in aca's sessions;
 //!                              # nothing written to your tmux.conf)
@@ -217,7 +215,7 @@ pub struct Config {
     pub keys: Keys,
     #[serde(deserialize_with = "lenient")]
     pub login: Login,
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "idle_section")]
     pub idle: Idle,
     #[serde(deserialize_with = "lenient")]
     pub router: Router,
@@ -363,24 +361,41 @@ pub fn context_problem_in(text: &str) -> Option<String> {
 pub struct Idle {
     /// Stop after idle this long; kept as written, read by [`Idle::stop_after`] when used
     pub stop_after: Option<toml::Value>,
-    /// Delete after stopped and untouched this long (into the trash); kept as written, read by [`Idle::remove_after`] when used
+    /// Move to history after this much time stopped.
+    pub history_after: Option<toml::Value>,
+    /// Legacy spelling of history_after.
     pub remove_after: Option<toml::Value>,
 }
 
 impl Idle {
+    fn disabled() -> Self {
+        Self { stop_after: Some("never".into()), history_after: Some("never".into()), remove_after: None }
+    }
+
     /// Seconds idle before stopping; no auto-stop = `Ok(None)`, unreadable = Err saying why (nothing is stopped then either)
     pub fn stop_after(&self) -> Result<Option<u64>, String> {
+        if self.stop_after.is_none() {
+            return Ok(Some(3 * 86400));
+        }
         after("stop_after", "3h", &self.stop_after)
     }
 
-    /// Seconds stopped and untouched before deleting; never = `Ok(None)`, unreadable = Err saying why (nothing is deleted then either)
+    pub fn history_after(&self) -> Result<Option<u64>, String> {
+        if self.history_after.is_some() {
+            after("history_after", "7d", &self.history_after)
+        } else if self.remove_after.is_some() {
+            self.remove_after()
+        } else {
+            Ok(Some(7 * 86400))
+        }
+    }
+
     pub fn remove_after(&self) -> Result<Option<u64>, String> {
         after("remove_after", "30d", &self.remove_after)
     }
 
-    /// The first of the two that's written wrong
     fn problem(&self) -> Option<String> {
-        self.stop_after().err().or_else(|| self.remove_after().err())
+        self.stop_after().err().or_else(|| self.history_after().err()).or_else(|| self.remove_after().err())
     }
 }
 
@@ -388,7 +403,7 @@ impl Idle {
 fn after(name: &str, eg: &str, v: &Option<toml::Value>) -> Result<Option<u64>, String> {
     match v {
         None => Ok(None),
-        Some(toml::Value::String(s)) if s.trim().eq_ignore_ascii_case("never") => Ok(None),
+        Some(toml::Value::String(s)) if s.trim().eq_ignore_ascii_case("never") || s.trim() == "0" => Ok(None),
         Some(toml::Value::String(s)) => span(s).map(|n| (n > 0).then_some(n)).ok_or_else(|| {
             crate::tr!(
                 "{name} 应写为 30m、3h、1d、1h30m 或 never,无法识别 \"{s}\"",
@@ -499,8 +514,13 @@ impl TryFrom<toml::Value> for Remote {
     }
 }
 
-/// A wrong `[login]` or `[idle]` counts as unset without dragging the rest down (only a broken file as a whole counts as empty);
-/// [`login_problem`] and [`idle_problem_in`] say what's wrong
+/// A malformed section must not enable the automatic defaults.
+fn idle_section<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Idle, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    Ok(value.try_into().unwrap_or_else(|_| Idle::disabled()))
+}
+
+/// A wrong section counts as unset without dragging the rest down.
 fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
     Ok(toml::Value::deserialize(d)?.try_into().unwrap_or_default())
 }
@@ -593,7 +613,10 @@ pub fn scratch_dir() -> String {
 }
 
 pub fn load() -> Config {
-    std::fs::read_to_string(paths::config_dir().join("config.toml")).map(|t| parse(&t)).unwrap_or_default()
+    match std::fs::read_to_string(paths::config_dir().join("config.toml")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        text => text.ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_else(|| Config { idle: Idle::disabled(), ..Default::default() }),
+    }
 }
 
 /// If config.toml is broken, where. [`load`] stays quiet (hooks mustn't fail because of it); the CLI uses this to mention it
@@ -794,7 +817,7 @@ mod tests {
 
     #[test]
     fn idle_stop_after_is_a_span_with_units_and_a_mistake_there_only_turns_it_off() {
-        assert_eq!(parse("").idle.stop_after(), Ok(None));
+        assert_eq!(parse("").idle.stop_after(), Ok(Some(3 * 86400)));
         assert_eq!(parse("[idle]\nstop_after = \"3h\"\n").idle.stop_after(), Ok(Some(3 * 3600)));
         assert_eq!(parse("[idle]\nstop_after = \" 1H30m \"\n").idle.stop_after(), Ok(Some(5400)));
         assert_eq!(parse("[idle]\nstop_after = \"\"\n").idle.stop_after(), Ok(None));
@@ -810,6 +833,23 @@ mod tests {
         assert!(idle_problem_in("idle = 3\n").is_some());
         assert_eq!(idle_problem_in("[idle]\nstop_after = \"3h\"\n"), None);
         assert_eq!(idle_problem_in("[keys]\nnext = \"\"\n"), None);
+    }
+
+    #[test]
+    fn history_uses_the_legacy_duration_only_when_unset() {
+        assert_eq!(parse("idle = 3").idle.stop_after(), Ok(None));
+        assert_eq!(parse("idle = 3").idle.history_after(), Ok(None));
+        let idle = |text: &str| parse(&format!("[idle]\n{text}\n")).idle;
+        assert_eq!(idle("").history_after(), Ok(Some(7 * 86400)));
+        assert_eq!(idle("remove_after = '2d'").history_after(), Ok(Some(2 * 86400)));
+        assert_eq!(idle("remove_after = 'never'").history_after(), Ok(None));
+        assert_eq!(idle("history_after = '4d'\nremove_after = 'never'").history_after(), Ok(Some(4 * 86400)));
+        for off in ["never", "", "0"] {
+            let i = idle(&format!("stop_after = '{off}'\nhistory_after = '{off}'\nremove_after = '1h'"));
+            assert_eq!((i.stop_after(), i.history_after()), (Ok(None), Ok(None)));
+        }
+        assert!(idle("history_after = 'oops'").problem().unwrap().contains("history_after"));
+        assert!(idle("history_after = '1h'\nremove_after = 3").problem().unwrap().contains("remove_after"));
     }
 
     #[test]

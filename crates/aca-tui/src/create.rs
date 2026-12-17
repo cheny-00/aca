@@ -778,31 +778,15 @@ pub struct Removal {
     pub kids: usize,
 }
 
-/// How the deletion ended up
-#[derive(Clone, Debug, PartialEq)]
-pub enum Removed {
-    /// Registered session: archived (was = already archived; group = its group), into the Trash, really deleted only after 1 day (see
-    /// trash.rs)
-    Archived { was: bool, group: String },
-    /// Pane / plain tmux session: gone
-    Gone,
-}
-
-/// Delete a session. A registered one is archived first (tmux session closed, registration kept), goes into the Trash and is really
-/// deleted only after 1 day, see trash.rs. Claude / Codex conversation logs are untouched.
-/// Other tmux sessions are kill-session'd directly. Waits for the processes in the session to exit cleanly (a few seconds at most),
-/// so it runs in the background (`Job::Remove`)
-pub fn remove(t: &Target, pane: Option<&str>) -> Result<Removed, String> {
+/// Only extra panes and unregistered sessions can be closed directly.
+pub fn remove(t: &Target, pane: Option<&str>) -> Result<(), String> {
     if let Some(pane) = pane {
-        return crate::host::adapter_for_pane(pane).close_pane(pane).map(|()| Removed::Gone);
+        return crate::host::adapter_for_pane(pane).close_pane(pane);
     }
     if t.id.is_empty() {
-        return crate::host::adapter_for_key(&t.name).close_unregistered(&t.name).map(|()| Removed::Gone);
+        return crate::host::adapter_for_key(&t.name).close_unregistered(&t.name);
     }
-    let store = Store::open_scoped()?;
-    let (was, group) = store.get(&t.id).map(|s| (s.archived > 0, s.group)).unwrap_or_default();
-    session::archive(&store, &t.id, true)?;
-    Ok(Removed::Archived { was, group })
+    Err(t!("已登记会话请移入历史", "move registered sessions to History").into())
 }
 
 #[derive(Clone, Debug, PartialEq)]

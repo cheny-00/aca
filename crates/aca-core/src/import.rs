@@ -78,6 +78,7 @@ fn instance(r: &rusqlite::Row) -> rusqlite::Result<(Session, String)> {
                 t => t,
             },
             archived: r.get::<_, i64>(10)? as u64,
+            history: 0,
         },
         r.get::<_, String>(9)?,
     ))

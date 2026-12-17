@@ -34,7 +34,7 @@ impl App {
         }
         // Ctrl+Alt+letter is a key pressed inside a session (aca's own in tmux like Ctrl+Alt+N, and plugin hotkeys): reaching here
         // (the interface opened outside tmux, or a popup open, where tmux doesn't apply bindings) it does nothing. Matched by its
-        // letter alone, Ctrl+Alt+B would open the trash
+        // letter alone, Ctrl+Alt+B would open History
         if k.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
             && matches!(k.code, KeyCode::Char(_))
             && !self.ref_keys.first().is_some_and(|r| key_is(k, *r))
@@ -72,7 +72,7 @@ impl App {
         if matches!(self.confirm, Some(Confirm::Answer { .. })) {
             return self.on_answer_key(k);
         }
-        // Confirm: only y counts, any other key (Enter included) cancels — delete can't be undone, restart interrupts it
+        // Confirm: only y counts, any other key (Enter included) cancels
         if let Some(c) = self.confirm.take() {
             let yes = k.code == KeyCode::Char('y');
             // Any key but y means no: Esc is an explicit no, nothing to say; other keys get a line, in case it was pressed by accident
@@ -82,11 +82,12 @@ impl App {
                 Confirm::Remove(r) if yes => {
                     let t = Target { name: r.name, title: r.title, profile: r.profile, id: r.id };
                     // Remove from the list first, without waiting for the background delete (it waits for the process to exit cleanly)
-                    let running = !t.id.is_empty()
-                        && self.all.iter().any(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile && !s.state.gone());
-                    let job = Job::Remove { t: t.clone(), pane: r.pane.map(|(p, _)| p) };
-                    let running = if running { vec![t.id] } else { vec![] };
-                    self.vanish.push(Vanish { job: job.clone(), until: None, running });
+                    let job = if r.pane.is_none() && !t.id.is_empty() {
+                        Batch::Remove.job(t)
+                    } else {
+                        Job::Remove { t, pane: r.pane.map(|(p, _)| p) }
+                    };
+                    self.vanish.push(Vanish { job: job.clone(), until: None });
                     self.job = Some(job);
                     self.drop_vanished();
                     self.apply_pins();
@@ -101,7 +102,7 @@ impl App {
                     }
                     // Remove the group's sessions from the list first, without waiting for the background stop / delete
                     let job = Job::Group(groups::Act::Delete { profile: g.profile, group: g.group });
-                    self.vanish.push(Vanish { job: job.clone(), until: None, running: g.running });
+                    self.vanish.push(Vanish { job: job.clone(), until: None });
                     self.job = Some(job);
                     self.head = None;
                     self.drop_vanished();
@@ -152,6 +153,9 @@ impl App {
         if self.reader.is_some() {
             return self.on_reader_key(k);
         }
+        if self.history.page.is_some() {
+            return self.on_history_key(k);
+        }
         if self.filtering {
             match k.code {
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => self.filter.push(c),
@@ -167,9 +171,17 @@ impl App {
                     self.filter.clear();
                     self.filtering = false;
                 }
-                KeyCode::Up => return self.move_by(-1),
-                KeyCode::Down => return self.move_by(1),
+                KeyCode::Up | KeyCode::Down => {
+                    self.move_by(if k.code == KeyCode::Up { -1 } else { 1 });
+                    if self.history.hit().is_some() {
+                        self.filtering = false;
+                    }
+                    return;
+                }
                 _ => return,
+            }
+            if self.insert_to.is_none() {
+                self.history.filter(&self.filter);
             }
             self.selected = None;
             self.head = None;
@@ -191,6 +203,23 @@ impl App {
         }
         if let Some(p) = self.pending.take() {
             return self.on_pending_key(p, k);
+        }
+        if self.history.hit().is_some() && !self.on_rail() && !self.off_list() {
+            if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                return;
+            }
+            match k.code {
+                KeyCode::Enter | KeyCode::Char('r' | 'Z' | 'd') => return self.history_action(k.code),
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Esc
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Char('j' | 'k' | 'g' | 'G' | '/' | 'b' | 'q') => {}
+                _ => return,
+            }
         }
         if self.picking() && self.on_pick_key(k) {
             return;
@@ -227,12 +256,12 @@ impl App {
         }
         // Ctrl+letter means only what's listed below (^Z ^S ^G ^L ^N ^R ^E); any other does nothing rather than act as the bare
         // letter: tmux's prefix key Ctrl+B pressed here, where no tmux is in between (the interface opened straight in the terminal,
-        // or in a tmux popup), would open the trash
+        // or in a tmux popup), would open History
         if ctrl && matches!(k.code, KeyCode::Char(c) if !"zsglnre".contains(c)) {
             return;
         }
         // Picking for `aca ui --ref`: only the keys for finding a session and taking it. The key that opened it, held a moment, repeats
-        // into the list as it appears (b, which would open the trash), and nothing here should change a session
+        // into the list as it appears (b, which would open History), and nothing here should change a session
         if self.insert_to.is_some() {
             let pick = matches!(
                 k.code,
@@ -314,6 +343,9 @@ impl App {
             // What's typed lands the highlight on a match: the cursor is in the list from here on
             KeyCode::Char('/') => {
                 self.rail = None;
+                if self.insert_to.is_none() {
+                    self.history.reload(true);
+                }
                 self.filtering = true
             }
             KeyCode::Char('w') => self.cycle_scope(),
@@ -329,7 +361,7 @@ impl App {
             KeyCode::Char('e') if ctrl => self.open_special(),
             KeyCode::Char('d') if self.on_group_row() => self.ask_remove_group(),
             KeyCode::Char('d') => self.ask_remove(),
-            KeyCode::Char('b') => self.open_trash(),
+            KeyCode::Char('b') => self.open_history(),
             KeyCode::Char('p') if self.on_group_row() => {
                 self.on_group(t!("置顶", "pin"));
             }
@@ -427,6 +459,14 @@ impl App {
             }
             return;
         }
+        if let Some(page) = &mut self.history.page {
+            match m.kind {
+                MouseEventKind::ScrollUp => page.step(&self.history.entries, -1),
+                MouseEventKind::ScrollDown => page.step(&self.history.entries, 1),
+                _ => {}
+            }
+            return;
+        }
         if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             if self.modal_open() {
                 return;
@@ -485,7 +525,7 @@ impl App {
                 for &(pos, head, h) in self.drawn.iter().skip(self.disp.offset()) {
                     if m.row < y + h {
                         // From the rail the first click only brings the cursor into the list: no row showed as highlighted
-                        let on = self.list.selected().filter(|_| self.rail.take().is_none());
+                        let on = self.result_pos().filter(|_| self.rail.take().is_none());
                         // Clicking the already highlighted row = Enter (go in); group headers are clickable too, blank rows and the
                         // pinned block's header aren't
                         match (pos, head) {

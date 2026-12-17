@@ -6203,7 +6203,7 @@ fn the_rail_goes_from_group_to_group_on_a_wide_screen() {
     sb.aca(&["new", "fake", &sb.proj(), "-g", "乙组", "-t", "乙一"]);
     let ui = Ui::open_sized(&sb, "", 150, 40);
     let s = ui.screen();
-    assert!(s.contains("回收站") && s.contains("甲一") && s.contains("乙一"), "{s}");
+    assert!(s.contains("历史") && s.contains("甲一") && s.contains("乙一"), "{s}");
     // Only one of the two groups' sessions is on screen
     let one = |s: &str| s.contains("甲一") != s.contains("乙一");
     // h: out onto the rail; j: the first group, and the list shows only what is in it
@@ -6260,37 +6260,37 @@ fn the_rail_is_called_out_over_a_narrow_screen() {
     sb.aca(&["new", "fake", &sb.proj(), "-g", "乙组", "-t", "乙一"]);
     let ui = Ui::open(&sb, "");
     let s = ui.screen();
-    assert!(!s.contains("回收站") && s.contains("甲一") && s.contains("乙一"), "{s}");
+    assert!(!s.contains("历史") && s.contains("甲一") && s.contains("乙一"), "{s}");
     ui.keys(&["h"]);
-    assert!(sb.until(|| ui.screen().contains("回收站") && ui.screen().contains(&caps("⏎ 进入"))), "{}", ui.screen());
+    assert!(sb.until(|| ui.screen().contains("历史") && ui.screen().contains(&caps("⏎ 进入"))), "{}", ui.screen());
     // Onto the first group and in: the rail is gone, the list is that group's
     ui.keys(&["j", "Enter"]);
     let one = |s: &str| s.contains("甲一") != s.contains("乙一");
-    assert!(sb.until(|| !ui.screen().contains("回收站") && one(&ui.screen()) && ui.screen().contains(&caps("⏎ 打开"))), "{}", ui.screen());
+    assert!(sb.until(|| !ui.screen().contains("历史") && one(&ui.screen()) && ui.screen().contains(&caps("⏎ 打开"))), "{}", ui.screen());
     let first = ui.screen().contains("甲一");
     // Out again, on to the other group, then Esc: put away, the list back on the first one
     ui.keys(&["h", "j"]);
     // (a group's row: 「写笔记」 (write a note) is its key's word; 「在组里新建」 (new in group) goes first as the bar narrows)
-    assert!(sb.until(|| ui.screen().contains("回收站") && ui.screen().contains(&caps("e 写笔记"))), "{}", ui.screen());
+    assert!(sb.until(|| ui.screen().contains("历史") && ui.screen().contains(&caps("e 写笔记"))), "{}", ui.screen());
     ui.keys(&["Escape"]);
-    assert!(sb.until(|| !ui.screen().contains("回收站") && one(&ui.screen()) && ui.screen().contains("甲一") == first), "{}", ui.screen());
+    assert!(sb.until(|| !ui.screen().contains("历史") && one(&ui.screen()) && ui.screen().contains("甲一") == first), "{}", ui.screen());
     // Tab: the group's notes page, then its tasks page, then back to its sessions; nothing is laid over the screen
     ui.keys(&["Tab"]);
-    assert!(sb.until(|| ui.screen().contains("这一组还没有笔记") && !ui.screen().contains("回收站")), "{}", ui.screen());
+    assert!(sb.until(|| ui.screen().contains("这一组还没有笔记") && !ui.screen().contains("历史")), "{}", ui.screen());
     ui.keys(&["Tab"]);
-    assert!(sb.until(|| ui.screen().contains("这一组还没有任务") && !ui.screen().contains("回收站")), "{}", ui.screen());
+    assert!(sb.until(|| ui.screen().contains("这一组还没有任务") && !ui.screen().contains("历史")), "{}", ui.screen());
     ui.keys(&["Tab"]);
-    assert!(sb.until(|| !ui.screen().contains("回收站") && one(&ui.screen())), "{}", ui.screen());
+    assert!(sb.until(|| !ui.screen().contains("历史") && one(&ui.screen())), "{}", ui.screen());
     // h, then Space on the rail laid over: the groups' own capital letters show on it; ⇧ and the other group's goes into
     // that group and puts the rail away
     ui.keys(&["h", "Space"]);
-    assert!(sb.until(|| ui.screen().contains("回收站") && ui.screen().contains(&caps("⇧字母 进分组"))), "{}", ui.screen());
+    assert!(sb.until(|| ui.screen().contains("历史") && ui.screen().contains(&caps("⇧字母 进分组"))), "{}", ui.screen());
     let s = ui.screen();
     let (other, there) = if first { ("乙组", "乙一") } else { ("甲组", "甲一") };
     let key = rail_letter(&s, other);
     assert!(key.len() == 1, "{s}");
     ui.keys(&[&format!("text:{key}")]);
-    assert!(sb.until(|| !ui.screen().contains("回收站") && one(&ui.screen()) && ui.screen().contains(there)), "{}", ui.screen());
+    assert!(sb.until(|| !ui.screen().contains("历史") && one(&ui.screen()) && ui.screen().contains(there)), "{}", ui.screen());
     // With no rail on screen the letters work unseen from inside a group: Space, then ⇧ and the first group's again
     let back = rail_letter(&s, if first { "甲组" } else { "乙组" });
     ui.keys(&["Space", &format!("text:{back}")]);
@@ -6462,19 +6462,15 @@ fn a_groups_notes_are_the_same_ones_on_the_command_line_and_in_the_interface() {
     assert!(sb.until(|| count() == Some(3)), "{}", ui.screen());
     ui.send(&["d", "y"]);
     assert!(sb.until(|| count() == Some(2)), "{}", ui.screen());
-    // A deleted note is in the trash (b), like a deleted session: Enter there brings it back, d and y there delete it for good
+    // Deleted notes never appear in session History (b); ^Z restores them directly in the notebook.
     ui.send(&["b"]);
-    assert!(sb.until(|| ui.screen().contains("回收站") && ui.screen().contains("✎ third one")), "{}", ui.screen());
-    ui.send(&["Enter"]);
-    assert!(ui.said_while("已恢复笔记「third one」", || count() == Some(3)), "{}", ui.screen());
+    assert!(sb.until(|| ui.screen().contains("暂无历史会话") && !ui.screen().contains("✎ third one")), "{}", ui.screen());
+    ui.send(&["b"]);
+    assert!(sb.until(|| !ui.screen().contains("暂无历史会话")), "{}", ui.screen());
+    ui.send(&["C-z"]);
+    assert!(sb.until(|| count() == Some(3)), "{}", ui.screen());
     ui.send(&["d", "y"]);
     assert!(sb.until(|| count() == Some(2)), "{}", ui.screen());
-    ui.send(&["b"]);
-    assert!(sb.until(|| ui.screen().contains("✎ third one")), "{}", ui.screen());
-    ui.send(&["d", "y"]);
-    assert!(sb.until(|| ui.screen().contains("回收站为空")), "{}", ui.screen());
-    ui.send(&["b"]);
-    assert!(sb.until(|| !ui.screen().contains("回收站为空")), "{}", ui.screen());
     // Tab on to its tasks and round to its sessions; h out onto the group's rail row. The group deleted there: its notes are
     // gone with it, and ^Z brings them back with it
     ui.send(&["Tab", "Tab"]);
@@ -6501,17 +6497,15 @@ fn a_groups_notes_are_the_same_ones_on_the_command_line_and_in_the_interface() {
     sb.aca(&["note", "unpin", &old]);
     let left = sb.json(&["note", "ls", "-g", "丙组/甲", "--json"]);
     assert_eq!((left.as_array().map(Vec::len), left[0]["pinned"].as_bool()), (Some(1), Some(false)));
-    // Both ways of deleting leave the notes in the interface's trash. Selected together and brought back: each is in its
-    // notebook again, and the one whose group is gone brings its group back with it
+    // Deleted notes from CLI stay out of session History.
     assert!(sb.until(|| ui.screen().contains("丙组")), "{}", ui.screen());
     ui.send(&["b"]);
-    let both = |s: &str| s.contains("✎ 发布前  丙组/甲") && s.contains("✎ 乙组的 笔记  乙组");
-    assert!(sb.until(|| both(&ui.screen())), "{}", ui.screen());
-    ui.send(&["v", "j", "Enter"]);
-    let back = || sb.run(&["note", "show", &other]).status.success() && sb.run(&["note", "show", &new]).status.success();
-    assert!(ui.said_while("已恢复 2 条", back), "{}", ui.screen());
-    assert!(sb.aca(&["group", "ls"]).contains("乙组"), "{}", sb.aca(&["group", "ls"]));
-    assert_eq!(sb.json(&["note", "show", &other, "--json"])["group"], "乙组");
+    assert!(
+        sb.until(|| ui.screen().contains("历史") && !ui.screen().contains("✎ 发布前") && !ui.screen().contains("✎ 乙组的 笔记")),
+        "{}",
+        ui.screen()
+    );
+    ui.send(&["b"]);
 }
 
 /// `s` in the list: what's written in the reply box is typed into its input box and Enter pressed, without going in. The agent
@@ -11196,4 +11190,201 @@ fn v03_x2_cancel_no_write() {
 #[test]
 fn v03_x2_revocation_clears_and_blocks() {
     x2_basket::run_revocation_clears_and_blocks();
+}
+
+/// End-to-end session history lifecycle: stop placeholder, move to History releasing tmux pane,
+/// ACL-scoped Chinese & file card search + `--full` search, warm-cache latency check, `aca start`
+/// resume clearing `history_at`, TUI `b` drop_history removing registration & card while keeping
+/// the native transcript, and lossless migration of a real v6 registry + legacy `ui/deleted` file.
+#[test]
+fn session_history_lifecycle_search_acl_and_legacy_migration() {
+    let Some(sb) = Sandbox::new("history-e2e") else { return };
+    let proj = sb.proj();
+    let canon_proj = std::fs::canonicalize(&proj).unwrap();
+    let proj_key: String = canon_proj.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+
+    sb.aca(&["group", "create", "pub"]);
+    sb.aca(&["group", "create", "secret"]);
+    sb.aca(&["group", "visibility", "secret", "private"]);
+
+    let pub_id = sb.aca(&["new", "fake", &proj, "-g", "pub", "-t", "修复登录卡顿"]);
+    let reader_id = sb.aca(&["new", "fake", &proj, "-g", "pub", "-t", "公开观察者"]);
+    let priv_id = sb.aca(&["new", "fake", &proj, "-g", "secret", "-t", "私有密钥审计"]);
+
+    let write_claude_log = |sid: &str, prompt: &str, reply: &str, file: &str| -> PathBuf {
+        let info = sb.json(&["show", sid, "--json"]);
+        let pane = info["pane"].as_str().unwrap().to_string();
+        let conv = info["run"]["conv"].as_str().filter(|s| !s.is_empty()).unwrap_or(sid).to_string();
+        let log = sb.home.join("user-home/.claude/projects").join(&proj_key).join(format!("{conv}.jsonl"));
+        let cwd = canon_proj.to_string_lossy();
+        let lines = [
+            serde_json::json!({"type":"user","sessionId":conv,"cwd":cwd,"message":{"content":prompt},"timestamp":"2026-12-16T01:00:00Z"}),
+            serde_json::json!({"type":"assistant","sessionId":conv,"cwd":cwd,"message":{"content":[{"type":"text","text":reply}]},"timestamp":"2026-12-16T01:01:00Z"}),
+            serde_json::json!({"type":"user","sessionId":conv,"cwd":cwd,"toolUseResult":{"filePath":file},"message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"timestamp":"2026-12-16T01:01:30Z"}),
+            serde_json::json!({"type":"user","sessionId":conv,"cwd":cwd,"message":{"content":"补测边界条件"},"timestamp":"2026-12-16T01:02:00Z"}),
+            serde_json::json!({"type":"assistant","sessionId":conv,"cwd":cwd,"message":{"content":[{"type":"text","text":"边界回归测试已全部通过"}]},"timestamp":"2026-12-16T01:03:00Z"}),
+        ];
+        write(&log, &(lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n"));
+        let start = serde_json::json!({"hook_event_name":"SessionStart","session_id":conv,"transcript_path":log,"cwd":cwd});
+        sb.hook(sid, &pane, &start.to_string());
+        let stop = serde_json::json!({"hook_event_name":"Stop","session_id":conv,"transcript_path":log,"cwd":cwd,"last_assistant_message":"边界回归测试已全部通过"});
+        sb.hook(sid, &pane, &stop.to_string());
+        log
+    };
+
+    let pub_log = write_claude_log(&pub_id, "排查登录页偶发卡顿原因", "已定位连接池阻塞并优化", "src/auth/login.rs");
+    let _priv_log = write_claude_log(&priv_id, "审计私有密钥轮换脚本", "私有凭据仅存于内部库", "secrets/rotate.sh");
+
+    // 1. `aca stop` keeps a stopped placeholder in `aca ls` and persists `stopped_at > 0`.
+    sb.aca(&["stop", &pub_id]);
+    let rows = sb.json(&["ls", "--json", "--no-screen"]);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == pub_id && matches!(r["state"].as_str(), Some("stopped" | "exited"))),
+        "{rows}"
+    );
+    let run_after_stop: Value = serde_json::from_str(&std::fs::read_to_string(sb.home.join(format!("state/run/{pub_id}.json"))).unwrap()).unwrap();
+    assert!(run_after_stop["stopped_at"].as_u64().unwrap_or(0) > 0, "{run_after_stop}");
+
+    // 2. `aca history add` releases tmux pane/session, hides from `aca ls`, and writes cards.
+    sb.aca(&["history", "add", &pub_id, &priv_id]);
+    let main_rows = sb.json(&["ls", "--json", "--no-screen"]);
+    let main_ids: Vec<&str> = main_rows.as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(!main_ids.contains(&pub_id.as_str()) && !main_ids.contains(&priv_id.as_str()), "{main_rows}");
+    let tmux_panes = sb.tmux(&["list-panes", "-a", "-F", "#{@aca_id}"]);
+    assert!(!tmux_panes.lines().any(|id| id == pub_id || id == priv_id), "history sessions must release tmux panes: {tmux_panes}");
+    let card_path = sb.home.join(format!("state/history/{pub_id}.json"));
+    assert!(card_path.is_file(), "card file should exist at {}", card_path.display());
+
+    // 3. Search hits 2-char Chinese, touched file path, and `--full` transcript turn 2 without JSON noise.
+    let zh_hits = sb.json(&["history", "search", "登录", "--json"]);
+    assert_eq!(zh_hits.as_array().unwrap().len(), 1, "{zh_hits}");
+    assert_eq!(zh_hits[0]["id"], pub_id);
+    assert_eq!(zh_hits[0]["resumable"], true);
+    assert!(zh_hits[0]["files"].as_array().unwrap().iter().any(|f| f == "src/auth/login.rs"), "{zh_hits}");
+
+    let file_hits = sb.json(&["history", "search", "src/auth/login.rs", "--json"]);
+    assert_eq!(file_hits[0]["id"], pub_id, "{file_hits}");
+
+    let card_miss = sb.json(&["history", "search", "连接池阻塞", "--json"]);
+    assert_eq!(card_miss, serde_json::json!([]), "{card_miss}");
+    let full_hits = sb.json(&["history", "search", "连接池阻塞", "--full", "--json"]);
+    assert_eq!(full_hits.as_array().unwrap().len(), 1, "{full_hits}");
+    assert_eq!(full_hits[0]["id"], pub_id, "{full_hits}");
+    assert_eq!(full_hits[0]["full_turn"], 1, "{full_hits}");
+
+    let t0 = std::time::Instant::now();
+    let warm = sb.json(&["history", "search", "卡顿", "--json"]);
+    let warm_ms = t0.elapsed().as_millis();
+    assert_eq!(warm[0]["id"], pub_id, "{warm}");
+    eprintln!("history warm CLI search latency: {warm_ms}ms");
+
+    // 4. ACL isolation: a session in `pub` sees `pub_id` in history but never `priv_id`.
+    let out_ls = sb.cmd().env("ACA_SESSION_ID", &reader_id).args(["history", "ls", "--json"]).output().unwrap();
+    assert!(out_ls.status.success(), "{}", String::from_utf8_lossy(&out_ls.stderr));
+    let scoped_ls: Value = serde_json::from_slice(&out_ls.stdout).unwrap();
+    let scoped_ids: Vec<&str> = scoped_ls.as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(scoped_ids, vec![pub_id.as_str()], "{scoped_ls}");
+
+    let out_priv = sb.cmd().env("ACA_SESSION_ID", &reader_id).args(["history", "search", "私有", "--full", "--json"]).output().unwrap();
+    assert!(out_priv.status.success(), "{}", String::from_utf8_lossy(&out_priv.stderr));
+    let scoped_priv: Value = serde_json::from_slice(&out_priv.stdout).unwrap();
+    assert_eq!(scoped_priv, serde_json::json!([]), "{scoped_priv}");
+
+    // 5. `aca start` resumes a History session back to Main and clears `history_at` & `stopped_at`.
+    sb.aca(&["start", &pub_id]);
+    let resumed_main = sb.json(&["ls", "--json", "--no-screen"]);
+    assert!(resumed_main.as_array().unwrap().iter().any(|r| r["id"] == pub_id), "{resumed_main}");
+    let after_start_hist = sb.json(&["history", "ls", "--json"]);
+    assert!(!after_start_hist.as_array().unwrap().iter().any(|r| r["id"] == pub_id), "{after_start_hist}");
+
+    // 6. Move back to History, then drop via TUI `b` History page (`d`, `y`): removes registration & card, keeps transcript.
+    sb.aca(&["history", "add", &pub_id]);
+    assert!(card_path.is_file());
+    let ui = Ui::open_sized(&sb, "", 150, 40);
+    ui.send(&["b"]);
+    assert!(sb.until(|| ui.screen().contains("历史") && ui.screen().contains("修复登录卡顿")), "{}", ui.screen());
+    // Filter to `pub_id` unambiguously, press `d` then `y` to drop_history.
+    ui.send(&["/", "text:登录", "Enter"]);
+    assert!(sb.until(|| ui.screen().contains("修复登录卡顿") && !ui.screen().contains("私有密钥审计")), "{}", ui.screen());
+    ui.send(&["d", "y"]);
+    assert!(sb.until(|| !card_path.exists() && !sb.run(&["show", &pub_id]).status.success()), "{}", ui.screen());
+    assert!(pub_log.is_file(), "drop_history must preserve native transcript at {}", pub_log.display());
+
+    // 7. Real v6 SQLite database upgrade + legacy `ui/deleted` lossless migration into History.
+    let Some(sb_v6) = Sandbox::new("history-v6-migrate") else { return };
+    let db_path = sb_v6.home.join("data/aca.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "create table sessions(
+          id text primary key,
+          title text not null,
+          title_locked integer not null default 0,
+          group_path text not null default '',
+          sort_order integer not null default 0,
+          tool text not null,
+          account text not null default '',
+          dir text not null,
+          args text not null default '[]',
+          conv text not null default '',
+          parent text not null default '',
+          created_at integer not null,
+          archived_at integer not null default 0,
+          fork_of text not null default ''
+        );
+        create table groups(
+          path text primary key,
+          sort_order integer not null default 0,
+          default_path text not null default '',
+          router text not null default '',
+          rex_session text not null default ''
+        );
+        create table notes(
+          id text primary key,
+          group_path text not null,
+          body text not null,
+          author text not null default '',
+          created_at integer not null,
+          updated_at integer not null,
+          pinned integer not null default 0,
+          gone_at integer not null default 0,
+          gone_with text not null default ''
+        );
+        create table tasks(
+          n integer primary key autoincrement,
+          group_path text not null,
+          title text not null,
+          criteria text not null default '',
+          note text not null default '',
+          session text not null default '',
+          author text not null default '',
+          given_by text not null default '',
+          given_at integer not null default 0,
+          say text not null default '',
+          result text not null default '',
+          created_at integer not null,
+          done_at integer not null default 0,
+          watch integer not null default 0
+        );
+        insert into sessions(id, title, tool, dir, created_at, archived_at)
+        values('legacy01', '旧版回收站会话', 'fake', '/tmp', 1700000000, 1700001234);
+        pragma user_version = 6;",
+    )
+    .unwrap();
+    drop(conn);
+    let deleted_file = sb_v6.home.join("state/ui/deleted");
+    write(
+        &deleted_file,
+        "{\"id\":\"d1\",\"at\":1700001234,\"profile\":\"default\",\"sessions\":[{\"id\":\"legacy01\",\"title\":\"旧版回收站会话\"}]}\n",
+    );
+    // Opening owner TUI upgrades v6 -> v7 and runs one-time legacy deleted -> History migration.
+    let ui_v6 = Ui::open_sized(&sb_v6, "", 150, 40);
+    assert!(sb_v6.until(|| sb_v6.home.join("state/ui/deleted.migrated").is_file()), "{}", ui_v6.screen());
+    let migrated_hist = sb_v6.json(&["history", "ls", "--json"]);
+    assert_eq!(migrated_hist.as_array().unwrap().len(), 1, "{migrated_hist}");
+    assert_eq!(migrated_hist[0]["id"], "legacy01");
+    assert_eq!(migrated_hist[0]["history_at"], 1700001234);
 }

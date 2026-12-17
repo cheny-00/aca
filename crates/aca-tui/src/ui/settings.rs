@@ -70,6 +70,7 @@ pub(super) struct Settings {
     group_dir: String,
     /// Empty = not set
     scratch_dir: String,
+    idle: aca_core::config::Idle,
     bad: Vec<String>,
     accts: Vec<crate::accounts::Account>,
     /// Rows added by features, asked for on open
@@ -210,6 +211,7 @@ impl App {
             ime: (self.ime_auto)(),
             group_dir: (self.new_group_dir)(),
             scratch_dir: words::tilde(&(self.scratch_dir)()),
+            idle: aca_core::config::load().idle,
             bad,
             accts: (self.accounts_lister)(),
             extra: self.setting_rows.iter().map(|r| ExtraRow { key: r.key(), name: r.name(), value: r.value(), mark: r.mark() }).collect(),
@@ -524,6 +526,20 @@ fn settings_lines(s: &Settings, w: usize) -> Vec<Line<'static>> {
                 let right = if mark.is_empty() { vec![] } else { vec![Span::styled(mark, theme::faint())] };
                 body.push(pad(spread(left, right, w), i == s.sel));
             }
+            let span = |duration: Result<Option<u64>, String>, v: Option<&toml::Value>, default: &str| match duration {
+                Ok(Some(_)) => v.and_then(toml::Value::as_str).unwrap_or(default).trim().to_string(),
+                Ok(None) => "never".into(),
+                Err(_) => t!("配置无效，已停用", "invalid, disabled").into(),
+            };
+            let stop = span(s.idle.stop_after(), s.idle.stop_after.as_ref(), "3d");
+            let history = span(s.idle.history_after(), s.idle.history_after.as_ref().or(s.idle.remove_after.as_ref()), "7d");
+            for text in [
+                tr!("[idle] stop_after = {stop}（空闲后停止）", "[idle] stop_after = {stop} (idle)"),
+                tr!("history_after = {history}（停止后移入历史）", "history_after = {history} (time stopped)"),
+                t!("兼容旧键 remove_after", "Also accepts legacy remove_after").into(),
+            ] {
+                body.extend(wrap_width(&text, w).into_iter().map(|l| Line::styled(l, dim())));
+            }
             body.push(Line::raw(""));
             body.push(keys_line_help(&crate::sheet::foot(&s.keys()), vec![], w));
         }
@@ -638,6 +654,19 @@ mod tests {
                 vec![acct(Agent::Claude, "work", "~/.claude-work"), acct(Agent::Codex, "cx", "~/.codex-cx")]
             },
         )
+    }
+
+    #[test]
+    fn idle_settings_show_defaults_and_the_legacy_history_key() {
+        let mut s = settings_app().load_settings(SetPage::Main, 0);
+        let render = |s: &Settings| settings_lines(s, 88).into_iter().map(|l| l.to_string()).collect::<String>();
+        s.idle = Default::default();
+        let text = render(&s);
+        assert!(text.contains("stop_after = 3d") && text.contains("history_after = 7d") && text.contains("remove_after"));
+        s.idle.remove_after = Some("5d".into());
+        assert!(render(&s).contains("history_after = 5d"));
+        s.idle.history_after = Some("never".into());
+        assert!(render(&s).contains("history_after = never"));
     }
 
     #[test]

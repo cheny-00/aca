@@ -13,7 +13,6 @@
 //!   ([`offered`]).
 //! - `aca tern info <id>` and `diff <id>`: the inspector and working tree. `reply <id> <token> <number>` answers a
 //!   displayed offer, `reply <id>` reads ordinary text from stdin. Run on the row's backend, as for `output`.
-//! - `aca tern trash`: restorable sessions and groups, newest first. Use `op undo --item ID` to restore one.
 //! - `aca tern next [--from PANE]`: visit the next waiting session across both backends.
 //! - `aca tern go <id> [--from PANE]`: starts it when it isn't running, has Tern show it, and counts it as seen. One that
 //!   runs in tmux is shown as it runs there, nothing restarted: the block that runs a tmux client (`--from`, the one you
@@ -1110,15 +1109,6 @@ fn group_home(w: &World, g: &str) -> Option<String> {
     w.rows.iter().filter(|r| r.group == g && !r.dir.is_empty()).max_by_key(|r| r.active).map(|r| r.dir.clone())
 }
 
-fn trash_list() -> Res<Value> {
-    use crate::trash::Trash;
-    let store = Store::open_scoped()?;
-    let mut trash = Trash::open(Trash::default_path());
-    trash.retain_visible(&store)?;
-    let items = trash.items(paths::now());
-    Ok(Value::Array(items.iter().map(|i| json!({ "id": i.id, "label": i.name(), "at": i.at, "count": i.taken() })).collect()))
-}
-
 fn pin(args: &[String]) -> Res<Value> {
     let w = load()?;
     let row = here_row(&w, args)?;
@@ -1281,21 +1271,57 @@ fn switch(args: &[String]) -> Res<Value> {
     Ok(json!({ "id": r.id, "title": r.title, "to": done.to, "copied": done.copied, "note": done.note }))
 }
 
-/// What the sidebar does to a session or a group, done as aca's own interface does it ([`ops::run`]): `rename --id ID --to
-/// TITLE`, `read|unread --id ID`, `move --id ID --to GROUP`, `stop --id ID`, `restart --id ID`, `rm --id ID` (to the trash), `order --id ID --by ID
-/// [--after]`, `group-new --group G`, `group-edit --group G --to NAME [--dir DIR]`, `group-rm --group G` (to the trash, with
-/// its subgroups and sessions), `group-order --group G --by G [--after]`, and `undo --item ITEM` (brings a trash entry back).
-/// Prints `msg`, what was done, and for what went to the trash `undo`, its entry for `undo --item`
+/// Sidebar requests run in separate processes. Only a random handle crosses the CLI boundary.
+fn group_undo_path(key: &str) -> Res<PathBuf> {
+    if key.len() != 36 || !key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err(t!("无效的分组撤销凭据", "invalid group undo token").into());
+    }
+    Ok(paths::state_dir().join("ui/group-undo").join(key))
+}
+
+fn undo_op(store: &Store, item: &str) -> Res<Value> {
+    let invalid = || t!("撤销凭据无效或已使用", "invalid or already used undo token").to_string();
+    if let Some((id, token)) = item.strip_prefix("history:").and_then(|s| s.split_once(':')) {
+        if id.is_empty() || token.is_empty() || store.get(id)?.id != id {
+            return Err(invalid());
+        }
+        session::from_history(store, id, Some(token))?;
+        return Ok(json!({ "msg": tr!("已恢复会话 {id}", "restored session {id}") }));
+    }
+    let key = item.strip_prefix("group:").ok_or_else(invalid)?;
+    let path = group_undo_path(key)?;
+    let file = File::open(&path).map_err(|_| invalid())?;
+    file.try_lock().map_err(|_| invalid())?;
+    if !path.exists() {
+        return Err(invalid());
+    }
+    let (caller, snapshot): (Option<String>, crate::groups::Deleted) = serde_json::from_reader(&file).map_err(|_| invalid())?;
+    if caller.as_deref() != store.caller_id() || snapshot.undo_key != key {
+        return Err(invalid());
+    }
+    let msg = crate::groups::restore(store, &snapshot)?;
+    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    Ok(json!({ "msg": msg }))
+}
+
+/// Run the same jobs as the TUI. Successful removals return an opaque item for `undo --item`.
 fn op(args: &[String]) -> Res<Value> {
     use crate::groups::Act;
     use crate::ops::{Job, Outcome, Target};
-    use crate::trash::Trash;
     let store = Store::open_scoped()?;
     let (verb, rest) = args.split_first().map(|(v, r)| (v.as_str(), r)).unwrap_or(("", &[]));
-    let need = |name: &str| opt(rest, name).ok_or_else(|| tr!("需要 {name}", "needs {name}"));
     let after = rest.iter().any(|a| a == "--after");
     let profile = crate::data::REGISTERED.to_string();
-    // Older sidebar callers do not pass an owner. Resolve again before stopping or archiving.
+    let positional = verb == "rm" && rest.first().is_some_and(|v| !v.starts_with('-'));
+    let normalized;
+    let rest = if positional {
+        normalized = [vec!["--id".to_string()], rest.to_vec()].concat();
+        &normalized[..]
+    } else {
+        rest
+    };
+    let need = |name: &str| opt(rest, name).ok_or_else(|| tr!("需要 {name}", "needs {name}"));
+    // Older sidebar callers do not pass an owner. Resolve again before stopping or moving.
     if matches!(verb, "stop" | "restart" | "rm") && backend::get().kind() == tern::KIND {
         let id = store.get(&need("--id")?)?.id;
         let away = backend::in_tmux().contains(&id);
@@ -1347,7 +1373,7 @@ fn op(args: &[String]) -> Res<Value> {
             Job::Stop { t }
         }
         "restart" => Job::Restart { t: target()?, force: false },
-        "rm" => Job::Remove { t: target()?, pane: None },
+        "rm" => Job::ToHistory { t: target()?, mode: session::HistoryMode::Manual },
         "order" => {
             let t = target()?;
             let by = need("--by")?;
@@ -1379,7 +1405,7 @@ fn op(args: &[String]) -> Res<Value> {
         }
         "group-rm" => {
             let group = need("--group")?;
-            store.check_group_remove(&group)?;
+            store.can_remove_group_to(&group)?;
             // Refuse before touching any sibling if this window cannot archive the whole group.
             let away = backend::in_tmux();
             if store.sessions(false)?.iter().any(|s| crate::groups::within(&s.group, &group) && away.contains(&s.id)) {
@@ -1406,17 +1432,7 @@ fn op(args: &[String]) -> Res<Value> {
                 .map_err(|_| tr!("可见性只能是 share 或 private:{to}", "visibility must be share or private: {to}"))?;
             Job::Group(Act::Visibility { group, visibility })
         }
-        "undo" => {
-            let id = need("--item")?;
-            let mut trash = Trash::open(Trash::default_path());
-            trash.retain_visible(&store)?;
-            let item = trash
-                .get(&id)
-                .filter(|item| !item.expired(paths::now()))
-                .cloned()
-                .ok_or_else(|| tr!("回收站里没有 {id}", "no {id} in the trash"))?;
-            Job::Restore { item: Box::new(item), start: vec![] }
-        }
+        "undo" => return undo_op(&store, &need("--item")?),
         _ => {
             return Err(tr!(
                 "aca tern op rename | move | read | unread | stop | restart | rm | order | group-new | group-edit | group-rm | group-order | group-visibility | undo",
@@ -1425,17 +1441,20 @@ fn op(args: &[String]) -> Res<Value> {
         }
     };
     match crate::ops::run(&job) {
-        Outcome::Done(msg) | Outcome::Made { msg, .. } | Outcome::Handed { msg, .. } => {
-            if let Job::Restore { item, .. } = &job {
-                let _ = Trash::open(Trash::default_path()).forget(&item.id);
-            }
-            Ok(json!({ "msg": msg }))
+        Outcome::Done(msg) | Outcome::Made { msg, .. } | Outcome::Handed { msg, .. } => Ok(json!({ "msg": msg })),
+        Outcome::Historied { msg, moved } => {
+            let Some((t, _, token)) = moved.first() else { return Err(t!("会话未移入历史", "session not moved to History").into()) };
+            Ok(json!({ "msg": msg, "undo": format!("history:{}:{token}", t.id) }))
         }
-        // Gone to the trash, as d does in aca's interface: kept there so it can come back
-        Outcome::Binned { msg, item } => {
-            let undo = item.id.clone();
-            Trash::open(Trash::default_path()).add(*item).map_err(|e| tr!("已删除,但未能记入回收站:{e}", "deleted, but the trash didn't record it: {e}"))?;
-            Ok(json!({ "msg": msg, "undo": undo }))
+        Outcome::GroupDeleted { msg, snapshot } => {
+            let path = group_undo_path(&snapshot.undo_key)?;
+            let text = serde_json::to_string(&(store.caller_id(), &snapshot)).map_err(|e| e.to_string())?;
+            if let Err(e) = paths::write_private(&path, &text) {
+                let restored = crate::groups::restore(&store, &snapshot)
+                    .unwrap_or_else(|error| tr!("恢复分组失败:{error}", "group restore failed: {error}"));
+                return Err(tr!("无法保存撤销凭据:{e} · {restored}", "couldn't save undo token: {e} · {restored}"));
+            }
+            Ok(json!({ "msg": msg, "undo": format!("group:{}", snapshot.undo_key) }))
         }
         Outcome::Failed(e) => Err(e),
         Outcome::Many(_) => Ok(json!({ "msg": "" })),
@@ -1730,7 +1749,6 @@ pub fn run(args: &[String]) -> i32 {
             Ok(()) => return 0,
             Err(e) => Err(e),
         },
-        "trash" => trash_list(),
         "info" | "reply" | "diff" => inspect(verb, rest),
         "go" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| go(id, &opt(rest, "--from").unwrap_or_default())),
         "hop" => rest.first().ok_or_else(|| tr!("需要会话 id", "needs a session id")).and_then(|id| hop(id)),
@@ -1748,8 +1766,8 @@ pub fn run(args: &[String]) -> i32 {
         "op" => op(rest),
         "context" => context_cmd(rest),
         _ => Err(tr!(
-            "aca tern jump | visit <格子> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
-            "aca tern jump | visit <block> | next | tui | bridge | trash | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
+            "aca tern jump | visit <格子> | next | tui | bridge | info <id> | reply <id> | diff <id> | go <id> [--from <格子>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <格子> | handoff [--to …] | switch [--to …] | op … | context …",
+            "aca tern jump | visit <block> | next | tui | bridge | info <id> | reply <id> | diff <id> | go <id> [--from <block>] | hop <id> | take <id>… | take --all | menu | accounts [move ID up|down] | ime | new <TOOL[:ACCOUNT]> | pin | adopt | ref | cite <id> --into <block> | handoff [--to …] | switch [--to …] | op … | context …"
         )),
     };
     match out {
@@ -1772,6 +1790,82 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_history_tokens_and_group_snapshots_round_trip_once() {
+        if crate::host::isolated_history() {
+            return;
+        }
+        let store = Store::open_scoped().unwrap();
+        let add = |id: &str, group: &str, history, archived| {
+            store
+                .insert(&aca_core::store::Session {
+                    id: id.into(),
+                    title: id.into(),
+                    group: group.into(),
+                    tool: "shell".into(),
+                    dir: "/".into(),
+                    history,
+                    archived,
+                    created: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        let call = |args: &[&str]| op(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let undo = |item: &str| call(&["undo", "--item", item]);
+        add("one", "work", 0, 0);
+        let first = call(&["rm", "one"]).unwrap();
+        let token = first["undo"].as_str().unwrap();
+        assert_eq!(token, format!("history:one:{}", aca_core::runtime::load("one").history_token));
+        assert!(store.get("one").unwrap().history > 0);
+        assert!(undo("history:one:wrong").is_err());
+        undo(token).unwrap();
+        assert_eq!(store.get("one").unwrap().history, 0);
+        let second = call(&["rm", "--id", "one"]).unwrap();
+        assert_ne!(first["undo"], second["undo"]);
+        assert!(undo(token).is_err());
+        assert!(store.get("one").unwrap().history > 0);
+        undo(second["undo"].as_str().unwrap()).unwrap();
+
+        let group = "work/sub";
+        let remove = || call(&["group-rm", "--group", group]);
+        add("new", group, 0, 0);
+        add("was", "work/sub/nested", 42, 0);
+        add("archived", "work/sub/nested", 0, 8);
+        let note = store.note_add("work/sub/nested", "original", "").unwrap();
+        store.group_set_dir(group, "/tmp").unwrap();
+        store.group_order(group, 17).unwrap();
+        store.group_set_visibility("work/sub/nested", aca_core::acl::Visibility::Private).unwrap();
+        assert!(remove().unwrap_err().contains("private"));
+        assert_eq!(store.get("new").unwrap().history, 0);
+        assert_eq!(store.notes().unwrap(), std::slice::from_ref(&note));
+        store.group_set_visibility("work/sub/nested", aca_core::acl::Visibility::Share).unwrap();
+        let result = remove().unwrap();
+        let item = result["undo"].as_str().unwrap();
+        assert!(item.starts_with("group:"));
+        assert!(store.notes().unwrap().is_empty());
+        assert!(store.groups().unwrap().iter().all(|g| !crate::groups::within(&g.path, group)));
+        for id in ["new", "was", "archived"] {
+            assert_eq!(store.get(id).unwrap().group, "work");
+        }
+        assert!(store.get("new").unwrap().history > 0);
+        assert_eq!(store.get("was").unwrap().history, 42);
+        assert_eq!(store.get("archived").unwrap().archived, 8);
+        assert!(undo("group:../../bad").is_err());
+        undo(item).unwrap();
+        assert!(undo(item).is_err());
+        let g = store.groups().unwrap().into_iter().find(|g| g.path == group).unwrap();
+        assert_eq!((g.order, g.default_path.as_str()), (17, "/tmp"));
+        assert_eq!(store.notes().unwrap(), [note]);
+        assert_eq!(store.get("new").unwrap().group, group);
+        assert_eq!(store.get("new").unwrap().history, 0);
+        assert_eq!(store.get("was").unwrap().group, "work/sub/nested");
+        assert_eq!(store.get("was").unwrap().history, 42);
+        assert_eq!(store.get("archived").unwrap().archived, 8);
+        assert_eq!(store.get("archived").unwrap().group, "work/sub/nested");
+        assert!(!paths::state_dir().join("ui/deleted").exists());
+    }
 
     #[test]
     fn a_pending_choice_expires_on_option_or_question_generation_change() {

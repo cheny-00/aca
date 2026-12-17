@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod context;
 pub mod dialog;
+pub mod history;
 pub mod limits;
 pub mod paths;
 pub mod slots;
@@ -12,6 +13,7 @@ pub mod subagent;
 pub mod trace;
 pub mod trace_claude;
 pub mod trace_codex;
+mod transcript;
 pub mod usage;
 pub mod words;
 pub mod workdir;

@@ -86,6 +86,10 @@ impl Notes {
         self.map = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     }
 
+    pub(crate) fn into_map(self) -> std::collections::HashMap<String, String> {
+        self.map.into_iter().collect()
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.map.get(key).map(String::as_str)
     }

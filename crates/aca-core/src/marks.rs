@@ -29,6 +29,19 @@ fn ui_file(name: &str) -> PathBuf {
     paths::state_dir().join("ui").join(name)
 }
 
+/// A missing UI file is normal. Unreadable pins or notes must block automatic cleanup.
+pub(crate) fn pinned_or_noted(id: &str) -> bool {
+    match std::fs::read_to_string(ui_file("pinned")) {
+        Ok(text) if text.lines().any(|line| line.trim() == id) => return true,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return true,
+        _ => {}
+    }
+    match std::fs::read_to_string(ui_file("notes")) {
+        Ok(text) => serde_json::from_str::<BTreeMap<String, String>>(&text).map_or(true, |notes| notes.contains_key(id)),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mark {
     /// Seen at this time
@@ -209,7 +222,7 @@ fn run_dir_for(read_path: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Strictly reads `id`'s legacy mark from `ui/read` without modifying the file; missing file yields `Ok(None)`.
-fn read_legacy_mark(id: &str) -> Res<Option<Mark>> {
+pub(crate) fn read_legacy_mark(id: &str) -> Res<Option<Mark>> {
     let path = ui_file("read");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

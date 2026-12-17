@@ -63,11 +63,13 @@ impl BackendAdapter for RexAdapter {
         (pane.session.clone(), if own_title.is_empty() { pane.session.clone() } else { own_title.to_string() })
     }
 
-    fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> (Vec<Pane>, HashSet<String>) {
-        let mut panes = backend::of(Kind::Rex).panes();
+    fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
+        let world = backend::rex::read_world(true)?;
+        let mut panes = backend::rex::panes_in(&world, &backend::rex::marks(), &backend::rex::alive);
         filter_hidden_panes(&mut panes, hidden);
-        let attached = crate::data::humans(&backend::of(Kind::Rex).clients());
-        (panes, attached)
+        let attached =
+            panes.iter().filter(|p| world.clients.iter().any(|c| c.session_ids.contains(&p.space))).map(|p| p.sid.clone()).collect();
+        Ok((panes, attached))
     }
 
     fn remove_unregistered_note(&self) -> &'static str {

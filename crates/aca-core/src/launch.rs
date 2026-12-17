@@ -31,7 +31,7 @@ pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backen
     let (agent, mut tool) = of(cfg, s)?;
     let layer = account(cfg, &*agent, &s.account)?;
     let store = crate::store::Store::open()?;
-    let role = store.router_role(&s.id)?;
+    let role = store.start_role(s)?;
     let claude_role = role.filter(|_| agent.name() == "claude");
     if claude_role.is_some() {
         crate::router::check_account(cfg, agent.name(), &s.account)?;

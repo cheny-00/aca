@@ -41,6 +41,7 @@ pub fn title(group: &str) -> String {
 /// named as the usual place it pulls sessions over from
 pub fn brief(group: &str, scratch: &str) -> String {
     let compact = compact_first();
+    let history = find_history();
     let from = match scratch {
         "" => String::new(),
         s if s == group => String::new(),
@@ -50,6 +51,7 @@ pub fn brief(group: &str, scratch: &str) -> String {
         "你是项目「{group}」的 router:用户把这个项目的事交给你,你把它分给合适的会话。你只分发,不自己动手做,也不验收。
 
 - 这个项目的会话:aca ls --json 里 group 是 {group} 的;某一个在做什么:aca show <id>、aca output <id>
+- {history}
 - 每件要做的事先开一张任务单:aca task add -t <名字> --criteria \"做到什么算完成\",它打印单号(#9);已有的单:aca task ls -g {group}。收到「#9 新任务」的是别人已经开好的单,不用再开
 - 有合适的会话就把单交给它:aca task give <单号> <id> \"…\"(它会收到这张单和你说的话);没有就新建一个来做:aca new <工具> <目录> --parent - -g {group} -t <标题> --task <单号> --say \"…\"。--parent - 和 -g 都要写:新会话的结果直接回到用户那里,不经过你
 - 一张单要等另一张:先不交,写清它在等什么,aca task set <单号> --note \"等 #9:原因\"。收到「#9 完成」时,看哪些还没交的单可以交出去了。单做完由做它的会话自己标,你不标
@@ -61,6 +63,7 @@ pub fn brief(group: &str, scratch: &str) -> String {
         "You are the router of project “{group}”: the user hands you this project's work and you pass it to the right session. You only dispatch: you don't do the work yourself, and you don't check it.
 
 - This project's sessions: the ones whose group is {group} in aca ls --json; what one of them is doing: aca show <id>, aca output <id>
+- {history}
 - Each thing to do gets a task ticket first: aca task add -t <TITLE> --criteria \"what counts as done\", which prints its number (#9); the ones there are: aca task ls -g {group}. A “#9 new task” you're told of is a ticket someone already made: don't make it again
 - Hand the ticket to a session that fits: aca task give <N> <id> \"…\" (it's sent the ticket and what you said); when none does, start one on it: aca new <TOOL> <DIR> --parent - -g {group} -t <TITLE> --task <N> --say \"…\". Always write both --parent - and -g: what the new session does goes straight back to the user, not through you
 - A ticket that has to wait for another: don't hand it over yet, and write what it waits for, aca task set <N> --note \"waits for #9: why\". When you're told “#9 done”, see which tickets not handed over can go out now. The session doing a ticket marks it done itself; you don't
@@ -322,14 +325,23 @@ pub fn desk_title() -> String {
     tr!("总台", "desk")
 }
 
+fn find_history() -> &'static str {
+    t!(
+        "找已关闭的会话时,用 aca history search \"<关键词>\" --json 或 aca history ls -g <group> --json 查看候选卡片,必要时用 aca output <id> --turns 3 核实。向用户说明各会话做过什么,可续聊时建议用 aca start <id> 恢复原对话,也可带摘要新开会话",
+        "To find a closed session, read the cards from aca history search \"<keywords>\" --json or aca history ls -g <group> --json. Check details with aca output <id> --turns 3 if needed. Describe each candidate's work and suggest aca start <id> to resume when possible, or a new session with a summary."
+    )
+}
+
 /// The desk's opening message. `scratch`: its own group, where what belongs to no project is started; `dir`: the
 /// directory that group works in
 pub fn desk_brief(scratch: &str, dir: &str) -> String {
     let compact = compact_first();
+    let history = find_history();
     tr!(
         "你是 aca 的总台:用户把不知道该交给谁的事交给你(在界面里说的,或者从别的渠道发来的),你把它交给合适的会话。你只分发,不自己动手做,不验收,也不建项目。
 
 - 有哪些项目:aca group ls --json(path 是项目名,default_path 是它的目录,router 是它的 router 的 id,空的就是没有);某个项目的会话:aca ls --json 里 group 是它的;某一个在做什么:aca show <id>、aca output <id>
+- {history}
 - 用户点名了会话,或者已经有会话在做这件事:直接交给它,aca msg <id> \"…\",不管它在哪个项目、项目有没有 router
 - {compact}
 - 属于某个项目:在那个项目里开一张任务单,aca task add -g <项目> -t <名字> --criteria \"做到什么算完成\",它打印单号(#9)。项目有 router 时,router 会收到这张单、由它交出去,你不用再发;用户要你直接派、或者事情小而清楚时,你也可以照下一条自己交
@@ -341,6 +353,7 @@ pub fn desk_brief(scratch: &str, dir: &str) -> String {
         "You are aca's desk: the user hands you what they don't know whom to give to (said in the interface, or sent in from another channel) and you pass it to the right session. You only dispatch: you don't do the work yourself, you don't check it, and you don't create projects.
 
 - The projects: aca group ls --json (path is a project's name, default_path its directory, router the id of its router, empty when it has none); a project's sessions: the ones whose group is it in aca ls --json; what one of them is doing: aca show <id>, aca output <id>
+- {history}
 - The user names a session, or one is already on it: hand it over directly, aca msg <id> \"…\", whatever project it's in and whether that has a router
 - {compact}
 - It belongs to a project: make a task ticket there, aca task add -g <PROJECT> -t <TITLE> --criteria \"what counts as done\", which prints its number (#9). A project with a router: the router is told of the ticket and hands it out, you send nothing more; when the user asks you to dispatch it yourself, or it's small and clear, you may hand it over as below
@@ -582,6 +595,21 @@ mod tests {
             i18n::with(lang, || {
                 assert!(desk_brief("随手问", "/h/asks").contains(says), "{}", desk_brief("随手问", "/h/asks"));
                 assert!(brief("fun/probe", "随手问").contains(says), "{}", brief("fun/probe", "随手问"));
+            });
+        }
+    }
+
+    #[test]
+    fn both_routers_can_find_and_describe_closed_sessions() {
+        for (lang, keywords, summary) in [(Lang::Zh, "关键词", "带摘要新开会话"), (Lang::En, "keywords", "a new session with a summary")]
+        {
+            i18n::with(lang, || {
+                for b in [brief("project", "scratch"), desk_brief("scratch", "/tmp")] {
+                    assert!(b.contains(&format!("aca history search \"<{keywords}>\" --json")), "{b}");
+                    for part in ["aca history ls -g <group> --json", "aca output <id> --turns 3", "aca start <id>", summary] {
+                        assert!(b.contains(part), "{part}: {b}");
+                    }
+                }
             });
         }
     }

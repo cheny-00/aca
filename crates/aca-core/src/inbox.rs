@@ -338,7 +338,7 @@ fn filter_deliverable(store: &Store, target: &Session, msgs: &mut Vec<Msg>) -> R
     Ok(())
 }
 
-fn pending_deliverable(store: &Store, target: &Session) -> Res<Vec<Msg>> {
+pub(crate) fn pending_deliverable(store: &Store, target: &Session) -> Res<Vec<Msg>> {
     let mut mail = try_pending(&target.id)?;
     filter_deliverable(store, target, &mut mail)?;
     Ok(mail)
@@ -1200,8 +1200,18 @@ const NOT_RUNNING: Tr = Tr::new("它未运行:启动后再送达", "it isn't run
 /// One delivery attempt at the moment of sending (and each retry after): looks at which tool the other side is and what
 /// it's doing now, and picks a way to deliver. `retry` = this is already a retry after a while
 pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> {
-    let s = store.get(id)?;
+    let mut s = store.get(id)?;
     let shift = crate::router::shift_lock(store, cfg, &s)?;
+    if shift.is_some() {
+        let current = store.get(&s.id)?;
+        if current.id != s.id || current.created != s.created || !store.can_see_session_live(&s.id)? {
+            return Ok(Sent::Held(NOT_RUNNING.get().into()));
+        }
+        s = current;
+    }
+    if s.history != 0 {
+        return Ok(Sent::Held(NOT_RUNNING.get().into()));
+    }
     let slot = backend::find(&s.id);
     let pane = slot.as_ref().filter(|p| !p.dead);
     let mut msgs = pending_deliverable(store, &s)?;
@@ -1210,7 +1220,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     }
     let (agent, _) = agent::of(cfg, &s)?;
     if shift.is_some() {
-        if crate::session::wake_shift(cfg, &s, slot.as_ref())? {
+        if crate::session::wake_shift(store, cfg, &s, slot.as_ref())? {
             return Ok(Sent::Starting);
         }
         // The hook may have acknowledged the opening while we checked the pane. Take a consistent new batch.
