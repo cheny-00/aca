@@ -415,11 +415,15 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     if app.reader.is_some() {
         return draw_reader(f, app);
     }
-    if let Some(page) = &app.history.page {
+    if app.history.page.is_some() {
+        let foot_w = if roomy(full) { full.width - 6 } else { full.width } as usize;
         let msg = app.msg.as_ref().filter(|(_, t)| t.elapsed() < app.msg_ttl).map(|(m, _)| m.clone()).or_else(|| app.doing());
-        history::draw(f, &app.history, msg);
-        if let Some((_, title)) = &page.armed {
-            modal(f, 70, theme::pal().amber, |w| history::confirmation(title, w));
+        let copy_hint = app.pending.is_some().then(|| pending_bar(app, foot_w));
+        history::draw(f, &mut app.history, msg, copy_hint);
+        if let Some(menu) = app.history.page.as_ref().and_then(|p| p.filter_menu.clone()) {
+            modal(f, 56, theme::pal().accent, |w| history::filter_modal(&app.history, &menu, w));
+        } else if let Some(o) = app.overlays.last() {
+            modal(f, o.width(), theme::pal().accent, |w| o.lines(w));
         }
         return;
     }
@@ -917,7 +921,12 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         // Multi-selecting: more urgent than background work (the keys pressed are all here)
         _ if app.history.hit().is_some() && !app.filtering && !app.on_rail() && !app.off_list() => menu_bar(
             &[
-                vec![("⏎", t!("恢复启动", "start"), 0), ("r", t!("放回", "restore"), 1), ("Z", t!("只读", "read"), 2)],
+                vec![
+                    ("⏎", t!("恢复启动", "start"), 0),
+                    ("r", t!("放回", "restore"), 1),
+                    ("Z", t!("只读", "read"), 2),
+                    ("c", t!("复制", "copy"), 2),
+                ],
                 vec![("b", t!("历史", "History"), 3), ("Esc", t!("清除", "clear"), 0)],
             ],
             w,

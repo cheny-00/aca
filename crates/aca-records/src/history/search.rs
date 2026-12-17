@@ -89,6 +89,40 @@ pub fn list(
     Ok(entries)
 }
 
+/// Returns scoped entries immediately from cached cards or registration metadata, plus IDs needing refresh.
+/// Never acquires per-card locks or parses transcripts.
+pub fn peek_list(store: &Store, cfg: &Config, scope: Scope, notes: &HashMap<String, String>) -> Res<(Vec<Entry>, Vec<String>)> {
+    let sessions = match scope {
+        Scope::History => store.history_sessions()?,
+        Scope::MainAndHistory => store.main_and_history_sessions()?,
+    };
+    let mut tasks: HashMap<String, Vec<String>> = HashMap::new();
+    for task in store.tasks()? {
+        if !task.session.is_empty() {
+            tasks.entry(task.session).or_default().push(format!("#{} {}", task.n, task.title));
+        }
+    }
+    let mut entries = Vec::with_capacity(sessions.len());
+    let mut stale = Vec::new();
+    for s in sessions {
+        let (card, fresh) = card::peek(cfg, &s);
+        if !fresh {
+            stale.push(s.id.clone());
+        }
+        let tasks = tasks.remove(&s.id).unwrap_or_default();
+        let note = notes.get(&s.id).cloned().unwrap_or_default();
+        entries.push(Entry { card, tasks, note });
+    }
+    entries.sort_by(|a, b| recent(&a.card).cmp(&recent(&b.card)));
+    Ok((entries, stale))
+}
+
+/// Refreshes a single visible session card and joins its caller-scoped tasks and note.
+pub fn load_one(store: &Store, cfg: &Config, id: &str, tasks: Vec<String>, note: String) -> Res<Option<Entry>> {
+    let Some(s) = store.find(id)?.filter(|s| s.id == id && s.archived == 0) else { return Ok(None) };
+    Ok(card::load(store, cfg, &s, false)?.map(|(card, _)| Entry { card, tasks, note }))
+}
+
 pub fn search(store: &Store, cfg: &Config, q: &Query<'_>, notes: &HashMap<String, String>) -> Res<Vec<Hit>> {
     let terms = terms(q.text);
     let mut hits = Vec::new();
@@ -155,6 +189,9 @@ fn score(entry: &Entry, terms: &[String], body: Option<&Record>) -> Option<Hit> 
     field("branch", 6, &c.branch);
     field("dir", 6, &c.dir);
     field("group", 5, &c.group);
+    field("tool", 5, &c.tool);
+    field("account", 5, &c.account);
+    field("host", 4, &c.host);
     for task in &entry.tasks {
         field("tasks", 5, task);
     }

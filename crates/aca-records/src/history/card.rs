@@ -40,6 +40,8 @@ pub struct Card {
     pub group: String,
     pub tool: String,
     pub account: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
     pub dir: String,
     pub branch: String,
     pub conv: String,
@@ -127,6 +129,67 @@ pub fn refresh_card(store: &Store, cfg: &Config, id: &str) -> Res<Option<Card>> 
 
 pub(super) type Record = (Agent, PathBuf);
 
+/// Read a cached card or synthesize a metadata-only placeholder without locking or touching transcripts.
+/// Returns `true` when the on-disk card still matches the session's registration and runtime timestamps.
+pub(super) fn peek(cfg: &Config, s: &Session) -> (Card, bool) {
+    let agent = agent_of_tool(cfg, &s.tool);
+    let r = runtime::try_load(&s.id).unwrap_or_default();
+    let conv = if r.conv.is_empty() { s.conv.clone() } else { r.conv.clone() };
+    let title = status::title(s, &r);
+    let resumable = builtin(agent).is_some_and(|a| a.resume(&conv, &r) != How::Fresh);
+    let cached = runtime::check_id(&s.id)
+        .ok()
+        .and_then(|()| dir().ok())
+        .map(|root| root.join(format!("{}.json", s.id)))
+        .filter(|path| fs::symlink_metadata(path).ok().is_some_and(|m| m.is_file()))
+        .and_then(|path| fs::read(&path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Card>(&bytes).ok())
+        .filter(|c| c.version == VERSION && c.id == s.id && c.tool == s.tool && c.created_at == s.created);
+    if let Some(card) = cached {
+        let fp = &card.fingerprint;
+        if fp.conv == conv
+            && fp.account == s.account
+            && fp.dir == s.dir
+            && fp.title == title
+            && fp.group == s.group
+            && fp.history_at == s.history
+            && fp.runtime_ts == r.ts
+            && card.resumable == resumable
+        {
+            return (card, true);
+        }
+        let branch = if card.dir == s.dir { card.branch } else { String::new() };
+        return (fallback_card(agent, s, &r, title, conv, resumable, branch), false);
+    }
+    (fallback_card(agent, s, &r, title, conv, resumable, String::new()), false)
+}
+
+fn fallback_card(agent: Agent, s: &Session, r: &runtime::Run, title: String, conv: String, resumable: bool, branch: String) -> Card {
+    let mut card = Card {
+        version: VERSION,
+        id: s.id.clone(),
+        title,
+        group: s.group.clone(),
+        tool: s.tool.clone(),
+        account: s.account.clone(),
+        host: String::new(),
+        dir: s.dir.clone(),
+        branch,
+        conv,
+        resumable,
+        created_at: s.created,
+        active_at: r.ts.max(r.restored).max(s.created),
+        history_at: s.history,
+        updated_at: paths::now(),
+        ..Card::default()
+    };
+    if !matches!(agent, Agent::None | Agent::Other) {
+        card.first_prompt = r.prompt.trim().chars().take(240).collect();
+        card.last_reply = r.last.trim().chars().take(320).collect();
+    }
+    card
+}
+
 /// The caller supplies a visible registration. Keep the verified path local to this operation.
 pub(super) fn load(store: &Store, cfg: &Config, s: &Session, full: bool) -> Res<Option<(Card, Option<Record>)>> {
     let _guard = lock(&s.id)?;
@@ -177,6 +240,7 @@ pub(super) fn load(store: &Store, cfg: &Config, s: &Session, full: bool) -> Res<
         group: s.group.clone(),
         tool: s.tool.clone(),
         account: s.account.clone(),
+        host: String::new(),
         dir: s.dir.clone(),
         branch: if work.is_absolute() && work.is_dir() { statusline::branch_at(work).unwrap_or_default() } else { String::new() },
         conv: fingerprint.conv.clone(),

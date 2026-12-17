@@ -62,27 +62,85 @@ impl App {
     }
 
     pub(super) fn on_history_key(&mut self, k: KeyEvent) {
-        let Some(page) = &mut self.history.page else { return };
-        if let Some((id, title)) = page.armed.take() {
-            if k.code == KeyCode::Char('y') && k.modifiers.is_empty() {
-                self.history_job(Job::DropHistory { id, title });
-            } else if k.code != KeyCode::Esc {
-                self.flash(t!("未移除", "kept in History"));
+        if let Some(p) = self.pending.take() {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            if p == Pending::Copy && !ctrl && let KeyCode::Char(c) = k.code {
+                self.history_copy(c);
             }
             return;
         }
-        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) || page.navigate(&self.history.entries, k) {
+        let Some(page) = &mut self.history.page else { return };
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && !page.typing
+            && page.filter_menu.is_none()
+            && k.code == KeyCode::Char('r')
+        {
+            self.history.reload(true, true);
+            self.flash(t!("正在刷新历史卡片…", "refreshing History cards…"));
+            return;
+        }
+        if k.modifiers.contains(KeyModifiers::ALT) {
+            return;
+        }
+        let sort_changed = !page.typing && page.filter_menu.is_none() && k.modifiers.is_empty() && matches!(k.code, KeyCode::Char('s' | 'S'));
+        if page.navigate(&self.history.entries, k) {
+            if sort_changed && let Some(p) = &self.history.page {
+                self.flash(&tr!("按{} {}", "sorted by {} {}", p.sort_by.long_label(), p.sort_dir.arrow()));
+            }
+            return;
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
             return;
         }
         match k.code {
             KeyCode::Esc | KeyCode::Char('b' | 'q') => {
                 self.history.page = None;
-                if self.filter.is_empty() {
-                    self.history.reload(false);
+                if self.filter.is_empty() && self.history.loading {
+                    self.history.reload(false, false);
                 }
             }
             KeyCode::Char('?') => self.open_sheet(&history::keys()),
+            KeyCode::Char('L') => {
+                if let Some(p) = &mut self.history.page {
+                    p.layout = p.layout.cycle(self.screen.width >= 90);
+                }
+            }
             _ => self.history_action(k.code),
+        }
+    }
+
+    pub(super) fn history_copy(&mut self, key: char) {
+        let Some(entry) = self.history.current() else { return };
+        let c = entry.card.clone();
+        let agent = self.history.agent_of(&c.tool);
+        match key {
+            'c' => {
+                self.clip = Some(Clip::Last {
+                    profile: crate::data::REGISTERED.into(),
+                    id: c.id,
+                    title: c.title,
+                    screen: c.last_reply,
+                    agent,
+                    asking: false,
+                    backend: None,
+                    pane: String::new(),
+                    stale: false,
+                });
+            }
+            'b' => {
+                self.clip = Some(match history::reference_for(&c, agent) {
+                    Some(text) => Clip::Ref { title: c.title, text },
+                    None => {
+                        let text = history::copy_info(&c);
+                        Clip::Info { title: c.title, text }
+                    }
+                });
+            }
+            _ => match crate::copies::pick(key, &c.id, &history::copy_info(&c)) {
+                Some(Ok(text)) => self.clip = Some(Clip::Text(text)),
+                Some(Err(why)) => self.flash(&why),
+                None => {}
+            },
         }
     }
 
@@ -92,32 +150,47 @@ impl App {
         }
         if matches!(job, Job::Start { .. }) {
             self.history.page = None;
-            self.history.reload(false);
+            self.history.reload(false, false);
             self.filter.clear();
             self.filtering = false;
             self.rail = None;
             self.show_sessions();
             self.rebuild();
+        } else if let Some(page) = &mut self.history.page {
+            page.drop_picks();
         }
         self.job = Some(job);
     }
 
     pub(super) fn history_action(&mut self, code: KeyCode) {
+        if code == KeyCode::Char('r') {
+            let all: Vec<(String, String)> =
+                self.history.targets().into_iter().map(|e| (e.card.id.clone(), e.card.title.clone())).collect();
+            let job = match all.as_slice() {
+                [] => return,
+                [(id, title)] => Job::PutBack { id: id.clone(), title: title.clone() },
+                many => Job::Many(many.iter().map(|(id, title)| Job::PutBack { id: id.clone(), title: title.clone() }).collect()),
+            };
+            self.history_job(job);
+            return;
+        }
         let Some(entry) = self.history.current() else { return };
         let id = entry.card.id.clone();
         let title = entry.card.title.clone();
         match code {
             KeyCode::Enter => self.history_job(Job::Start { id, title }),
-            KeyCode::Char('r') => self.history_job(Job::PutBack { id, title }),
-            KeyCode::Char('d') => match &mut self.history.page {
-                Some(page) => page.armed = Some((id, title)),
-                None => self.flash(t!("请按 b 进入历史页确认删除", "Press b to confirm removal in History")),
-            },
+            KeyCode::Char('d') => {
+                self.flash(t!(
+                    "已在历史中，暂不支持在历史页移除（待后续版本接入）",
+                    "Already in History. Permanent removal isn't enabled here yet."
+                ));
+            }
             KeyCode::Char('Z') => {
-                self.history.reload(false);
-                self.history.pending = Some(history::Request { generation: self.history.generation, id: Some(id.clone()) });
+                self.history.reload(false, false);
+                self.history.pending = Some(history::Request::record(self.history.generation, id.clone()));
                 self.trace = Some(TraceView::history(id, title));
             }
+            KeyCode::Char('c') => self.pending = Some(Pending::Copy),
             _ => {}
         }
     }
@@ -170,10 +243,22 @@ impl App {
                 self.history.loaded(entries, &self.filter);
                 self.rebuild();
             }
-            Err(e) => {
-                self.history.loaded(vec![], &self.filter);
+            Ok(history::Data::Peek { entries, pending, agents }) => {
+                self.history.peeked(entries, pending, agents, &self.filter);
                 self.rebuild();
-                self.history.error = Some(e.clone());
+            }
+            Ok(history::Data::Patch { id, entry }) => {
+                self.history.patched(&id, entry.map(|e| *e), &self.filter);
+                if !self.filter.is_empty() {
+                    self.rebuild();
+                }
+            }
+            Ok(history::Data::Done) => {
+                self.history.finished();
+            }
+            Err(e) => {
+                self.history.failed(e.clone(), &self.filter);
+                self.rebuild();
                 self.flash(&e);
             }
             _ => {}
@@ -494,27 +579,32 @@ mod tests {
             shows(
                 &rows,
                 &[
-                    "历史  1/2",
+                    "历史",
+                    "1/2",
                     "新开",
-                    "codex  排查  team",
+                    "排查",
+                    "dev",
                     "刚刚",
                     "/src/a-b",
                     "fix/login",
-                    "codex:dev",
                     "3 轮",
                     "检查登录",
                     "验证通过",
-                    "src/a.rs",
-                    "#9 修复",
-                    "周五交付",
                     "无原对话可续，按 ⏎ 将按原目录新开",
                 ],
             );
             assert!(rows.iter().all(|r| r.width() <= w as usize));
-            let list = rows.iter().position(|r| r.contains("codex  排查")).unwrap();
+            let list = rows.iter().position(|r| r.contains("排查")).unwrap();
             let preview = rows.iter().position(|r| r.contains("目录  /src")).unwrap();
             assert_eq!(rows[preview].find("/src").unwrap() > 40, w == 140);
-            assert!(list < preview);
+            assert!(list <= preview);
+            if w == 140 {
+                shows(&rows, &["Codex", "Codex·dev", "team", "local", "src/a.rs", "#9 修复", "周五交付"]);
+            } else {
+                press(&mut app, KeyCode::PageDown);
+                shows(&reader_rows(&mut app, w, 32), &["src/a.rs", "#9 修复", "周五交付"]);
+                press(&mut app, KeyCode::PageUp);
+            }
         }
         let id = |app: &App| app.history.current().unwrap().card.id.clone();
         keys(&mut app, "G");
@@ -560,13 +650,13 @@ mod tests {
                 assert_eq!(app.current().unwrap().title, "跑");
                 keys(&mut app, "⏎j");
                 let rows = reader_rows(&mut app, 150, 32);
-                shows(&rows, &["历史 codex  跑过", "周五交付", "检查登录"]);
+                shows(&rows, &["历史 ▪ Codex:dev  跑过", "周五交付", "检查登录"]);
                 let at = |word: &str| rows.iter().position(|r| r.contains(word)).unwrap();
-                assert!(at("● 跑") < at("历史 codex"));
+                assert!(at("● 跑") < at("历史 ▪ Codex:dev"));
                 assert!(app.current().is_none());
                 keys(&mut app, "d");
                 assert!(app.job.is_none() && app.confirm.is_none());
-                assert_eq!(said(&app), "请按 b 进入历史页确认删除");
+                assert_eq!(said(&app), "已在历史中，暂不支持在历史页移除（待后续版本接入）");
                 app.history.entries.insert(0, entry("other", "另一项"));
                 keys(&mut app, "b");
                 assert_eq!(app.history.current().unwrap().card.id, "id-旧");
@@ -620,11 +710,13 @@ mod tests {
         assert!(app.reader.is_none());
         cards(&mut app, vec![]);
         keys(&mut app, "⎋b");
+        assert!(app.history.pending.is_none());
+        ctrl(&mut app, 'r');
         cards(&mut app, vec![entry("b", "old scope")]);
-        keys(&mut app, "d");
+        keys(&mut app, "v");
+        assert!(app.history.page.as_ref().unwrap().picking());
         app.observe_history(None);
-        keys(&mut app, "y");
-        assert!(app.history.entries.is_empty() && app.job.is_none() && app.history.loading);
+        assert!(app.history.entries.is_empty() && app.job.is_none() && app.history.loading && !app.history.page.as_ref().unwrap().picking());
     }
 
     fn worker(app: &mut App) {
@@ -713,24 +805,19 @@ mod tests {
         worker(&mut app);
         assert_eq!(app.history.entries.len(), 3);
         assert!(cache("a1").exists());
-        for cancel in ['d', '⏎', 'n', '⎋', 'Y'] {
-            keys(&mut app, "d");
-            assert!(app.job.is_none());
-            shows(&reader_rows(&mut app, 110, 30), &["永久移除该历史登记", "清理历史卡片", "项目目录", "y 确认移除"]);
-            keys(&mut app, &cancel.to_string());
-            assert!(app.job.is_none());
-        }
+        // History page currently disables permanent removal (deferred to P3 session-erase).
         keys(&mut app, "dy");
-        let job = app.take_job().unwrap();
-        assert_eq!(job, Job::DropHistory { id: "a1".into(), title: "a1".into() });
+        assert!(app.job.is_none());
+        assert_eq!(said(&app), "已在历史中，暂不支持在历史页移除（待后续版本接入）");
         assert!(cache("a1").exists() && store.get("a1").is_ok());
+        // Underlying DropHistory job still enforces its full safety contract.
+        let job = Job::DropHistory { id: "a1".into(), title: "a1".into() };
         let out = ops::run(&job);
         assert!(matches!(out, Outcome::Done(_)), "{out:?}");
         app.job_done(&job, out, sessions());
         assert!(store.get("a1").is_err() && !cache("a1").exists());
         assert_eq!(app.history.entries.len(), 2);
-        keys(&mut app, "dy");
-        let job = app.take_job().unwrap();
+        let job = Job::DropHistory { id: "b2".into(), title: "b2".into() };
         aca_core::session::from_history(&store, "b2", None).unwrap();
         let expected = aca_core::session::drop_history(&store, &aca_core::config::load(), "b2").unwrap_err();
         let out = ops::run(&job);
@@ -738,8 +825,7 @@ mod tests {
         app.job_done(&job, out, sessions());
         assert_eq!(said(&app), expected);
         assert!(cache("b2").exists() && store.get("b2").is_ok());
-        keys(&mut app, "Gdy");
-        let job = app.take_job().unwrap();
+        let job = Job::DropHistory { id: "c3".into(), title: "c3".into() };
         let live = paths::home().join("live");
         std::fs::write(&live, "c3\t1\t$1\tname\t%9\t0\tsh\t0\t0\t0\t0\t1\t0\t/\t0\t1\tname\t\ttitle\n").unwrap();
         let expected = aca_core::session::drop_history(&store, &aca_core::config::load(), "c3").unwrap_err();
@@ -749,7 +835,7 @@ mod tests {
         assert!(cache("c3").exists() && store.get("c3").unwrap().history > 0);
         assert!(!paths::home().join("killed").exists());
         std::fs::remove_file(live).unwrap();
-        keys(&mut app, "r");
+        keys(&mut app, "Gr");
         let job = app.take_job().unwrap();
         assert_eq!(job, Job::PutBack { id: "c3".into(), title: "c3".into() });
         let out = ops::run(&job);
@@ -970,6 +1056,166 @@ mod tests {
             // Nothing to go into: ⏎ just closes it
             press(&mut app, KeyCode::Enter);
             assert!(app.reader.is_none() && app.external.is_none());
+        });
+    }
+
+    #[test]
+    fn history_filters_sorts_hosts_streams_and_supports_tui_actions() {
+        use aca_core::store::{Session as Reg, Store};
+        i18n::with(Lang::Zh, || {
+            let store = Store::memory();
+            let now = epoch();
+            for (id, title, tool, acct, group, created, hist) in [
+                ("h1", "Alpha", "codex", "dev", "team", now - 500, now - 10),
+                ("h2", "Beta", "claude", "work", "ops", now - 100, now - 300),
+                ("h3", "Gamma", "agy", "", "team", now - 300, now - 200),
+            ] {
+                store
+                    .insert(&Reg {
+                        id: id.into(),
+                        title: title.into(),
+                        tool: tool.into(),
+                        account: acct.into(),
+                        group: group.into(),
+                        dir: "/tmp".into(),
+                        conv: format!("conv-{id}"),
+                        created,
+                        history: hist,
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            let mut app = fixture();
+            app.observe_history(Some(history::Stamp::read(&store).unwrap()));
+            // Opening hydrates immediately from Stamp before the worker finishes.
+            keys(&mut app, "b");
+            assert_eq!(app.history.page.as_ref().unwrap().rows.len(), 3);
+            let req = app.history.pending.take().unwrap();
+            let mut e1 = entry("h1", "Alpha");
+            e1.card.created_at = now - 500;
+            e1.card.active_at = now - 400;
+            e1.card.history_at = now - 10;
+            e1.card.conv = "conv-h1".into();
+            e1.card.resumable = true;
+            e1.card.dir = "/tmp".into();
+            let mut e2 = entry("h2", "Beta");
+            e2.card.tool = "claude".into();
+            e2.card.account = "work".into();
+            e2.card.group = "ops".into();
+            e2.card.host = "gpu01".into();
+            e2.card.created_at = now - 100;
+            e2.card.active_at = now - 5;
+            e2.card.history_at = now - 300;
+            e2.card.dir = "/tmp".into();
+            let mut e3 = entry("h3", "Gamma");
+            e3.card.tool = "agy".into();
+            e3.card.account = String::new();
+            e3.card.group = "team".into();
+            e3.card.created_at = now - 300;
+            e3.card.active_at = now - 50;
+            e3.card.history_at = now - 200;
+            e3.card.dir = "/tmp".into();
+            app.history_done(
+                req.clone(),
+                Ok(history::Data::Peek { entries: vec![e1, e2, e3], pending: vec!["h1".into()], agents: Default::default() }),
+            );
+            assert!(app.history.loading && app.history.indexing.contains("h1"));
+            let mut patched = app.history.entries[0].clone();
+            patched.card.last_reply = "patched reply".into();
+            app.history_done(req.clone(), Ok(history::Data::Patch { id: "h1".into(), entry: Some(Box::new(patched)) }));
+            app.history_done(req, Ok(history::Data::Done));
+            assert!(!app.history.loading && app.history.indexing.is_empty());
+
+            // Warm reopen skips spawning a reload when Stamp is unchanged; Ctrl+R forces verification.
+            keys(&mut app, "bb");
+            assert!(app.history.pending.is_none() && !app.history.loading);
+            ctrl(&mut app, 'r');
+            let forced = app.history.pending.take().unwrap();
+            assert!(forced.verify);
+            app.history_done(forced, Ok(history::Data::Done));
+
+            // Remote host column appears automatically alongside harness and account.
+            let rendered = reader_rows(&mut app, 140, 32);
+            shows(&rendered, &["Codex", "Claude", "Agy", "dev", "work", "gpu01", "patched reply", "归档", "活动", "创建"]);
+
+            // Sort by archived (default), active (s), created (s), and flip direction (S).
+            let ids = |a: &App| a.history.page.as_ref().unwrap().rows.iter().map(|e| e.card.id.clone()).collect::<Vec<_>>();
+            assert_eq!(ids(&app), ["h1", "h3", "h2"]);
+            keys(&mut app, "s");
+            assert_eq!(ids(&app), ["h2", "h3", "h1"]);
+            keys(&mut app, "s");
+            assert_eq!(ids(&app), ["h2", "h3", "h1"]);
+            keys(&mut app, "S");
+            assert_eq!(ids(&app), ["h1", "h3", "h2"]);
+            keys(&mut app, "s"); // back to archived desc
+            assert_eq!(ids(&app), ["h1", "h3", "h2"]);
+
+            // Tab cycles harness filter; F opens filter modal to filter by account and host.
+            press(&mut app, KeyCode::Tab);
+            assert_eq!(ids(&app).len(), 1);
+            keys(&mut app, "⎋"); // clears filter, stays on page
+            assert!(app.history.page.is_some() && ids(&app).len() == 3);
+            keys(&mut app, "F4"); // Host facet
+            shows(&reader_rows(&mut app, 140, 32), &["筛选历史", "gpu01", "local"]);
+            keys(&mut app, "jj⏎"); // select gpu01 (second after local) or first remote
+            assert_eq!(ids(&app).len(), 1);
+            keys(&mut app, "⎋");
+            assert_eq!(ids(&app), ["h1", "h3", "h2"]);
+
+            // Search matches harness and account as well.
+            keys(&mut app, "/work⏎");
+            assert_eq!(ids(&app), ["h2"]);
+            keys(&mut app, "⎋");
+            keys(&mut app, "g");
+            assert_eq!(app.history.current().unwrap().card.id, "h1");
+
+            // Copy (ci) works; mutating/live actions (R/m/e/f/t/y/d) are intentionally disabled in History.
+            keys(&mut app, "ci");
+            assert!(matches!(&app.clip, Some(Clip::Text(s)) if s == "h1"));
+            app.clip = None;
+            for ch in ["R", "m", "e", "f", "t", "y"] {
+                keys(&mut app, ch);
+            }
+            assert!(app.prompt.is_none() && app.pick_group.is_none() && app.term_req.is_none() && app.external.is_none());
+            keys(&mut app, "d");
+            assert!(app.job.is_none());
+            assert_eq!(said(&app), "已在历史中，暂不支持在历史页移除（待后续版本接入）");
+
+            // Yazi-style v/V/Space/Esc range selection matching ui/pick.rs.
+            let chosen = |a: &App| a.history.page.as_ref().unwrap().chosen();
+            keys(&mut app, "vjj"); // range h1..=h2 (all 3 rows)
+            assert_eq!(chosen(&app), ["h1", "h3", "h2"]);
+            shows(&reader_rows(&mut app, 140, 32), &["连选 · 已选 3"]);
+            keys(&mut app, "⎋"); // fix range into picked
+            assert!(app.history.page.as_ref().unwrap().anchor.is_none());
+            assert_eq!(chosen(&app), ["h1", "h3", "h2"]);
+            keys(&mut app, "Vk"); // unpick range h2..=h3
+            assert_eq!(chosen(&app), ["h1"]);
+            shows(&reader_rows(&mut app, 140, 32), &["取消选中 · 已选 1"]);
+            keys(&mut app, "⎋"); // fix unpick
+            assert_eq!(chosen(&app), ["h1"]);
+            // Space toggles current row (h3) and moves down to h2.
+            keys(&mut app, " ");
+            assert_eq!(chosen(&app), ["h1", "h3"]);
+            assert_eq!(app.history.current().unwrap().card.id, "h2");
+            // Committed ticks survive filtering.
+            keys(&mut app, "/Beta⏎");
+            assert_eq!(chosen(&app), ["h1", "h3"]);
+            keys(&mut app, "⎋"); // clears committed picks
+            assert!(!app.history.page.as_ref().unwrap().picking());
+            keys(&mut app, "⎋"); // clears query
+            // Batch restore via range select clears picks on dispatch.
+            keys(&mut app, "gvj");
+            assert_eq!(chosen(&app), ["h1", "h3"]);
+            keys(&mut app, "r");
+            let rjob = app.take_job().unwrap();
+            assert!(matches!(&rjob, Job::Many(v) if v.len() == 2));
+            assert!(!app.history.page.as_ref().unwrap().picking());
+            app.job_done(&rjob, Outcome::Many(vec![Outcome::Failed("busy".into()), Outcome::Failed("busy".into())]), vec![]);
+
+            // Layout toggle L.
+            keys(&mut app, "L");
+            assert_eq!(app.history.page.as_ref().unwrap().layout, history::LayoutMode::Below);
         });
     }
 

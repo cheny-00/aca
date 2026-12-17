@@ -75,7 +75,8 @@ Moving around
             output since are skipped)
   /         search the main list and visible History cards. Main matches come first, with the most recently active
             open match highlighted. Results marked “history” follow. Press Enter to finish typing, then on a history
-            result press ⏎ to restore and start, r to restore stopped, or Z to read the record. Use b to confirm removal.
+            result press ⏎ to restore and start, r to restore stopped, or Z to read the record. Permanent removal isn't
+            enabled in the interface yet.
 
 Opening, or just looking
   ⏎         open. Not running (■): start it again in place. A Claude router starts fresh; other sessions resume
@@ -235,11 +236,11 @@ On sessions
             On a group (its heading / its rail row / an empty group) d deletes the group: the confirmation says how many sessions
             and subgroups go with it. Confirm with y. Main sessions move to History. History and archived sessions
             keep their state. ^Z restores the group, its order, default directory, workspace and notes.
-  b         History. Use ↑↓ / j k to move, g G for first and last, / to search the cards and Esc to clear the filter.
-            ⏎ restores and starts a session. If the conversation cannot resume, it starts fresh in the original directory.
-            r returns it to the main list stopped. Z opens its record read-only. b / Esc / q returns to the list.
-            d then y permanently removes the ACA registration and card. The tool’s local conversation and project
-            directory are kept. Removal cannot be undone.
+  b         History (read-only & recall). ↑↓ / j k to move, g G for first and last, Pg↑↓ / ^U ^D to scroll preview, / to search cards.
+            Tab / ⇧Tab cycles harness filter, F opens harness/account/group/host filters, s cycles sort (archived/active/created),
+            S flips sort direction, L cycles layout, ^R refreshes all cards. v / V starts range select / unselect (↑↓ / j k extends,
+            Space ticks and moves down, Esc fixes range then clears), matching the main list. ⏎ resumes and starts (or starts fresh
+            if non-resumable), r restores stopped (supports batch), Z reads read-only, c copies (c/b/i/s/p/a).
   ^Z        undo the last step (up to 10, cleared on exit). d moves to History (what was open starts again) / D stop
             (starts again) / m move / r rename / M attach-detach MCP / p pin / u seen-unread /
             Q send to workspace / e draft / r on a group / a batch done with v (all in one step); R restart, s reply,
