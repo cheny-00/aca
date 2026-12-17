@@ -13,20 +13,11 @@
 //!   The rest follow the manifest's `[[hotkeys]]`; you can give one to a pane the manifest gave none. Settled the same way
 //!   as above.
 
-use serde_json::json;
-
-use super::decl::{self, Want};
+use super::decl;
+use super::offer::agent_tools;
 use super::{Entry, MENU_KEYS_TAKEN, registry};
 use crate::paths::Res;
 use crate::tr;
-
-/// The tools this plugin gives agents now (command ids, in manifest order)
-pub fn agent_tools(e: &Entry, w: Option<&Want>) -> Vec<String> {
-    match w.and_then(|w| w.tools.as_ref()) {
-        None => e.tools.clone(),
-        Some(l) => e.tools.iter().chain(&e.tools_ask).filter(|t| l.contains(t)).cloned().collect(),
-    }
-}
 
 /// Everything that can go to agents: (command id, given now, needs you to name it)
 pub fn tool_choices(id: &str) -> Res<Vec<(String, bool, bool)>> {
@@ -59,7 +50,6 @@ pub fn allow(id: &str, tool: &str, on: bool) -> Res<Vec<String>> {
     now.sort_by_key(|t| order.iter().position(|o| *o == t));
     let value = (now != e.tools).then(|| toml::Value::Array(now.iter().map(|t| t.clone().into()).collect()));
     decl::set(id, "tools", value)?;
-    tools_changed();
     Ok(now)
 }
 
@@ -67,15 +57,7 @@ pub fn allow(id: &str, tool: &str, on: bool) -> Res<Vec<String>> {
 pub fn reset_tools(id: &str) -> Res<Vec<String>> {
     let e = find(id)?;
     decl::set(id, "tools", None)?;
-    tools_changed();
     Ok(e.tools)
-}
-
-/// The tool list changed: the commands server under the gateway restarts the next time someone needs it, and connected agents
-/// fetch the list again (Claude switches at once, Codex only after a restart)
-fn tools_changed() {
-    let _ = crate::gateway::ctl(json!({ "cmd": "restart", "server": "tools" }));
-    let _ = crate::gateway::ctl(json!({ "cmd": "changed" }));
 }
 
 /// What key a menu entry (or a pane's hotkey) wants: the manifest's, and yours (None = not written; Some("") = no key)

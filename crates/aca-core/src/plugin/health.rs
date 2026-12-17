@@ -1,6 +1,4 @@
-//! What went wrong in plugins: an event hook or a timer whose last run failed, a service whose command exited by
-//! itself, or a server under the gateway that kept failing and was stopped. The tmux status bar (`aca tmux-status`), the
-//! interface's top bar, the plugins page and `aca plugin ls` all read this.
+//! Failed hooks, timers and services of enabled plugins.
 //!
 //! - Hooks: started wrapped in an sh ([`WRAP`]) that writes the exit code to `state/plugin-health/<plugin>/hook-<index>`
 //!   when done (hooks aren't waited for, aca is long gone; the time is that file's modification time). Cleared when the
@@ -8,13 +6,11 @@
 //! - Timers: [`super::timer`] keeps the last exit code itself
 //! - Services: [`super::service`]'s wrapper records each exit; one counts while it isn't running again yet, or ran again for
 //!   less than [`SHORT_RUN`] (it keeps exiting)
-//! - Gateway: ask the running gateway (waiting a short while at most); if it isn't running there's nothing to say
 //!
 //! Only enabled plugins count, and only last runs that failed within [`RECENT`] — once the next run succeeds, the plugin
 //! is disabled, or a day has passed, it's no longer mentioned.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use super::{read_manifest, registry};
 use crate::paths;
@@ -24,8 +20,6 @@ use crate::tr;
 pub const RECENT: u64 = 24 * 3600;
 /// A service started again after a failure, but running for less than this, is still named
 pub const SHORT_RUN: u64 = 60;
-/// How long to wait for the gateway at most (the status bar asks every few seconds and can't be held up by it)
-const GATEWAY_WAIT: Duration = Duration::from_millis(300);
 
 /// The sh wrapped around a hook: `sh -c WRAP sh <record file> <command> <args…>`. Writes the exit code to that file when
 /// done, and passes the exit code on unchanged
@@ -74,7 +68,7 @@ fn exit_text(code: i32) -> String {
 
 /// Current problems of enabled plugins, by plugin then by where. The status bar asks every few seconds: plugins without
 /// records don't even get their manifest read
-pub fn problems() -> Vec<Problem> {
+pub fn plugin_problems() -> Vec<Problem> {
     let now = paths::now();
     let recent = |at: u64| now.saturating_sub(at) <= RECENT;
     let timers = super::timer::all();
@@ -85,7 +79,6 @@ pub fn problems() -> Vec<Problem> {
     };
     let mut out = vec![];
     for e in registry().into_iter().filter(|e| e.enabled) {
-        let gw = e.id == crate::gateway::PLUGIN;
         let failed_timer = timers.iter().any(|s| s.plugin == e.id && s.last > 0 && s.rc != Some(0) && recent(s.last));
         // Hooks: index → (exit code, time), only the failed ones kept
         let hooks: Vec<(usize, i32, u64)> = std::fs::read_dir(dir(&e.id))
@@ -106,7 +99,7 @@ pub fn problems() -> Vec<Problem> {
             .filter(|s| s.plugin == e.id && failed(s).is_none() && super::service::down(s))
             .map(|s| s.run.as_str())
             .collect();
-        if !gw && !failed_timer && !failed_service && down.is_empty() && hooks.is_empty() {
+        if !failed_timer && !failed_service && down.is_empty() && hooks.is_empty() {
             continue;
         }
         let Ok((m, _)) = read_manifest(Path::new(&e.path)) else { continue };
@@ -142,47 +135,8 @@ pub fn problems() -> Vec<Problem> {
                 out.push(Problem { plugin: e.id.clone(), what, detail, at: if st.exited > 0 { st.exited } else { now } });
             }
         }
-        if gw {
-            out.extend(gateway(&e.id, now));
-        }
     }
     out
-}
-
-/// Servers under the gateway that kept failing and were stopped (they only start again after `aca plugin gateway restart`
-/// or a config change)
-fn gateway(plugin: &str, now: u64) -> Vec<Problem> {
-    if !crate::gateway::sock_path().exists() {
-        return vec![];
-    }
-    let Ok(v) = crate::gateway::ctl_within(serde_json::json!({ "cmd": "status" }), GATEWAY_WAIT) else { return vec![] };
-    stopped(plugin, &v, now)
-}
-
-fn stopped(plugin: &str, status: &serde_json::Value, now: u64) -> Vec<Problem> {
-    status["servers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["stopped"].as_bool() == Some(true))
-        .map(|s| {
-            let name = s["name"].as_str().unwrap_or("");
-            let what = match s["session"].as_str().filter(|x| !x.is_empty()) {
-                Some(sess) => tr!("服务 {name}(会话 {sess})", "server {name} (session {sess})"),
-                None => tr!("服务 {name}", "server {name}"),
-            };
-            let err = s["error"].as_str().unwrap_or("");
-            Problem {
-                plugin: plugin.into(),
-                what,
-                detail: tr!(
-                    "连续失败,已停止:{err}(aca plugin gateway restart {name})",
-                    "failed repeatedly and stopped: {err} (aca plugin gateway restart {name})"
-                ),
-                at: now,
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -195,22 +149,6 @@ mod tests {
             let p = Problem { plugin: "aca.bark".into(), what: "钩子 turn.done".into(), detail: exit_text(3), at: 1000 };
             assert_eq!(p.text(1300), "钩子 turn.done 退出码 3 · 5m 前");
             assert!(exit_text(127).contains("找不到命令"));
-        });
-    }
-
-    #[test]
-    fn only_gateway_servers_that_gave_up_count() {
-        let status = serde_json::json!({ "servers": [
-            { "name": "web", "session": "", "state": "failed", "error": "退出了 (×5)", "stopped": true },
-            { "name": "fs", "session": "", "state": "failed", "error": "退出了 (×2)", "stopped": false },
-            { "name": "pw", "session": "ab12", "state": "failed", "error": "x (×5)", "stopped": true },
-            { "name": "ok", "session": "", "state": "ready", "error": "" }
-        ]});
-        crate::i18n::with(crate::i18n::Lang::Zh, || {
-            let got = stopped("aca.gateway", &status, 7);
-            let whats: Vec<&str> = got.iter().map(|p| p.what.as_str()).collect();
-            assert_eq!(whats, ["服务 web", "服务 pw(会话 ab12)"]);
-            assert!(got[0].detail.contains("退出了 (×5)") && got[0].detail.contains("restart web"));
         });
     }
 

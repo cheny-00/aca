@@ -82,9 +82,102 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::paths;
+use crate::{paths, tr};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    #[default]
+    Auto,
+    Gateway,
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    #[default]
+    Shared,
+    Project,
+    Session,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Skill {
+    pub path: String,
+    #[serde(default)]
+    pub global: bool,
+    #[serde(default)]
+    pub agents: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Mcp {
+    #[serde(deserialize_with = "lenient")]
+    pub description: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    #[serde(rename = "type")]
+    pub transport: Option<String>,
+    pub url: Option<String>,
+    pub via: Via,
+    pub scope: Option<Scope>,
+    pub lazy: bool,
+    pub idle_minutes: Option<u64>,
+    pub global: Option<bool>,
+    pub agents: Vec<String>,
+}
+
+impl Mcp {
+    pub fn stdio(&self) -> bool {
+        self.url.is_none() && self.transport.as_deref().is_none_or(|t| t == "stdio") && !self.command.trim().is_empty()
+    }
+}
+
+fn valid_agents(agents: &[String]) -> bool {
+    agents.iter().all(|a| {
+        let (tool, account) = a.split_once(':').unwrap_or((a, "*"));
+        !tool.is_empty() && !account.is_empty() && !account.contains(':') && !a.contains(char::is_whitespace)
+    })
+}
+
+/// An invalid entry must not discard other capabilities or the account and tool settings.
+/// Never print the TOML parser's source excerpt here: it can contain credentials.
+fn capabilities<T: serde::de::DeserializeOwned>(
+    key: &str,
+    value: Option<toml::Value>,
+    diagnostics: &mut Vec<String>,
+    valid: impl Fn(&T) -> bool,
+) -> BTreeMap<String, T> {
+    let Some(value) = value else { return BTreeMap::new() };
+    let toml::Value::Table(table) = value else {
+        diagnostics.push(tr!("config.toml 的 [{key}] 必须是表，已跳过", "expected a table for [{key}] in config.toml, skipped"));
+        return BTreeMap::new();
+    };
+    table
+        .into_iter()
+        .filter_map(|(name, value)| match value.try_into::<T>() {
+            Ok(entry) if !name.trim().is_empty() && !name.contains(char::is_control) && valid(&entry) => Some((name, entry)),
+            _ => {
+                diagnostics.push(tr!("config.toml 的 [{key}.{name}] 配置无效，已跳过", "invalid [{key}.{name}] in config.toml, skipped"));
+                None
+            }
+        })
+        .collect()
+}
+
+/// Prepared for one launch. MCP arguments are always handed to aca.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LaunchBindings {
+    pub plugin_dirs: Vec<String>,
+    pub skill_dirs: Vec<String>,
+    pub mcp: Vec<(String, Vec<String>)>,
+    pub codex_plugins: Vec<String>,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -115,16 +208,8 @@ pub struct Tool {
     /// [`crate::agent::context`]). Kept as written and read by [`Tool::context_window`]: a value of the wrong type mustn't
     /// make the whole file count as broken
     pub context_window: Option<toml::Value>,
-    /// The plugin directories for this tool from the enabled aca plugins, passed at this start (see [`crate::plugin::agent_dirs`]). Filled
-    /// at start, not written in the config file
     #[serde(skip)]
-    pub plugin_dirs: Vec<String>,
-    /// MCP servers mounted directly for this start (see [`crate::plugin::mount`]): (name, arguments handed to aca). Filled at start
-    #[serde(skip)]
-    pub mcp: Vec<(String, Vec<String>)>,
-    /// Codex: aca plugins to enable this time (`-c plugins.<name>@aca.enabled=true`). Filled at start
-    #[serde(skip)]
-    pub codex_plugins: Vec<String>,
+    pub bindings: LaunchBindings,
     /// Started inside a sandbox: only the tool's own arguments, no hooks, aca's mod, plugin directories or MCP servers (all
     /// files on this Mac). Set at start
     #[serde(skip)]
@@ -208,6 +293,12 @@ pub struct Config {
     /// tool → account name → that layer
     pub accounts: BTreeMap<String, BTreeMap<String, Account>>,
     pub tools: BTreeMap<String, Tool>,
+    #[serde(skip)]
+    pub skills: BTreeMap<String, Skill>,
+    #[serde(skip)]
+    pub mcps: BTreeMap<String, Mcp>,
+    #[serde(skip)]
+    pub diagnostics: Vec<String>,
     /// `[sandbox.<name>]`
     pub sandbox: BTreeMap<String, Sandbox>,
     pub inbox: Inbox,
@@ -613,9 +704,19 @@ pub fn scratch_dir() -> String {
 }
 
 pub fn load() -> Config {
-    match std::fs::read_to_string(paths::config_dir().join("config.toml")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        text => text.ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_else(|| Config { idle: Idle::disabled(), ..Default::default() }),
+    load_ro().map(Option::unwrap_or_default).unwrap_or_else(|_| Config { idle: Idle::disabled(), ..Default::default() })
+}
+
+/// None means no file. A valid empty catalog is Some, and a broken file is an error.
+pub fn load_ro() -> paths::Res<Option<Config>> {
+    read_config(&paths::config_dir().join("config.toml"))
+}
+
+fn read_config(path: &std::path::Path) -> paths::Res<Option<Config>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_ro(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(tr!("无法读取 config.toml：{e}", "can't read config.toml: {e}")),
     }
 }
 
@@ -650,7 +751,20 @@ pub fn idle_problem_in(text: &str) -> Option<String> {
 
 /// A broken config counts as empty: neither creating sessions nor hooks should fail because of it
 pub fn parse(text: &str) -> Config {
-    toml::from_str(text).unwrap_or_default()
+    parse_ro(text).unwrap_or_default()
+}
+
+pub(crate) fn parse_ro(text: &str) -> paths::Res<Config> {
+    let invalid = |_| tr!("config.toml 格式有误", "invalid config.toml");
+    let mut table = text.parse::<toml::Table>().map_err(invalid)?;
+    let skills = table.remove("skills");
+    let mcps = table.remove("mcps");
+    let mut cfg = toml::Value::Table(table).try_into::<Config>().map_err(invalid)?;
+    cfg.skills = capabilities("skills", skills, &mut cfg.diagnostics, |s: &Skill| !s.path.trim().is_empty() && valid_agents(&s.agents));
+    cfg.mcps = capabilities("mcps", mcps, &mut cfg.diagnostics, |m: &Mcp| {
+        valid_agents(&m.agents) && (m.stdio() || m.url.as_ref().is_some_and(|url| !url.trim().is_empty()))
+    });
+    Ok(cfg)
 }
 
 impl Config {
@@ -664,6 +778,57 @@ impl Config {
 mod tests {
     use super::*;
     use crate::agent::{names, tool};
+
+    #[test]
+    fn capability_errors_are_local_and_read_only_loading_distinguishes_absence() {
+        let file = std::env::temp_dir().join(format!("aca-config-{}", paths::uuid4()));
+        assert_eq!(read_config(&file).unwrap(), None);
+        std::fs::write(&file, "[broken").unwrap();
+        assert!(read_config(&file).is_err());
+        std::fs::write(&file, "[skills]\n[mcps]\n").unwrap();
+        assert_eq!(read_config(&file).unwrap(), Some(Config::default()));
+        std::fs::write(
+            &file,
+            r#"
+            [accounts.claude]
+            work = "/work"
+            [tools.custom]
+            kind = "claude"
+            [skills.bad]
+            path = 1
+            [skills.good]
+            path = "~/source"
+            [mcps.bad]
+            command = "x"
+            via = "invalid-secret"
+            [mcps.bad_agents]
+            command = "x"
+            agents = ["foo:x:y"]
+            [mcps.web]
+            command = "web"
+            agents = ["custom:work", "claude:*"]
+            idle_minutes = 5
+            [mcps.explicit]
+            command = "x"
+            scope = "shared"
+            global = false
+        "#,
+        )
+        .unwrap();
+        let c = read_config(&file).unwrap().unwrap();
+        assert_eq!(c.tools["custom"].kind, "claude");
+        assert_eq!(c.accounts["claude"]["work"].home, "/work");
+        assert_eq!(c.skills.len(), 1);
+        assert!(!c.skills["good"].global);
+        assert_eq!(c.mcps.len(), 2);
+        assert_eq!(c.mcps["web"].idle_minutes, Some(5));
+        assert_eq!((c.mcps["web"].global, c.mcps["web"].scope), (None, None));
+        assert_eq!((c.mcps["explicit"].global, c.mcps["explicit"].scope), (Some(false), Some(Scope::Shared)));
+        let problems = c.diagnostics.join(" ");
+        assert!(problems.contains("[skills.bad]") && problems.contains("[mcps.bad]") && problems.contains("bad_agents"));
+        assert!(!problems.contains("invalid-secret"));
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[test]
     fn router_settings_fall_back_per_field_and_keep_other_sections() {

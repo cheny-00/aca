@@ -1,16 +1,5 @@
-//! `M`: view / change the MCPs attached to a session.
-//!
-//! While the gateway plugin is on, the top rows are the servers this session sees through the gateway (see
-//! `aca_core::gateway::seen_by`): space turns one off / on for this session only, ⏎ applies it on the spot (Claude re-fetches
-//! the tool list right away, Codex after a restart). `[mcps.*]` already served through the gateway aren't offered again
-//! under 「项目」 (project).
-//!
-//! Only the 「项目」 (project) layer of a Claude session can be changed: the catalog is `[mcps.<name>]` in config.toml (apart
-//! from `description`, the other keys are exactly the entry written into `.mcp.json`); attaching / detaching edits the
-//! `.mcp.json` in the session's registered directory, effective after a restart. The rest is listed, not changed:
-//! - Global (top-level mcpServers in the account dir's `.claude.json`): shared by several sessions; read from the dir the
-//!   session actually uses
-//! - Codex: all in `[mcp_servers]` of `$CODEX_HOME/config.toml`; every session on the same CODEX_HOME changes with it
+//! `M` edits a group's default bindings or shows a session's launch receipt and current selection.
+//! Only the explicit native subpage can edit Claude's project file. Account-wide settings are read-only.
 //!
 //! `.mcp.json` is created here in the project dir: when the repo has none, attaching also writes it into the local
 //! `.git/info/exclude` (this machine only, not committed), so `git add -A` doesn't pull it into a commit; once everything is
@@ -24,7 +13,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use aca_core::{t, tr};
+use aca_core::mount::{self, Catalog, ResolveCtx, ResolvedSkill, Route};
+use aca_core::paths::Res;
+use aca_core::runtime::{self, MountReceipt, MountState};
+use aca_core::store::{GroupMounts, Store};
+use aca_core::{gateway, t, tr};
 use aca_records::agent::Agent;
 
 use crate::data::Session;
@@ -34,6 +27,10 @@ use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
+    GroupMcp,
+    GroupSkill,
+    Plugin,
+    Status(&'static str),
     /// Under the gateway and visible to this session: space turns it off / on for this session only
     Gateway,
     /// In the catalog (`[mcps.*]`): space attaches / detaches (writes .mcp.json)
@@ -42,6 +39,12 @@ pub enum Kind {
     Extra,
     /// In the account dir (Claude's .claude.json / Codex's config.toml): listed only
     Global,
+}
+
+impl Kind {
+    fn editable(self) -> bool {
+        matches!(self, Self::GroupMcp | Self::GroupSkill | Self::Project | Self::Gateway)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,11 +58,17 @@ pub struct Row {
     pub want: bool,
 }
 
+impl Row {
+    fn new(name: &str, kind: Kind, desc: impl Into<String>, on: bool) -> Self {
+        Self { name: name.into(), kind, desc: desc.into(), on, want: on }
+    }
+}
+
 /// The rows: editable ones first (in catalog order), then extra ones in .mcp.json, global ones last.
 /// One already global gets no 「项目」 (project) row: attaching it in both places starts the same one twice
 pub fn rows(agent: Agent, catalog: &[(String, String)], project: &[String], global: &[String]) -> Vec<Row> {
     let desc = |n: &str| catalog.iter().find(|(c, _)| c == n).map(|(_, d)| d.clone()).unwrap_or_default();
-    let row = |name: &str, kind, on| Row { name: name.to_string(), desc: desc(name), kind, on, want: on };
+    let row = |name: &str, kind, on| Row::new(name, kind, desc(name), on);
     let mut out = vec![];
     if agent == Agent::Claude {
         for (n, _) in catalog.iter().filter(|(n, _)| !global.contains(n)) {
@@ -73,82 +82,189 @@ pub fn rows(agent: Agent, catalog: &[(String, String)], project: &[String], glob
     out
 }
 
-/// The ones in the gateway group this session turns off (all of them, not only the changed ones)
-pub fn gateway_off(rows: &[Row]) -> Vec<String> {
-    rows.iter().filter(|r| r.kind == Kind::Gateway && !r.want).map(|r| r.name.clone()).collect()
-}
-
 /// The ones to attach, the ones to detach
 pub fn changes(rows: &[Row]) -> (Vec<String>, Vec<String>) {
     let pick = |on: bool| rows.iter().filter(|r| r.kind == Kind::Project && r.want == on && r.on != on).map(|r| r.name.clone()).collect();
     (pick(true), pick(false))
 }
 
-/// The `M` popup: one MCP per row, "[✓] name  project / global  description", space attaches / detaches, ⏎ applies.
-/// Editable ones get a box, read-only ones a dot; names changed but not applied yet are in the accent color
+pub enum Source<'a> {
+    Group(&'a str),
+    Session(Target, &'a Session),
+}
+
+pub type Native = Box<dyn Fn() -> Res<Vec<Row>>>;
+
+enum Page {
+    Group { group: String, before: GroupMounts },
+    Session { t: Target, dir: String, status: String, native: Option<Native> },
+    Native { t: Target, dir: String },
+}
+
 pub struct View {
-    t: Target,
-    /// Where .mcp.json is written (the session's registered dir)
-    dir: String,
+    page: Page,
     rows: Vec<Row>,
     sel: usize,
 }
 
 impl View {
-    pub fn new(t: Target, dir: String, rows: Vec<Row>) -> Self {
-        View { t, dir, rows, sel: 0 }
+    fn new(t: Target, dir: String, rows: Vec<Row>) -> Self {
+        View { page: Page::Native { t, dir }, rows, sel: 0 }
     }
-}
 
-impl View {
-    /// Its keys, for `?`; the bottom bar shows Space (and ⏎ as the button). Nothing here to switch: no bar, only moving and closing
+    pub fn session(t: Target, dir: String, status: String, rows: Vec<Row>, native: Option<Native>) -> Self {
+        View { page: Page::Session { t, dir, status, native }, rows, sel: 0 }
+    }
+
+    pub fn group(group: &str, before: GroupMounts, catalog: &Catalog) -> Self {
+        let mut rows = vec![];
+        let scope = |global| if global { t!("全局 · 勾选本组", "global · bind here") } else { t!("本组", "group") };
+        for (name, m) in &catalog.mcps {
+            rows.push(Row::new(name, Kind::GroupMcp, scope(m.global == Some(true)), before.mcps.contains(name)));
+        }
+        for (name, skill) in &catalog.skills {
+            rows.push(Row::new(name, Kind::GroupSkill, scope(skill.global), before.skills.contains(name)));
+        }
+        for e in catalog.entries.iter().filter(|e| e.enabled) {
+            let mut offers = vec![];
+            if e.mcp.is_some() {
+                offers.push("MCP");
+            }
+            if e.skill_exports.is_some() {
+                offers.push("Skills");
+            } else if !e.agents.is_empty() {
+                offers.push(t!("插件目录", "plugin directory"));
+            }
+            if !aca_core::plugin::offer::agent_tools(e, catalog.wants.get(&e.id)).is_empty() {
+                offers.push(t!("工具", "tools"));
+            }
+            if !offers.is_empty() {
+                rows.push(Row::new(&e.id, Kind::Plugin, offers.join(" / "), true));
+            }
+        }
+        View { page: Page::Group { group: group.into(), before }, rows, sel: 0 }
+    }
+
     fn keys(&self) -> Vec<crate::sheet::Key> {
         use crate::sheet::{key, more};
-        if !self.editable() {
-            return vec![more("↑↓", t!("选择", "select")), more("Esc", t!("关闭", "close"))];
+        let mut keys = vec![];
+        if self.editable() {
+            keys.push(key(t!("空格", "space"), t!("切换", "toggle")));
+            keys.push(key("⏎", t!("应用", "apply")));
         }
-        vec![
-            key(t!("空格", "space"), t!("切换", "toggle")),
-            key("⏎", t!("应用", "apply")),
-            more("↑↓", t!("选择", "select")),
-            more("Esc", t!("不保存", "don't save")),
-        ]
+        if matches!(self.page, Page::Session { native: Some(_), .. }) {
+            keys.push(more("n", t!("原生项目配置", "Native project config")));
+        } else if matches!(self.page, Page::Group { .. }) {
+            keys.push(more("P", t!("管理插件", "manage plugins")));
+        }
+        keys.push(more("↑↓", t!("选择", "select")));
+        keys.push(more("Esc", if self.editable() { t!("不保存", "don't save") } else { t!("关闭", "close") }));
+        keys
     }
 
-    /// Has a row Space can switch (project and gateway ones; the rest are read-only)
     fn editable(&self) -> bool {
-        self.rows.iter().any(|r| matches!(r.kind, Kind::Project | Kind::Gateway))
+        self.rows.iter().any(|r| r.kind.editable())
+    }
+
+    fn job(&self) -> Option<Job> {
+        let changed = self.rows.iter().filter(|r| r.want != r.on);
+        match &self.page {
+            Page::Group { group, before } => {
+                // Preserve bindings not in this catalog, including entries temporarily unavailable.
+                let mut after = before.clone();
+                for r in changed {
+                    let names = match r.kind {
+                        Kind::GroupMcp => &mut after.mcps,
+                        Kind::GroupSkill => &mut after.skills,
+                        _ => continue,
+                    };
+                    if r.want {
+                        names.insert(r.name.clone());
+                    } else {
+                        names.remove(&r.name);
+                    }
+                }
+                (&after != before).then(|| Job::GroupMounts { group: group.clone(), before: before.clone(), after })
+            }
+            Page::Session { t, .. } => {
+                let mut jobs: Vec<_> = changed
+                    .filter(|r| r.kind == Kind::Gateway)
+                    .map(|r| Job::SessionMcpOff { session: t.id.clone(), server: r.name.clone(), off: !r.want })
+                    .collect();
+                match jobs.len() {
+                    0 | 1 => jobs.pop(),
+                    _ => Some(Job::Many(jobs)),
+                }
+            }
+            Page::Native { t, dir } => {
+                let (on, off) = changes(&self.rows);
+                (!on.is_empty() || !off.is_empty()).then(|| Job::Mcp { t: t.clone(), dir: dir.clone(), on, off })
+            }
+        }
     }
 }
 
 impl Overlay for View {
     fn width(&self) -> u16 {
-        72
+        76
+    }
+
+    fn fill(&self) -> bool {
+        true
+    }
+
+    fn fill_rows(&self) -> Option<u16> {
+        Some(self.rows.len().min(44) as u16 + 5)
     }
 
     fn lines(&self, w: usize) -> Vec<Line<'static>> {
+        self.lines_in(w, self.rows.len() + 5)
+    }
+
+    fn lines_in(&self, w: usize, h: usize) -> Vec<Line<'static>> {
         let edit = self.editable();
-        let title = format!("MCP · {}", self.t.title);
+        let mounts = t!("挂载（MCP / Skills）", "Mounts (MCP / Skills)");
+        let (title, hint) = match &self.page {
+            Page::Group { group, .. } => {
+                (format!("{mounts} · {group}"), t!("勾选本组绑定 · 插件由 P 管理", "Check to bind here · P manages plugins"))
+            }
+            Page::Session { t, status, .. } => (format!("{mounts} · {}", t.title), status.as_str()),
+            Page::Native { t, .. } => (format!("MCP · {}", t.title), t!("原生项目配置", "Native project config")),
+        };
         let mut out = vec![
             kit::modal_title(&title, theme::accent(), kit::esc_hint(if edit { t!("取消", "cancel") } else { t!("关闭", "close") }), w),
-            Line::raw(""),
+            Line::styled(hint.to_string(), kit::dim()),
         ];
-        if self.rows.is_empty() {
-            out.push(Line::styled(t!("暂无 MCP", "no MCPs"), kit::dim()));
+        if matches!(self.page, Page::Session { native: Some(_), .. }) {
+            out.push(Line::styled(t!("n  原生项目配置 ›", "n  Native project config ›"), theme::accent()));
         }
-        let name_w = self.rows.iter().map(|r| r.name.width()).max().unwrap_or(0).min(16);
-        for (i, r) in self.rows.iter().enumerate() {
-            let (mark, tag) = match r.kind {
-                Kind::Gateway => (if r.want { "[✓]" } else { "[ ]" }, "gateway"),
-                Kind::Project => (if r.want { "[✓]" } else { "[ ]" }, t!("项目", "project")),
-                Kind::Extra => (" · ", t!("项目", "project")),
-                Kind::Global => (" · ", t!("全局", "global")),
+        if self.rows.is_empty() {
+            out.push(Line::styled(t!("暂无挂载项", "no mounts"), kit::dim()));
+        }
+        let count = h.saturating_sub(out.len() + usize::from(edit)).max(1);
+        let start = self.sel.saturating_sub(count / 2).min(self.rows.len().saturating_sub(count));
+        let name_w = self.rows.iter().map(|r| r.name.width()).max().unwrap_or(0).min(26).min(w.saturating_sub(14));
+        for (i, r) in self.rows.iter().enumerate().skip(start).take(count) {
+            let mark = if !r.kind.editable() {
+                " · "
+            } else if r.want {
+                "[✓]"
+            } else {
+                "[ ]"
             };
-            let changed = r.want != r.on;
-            let name_st = if changed { theme::accent().add_modifier(Modifier::BOLD) } else { Style::new().add_modifier(Modifier::BOLD) };
-            let desc = kit::clip(&r.desc, w.saturating_sub(3 + 1 + name_w + 2 + tag.width() + 2)).trim_end().to_string();
+            let tag = match r.kind {
+                Kind::GroupMcp => "MCP",
+                Kind::GroupSkill => "Skill",
+                Kind::Plugin => t!("插件 · P", "plugin · P"),
+                Kind::Status(label) => label,
+                Kind::Gateway => "gateway",
+                Kind::Project | Kind::Extra => t!("项目", "project"),
+                Kind::Global => t!("全局", "global"),
+            };
+            let name_st = if r.want != r.on { theme::accent() } else { Style::new() }.add_modifier(Modifier::BOLD);
+            let desc = kit::clip(&r.desc, w.saturating_sub(8 + name_w + tag.width())).trim_end().to_string();
             let line = Line::from(vec![
-                Span::styled(mark, if matches!(r.kind, Kind::Project | Kind::Gateway) { Style::new() } else { kit::dim() }),
+                Span::styled(mark, if r.kind.editable() { Style::new() } else { kit::dim() }),
                 Span::raw(" "),
                 Span::styled(kit::clip(&r.name, name_w), name_st),
                 Span::raw("  "),
@@ -159,9 +275,8 @@ impl Overlay for View {
             out.push(kit::picked(line, w, i == self.sel));
         }
         if edit {
-            out.push(Line::raw(""));
             let keys = self.keys();
-            let keys: Vec<(&str, &str)> = crate::sheet::foot(&keys).into_iter().filter(|(k, _)| *k != "⏎").collect();
+            let keys: Vec<_> = crate::sheet::foot(&keys).into_iter().filter(|(k, _)| *k != "⏎").collect();
             out.push(crate::kit::keys_line_help(&keys, vec![kit::button(t!("⏎ 应用", "⏎ apply"), theme::pal().accent)], w));
         }
         out
@@ -177,29 +292,44 @@ impl Overlay for View {
             KeyCode::Down | KeyCode::Char('j') if n > 0 => self.sel = (self.sel + 1) % n,
             KeyCode::Up | KeyCode::Char('k') if n > 0 => self.sel = (self.sel + n - 1) % n,
             KeyCode::Char(' ') => match self.rows.get_mut(self.sel) {
-                Some(r) if matches!(r.kind, Kind::Project | Kind::Gateway) => r.want = !r.want,
+                Some(r) if r.kind.editable() => r.want = !r.want,
                 Some(_) => fx.say(t!("此项只读", "this one is read-only")),
                 None => {}
             },
-            KeyCode::Enter => {
-                let (on, off) = changes(&self.rows);
-                let gw_changed = self.rows.iter().any(|r| r.kind == Kind::Gateway && r.want != r.on);
-                if gw_changed {
-                    // The gateway group changes on the spot: write this session's list, and tell the running gateway so
-                    // the tool list is re-fetched. Claude re-fetches it right away, Codex needs a restart
-                    match aca_core::gateway::set_off(&self.t.id, &gateway_off(&self.rows)) {
-                        Ok(()) => fx.say(t!("已修改 · Codex 重启后生效", "changed · Codex picks it up after a restart")),
-                        Err(e) => fx.say(e),
+            KeyCode::Char('P') if matches!(self.page, Page::Group { .. }) => {
+                if self.rows.iter().any(|r| r.want != r.on) {
+                    fx.say(t!("请先应用或取消分组修改", "apply or cancel group changes first"));
+                } else {
+                    fx.key = Some(k);
+                    return Flow::Close;
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Page::Session { t, dir, native: Some(load), .. } = &self.page {
+                    if self.rows.iter().any(|r| r.want != r.on) {
+                        fx.say(t!("请先应用或取消会话修改", "apply or cancel session changes first"));
+                    } else {
+                        match load() {
+                            Ok(rows) => {
+                                fx.open = Some(Box::new(Self::new(t.clone(), dir.clone(), rows)));
+                                return Flow::Close;
+                            }
+                            Err(e) => fx.say(e),
+                        }
                     }
                 }
-                if !on.is_empty() || !off.is_empty() {
-                    fx.job = Some(Job::Mcp { t: self.t.clone(), dir: self.dir.clone(), on, off });
-                } else if !gw_changed {
-                    fx.say(t!("MCP 未修改", "MCPs unchanged"));
+            }
+            KeyCode::Enter => {
+                fx.job = self.job();
+                if fx.job.is_none() {
+                    fx.say(if matches!(self.page, Page::Native { .. }) {
+                        t!("MCP 未修改", "MCPs unchanged")
+                    } else {
+                        t!("挂载未修改", "mounts unchanged")
+                    });
                 }
                 return Flow::Close;
             }
-            // M opened it: pressing it again closes, like Esc (without applying)
             KeyCode::Esc | KeyCode::Char('q' | 'M') => return Flow::Close,
             _ => {}
         }
@@ -207,56 +337,156 @@ impl Overlay for View {
     }
 }
 
-/// What was read: the config dir the session actually uses (empty if it can't be read), the rows
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Info {
-    pub home: String,
-    pub rows: Vec<Row>,
+fn recorded(rows: &mut Vec<Row>, receipt: &MountReceipt) {
+    let mut add = |name: &str, kind, desc: &str| rows.push(Row::new(name, Kind::Status(kind), desc, true));
+    for name in &receipt.direct_mcps {
+        add(name, t!("直连 MCP", "direct MCP"), t!("已挂载", "mounted"));
+    }
+    for name in &receipt.plugins {
+        add(name, t!("插件", "plugin"), t!("已挂载", "mounted"));
+    }
+    for a in &receipt.artifacts {
+        add(&a.source_id, t!("挂载文件", "artifact"), &a.kind);
+    }
+    if receipt.has_relay {
+        add(mount::RELAY_SERVER, "gateway", t!("已挂载中继", "relay mounted"));
+    }
+    for note in &receipt.notes {
+        add(t!("备注", "note"), "", note);
+    }
 }
 
-/// Read when M is pressed: all local files
-pub fn load(s: &Session) -> Info {
-    let home = home_of(s);
-    let (project, global) = match s.agent {
+fn session_status(state: MountState, pending: bool, hint: gateway::Refresh, id: &str) -> String {
+    let mut status = if pending {
+        t!("启动待确认 · 上次挂载", "launch pending · last confirmed mounts").to_string()
+    } else {
+        state.label().to_string()
+    };
+    if hint.restart_reason.is_some() {
+        status = format!("{} · aca restart {id} · {status}", hint.label());
+    } else if hint != gateway::Refresh::FRESH {
+        status = format!("{} · {status}", hint.label());
+    }
+    status
+}
+
+fn gateway_desc(live: Option<&gateway::Status>, name: &str, id: &str, root: Option<&Path>, desc: &str) -> String {
+    let instance = live.and_then(|s| {
+        s.servers.iter().find(|v| {
+            v.name == name
+                && match v.scope {
+                    aca_core::config::Scope::Session => v.session == id,
+                    aca_core::config::Scope::Project => root.is_some() && v.project_root.as_deref() == root,
+                    aca_core::config::Scope::Shared => true,
+                }
+        })
+    });
+    match instance {
+        Some(v) => format!("{} · {desc}", v.label()),
+        None => desc.to_string(),
+    }
+}
+
+pub fn load(source: Source<'_>) -> Res<View> {
+    let store = Store::open_scoped()?;
+    let (t, s) = match source {
+        Source::Group(group) => {
+            let before = store.group_mounts(group)?;
+            return Ok(View::group(group, before, &Catalog::load()?));
+        }
+        Source::Session(t, s) => (t, s),
+    };
+    let registered = store.get(&t.id)?;
+    let role = store.router_role(&t.id)?;
+    let mut catalog = Catalog::load()?;
+    if role.is_none() && !registered.group.is_empty() {
+        catalog.group_mounts = store.group_mounts(&registered.group)?;
+    }
+    let root = aca_core::worktree::worktree_root(Path::new(&registered.dir)).ok();
+    let ctx = ResolveCtx {
+        kind: aca_records::agent::builtin(s.agent).map_or("", |a| a.name()),
+        tool: &registered.tool,
+        account: &registered.account,
+        role,
+        project_root: root.as_deref(),
+    };
+    let plan = mount::resolve(&catalog, &ctx);
+    let live = gateway::status().ok();
+    let hints = gateway::session_refresh_hints(live.as_ref());
+    let record = runtime::load_mount_record(&t.id)?;
+    let pending = record.as_ref().is_some_and(|r| r.pending.is_some());
+    let receipt = record.as_ref().and_then(|r| r.committed.as_ref()).map(|c| &c.receipt);
+    let state = receipt.map_or_else(|| runtime::mount_state(&t.id), |r| r.state);
+    let status = session_status(state, pending, hints.get(&t.id).copied().unwrap_or(gateway::Refresh::FRESH), &t.id);
+    let mut rows = vec![];
+    let mut served = vec![];
+    if plan.gateway_enabled && s.agent != Agent::Agy && state != MountState::Sandbox {
+        let off = gateway::session_off_list(&t.id)?;
+        let mut gateway = |name: String, desc| {
+            let desc = gateway_desc(live.as_ref(), &name, &t.id, root.as_deref(), desc);
+            rows.push(Row::new(&name, Kind::Gateway, desc, !off.contains(&name)));
+            served.push(name);
+        };
+        for m in plan.mcps.iter().filter(|m| m.route == Route::Gateway) {
+            gateway(m.transport_name(), if m.plugin { t!("来自插件", "from a plugin") } else { t!("会话开关", "session switch") });
+        }
+        if !plan.tools.is_empty() {
+            gateway("tools".into(), t!("插件工具", "plugin tools"));
+        }
+    }
+    if let Some(receipt) = receipt {
+        recorded(&mut rows, receipt);
+    }
+    // Selection may differ from what actually reached this launch.
+    let selected = t!("当前配置", "configured");
+    if s.agent != Agent::Agy {
+        for m in plan.mcps.iter().filter(|m| m.route == Route::Direct) {
+            if !receipt.is_some_and(|r| r.direct_mcps.contains(&m.id)) {
+                rows.push(Row::new(&m.id, Kind::Status(t!("直连 MCP", "direct MCP")), selected, false));
+            }
+        }
+    }
+    for skill in plan.skills {
+        let name = match skill {
+            ResolvedSkill::User { name, .. } => name,
+            ResolvedSkill::Plugin { entry, .. } => &entry.id,
+        };
+        rows.push(Row::new(name, Kind::Status("Skill"), selected, false));
+    }
+    for problem in &catalog.diagnostics {
+        rows.push(Row::new(t!("诊断", "diagnostic"), Kind::Status(""), problem, false));
+    }
+    let native = matches!(s.agent, Agent::Claude | Agent::Codex).then(|| {
+        let (agent, home, dir) = (s.agent, home_of(s), s.dir.clone());
+        let names: Vec<_> = catalog.mcps.into_keys().filter(|name| !served.contains(&aca_core::plugin::safe(name))).collect();
+        Box::new(move || native_rows(agent, &dir, &home, &names)) as Native
+    });
+    Ok(View::session(t, s.dir.clone(), status, rows, native))
+}
+
+/// The typed catalog omits cwd and headers. Only the native editor reads these original transport fields.
+fn native_config() -> Res<toml::Table> {
+    match std::fs::read_to_string(crate::config::path()) {
+        Ok(text) => text.parse().map_err(|_| tr!("config.toml 格式有误", "invalid config.toml")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(e) => Err(tr!("无法读取 config.toml：{e}", "can't read config.toml: {e}")),
+    }
+}
+
+fn native_rows(agent: Agent, dir: &str, home: &str, names: &[String]) -> Res<Vec<Row>> {
+    let (project, global) = match agent {
         Agent::Claude => {
-            // Claude without CLAUDE_CONFIG_DIR uses ~/.claude.json (not inside ~/.claude)
-            let cfg = if home.is_empty() { PathBuf::from(env_home()).join(".claude.json") } else { Path::new(&home).join(".claude.json") };
-            (json_servers(&Path::new(&s.dir).join(".mcp.json")), json_servers(&cfg))
+            let cfg = if home.is_empty() { PathBuf::from(env_home()).join(".claude.json") } else { Path::new(home).join(".claude.json") };
+            (json_servers(&Path::new(dir).join(".mcp.json")), json_servers(&cfg))
         }
         Agent::Codex => {
-            let h = if home.is_empty() { format!("{}/.codex", env_home()) } else { home.clone() };
+            let h = if home.is_empty() { format!("{}/.codex", env_home()) } else { home.into() };
             (vec![], toml_servers(&Path::new(&h).join("config.toml")))
         }
-        _ => (vec![], vec![]),
+        _ => return Ok(vec![]),
     };
-    let mut cat = catalog();
-    let mut gw = vec![];
-    if aca_core::gateway::enabled() && !s.deck_id.is_empty() {
-        gw = gateway_rows(&s.deck_id, &cat);
-        // Ones already offered through the gateway aren't offered again under 「项目」 (project)
-        let served = aca_core::gateway::settings().servers;
-        cat.retain(|(n, _)| !served.contains(n));
-    }
-    gw.extend(rows(s.agent, &cat, &project, &global));
-    Info { rows: gw, home }
-}
-
-/// The servers this session sees through the gateway; turned-off ones have want / on both false
-fn gateway_rows(session: &str, cat: &[(String, String)]) -> Vec<Row> {
-    aca_core::gateway::seen_by(session)
-        .into_iter()
-        .map(|(spec, off)| {
-            let desc = match (&spec.plugin, spec.tools) {
-                // The name already comes from the plugin id, so it isn't written again
-                (Some(_), _) => t!("来自插件", "from a plugin").to_string(),
-                (None, true) => t!("插件提供给 agent 的工具", "plugin tools for agents").to_string(),
-                (None, false) => {
-                    cat.iter().find(|(n, _)| aca_core::plugin::mount::safe(n) == spec.name).map(|(_, d)| d.clone()).unwrap_or_default()
-                }
-            };
-            Row { name: spec.name, desc, kind: Kind::Gateway, on: !off, want: !off }
-        })
-        .collect()
+    let cat = catalog_of(&native_config()?, names);
+    Ok(rows(agent, &cat, &project, &global))
 }
 
 fn env_home() -> String {
@@ -270,34 +500,23 @@ fn expand(d: &str) -> String {
     }
 }
 
-fn config() -> toml::Table {
-    std::fs::read_to_string(crate::config::path()).ok().and_then(|t| t.parse().ok()).unwrap_or_default()
+/// Only used by the native project editor, where transport descriptions are available.
+fn catalog_of(t: &toml::Table, names: &[String]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let m = t.get("mcps")?.get(name)?;
+            Some((name.clone(), m.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string()))
+        })
+        .collect()
 }
 
-/// The catalog: config.toml's `[mcps.<name>]`, as (name, description), sorted by name
-fn catalog() -> Vec<(String, String)> {
-    catalog_of(&config())
-}
-
-fn catalog_of(t: &toml::Table) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = t
-        .get("mcps")
-        .and_then(|m| m.as_table())
-        .into_iter()
-        .flatten()
-        .map(|(n, m)| (n.clone(), m.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string()))
-        .collect();
-    v.sort();
-    v
-}
-
-/// What this catalog entry looks like in `.mcp.json`: the keys of `[mcps.<name>]` other than `description` and `scope`
-/// (meant for the gateway) are carried over as is
+/// Export only native fields for this transport. Mount policy stays in config.toml.
 fn entry_of(t: &toml::Table, name: &str) -> Option<serde_json::Value> {
-    let mut def = t.get("mcps")?.get(name)?.as_table()?.clone();
-    def.remove("description");
-    def.remove("scope");
-    serde_json::to_value(def).ok()
+    let def = t.get("mcps")?.get(name)?.as_table()?;
+    let fields: &[&str] = if def.contains_key("url") { &["type", "url", "headers"] } else { &["type", "command", "args", "env", "cwd"] };
+    let native: toml::Table = def.iter().filter(|(k, _)| fields.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    serde_json::to_value(native).ok()
 }
 
 /// `.mcp.json` after attaching on and detaching off (other keys and other MCPs left as they are). A name not in the catalog
@@ -329,8 +548,12 @@ fn applied(text: &str, cat: &toml::Table, on: &[String], off: &[String]) -> Resu
 /// ⏎ pressed in `M`: edit `.mcp.json` under dir, then tidy up (see `tidy`)
 pub fn apply(dir: &str, on: &[String], off: &[String]) -> Outcome {
     let path = Path::new(dir).join(".mcp.json");
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let new = match applied(&text, &config(), on, off) {
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Outcome::Failed(tr!("无法读取 .mcp.json：{e}", "can't read .mcp.json: {e}")),
+    };
+    let new = match native_config().and_then(|cat| applied(&text, &cat, on, off)) {
         Ok(t) => t,
         Err(e) => return Outcome::Failed(tr!("MCP 未修改:{e}", "MCPs unchanged: {e}")),
     };
@@ -512,6 +735,37 @@ mod tests {
     }
 
     #[test]
+    fn gateway_session_refresh_and_project_state() {
+        aca_core::i18n::with(aca_core::i18n::Lang::Zh, || {
+            for (state, expected) in
+                [("fresh", "已挂载"), ("waiting_refresh", "等待工具刷新"), ("restart_required", "需重启会话 · aca restart x")]
+            {
+                let c = gateway::ClientView { session: "x".into(), refresh_state: state.into(), ..Default::default() };
+                assert!(session_status(MountState::Committed, false, c.refresh(), "x").starts_with(expected));
+            }
+            let live: gateway::Status = serde_json::from_value(serde_json::json!({"clients":[],"servers":[
+                {"name":"docs","scope":"project","project_root":"/b","process_state":"failed"},
+                {"name":"docs","scope":"project","project_root":"/a","lazy":true,"schema_state":"valid"}
+            ]}))
+            .unwrap();
+            let desc = |root| gateway_desc(Some(&live), "docs", "x", Some(Path::new(root)), "");
+            assert!(desc("/a").contains("已缓存 · 尚未启动"));
+            assert!(desc("/b").contains("已崩溃"));
+            assert!(desc("/c").is_empty());
+        });
+    }
+
+    #[test]
+    fn gateway_edits_queue_only_changed_switches() {
+        let t = Target { name: "c".into(), title: "c".into(), profile: "default".into(), id: "c".into() };
+        let row = |name: &str, on, want| Row { name: name.into(), desc: String::new(), kind: Kind::Gateway, on, want };
+        let mut view = View::session(t, "/unused".into(), String::new(), vec![row("a", true, false), row("b", false, false)], None);
+        let mut fx = Fx::default();
+        view.on_key(KeyEvent::from(KeyCode::Enter), &mut fx);
+        assert_eq!(fx.job, Some(Job::SessionMcpOff { session: "c".into(), server: "a".into(), off: true }));
+    }
+
+    #[test]
     fn only_flipped_project_rows_are_applied() {
         let mut r = rows(Agent::Claude, &cat(), &["beta".into()], &["gamma".into()]);
         assert_eq!(changes(&r), (vec![], vec![]));
@@ -562,9 +816,45 @@ mod tests {
     }
 
     #[test]
+    fn native_entries_export_only_fields_for_the_selected_transport() {
+        let cat: toml::Table = r#"
+            [mcps.cli]
+            type = "stdio"
+            command = "x"
+            args = ["a"]
+            env = { A = "b" }
+            cwd = "/p"
+            headers = { nope = "x" }
+            via = "gateway"
+            agents = ["claude"]
+            idle_minutes = 4
+            global = true
+            [mcps.web]
+            type = "sse"
+            url = "https://example.org"
+            headers = { Key = "v" }
+            command = "ignore"
+            env = { A = "ignore" }
+            scope = "project"
+            lazy = true
+            extra = 1
+        "#
+        .parse()
+        .unwrap();
+        assert_eq!(
+            entry_of(&cat, "cli").unwrap(),
+            serde_json::json!({"type":"stdio","command":"x","args":["a"],"env":{"A":"b"},"cwd":"/p"})
+        );
+        assert_eq!(entry_of(&cat, "web").unwrap(), serde_json::json!({"type":"sse","url":"https://example.org","headers":{"Key":"v"}}));
+    }
+
+    #[test]
     fn catalog_reads_mcps_with_descriptions() {
-        let t: toml::Table = "[mcps.zed]\ncommand = \"x\"\n[mcps.abc]\ncommand = \"y\"\ndescription = \"hi\"\n".parse().unwrap();
-        assert_eq!(catalog_of(&t), [("abc".to_string(), "hi".to_string()), ("zed".to_string(), String::new())]);
+        let text = "[mcps.zed]\ncommand = \"x\"\n[mcps.abc]\ncommand = \"y\"\ndescription = \"hi\"\n";
+        let names: Vec<_> = aca_core::config::parse(text).mcps.into_keys().collect();
+        let t = text.parse().unwrap();
+        assert_eq!(catalog_of(&t, &names), [("abc".to_string(), "hi".to_string()), ("zed".to_string(), String::new())]);
+        assert_eq!(catalog_of(&t, &names[..1]), [("abc".to_string(), "hi".to_string())]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! `aca plugin tools`: wraps the commands enabled plugins expose to agents (`expose = ["agent"]`) as MCP tools. When
-//! mounted, this server is called `aca` (see [`super::mount`]).
+//! mounted, this server is called `aca`.
 //!
 //! stdio, one JSON-RPC message per line. An agent starts it, and `ACA_SESSION_ID` in its environment is the calling
 //! session: only plugins that reach this session (`agents` in plugins.toml) are listed, and a call hands the plugin
@@ -13,12 +13,13 @@
 
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Action, Entry, Manifest, decl, mount, read_manifest, registry};
+use super::{Action, Entry, Manifest, decl, read_manifest, registry};
 use crate::paths::Res;
 use crate::tr;
 
@@ -38,16 +39,19 @@ pub fn serve() -> Res<i32> {
             Ok(msg) => handle(&msg),
             Err(_) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } })),
         };
-        if let Some(r) = reply {
-            if writeln!(out, "{r}").and_then(|()| out.flush()).is_err() {
-                break;
-            }
-            if std::env::var_os("ACA_GATEWAY_TOOLS").is_none() {
-                note_listed(&r);
-            }
+        if let Some(r) = reply
+            && flush_reply(&mut out, &format!("{r}\n"), || std::env::var_os("ACA_GATEWAY_TOOLS").is_none() && note_listed(&r)).is_err()
+        {
+            break;
         }
     }
     Ok(0)
+}
+
+pub(crate) fn flush_reply(out: &mut impl Write, line: &str, listed: impl FnOnce() -> bool) -> std::io::Result<bool> {
+    out.write_all(line.as_bytes())?;
+    out.flush()?;
+    Ok(listed())
 }
 
 /// Called only after the list reply has been written to the agent, including through the gateway relay.
@@ -59,15 +63,22 @@ pub(crate) fn note_listed(reply: &Value) -> bool {
         return false;
     }
     let (Ok(id), Ok(shift)) = (std::env::var("ACA_SESSION_ID"), std::env::var("ACA_ROUTER_SHIFT")) else { return false };
-    if id.is_empty() || shift.is_empty() {
+    mark_listed(&id, &shift, crate::runtime::SourceGen::from_env_for(&id))
+}
+
+fn mark_listed(id: &str, shift: &str, source: crate::runtime::SourceGen) -> bool {
+    let crate::runtime::SourceGen::Gen(generation) = source else { return false };
+    if shift.is_empty() {
         return false;
     }
-    crate::runtime::update(&id, |r| {
-        if r.shift == shift {
+    crate::runtime::try_update_with(id, |r| {
+        let current = r.shift == shift && r.run_gen == generation;
+        if current {
             r.tools_listed = true;
         }
-    });
-    true
+        Ok(current)
+    })
+    .is_ok_and(|(_, _, current)| current)
 }
 
 /// One message → the reply (notifications get none)
@@ -105,7 +116,7 @@ struct Offered {
 impl Offered {
     /// Tool name: `<plugin>__<command>` (only letters, digits, _ -; Claude adds mcp__aca__ in front)
     fn name(&self) -> String {
-        format!("{}__{}", mount::safe(&self.entry.id), self.action.id)
+        format!("{}__{}", super::safe(&self.entry.id), self.action.id)
     }
 
     fn schema(&self) -> Value {
@@ -150,39 +161,71 @@ pub(crate) fn caller(params: &Value) -> super::Context {
 /// What this session (`ACA_SESSION_ID` in the environment) can use: the commands exposed to agents by enabled plugins
 /// that reach it. The shared copy (under the gateway, no session) lists all of them and the gateway picks per session
 fn offered() -> Vec<Offered> {
-    offered_for(&super::agent_context())
+    offered_for(&super::agent_context(), registry())
 }
 
-pub(crate) fn schemas_for(session: &str) -> Vec<Value> {
-    offered_for(&super::agent_context_for(session)).iter().map(Offered::schema).collect()
+pub(crate) fn router_tools(session: &crate::store::Session, role: crate::store::RouterRole) -> Vec<String> {
+    offered_to(Some(session), Some(role), registry())
+        .into_iter()
+        .filter(|t| t.entry.id == "aca.router" && t.manifest.id == "aca.router")
+        .map(|t| t.action.id)
+        .collect()
 }
 
-fn offered_for(ctx: &super::Context) -> Vec<Offered> {
+pub(crate) struct ToolSchema {
+    pub provider_id: String,
+    pub digest: String,
+    pub tool: Value,
+}
+
+pub(crate) fn schemas_for(session: &str) -> Vec<ToolSchema> {
+    use sha2::{Digest, Sha256};
+    offered_for(&super::agent_context_for(session), super::read_registry_ro().unwrap_or_default())
+        .into_iter()
+        .map(|o| {
+            let tool = o.schema();
+            let settings = decl::settings(&o.entry.id, &o.manifest);
+            let spec =
+                (&o.entry.id, &o.entry.path, &o.manifest.version, settings, &o.action.command, &o.action.input, &o.action.cwd, &tool);
+            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&spec).unwrap()));
+            ToolSchema { provider_id: o.entry.id, digest, tool }
+        })
+        .collect()
+}
+
+fn offered_for(ctx: &super::Context, entries: Vec<Entry>) -> Vec<Offered> {
     let role = match crate::store::Store::open().and_then(|st| st.router_role(&ctx.session)) {
         Ok(role) => role,
         Err(_) => return vec![],
     };
     let s = (!ctx.session.is_empty()).then(|| crate::store::Store::open().ok()?.raw_get_exact(&ctx.session).ok().flatten()).flatten();
+    offered_to(s.as_ref(), role, entries)
+}
+
+fn offered_to(s: Option<&crate::store::Session>, role: Option<crate::store::RouterRole>, entries: Vec<Entry>) -> Vec<Offered> {
     let cfg = crate::config::load();
-    let (tool, account) = s.as_ref().map(|s| (s.tool.clone(), s.account.clone())).unwrap_or_default();
-    let kind = crate::agent::tool(&cfg, &tool).map(|t| t.kind).unwrap_or_default();
+    let (tool, account) = s.map(|s| (s.tool.as_str(), s.account.as_str())).unwrap_or_default();
+    let kind = crate::agent::tool(&cfg, tool).map(|t| t.kind).unwrap_or_default();
     let wants = decl::wants().unwrap_or_default();
     let mut out = vec![];
-    for e in registry().into_iter().filter(|e| e.enabled && e.for_role(role)) {
-        // Which ones: what you set in plugins.toml (not written = those marked agent in the manifest), see yours
-        let allowed = super::yours::agent_tools(&e, wants.get(&e.id));
-        if allowed.is_empty() || (s.is_some() && !wants.get(&e.id).is_none_or(|w| w.reaches(&tool, &kind, &account))) {
+    for e in entries {
+        let want = wants.get(&e.id);
+        if !e.reaches(role, s.and(want), tool, &kind, account) {
+            continue;
+        }
+        let allowed = e.tools_for(want, role);
+        if allowed.is_empty() {
             continue;
         }
         let Ok((m, _)) = read_manifest(Path::new(&e.path)) else { continue };
-        for a in m.actions.iter().filter(|a| allowed.contains(&a.id) && e.offers_action(&a.id, role)) {
+        for a in m.actions.iter().filter(|a| allowed.contains(&a.id)) {
             out.push(Offered { entry: e.clone(), manifest: m.clone(), action: a.clone() });
         }
     }
     out
 }
 
-fn text(t: String, error: bool) -> Value {
+pub(crate) fn text(t: String, error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": t }], "isError": error })
 }
 
@@ -190,41 +233,89 @@ fn text(t: String, error: bool) -> Value {
 /// `ACA_PLUGIN_ARGS_JSON`), and hands the output back as it is. Errors (wrong arguments, non-zero exit code, timeout)
 /// are normal answers too, marked with `isError`, so the agent sees why
 fn call(params: &Value) -> Value {
+    execute(params, &caller(params), None).unwrap_or_else(|e| text(e, true))
+}
+
+pub(crate) struct Invocation<'a> {
+    pub configure: &'a dyn Fn(&mut Command),
+    pub authorized: &'a dyn Fn() -> bool,
+    pub cancelled: &'a AtomicBool,
+}
+
+impl Invocation<'_> {
+    // input_text and registration hotkeys use a process-wide backend.
+    fn helper(&self, action: &str, arg: &str) -> Res<String> {
+        let mut cmd = Command::new(crate::agent::self_exe());
+        cmd.args(["plugin", "gateway", action, arg]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        (self.configure)(&mut cmd);
+        let f = run_cancellable(cmd, Duration::from_secs(30), None, self.cancelled)?;
+        if f.ok { Ok(f.out) } else { Err(f.text()) }
+    }
+}
+
+/// Only authorization failures escape as RPC errors. Command failures are MCP tool results.
+pub(crate) fn execute(params: &Value, ctx: &super::Context, host: Option<Invocation<'_>>) -> Res<Value> {
     let name = params["name"].as_str().unwrap_or("");
-    let ctx = caller(params);
-    let Some(mut o) = offered_for(&ctx).into_iter().find(|o| o.name() == name) else {
-        return text(tr!("没有工具 {name}(插件已关闭,或未提供给此会话)", "no tool {name} (plugin off, or not for this session)"), true);
+    let missing = || tr!("没有工具 {name}(插件已关闭,或未提供给此会话)", "no tool {name} (plugin off, or not for this session)");
+    let find = || {
+        let entries = if host.is_some() { super::read_registry_ro()? } else { registry() };
+        offered_for(ctx, entries).into_iter().find(|o| o.name() == name).ok_or_else(missing)
     };
-    // Built-in: right after an aca upgrade, switch to the freshly written copy first
-    if o.entry.source == super::first_party::SOURCE
-        && super::first_party::refresh_one(&o.entry.id)
-        && let Some(now) = offered_for(&ctx).into_iter().find(|o| o.name() == name)
-    {
-        o = now;
+    let mut o = find()?;
+    if o.entry.source == super::first_party::SOURCE {
+        if let Some(h) = &host {
+            if super::first_party::needs_refresh(&o.entry.id) {
+                h.helper("refresh", &o.entry.id)?;
+            }
+            if !(h.authorized)() {
+                return Err(missing());
+            }
+        } else {
+            super::first_party::refresh_one(&o.entry.id);
+        }
+        o = find()?;
     }
     let args = match check(&o.action, &params["arguments"]) {
         Ok(a) => a,
-        Err(e) => return text(e, true),
+        Err(e) => return Ok(text(e, true)),
     };
-    let mut c = super::command(&o.entry, &o.manifest, &o.action.command, &ctx, &super::command_ids(&o.action.id, &args), &o.action.cwd);
+    let mut c = super::command(&o.entry, &o.manifest, &o.action.command, ctx, &super::command_ids(&o.action.id, &args), &o.action.cwd);
+    if let Some(h) = &host {
+        (h.configure)(&mut c);
+    }
     if o.entry.id == "aca.router" {
         match router_group(&ctx.session, &o.action.id, &params["arguments"]) {
             Ok(group) => {
                 c.env("ACA_ROUTER_GROUP", group);
             }
-            Err(err) => return text(err, true),
+            Err(err) => return Ok(text(err, true)),
         }
-        // A missing optional argument must not inherit the same variable from a parent plugin.
-        for key in o.action.args.keys().filter(|k| params["arguments"].get(k).is_none()) {
-            c.env_remove(super::manifest::var("ACA_ARG_", key));
-        }
+    }
+    for key in o.action.args.keys().filter(|k| params["arguments"].get(k).is_none()) {
+        c.env_remove(super::manifest::var("ACA_ARG_", key));
     }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let fed = (!o.action.input.is_empty()).then(|| super::input_text(&o.action.input, &ctx));
-    match run_fed(c, TIMEOUT, fed) {
+    let fed = match (&host, o.action.input.as_str()) {
+        (_, "") => None,
+        (Some(h), kind) if kind != "reply" => match h.helper("input", kind) {
+            Ok(input) => Some(input),
+            Err(err) => return Ok(text(err, true)),
+        },
+        (_, kind) => Some(super::input_text(kind, ctx)),
+    };
+    let result = if let Some(h) = &host {
+        let current = find()?;
+        if current.action != o.action || current.entry.path != o.entry.path || !(h.authorized)() {
+            return Err(missing());
+        }
+        run_cancellable(c, TIMEOUT, fed, h.cancelled)
+    } else {
+        run_fed(c, TIMEOUT, fed)
+    };
+    Ok(match result {
         Ok(f) => text(f.text(), !f.ok),
         Err(e) => text(e, true),
-    }
+    })
 }
 
 fn router_group(session: &str, action: &str, args: &Value) -> Res<String> {
@@ -314,16 +405,24 @@ impl Fed {
     }
 }
 
-/// After TERM, wait this long, then KILL if it hasn't exited; after it exits (or is killed), wait at most this long more
+/// After it exits (or is killed), wait at most this long more
 /// for output (don't keep waiting when a background process holds on to the pipe)
 const GRACE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
 
 /// Runs it to the end (waiting at most `limit`). When time's up, TERM its process group first, then KILL if it doesn't
 /// exit. `input`, if given, is written to its stdin (the plugin's `input`)
-pub(crate) fn run_fed(mut c: std::process::Command, limit: Duration, input: Option<String>) -> Res<Fed> {
+pub(crate) fn run_fed(c: Command, limit: Duration, input: Option<String>) -> Res<Fed> {
+    run_cancellable(c, limit, input, &AtomicBool::new(false))
+}
+
+fn run_cancellable(mut c: Command, limit: Duration, input: Option<String>, cancelled: &AtomicBool) -> Res<Fed> {
+    const OUTPUT_LIMIT: usize = 1024 * 1024;
     use std::os::unix::process::CommandExt;
     if input.is_some() {
         c.stdin(Stdio::piped());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(tr!("已取消", "cancelled"));
     }
     let mut child = c.process_group(0).spawn().map_err(|e| tr!("无法启动:{e}", "can't start: {e}"))?;
     if let (Some(text), Some(mut w)) = (input, child.stdin.take()) {
@@ -347,7 +446,12 @@ pub(crate) fn run_fed(mut c: std::process::Command, limit: Duration, input: Opti
                 loop {
                     match r.read(&mut chunk) {
                         Ok(0) => break,
-                        Ok(n) => b.lock().unwrap().extend_from_slice(&chunk[..n]),
+                        Ok(n) => {
+                            let mut bytes = b.lock().unwrap();
+                            if bytes.len() <= OUTPUT_LIMIT {
+                                bytes.extend_from_slice(&chunk[..n]);
+                            }
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
@@ -359,30 +463,25 @@ pub(crate) fn run_fed(mut c: std::process::Command, limit: Duration, input: Opti
     };
     let out = read(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
     let err = read(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
-    // Another thread waits for it to exit, this side waits at most limit: an exit is known at once (no checking every so
-    // often — that would add tens of milliseconds to every command for nothing)
-    let pid = child.id() as i32;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait());
-    });
-    let status = match rx.recv_timeout(limit) {
-        Ok(st) => Some(st.map_err(|e| e.to_string())?),
-        Err(_) => {
-            unsafe { libc::killpg(pid, libc::SIGTERM) };
-            // For one that ignores TERM: KILL after a while (KILL can't be ignored or dodged)
-            if rx.recv_timeout(GRACE).is_err() {
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-                let _ = rx.recv();
-            }
-            None
+    let start = Instant::now();
+    let status = loop {
+        if cancelled.load(Ordering::Acquire) || start.elapsed() >= limit {
+            crate::proc::terminate_group(&mut child);
+            break None;
         }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break Some(status);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     };
     let take = |(buf, done): Got| {
         let _ = done.recv_timeout(GRACE);
         String::from_utf8_lossy(&std::mem::take(&mut *buf.lock().unwrap())).into_owned()
     };
     let (out, err) = (take(out), take(err));
+    if out.len() > OUTPUT_LIMIT || err.len() > OUTPUT_LIMIT {
+        return Err(tr!("插件输出过大", "plugin output too large"));
+    }
     Ok(match status {
         Some(st) => Fed { ok: st.success(), code: st.code(), out, err, late: None },
         None => Fed { ok: false, code: None, out, err, late: Some(limit.as_secs()) },
@@ -392,6 +491,40 @@ pub(crate) fn run_fed(mut c: std::process::Command, limit: Duration, input: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_flushed_current_generation_releases_the_router() {
+        use crate::runtime::{self, SourceGen};
+        crate::paths::keep_in(std::env::temp_dir().join(format!("aca-core-unit-{}", std::process::id())));
+        let id = crate::paths::short_id();
+        runtime::try_update(&id, |r| {
+            r.shift = "shift".into();
+            r.run_gen = 17;
+        })
+        .unwrap();
+        let _guard = crate::router::lock_shift(&id).unwrap();
+        for old in [SourceGen::Legacy, SourceGen::Invalid, SourceGen::Gen(16)] {
+            assert!(!mark_listed(&id, "shift", old));
+        }
+        assert!(!mark_listed(&id, "previous", SourceGen::Gen(17)));
+        assert!(!mark_listed("different", "shift", SourceGen::Gen(17)));
+        struct Unflushed;
+        impl Write for Unflushed {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("disconnected"))
+            }
+        }
+        let listed = || mark_listed(&id, "shift", SourceGen::Gen(17));
+        assert!(flush_reply(&mut Unflushed, "reply", listed).is_err());
+        assert!(!runtime::load(&id).tools_listed);
+        let mut out = Vec::new();
+        assert!(flush_reply(&mut out, "reply", listed).unwrap());
+        assert_eq!(out, b"reply");
+        assert!(runtime::load(&id).tools_listed);
+    }
 
     fn action() -> Action {
         let (m, _) = super::super::parse(

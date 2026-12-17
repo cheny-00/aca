@@ -243,6 +243,8 @@ pub fn to_history(store: &Store, cfg: &Config, key: &str, mode: HistoryMode) -> 
         Err(_) if !manual => return Ok(Skipped),
         Err(e) => return Err(e),
     };
+    revoke_mount(&s.id)?;
+    disconnect_legacy(&s.id);
     let now = paths::now();
     let token = format!("{}-{}", paths::now_ms(), paths::short_id());
     let committed = store.edit(|| {

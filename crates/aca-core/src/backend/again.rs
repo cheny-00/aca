@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::Spawn;
 use crate::paths::{self, Res};
-use crate::runtime::{self, BackendState};
+use crate::runtime::{self, Attempt, BackendState, Confirmation};
 use crate::tr;
 
 /// How long a paused runner waits for the next command
@@ -42,7 +42,7 @@ pub struct Seat {
     /// Takes back what was left for this session's runner
     pub take: fn(&str),
     /// Notes the block a session's runner is to run in and waits for the runner to say it's up there
-    pub wait_up: fn(&str, &str) -> Res<()>,
+    pub wait_up: fn(&str, &str, &Spawn) -> Res<()>,
     /// Whether this pid is alive
     pub alive: fn(u32) -> bool,
     /// Whether the runner of this session with this pid waits when paused (one of an aca from before this doesn't: it starts
@@ -127,7 +127,31 @@ pub fn waiting(seat: &Seat, id: &str, pane: &str) -> Option<u32> {
 /// Starts `run` in the runner waiting in block `pane` ([`waiting`]); returns once it has taken the pane back
 pub fn resume(seat: &Seat, id: &str, pane: &str, run: &Spawn) -> Res<()> {
     (seat.leave)(id, run)?;
-    (seat.wait_up)(id, pane)
+    (seat.wait_up)(id, pane, run)
+}
+
+/// A runner PID only acknowledges the terminal. A transactional command acknowledges itself after spawning the child.
+pub(super) fn wait_for_agent(id: &str, run: &Spawn, limit: Duration, ready: impl Fn() -> bool) -> Res<()> {
+    let attempt = Attempt::from_env(run.env);
+    let start = Instant::now();
+    loop {
+        if let Some(key) = &attempt {
+            // The session layer inspects the final outcome. Never retract an unconfirmed command on timeout.
+            if !matches!(key.confirmation(id), Ok(Confirmation::PendingUnconfirmed)) {
+                return Ok(());
+            }
+        } else if ready() {
+            return Ok(());
+        }
+        if start.elapsed() >= limit || crate::backend::out_of_time() {
+            return if attempt.is_some() {
+                Ok(())
+            } else {
+                Err(tr!("{id} 的启动器未及时就绪", "runner for {id} did not become ready in time"))
+            };
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// In the runner (pid `me`, block `block`), its agent gone after SIGUSR1: whether this is a pause ([`pause`] left a hold
@@ -170,6 +194,50 @@ pub fn wait_here(seat: &Seat, id: &str, block: &str, me: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_readiness_and_timeout_leave_the_attempt_open_for_a_late_report() {
+        use crate::runtime::{MountReceipt, MountState, PendingMount};
+        paths::keep_in(std::env::temp_dir().join(format!("aca-core-unit-{}", std::process::id())));
+        let id = paths::short_id();
+        let key = Attempt { id: runtime::new_attempt_id(), run_gen: 5, token: runtime::new_instance_token() };
+        let env = [
+            ("ACA_ATTEMPT_ID".into(), key.id.clone()),
+            ("ACA_RUN_GEN".into(), key.run_gen.to_string()),
+            ("ACA_INSTANCE_TOKEN".into(), key.token.clone()),
+        ];
+        let run = Spawn { dir: "/", env: &env, argv: &[] };
+        let pending = PendingMount {
+            attempt_id: key.id.clone(),
+            run_gen: 5,
+            instance_token: key.token.clone(),
+            backend_kind: "rex".into(),
+            receipt: MountReceipt { version: 1, state: MountState::Committed, ..Default::default() },
+            ..Default::default()
+        };
+        runtime::update_mount_record(&id, |record| {
+            record.pending = Some(pending.clone());
+            Ok(())
+        })
+        .unwrap();
+        wait_for_agent(&id, &run, Duration::ZERO, || panic!("runner readiness is not an acknowledgement")).unwrap();
+        assert_eq!(key.confirmation(&id).unwrap(), Confirmation::PendingUnconfirmed);
+        for obsolete in [
+            Attempt { id: runtime::new_attempt_id(), ..key.clone() },
+            Attempt { run_gen: 4, ..key.clone() },
+            Attempt { token: runtime::new_instance_token(), ..key.clone() },
+        ] {
+            assert_eq!(obsolete.commit_start(&id, None).unwrap(), Confirmation::Ignored);
+            assert_eq!(obsolete.rollback_start(&id, &crate::store::Store::memory()).unwrap(), Confirmation::Ignored);
+            assert_eq!(runtime::load_mount_record(&id).unwrap().unwrap().pending.as_ref(), Some(&pending));
+        }
+        assert_eq!(key.commit_start(&id, Some("socket".into())).unwrap(), Confirmation::Committed);
+        assert_eq!(key.confirmation(&id).unwrap(), Confirmation::Committed);
+        assert_eq!(key.rollback_start(&id, &crate::store::Store::memory()).unwrap(), Confirmation::Ignored);
+        let record = runtime::load_mount_record(&id).unwrap().unwrap();
+        assert!(record.pending.is_none());
+        assert_eq!(record.committed.unwrap().backend_endpoint, "socket");
+    }
 
     #[test]
     fn an_old_or_partial_hold_file_still_reads() {

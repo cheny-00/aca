@@ -26,7 +26,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -776,8 +776,8 @@ pub fn open_tab(world: &World, here: Option<&str>, line: &str) -> Res<String> {
 }
 
 /// Notes the block a session's runner is to run in, and waits for the runner to say it's up there (it writes its own pid).
-/// Not up in time: what was left for it is taken back
-fn wait_up(id: &str, block: &str) -> Res<()> {
+/// Transactional starts wait for a child acknowledgement even when the runner already owns the pane.
+fn wait_up(id: &str, block: &str, run: &Spawn) -> Res<()> {
     runtime::update(id, |r| {
         let b = r.backend.get_or_insert_with(Default::default);
         // The runner may have written its own already
@@ -788,22 +788,13 @@ fn wait_up(id: &str, block: &str) -> Res<()> {
         }
         b.server = server();
     });
-    let t = Instant::now();
-    loop {
+    super::again::wait_for_agent(id, run, UP_WITHIN, || {
         let b = runtime::load(id).backend.unwrap_or_default();
-        if b.kind == KIND && b.pane == block && b.runner_pid.is_some_and(alive) {
-            return Ok(());
-        }
-        if t.elapsed() > UP_WITHIN || crate::backend::out_of_time() {
-            take_spawn(id);
-            return Err(tr!(
-                "Tern 标签页里的 aca tern-run 在 {} 秒内没有启动",
-                "aca tern-run didn't start in its Tern tab within {} seconds",
-                t.elapsed().as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        b.kind == KIND && b.pane == block && b.runner_pid.is_some_and(alive)
+    })
+    .inspect_err(|_| {
+        take_spawn(id);
+    })
 }
 
 /// Opens a tab at `place` whose program is session `id`'s runner, named `title`; returns once the runner is up, with the
@@ -820,7 +811,7 @@ fn open_runner(place: &Place, id: &str, title: &str, run: &Spawn) -> Res<String>
         return Err(tr!("tern 没有给出新标签页:{}", "tern gave no new tab: {}", out.trim()));
     };
     let block = m.block.to_string();
-    if let Err(e) = wait_up(id, &block) {
+    if let Err(e) = wait_up(id, &block, run) {
         let _ = call(&["close", block.as_str()]);
         return Err(e);
     }

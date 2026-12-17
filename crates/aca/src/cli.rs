@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use aca_core::i18n::{self, Lang, Tr};
+use aca_core::mount::{self, Catalog};
 use aca_core::paths::{self, Res};
 use aca_core::plugin::{self, Context};
 use aca_core::runtime::{self, Token};
@@ -156,9 +157,14 @@ fn context(store: &Store, key: Option<String>, source: &str) -> Res<Context> {
 
 /// `json_out`: `--json` (already taken out of the arguments before getting here)
 fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
+    let plugin_changed = |plugin| {
+        session::notify_mount_change(session::MountChange::PluginChanged { plugin });
+        restart_hints(|_| true);
+    };
     match a.next(SUB)?.as_str() {
         "link" => {
             let (m, warn) = plugin::link(&a.next(Tr::new("插件目录", "a plugin directory"))?)?;
+            plugin_changed(Some(m.id.clone()));
             println!(
                 "{}",
                 tr!(
@@ -178,6 +184,7 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             let rev = a.opt("--ref")?;
             let what = Tr::new("来源(git 地址、owner/repo 或本地目录)", "a source (a git URL, owner/repo or a local directory)");
             let (m, warn) = plugin::install(&a.next(what)?, rev.as_deref())?;
+            plugin_changed(Some(m.id.clone()));
             println!("{}", tr!("已安装 {}({} {})", "installed {} ({} {})", m.id, m.name, m.version));
             m.brings().iter().for_each(|l| println!("  {l}"));
             warn.iter().for_each(|w| println!("{}", tr!("  提醒:{w}", "  note: {w}")));
@@ -187,17 +194,40 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                 Some(id) => vec![id],
                 None => plugin::registry().into_iter().filter(|e| !e.source.is_empty()).map(|e| e.id).collect(),
             };
+            let mut updated = false;
             for id in ids {
                 match plugin::update(&id) {
-                    Ok(said) => println!("{said}"),
+                    Ok(said) => {
+                        updated = true;
+                        println!("{said}");
+                    }
                     Err(e) => println!("{id}:{e}"),
                 }
             }
+            if updated {
+                plugin_changed(None);
+            }
         }
-        "remove" | "uninstall" => println!("{}", plugin::remove(&a.next(PLUGIN_ID)?)?),
-        "unlink" => plugin::unlink(&a.next(PLUGIN_ID)?)?,
-        "enable" => plugin::enable(&a.next(PLUGIN_ID)?, true)?,
-        "disable" => plugin::enable(&a.next(PLUGIN_ID)?, false)?,
+        "remove" | "uninstall" => {
+            let id = a.next(PLUGIN_ID)?;
+            println!("{}", plugin::remove(&id)?);
+            plugin_changed(Some(id));
+        }
+        "unlink" => {
+            let id = a.next(PLUGIN_ID)?;
+            plugin::unlink(&id)?;
+            plugin_changed(Some(id));
+        }
+        "enable" => {
+            let id = a.next(PLUGIN_ID)?;
+            plugin::enable(&id, true)?;
+            plugin_changed(Some(id));
+        }
+        "disable" => {
+            let id = a.next(PLUGIN_ID)?;
+            plugin::enable(&id, false)?;
+            plugin_changed(Some(id));
+        }
         "ls" => {
             let mut lacks = vec![];
             for e in plugin::registry() {
@@ -228,11 +258,11 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             // Hooks or timers that failed to run last time, gateway services that stopped
             if store.is_owner() {
                 let now = paths::now();
-                for p in plugin::health::problems() {
+                for p in aca_core::gateway::all_health_problems() {
                     println!("⚠ {}:{}(aca plugin log {})", p.plugin, p.text(now), p.plugin);
                 }
             }
-            let stale = plugin::mount::stale_in(store);
+            let stale = aca_core::mount::stale_in(store);
             if !stale.is_empty() {
                 let names: Vec<String> = stale.iter().map(|(id, t)| format!("「{t}」({})", &id[..id.len().min(8)])).collect();
                 println!(
@@ -416,9 +446,17 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             }
             if reset {
                 plugin::yours::reset_tools(&id)?;
+                gateway::notify_tools_changed();
             }
             for n in &names {
-                plugin::yours::allow(&id, n, sub == "allow")?;
+                if let Err(e) = plugin::yours::allow(&id, n, sub == "allow") {
+                    restart_hints(|_| true);
+                    return Err(e);
+                }
+                gateway::notify_tools_changed();
+            }
+            if reset || !names.is_empty() {
+                restart_hints(|_| true);
             }
             let all = plugin::yours::tool_choices(&id)?;
             if all.is_empty() {
@@ -517,13 +555,19 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                         println!("{} = {}{changed}  {}", s.name, s.shown(), s.desc);
                     }
                 }
-                (Some(k), None) if reset => plugin::set_setting(&id, &k, None)?,
+                (Some(k), None) if reset => {
+                    plugin::set_setting(&id, &k, None)?;
+                    plugin_changed(Some(id));
+                }
                 (Some(k), None) => {
                     let all = plugin::settings_of(&id)?;
                     let s = all.iter().find(|s| s.name == k).ok_or_else(|| tr!("{id} 没有设置项 {k}", "{id} has no setting {k}"))?;
                     println!("{}", plugin::plain(&s.value));
                 }
-                (Some(k), Some(v)) => plugin::set_setting(&id, &k, Some(&v))?,
+                (Some(k), Some(v)) => {
+                    plugin::set_setting(&id, &k, Some(&v))?;
+                    plugin_changed(Some(id));
+                }
             }
         }
         "view" => {
@@ -559,6 +603,7 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             "restart" => {
                 let name = a.maybe().unwrap_or_default();
                 let r = gateway::ctl(json!({ "cmd": "restart", "server": name }))?;
+                restart_hints(|_| true);
                 println!(
                     "{}",
                     tr!("已重启 {} 个服务(下次需要时启动)", "restarted {} servers (they start again when needed)", r["restarted"])
@@ -612,6 +657,7 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                     return Ok(0);
                 }
                 let done = gateway::import::apply(&found, &only)?;
+                restart_hints(|_| true);
                 println!("{}", tr!("已导入 gateway:{}", "now served through the gateway: {}", done.join(" ")));
                 println!(
                     "{}",
@@ -624,6 +670,7 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             sub @ ("add" | "drop") => {
                 let name = a.next(Tr::new("[mcps] 中的名称", "a name under [mcps]"))?;
                 gateway::set_served(&name, sub == "add")?;
+                restart_hints(|_| true);
                 println!(
                     "{}",
                     if sub == "add" {
@@ -637,12 +684,8 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                 let session = a.opt("--session")?;
                 let name = a.next(Tr::new("服务", "a server"))?;
                 let id = context(store, session, "cli")?.session;
-                let mut off = gateway::off_for(&id);
-                off.retain(|n| *n != name);
-                if sub == "off" {
-                    off.push(name.clone());
-                }
-                gateway::set_off(&id, &off)?;
+                gateway::set_session_off(&id, &name, sub == "off")?;
+                restart_hints(|session| session == id);
                 println!(
                     "{}",
                     if sub == "off" {
@@ -659,6 +702,7 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         },
         "sync" => {
             let said = plugin::sync()?;
+            plugin_changed(None);
             if said.is_empty() {
                 println!("{}", t!("与 plugins.toml 一致,无需更改", "matches plugins.toml; nothing to do"));
             }
@@ -1081,7 +1125,10 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
                     Some((_, id)) => println!("{id}"),
                     None => return Ok(1),
                 },
-                Some(id) => store.group_set_router(path, &id)?,
+                Some(id) => {
+                    store.group_set_router(path, &id)?;
+                    session::notify_mount_change(session::MountChange::GroupChanged { group: path.into() });
+                }
             }
         }
         "create" => {
@@ -1107,6 +1154,7 @@ fn group_cmd(store: &Store, mut a: Args, json: bool) -> Res<i32> {
                 ));
             }
             let n = store.group_remove(&path)?;
+            session::notify_mount_change(session::MountChange::GroupChanged { group: path.trim_matches('/').into() });
             let s = if n == 1 { "" } else { "s" };
             println!("{}", tr!("已删除,{n} 个会话已移到上一级", "deleted; {n} session{s} moved up a level"));
         }
@@ -1882,6 +1930,387 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
     Ok(0)
 }
 
+/// Only publish selection metadata. Commands, environments and plugin settings can contain credentials.
+fn mount_list(store: &Store, skill: bool, group: Option<String>, json_out: bool) -> Res<i32> {
+    let catalog = Catalog::load()?;
+    let mut groups = vec![];
+    for g in store.groups()? {
+        let bindings = store.group_mounts(&g.path)?;
+        groups.push((g.path, if skill { bindings.skills } else { bindings.mcps }));
+    }
+    if let Some(g) = &group
+        && !groups.iter().any(|(path, _)| path == g)
+    {
+        return Err(tr!("没有分组 {g}", "no group {g}"));
+    }
+    let mut users = vec![];
+    let mut add = |name: &str, global: bool, legacy: bool, mut row: serde_json::Value| {
+        let bound: Vec<_> = groups.iter().filter(|(_, names)| names.contains(name)).map(|(path, _)| path).collect();
+        if let Some(g) = &group
+            && !global
+            && !legacy
+            && !bound.contains(&g)
+        {
+            return;
+        }
+        row["name"] = json!(name);
+        row["groups"] = json!(bound);
+        users.push(row);
+    };
+    if skill {
+        for (name, s) in &catalog.skills {
+            add(name, s.global, false, json!({"path": s.path, "global": s.global, "agents": s.agents}));
+        }
+    } else {
+        for (name, m) in &catalog.mcps {
+            let legacy = m.global.is_none() && catalog.legacy_servers.contains(name);
+            add(
+                name,
+                m.global == Some(true),
+                legacy,
+                json!({
+                    "via": m.via, "scope": m.scope.unwrap_or_default(), "lazy": m.lazy, "global": m.global,
+                    "agents": m.agents, "legacy": legacy, "idle_minutes": m.idle_minutes,
+                }),
+            );
+        }
+    }
+    let mut plugins = vec![];
+    for e in &catalog.entries {
+        let mut row = if skill {
+            let Some(s) = &e.skill_exports else { continue };
+            json!({"targets": s.targets, "items": s.items})
+        } else {
+            let Some(m) = &e.mcp else { continue };
+            json!({
+                "via": if m.via.is_empty() { "auto" } else { &m.via },
+                "scope": if m.scope.is_empty() { "shared" } else { &m.scope },
+                "lazy": e.mcp_ext.as_ref().is_some_and(|ext| ext.lazy), "targets": m.targets,
+            })
+        };
+        row["name"] = json!(e.id);
+        row["enabled"] = json!(e.enabled);
+        row["agents"] = json!(catalog.wants.get(&e.id).map(|w| w.agents.as_slice()).unwrap_or_default());
+        plugins.push(row);
+    }
+    if json_out {
+        let key = if skill { "skills" } else { "mcps" };
+        println!("{}", json!({(key): users, "plugins": plugins, "diagnostics": catalog.diagnostics}));
+    } else {
+        for (source, rows) in [(t!("用户", "user"), users), (t!("插件", "plugin"), plugins)] {
+            for row in rows {
+                print!("{source}  {}", row["name"].as_str().unwrap());
+                for (key, value) in row.as_object().unwrap() {
+                    if key == "global" && value.is_null() {
+                        print!("  global={}", t!("未设置", "unset"));
+                    } else if key != "name" && !value.is_null() {
+                        print!("  {key}={value}");
+                    }
+                }
+                println!();
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn restart_hints(matches: impl Fn(&str) -> bool) {
+    let live = gateway::status().ok();
+    for (id, hint) in gateway::session_refresh_hints(live.as_ref()) {
+        if !id.is_empty() && hint != gateway::Refresh::FRESH && matches(&id) {
+            if hint.restart_reason.is_some() {
+                eprintln!("{} · aca restart {id}", hint.label());
+            } else {
+                eprintln!("{} · {id}", hint.label());
+            }
+        }
+    }
+}
+
+fn mcp_status(store: &Store, selector: gateway::Selector, json_out: bool) -> Res<i32> {
+    let live = gateway::status().ok();
+    let running = live.is_some();
+    let hints = gateway::session_refresh_hints(live.as_ref());
+    let mut status = live.unwrap_or_default();
+    let mut catalog = Catalog::load()?;
+    for group in store.groups()? {
+        catalog.group_mounts.mcps.extend(store.group_mounts(&group.path)?.mcps);
+    }
+    // Include the configured inventory even when the gateway is switched off.
+    let enabled = catalog.gateway_enabled;
+    catalog.gateway_enabled = true;
+    for spec in gateway::catalog_specs(&catalog) {
+        if !status.servers.iter().any(|v| v.name == spec.name) {
+            status.servers.push(gateway::InstanceView { name: spec.name, scope: spec.scope, lazy: spec.lazy, ..Default::default() });
+        }
+    }
+    status.servers.retain(|v| selector.matches(v));
+    status.servers.sort_by(|a, b| (&a.name, &a.instance_id).cmp(&(&b.name, &b.instance_id)));
+    status.clients.retain(|v| selector.matches_session(&v.session));
+    let affected: Vec<_> =
+        hints.into_iter().filter(|(id, hint)| !id.is_empty() && hint != &gateway::Refresh::FRESH && selector.matches_session(id)).collect();
+    if json_out {
+        let sessions: Vec<_> = affected
+            .iter()
+            .map(|(id, hint)| {
+                json!({
+                    "session":id, "refresh_state":hint.refresh_state, "restart_reason":hint.restart_reason,
+                    "restart_needed":hint.restart_reason.is_some()
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "running":running, "enabled":enabled, "pid":status.pid, "up":status.up,
+                "servers":status.servers, "clients":status.clients, "affected_sessions":sessions
+            })
+        );
+    } else {
+        let state =
+            if running { tr!("运行中 · pid {}", "running · pid {}", status.pid) } else { t!("未运行", "not running").to_string() };
+        let switch = if enabled { t!("已开启", "enabled") } else { t!("已关闭", "disabled") };
+        println!("gateway  {switch} · {state}");
+        for v in &status.servers {
+            println!("{}  {}  {}  {}", v.name, v.scope_label(false), v.instance_id, v.label());
+            println!(
+                "  {}={}  {}={}  {}  {}  {}  {}",
+                t!("进程", "process"),
+                json!(v.process_state).as_str().unwrap(),
+                t!("工具定义", "schema"),
+                json!(v.schema_state).as_str().unwrap(),
+                tr!("{} 连接", "{} conns", v.attached_conns),
+                tr!("{} 个进行中请求", "{} in flight", v.in_flight_leases),
+                tr!("{} 个工具", "{} tools", v.tools),
+                v.error
+            );
+        }
+        for c in &status.clients {
+            println!(
+                "{}  {}  {}  {}  {} {} → {} {}",
+                t!("客户端", "client"),
+                c.session,
+                c.agent_kind,
+                c.refresh().label(),
+                t!("已交付", "delivered"),
+                c.delivered_digest,
+                t!("当前", "current"),
+                c.current_digest
+            );
+        }
+        for (id, hint) in affected {
+            if hint.restart_reason.is_some() {
+                if hint.restart_reason == Some("relay_disconnected") {
+                    print!("{} · ", t!("中继断开", "relay disconnected"));
+                }
+                println!("{} · aca restart {id}", hint.label());
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn mcp_control(store: &Store, sub: &str, mut a: Args) -> Res<i32> {
+    if !store.is_owner() {
+        return Err(t!("只有所有者可以管理 gateway 实例和查看日志", "only the owner can manage gateway instances and view logs").into());
+    }
+    let json_out = sub == "status" && a.flag("--json");
+    let all = matches!(sub, "restart" | "stop") && a.flag("--all");
+    let session = a.opt("--session")?.map(|id| store.get(&id).map(|s| s.id)).transpose()?.unwrap_or_default();
+    let project = a.opt("--project")?.map(|p| aca_core::worktree::worktree_root(Path::new(&p))).transpose()?;
+    let target = a.maybe();
+    if !a.0.is_empty()
+        || target.as_ref().is_some_and(|s| s.starts_with('-') || s.trim().is_empty() || s.contains(char::is_control))
+        || project.is_some() && !session.is_empty()
+        || all && (target.is_some() || project.is_some() || !session.is_empty())
+        || sub == "status" && target.is_some()
+        || sub == "log" && target.is_none()
+    {
+        return Err(tr!("实例选择器无效，见 aca help mcp", "invalid instance selector, see aca help mcp"));
+    }
+    let mut selector = gateway::Selector { session, project, all, ..Default::default() };
+    if sub == "status" {
+        return mcp_status(store, selector, json_out);
+    }
+    if target.is_none() && selector.session.is_empty() && selector.project.is_none() && !all {
+        return Err(tr!("请指定服务、实例或 --all", "select a server, instance or --all"));
+    }
+    let live = gateway::status();
+    let servers = live.as_ref().map(|s| s.servers.as_slice()).unwrap_or_default();
+    if let Some(target) = target {
+        if target == "all" {
+            return Err(tr!("请选择具体实例或使用 --all", "select an instance or use --all"));
+        }
+        let name = plugin::safe(&target);
+        if servers.iter().any(|v| v.name == name) || !servers.iter().any(|v| v.instance_id.starts_with(&target)) {
+            selector.server = name;
+        } else {
+            selector.instance_id = target;
+        }
+    }
+    let mut matches = servers.iter().filter(|v| selector.matches(v));
+    let first = matches.next();
+    if (sub == "log" || !selector.instance_id.is_empty()) && matches.next().is_some() {
+        return Err(tr!("匹配多个实例，请指定唯一的实例 ID", "multiple instances match, specify a unique instance ID"));
+    }
+    if !selector.instance_id.is_empty() && first.is_none() {
+        return Err(tr!("没有匹配的实例", "no matching instance"));
+    }
+    if sub == "log" {
+        let path = first.map_or_else(
+            || gateway::instance_log(&selector.server, &selector.session, selector.project.as_deref()),
+            gateway::InstanceView::log_path,
+        );
+        let log = std::fs::read_to_string(&path).map_err(|e| tr!("无法读取日志 {}：{e}", "cannot read log {}: {e}", path.display()))?;
+        print!("{log}");
+        return Ok(0);
+    }
+    if let Some(v) = first
+        && !selector.instance_id.is_empty()
+    {
+        selector.instance_id.clone_from(&v.instance_id);
+        selector.session.clone_from(&v.session);
+        selector.project.clone_from(&v.project_root);
+    }
+    let reply = selector.control(sub, &live?)?;
+    if sub == "restart" {
+        println!("{}", tr!("已重启 {} 个实例（下次需要时启动）", "restarted {} instances (start on next use)", reply["restarted"]));
+    } else {
+        println!("{}", tr!("已停止 {} 个实例", "stopped {} instances", reply["stopped"]));
+    }
+    restart_hints(|id| selector.matches_session(id));
+    Ok(0)
+}
+
+fn mount_cmd(cmd: &str, mut a: Args) -> Res<i32> {
+    let skill = cmd == "skill";
+    let store = Store::open_scoped()?;
+    let sub = a.next(SUB)?;
+    let extra = |args: &Args| {
+        if args.0.is_empty() { Ok(()) } else { Err(tr!("aca {cmd} {sub} 参数过多", "too many arguments for aca {cmd} {sub}")) }
+    };
+    match sub.as_str() {
+        "ls" => {
+            let json = a.flag("--json");
+            let group = a.opt("--group")?;
+            extra(&a)?;
+            return mount_list(&store, skill, group, json);
+        }
+        "sync" if skill => {
+            let json_out = a.flag("--json");
+            extra(&a)?;
+            let catalog = Catalog::load();
+            let result = catalog.as_ref().map_err(Clone::clone).and_then(mount::sync_skills);
+            if json_out {
+                println!(
+                    "{}",
+                    json!({"ok":result.is_ok(), "projections":result.as_ref().ok(), "diagnostics":catalog.map(|c| c.diagnostics).unwrap_or_default(),
+                    "error":result.as_ref().err()})
+                );
+                return Ok(i32::from(result.is_err()));
+            }
+            println!("{}", tr!("已同步 {} 项技能缓存", "synced {} skill projections", result?));
+            restart_hints(|_| true);
+        }
+        "status" | "restart" | "stop" | "log" if !skill => return mcp_control(&store, &sub, a),
+        "bind" | "unbind" => {
+            let name = a.next(Tr::new("名称", "a name"))?;
+            let group = a.next(GROUP_PATH)?;
+            extra(&a)?;
+            let catalog = Catalog::load()?;
+            let bind = sub == "bind";
+            if skill && !catalog.skills.contains_key(&name) && (bind || !store.group_mounts(&group)?.skills.contains(&name)) {
+                return Err(tr!("没有用户技能 {name}", "no user skill {name}"));
+            }
+            if !skill && !catalog.mcps.contains_key(&name) && (bind || !store.group_mounts(&group)?.mcps.contains(&name)) {
+                return Err(tr!("没有用户 MCP {name}", "no user MCP {name}"));
+            }
+            match (skill, bind) {
+                (true, true) => store.group_bind_skill(&group, &name)?,
+                (true, false) => store.group_unbind_skill(&group, &name)?,
+                (false, true) => store.group_bind_mcp(&group, &name)?,
+                (false, false) => store.group_unbind_mcp(&group, &name)?,
+            }
+            let message = if bind {
+                tr!("已绑定 {name} 到 {group}", "bound {name} to {group}")
+            } else {
+                tr!("已从 {group} 解绑 {name}", "unbound {name} from {group}")
+            };
+            session::notify_mount_change(session::MountChange::GroupChanged { group: group.clone() });
+            println!("{message}");
+            restart_hints(|id| store.get(id).is_ok_and(|s| s.group == group));
+        }
+        "on" | "off" if !skill => {
+            let s = store.get(&a.next(ID)?)?;
+            let server = a.next(Tr::new("服务", "a server"))?;
+            extra(&a)?;
+            if server.trim().is_empty() || server.contains(char::is_control) {
+                return Err(tr!("服务名无效", "invalid server name"));
+            }
+            gateway::set_session_off(&s.id, &server, sub == "off")?;
+            restart_hints(|id| id == s.id);
+            let name = plugin::safe(&server);
+            println!("{}", tr!("会话 {} · gateway {name} {sub}", "session {} · gateway {name} {sub}", s.id));
+        }
+        _ => return Err(tr!("aca {cmd} 没有子命令 {sub}", "aca {cmd} has no {sub}")),
+    }
+    Ok(0)
+}
+
+fn show_mounts(mut a: Args) -> Res<i32> {
+    let json_out = a.flag("--json");
+    let store = Store::open_scoped()?;
+    let s = store.get(&a.id()?)?;
+    if !a.0.is_empty() {
+        return Err(tr!("用法：aca show <会话> --mounts [--json]", "usage: aca show <session> --mounts [--json]"));
+    }
+    let group_mounts = if s.group.is_empty() { Default::default() } else { store.group_mounts(&s.group)? };
+    // stale() reconciles pending launches. Read the receipt afterwards, never expose the launch token or pre-start snapshot.
+    let live = gateway::status().ok();
+    let hints = gateway::session_refresh_hints(live.as_ref());
+    let record = runtime::load_mount_record(&s.id)?;
+    let pending = record.as_ref().is_some_and(|r| r.pending.is_some());
+    let receipt = record.as_ref().and_then(|r| r.committed.as_ref()).map(|c| &c.receipt);
+    let state = if pending { runtime::MountState::Unknown } else { receipt.map_or_else(|| runtime::mount_state(&s.id), |r| r.state) };
+    let hint = hints.get(&s.id).copied().unwrap_or(gateway::Refresh::FRESH);
+    let restart_needed = hint.restart_reason.is_some();
+    let refresh_state =
+        if state == runtime::MountState::Unstarted && !hints.contains_key(&s.id) { "unstarted" } else { hint.refresh_state };
+    if json_out {
+        println!(
+            "{}",
+            json!({
+                "id": s.id, "group": s.group, "group_mounts": group_mounts, "state": state,
+                "pending": pending, "receipt": receipt, "restart_needed": restart_needed,
+                "refresh_state": refresh_state, "restart_reason": hint.restart_reason,
+            })
+        );
+    } else {
+        println!("{}  {}  {}", s.id, t!("挂载状态", "mount state"), state.label());
+        if pending {
+            println!("{}", t!("启动待确认，下列为上次确认的挂载", "launch pending, showing the last confirmed mounts"));
+        }
+        if restart_needed {
+            println!("{} · aca restart {}", hint.label(), s.id);
+        } else if refresh_state != "unstarted" {
+            println!("{}", hint.label());
+        }
+        println!("{}  {}  {}", t!("分组绑定", "group bindings"), s.group, json!(group_mounts));
+        if let Some(r) = receipt {
+            println!("{}  {}", t!("插件", "plugins"), r.plugins.join(", "));
+            println!("{}  {}", t!("直连 MCP", "direct MCPs"), r.direct_mcps.join(", "));
+            println!("{}  {}", t!("网关中继", "gateway relay"), r.has_relay);
+            for artifact in &r.artifacts {
+                println!("{}  {}", t!("挂载文件", "artifact"), json!(artifact));
+            }
+            for note in &r.notes {
+                println!("{}  {note}", t!("备注", "note"));
+            }
+        }
+    }
+    Ok(0)
+}
+
 /// Errors from the UI side (the terminal won't open …) follow the rules here too: say one line, exit code 1
 fn ui(args: Vec<String>) -> Res<i32> {
     aca_tui::main(args).map(|()| 0).map_err(|e| e.to_string())
@@ -2031,7 +2460,16 @@ fn run(mut a: Args) -> Res<i32> {
                 }
             });
         }
-        // A plugin MCP server started by an agent (see aca_core::plugin::mount): stdout is the protocol; the registry isn't opened and
+        // Direct user servers own stdout, including during startup.
+        "mcp" if a.0.first().is_some_and(|s| s == "exec") => {
+            return match &a.0[..] {
+                [_, name, flag, digest] if flag == "--digest" && !name.trim().is_empty() && !digest.trim().is_empty() => {
+                    aca_core::mount::exec_mcp(name, digest)
+                }
+                _ => Err(tr!("用法：aca mcp exec <名称> --digest <摘要>", "usage: aca mcp exec <name> --digest <digest>")),
+            };
+        }
+        // A plugin MCP server started by an agent (see aca_core::mount): stdout is the protocol; the registry isn't opened and
         // nothing else is said
         "plugin" if matches!(a.0.first().map(String::as_str), Some("mcp" | "tools")) => {
             return match a.next(SUB)?.as_str() {
@@ -2043,6 +2481,16 @@ fn run(mut a: Args) -> Res<i32> {
         "plugin" if a.0.first().is_some_and(|s| s == "service") && a.0.get(1).is_some_and(|s| s == "run") => {
             let q = a.0.get(2).cloned().ok_or_else(|| tr!("缺少{}", "missing {}", Tr::new("插件.能力", "PLUGIN.COMMAND")))?;
             return Ok(plugin::service::run(&q));
+        }
+        // Backend-dependent plugin operations run with the calling connection's environment.
+        "plugin" if matches!(&a.0[..], [gateway, action, _] if gateway == "gateway" && matches!(action.as_str(), "input" | "refresh")) => {
+            if a.0[1] == "input" {
+                let session = std::env::var("ACA_SESSION_ID").unwrap_or_default();
+                print!("{}", plugin::input_text(&a.0[2], &plugin::Context { session, ..Default::default() }));
+            } else {
+                plugin::first_party::refresh_one(&a.0[2]);
+            }
+            return Ok(0);
         }
         "plugin" if a.0.first().is_some_and(|s| s == "gateway") && matches!(a.0.get(1).map(String::as_str), Some("serve" | "connect")) => {
             return match a.0[1].as_str() {
@@ -2083,6 +2531,16 @@ fn run(mut a: Args) -> Res<i32> {
     if help::asked(&a.0) {
         page(&help::of(&cmd).unwrap_or_default());
         return Ok(0);
+    }
+    if !matches!(cmd.as_str(), "ui" | "tmux-status" | "limits" | "statusline") {
+        session::maybe_gc();
+    }
+    // Avoid general config diagnostics with source excerpts on mount commands.
+    if matches!(cmd.as_str(), "skill" | "mcp") {
+        return mount_cmd(&cmd, a);
+    }
+    if cmd == "show" && a.flag("--mounts") {
+        return show_mounts(a);
     }
     if cmd == "ui" {
         return ui(a.0);

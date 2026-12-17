@@ -1,5 +1,4 @@
-//! `aca setup`: the two things to settle after installing — which accounts to register, and whether each Claude account's
-//! status bar is wired up.
+//! `aca setup`: account registration, Claude status bars, and the optional agy global skills bridge.
 //!
 //! In a terminal it's a table ([`Page`]): one row per account; to the right of a Claude account is how its status bar is wired,
 //! switched with ←→; `+` registers an account (name + config directory; writes the same line as `+` on the UI's settings page).
@@ -47,6 +46,9 @@ use crate::accounts;
 use crate::acctpage::{Form, Went, who_span};
 use crate::overlay::{Flow, Fx, Overlay, kit};
 use crate::theme;
+
+#[path = "setup_agy.rs"]
+pub(crate) mod agy;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -177,7 +179,7 @@ pub(crate) fn bar_of(dir: &Path) -> (&'static str, bool) {
     }
 }
 
-/// `aca setup [--statusline aca|wrap|off]`
+/// `aca setup [--statusline aca|wrap|off] [--agy-skills on|off]`
 pub fn run(args: &[String]) -> i32 {
     told(setup(args.to_vec()))
 }
@@ -218,17 +220,68 @@ fn config_warning() {
 
 fn setup(mut args: Vec<String>) -> Res<i32> {
     let mode = value_of(&mut args, "--statusline")?.map(|m| Mode::parse(&m)).transpose()?;
+    let skills = match value_of(&mut args, "--agy-skills")?.as_deref() {
+        Some("on") => Some(agy::Action::On),
+        Some("off") => Some(agy::Action::Off),
+        Some(_) => return Err(tr!("--agy-skills 只能是 on 或 off", "--agy-skills expects on or off")),
+        None => None,
+    };
     if let Some(x) = args.first() {
         return Err(tr!(
-            "setup 不支持 {x}(用法:aca setup [--statusline aca|wrap|off])",
-            "setup doesn't take {x} (usage: aca setup [--statusline aca|wrap|off])"
+            "setup 不支持 {x}(用法:aca setup [--statusline aca|wrap|off] [--agy-skills on|off])",
+            "setup doesn't take {x} (usage: aca setup [--statusline aca|wrap|off] [--agy-skills on|off])"
         ));
     }
-    config_warning();
     let env = Env::real();
+    if let Some(action) = skills {
+        println!("{}", env.agy_bridge().configure(action)?);
+        if mode.is_none() {
+            return Ok(0);
+        }
+    }
+    config_warning();
     match mode {
         None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => table(env),
         _ => every(mode, &env),
+    }
+}
+
+impl Env {
+    fn codex_links(&self) -> Vec<String> {
+        let default = std::env::var_os("CODEX_HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(&self.home).join(".codex"));
+        let mut homes = vec![default];
+        for (account, dir) in accounts::listed(&self.text(), &self.home) {
+            let home = PathBuf::from(dir);
+            if account.agent == Agent::Codex && !home.as_os_str().is_empty() && !homes.contains(&home) {
+                homes.push(home);
+            }
+        }
+        let target = aca_core::mount::codex_root();
+        homes
+            .into_iter()
+            .map(|home| {
+                let link = home.join("plugins/cache/aca");
+                format!("Codex  {}  {}", self.tilde(&link), codex_link_status(&link, &target))
+            })
+            .collect()
+    }
+
+    fn agy_bridge(&self) -> agy::Bridge {
+        agy::Bridge::new(Path::new(&self.home), &paths::data_dir(), &paths::state_dir())
+    }
+}
+
+fn codex_link_status(link: &Path, target: &Path) -> &'static str {
+    match std::fs::read_link(link) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            t!("未创建（启动 Codex 时自动创建）", "not created yet (created on Codex launch)")
+        }
+        Ok(_) if matches!(link.try_exists(), Ok(false)) => t!("失效软链（启动时自动修复）", "dangling symlink (repaired on launch)"),
+        Ok(dest) if dest == target && target.is_dir() && !target.is_symlink() => t!("已链接", "linked"),
+        _ => t!("已被占用 · 冲突（仅挂载 MCP）", "occupied · conflict (MCP only)"),
     }
 }
 
@@ -254,6 +307,9 @@ fn table(env: Env) -> Res<i32> {
 
 /// No table: list what each Claude account is now; given a wiring mode, wire every account that way
 fn every(mode: Option<Mode>, env: &Env) -> Res<i32> {
+    for row in env.codex_links() {
+        println!("{row}");
+    }
     let dirs = claude_dirs(&env.config(), &env.home);
     println!("{}", tr!("Claude 的状态栏和订阅额度", "Claude's status bar and subscription quotas"));
     println!(
@@ -1003,6 +1059,7 @@ pub struct Report {
     pub failed: bool,
     added: usize,
     wired: usize,
+    agy: Option<String>,
 }
 
 impl Report {
@@ -1014,6 +1071,9 @@ impl Report {
         }
         if self.wired > 0 {
             parts.push(tr!("已修改 {} 个账号的状态栏", "status bars changed: {}", self.wired));
+        }
+        if let Some(message) = &self.agy {
+            parts.push(message.clone());
         }
         if self.failed {
             parts.push(t!("部分操作未完成", "some didn't work").into());
@@ -1027,6 +1087,9 @@ impl Report {
 pub struct Page {
     env: Env,
     rows: Vec<Row>,
+    agy: Res<agy::Status>,
+    codex_links: Vec<String>,
+    toggle_agy: bool,
     sel: usize,
     can_add: bool,
     form: Option<Form>,
@@ -1097,7 +1160,8 @@ impl Page {
             }
         }
         let mods = aca_core::agent::tool(&env.config(), "claude").is_some_and(|t| t.mods);
-        Page { env, rows, sel: 0, can_add, form: None, saved, mods, done: None }
+        let agy = env.agy_bridge().apply(agy::Action::Status);
+        Page { codex_links: env.codex_links(), env, rows, agy, toggle_agy: false, sel: 0, can_add, form: None, saved, mods, done: None }
     }
 
     /// How many accounts to register, and how many accounts' status bars to change
@@ -1108,6 +1172,10 @@ impl Page {
 
     /// ←→: switch the highlighted account to another wiring mode
     fn cycle(&mut self, forward: bool) {
+        if self.sel == self.rows.len() && matches!(self.agy, Ok(agy::Status::Owned | agy::Status::Off)) {
+            self.toggle_agy = !self.toggle_agy;
+            return;
+        }
         let Some(w) = self.rows.get_mut(self.sel).and_then(|r| r.wire.as_mut()) else { return };
         let all = w.choices();
         let Some(at) = all.iter().position(|m| *m == w.pick) else { return };
@@ -1247,6 +1315,15 @@ impl Page {
             r.lines.push(
                 t!("已打开的 Claude 会话会立即生效,无需重启。", "Open Claude sessions switch immediately, no restart needed.").into(),
             );
+        }
+        if self.toggle_agy {
+            let action = if self.agy == Ok(agy::Status::Owned) { agy::Action::Off } else { agy::Action::On };
+            let message = self.env.agy_bridge().configure(action).unwrap_or_else(|e| {
+                r.failed = true;
+                e
+            });
+            r.lines.push(message.clone());
+            r.agy = Some(message);
         }
         r
     }
@@ -1399,13 +1476,39 @@ impl Overlay for Page {
         if self.rows.is_empty() {
             out.push(Line::styled(t!("暂无账号", "No accounts yet"), kit::dim()));
         }
+        for row in &self.codex_links {
+            out.extend(fold(row, w).into_iter().map(|l| Line::styled(l, kit::dim())));
+        }
+        let selected = self.sel == self.rows.len() && self.form.is_none();
+        let label = match &self.agy {
+            Err(_) => t!("无法读取", "unreadable"),
+            Ok(agy::Status::External) => t!("外部管理", "external"),
+            Ok(status) if (*status == agy::Status::Owned) ^ self.toggle_agy => t!("‹ 开 ›", "‹ on ›"),
+            _ => t!("‹ 关 ›", "‹ off ›"),
+        };
+        let mark = if self.toggle_agy { "* " } else { "" };
+        let left = vec![Span::styled(t!("agy 全局技能", "agy global skills"), theme::accent())];
+        out.push(kit::picked(kit::spread(left, vec![Span::raw(format!("{mark}{label}"))], w), w, selected));
         out.push(Line::raw(""));
         if let Some(f) = &self.form {
             out.extend(f.lines(w, t!("加入列表", "add to the table")));
             return out;
         }
-        let mut detail: Vec<Line<'static>> =
-            self.rows.get(self.sel).map(|r| self.detail(r, w)).unwrap_or_default().into_iter().take(detail_rows(w)).collect();
+        let mut detail = if let Some(row) = self.rows.get(self.sel) {
+            self.detail(row, w)
+        } else {
+            let hint = match &self.agy {
+                Err(e) => e.as_str(),
+                Ok(agy::Status::External) => {
+                    t!("已有手动添加的继承项，aca 不会移除。", "aca leaves your existing inherits entry in place.")
+                }
+                _ => t!(
+                    "开启后所有 agy 项目都能使用全局技能。回车后修改 ~/.gemini/config/skills.json。",
+                    "Share global skills with all agy projects. Enter applies changes to ~/.gemini/config/skills.json."
+                ),
+            };
+            fold(hint, w).into_iter().map(|line| Line::styled(line, kit::dim())).collect()
+        };
         detail.resize(detail_rows(w), Line::raw(""));
         out.extend(detail);
         out.push(Line::raw(""));
@@ -1440,11 +1543,11 @@ impl Overlay for Page {
             self.form_key(k);
             return Flow::Stay;
         }
-        let n = self.rows.len();
+        let n = self.rows.len() + 1;
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => return Flow::Close,
-            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.sel = (self.sel + 1) % n,
-            KeyCode::Up | KeyCode::Char('k') if n > 0 => self.sel = (self.sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1) % n,
+            KeyCode::Up | KeyCode::Char('k') => self.sel = (self.sel + n - 1) % n,
             KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Tab => self.cycle(true),
             KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => self.cycle(false),
             KeyCode::Char('a') => self.all_like_this(),
@@ -1781,6 +1884,48 @@ mod tests {
 
     fn picks(p: &Page) -> Vec<(&str, Option<Mode>)> {
         p.rows.iter().map(|r| (r.name.as_str(), r.wire.as_ref().map(|w| w.pick))).collect()
+    }
+
+    #[test]
+    fn codex_cache_diagnostics_leave_all_four_states_untouched() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let (root, env) = home("codex-links", "[accounts.codex]\nwork = '~/.cx'\n");
+        let link = root.join(".cx/plugins/cache/aca");
+        let target = root.join("data/codex-plugins");
+        let status = || codex_link_status(&link, &target);
+        assert!(status().contains("未创建"));
+        assert!(!link.parent().unwrap().exists());
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(status().contains("失效软链"));
+        fs::create_dir_all(&target).unwrap();
+        assert_eq!(status(), "已链接");
+        fs::remove_file(&link).unwrap();
+        symlink(&root, &link).unwrap();
+        assert!(status().contains("已被占用 · 冲突"));
+        assert_eq!(fs::read_link(&link).unwrap(), root);
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "keep").unwrap();
+        assert!(status().contains("冲突"));
+        let page = Page::load(env, true);
+        assert!(shown(&page, 100).iter().any(|l| l.contains("~/.cx/plugins/cache/aca") && l.contains("冲突")));
+        assert_eq!(fs::read_to_string(&link).unwrap(), "keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_agy_row_is_independent_of_account_choices_and_waits_for_enter() {
+        crate::test_home();
+        let (root, env) = home("agy-toggle", "");
+        account_dir(&root, ".claude", None);
+        let mut p = Page::load(env, true);
+        assert!(shown(&p, 78).iter().any(|l| l.contains("agy")));
+        press(&mut p, &[KeyCode::Down, KeyCode::Right, KeyCode::Char('a')]);
+        assert!(p.toggle_agy && p.pending() == (0, 0));
+        assert_eq!(press(&mut p, &[KeyCode::Esc]), Flow::Close);
+        assert!(!root.join(".gemini").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

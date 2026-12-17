@@ -114,20 +114,23 @@ fn go(id: &str) -> Res<i32> {
     let term = Term::open(Mode::Pass).retouched(Box::new(lettered(&s, &mut out)));
     let cfg = config::load();
     let (status, last_gen) = loop {
-        let (sp, started) = match rex::take_spawn(&s.id) {
-            Some(sp) => (sp, None),
+        let mut recovery = None;
+        let sp = match rex::take_spawn(&s.id) {
+            Some(sp) => sp,
             None => {
-                let (dir, l, started) = crate::session::relaunch(&store, &cfg, id)?;
-                (Spawned { dir, env: l.env, argv: l.argv }, Some(started))
+                let mut start = crate::session::relaunch(&cfg, &store, &s.id)?;
+                let sp = Spawned {
+                    dir: start.session.dir.clone(),
+                    env: std::mem::take(&mut start.launch.env),
+                    argv: std::mem::take(&mut start.launch.argv),
+                };
+                recovery = Some(start);
+                sp
             }
         };
         let run_gen =
             runtime::SourceGen::from_pairs(sp.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap_or(runtime::SourceGen::Legacy);
-        let ran = term.run_with_start(command(&sp), &s.id, Some(&AGAIN), || {
-            if let Some(started) = started {
-                started();
-            }
-        });
+        let ran = crate::session::run_prepared(&term, command(&sp), &s.id, &AGAIN, &sp.env, &store, recovery)?;
         if AGAIN.swap(false, Ordering::Relaxed) {
             let _ = out.write_all(RESET.as_bytes());
             // Paused for a change in between (another account): wait here for the next command, or end as stopped
@@ -202,13 +205,7 @@ fn stdout() -> std::fs::File {
 
 /// The agent's command as prepared: its own environment on top of ours, never the resume token
 fn command(sp: &Spawned) -> Command {
-    let (prog, args) = sp.argv.split_first().map_or(("false", &[][..]), |(p, a)| (p.as_str(), a));
-    let mut c = Command::new(prog);
-    c.args(args).envs(sp.env.iter().map(|(k, v)| (k, v))).env_remove(TOKEN);
-    if !sp.dir.is_empty() {
-        c.current_dir(&sp.dir);
-    }
-    c
+    crate::relay::runner_command(&sp.argv, &sp.env, &sp.dir, TOKEN)
 }
 
 /// How the resume command names aca: plain `aca` when that's this program on PATH (an installed aca), else this program's

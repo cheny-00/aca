@@ -1,5 +1,5 @@
 //! `aca tmux-status`: one segment of the tmux status bar: how many sessions need you, which plugin has errors (`⚠ bark`,
-//! see `plugin::health`).
+//! see `gateway::all_health_problems`).
 //! `aca next`: go into the next one that needs you (the ones those two numbers count). Bound to a key the same way as Ctrl+Q
 //! (config.toml's `[keys] next`, see `plugin::bind_hotkeys`): see the number, press the key, you're there.
 //!
@@ -21,7 +21,7 @@
 //! fine, it prints nothing and the segment is gone.
 
 use aca_core::backend::{self, Going, Here, Target, Unvisited, Viewer};
-use aca_core::plugin::health::{self, Problem};
+use aca_core::plugin::health::Problem;
 use aca_core::status::{self, Row, State};
 use aca_core::{t, tr};
 use unicode_width::UnicodeWidthChar;
@@ -41,7 +41,7 @@ pub fn run(args: &[String]) -> i32 {
     // Whatever goes wrong, this segment just isn't there: no errors on the status bar
     let Ok(store) = aca_core::store::Store::open_scoped() else { return 0 };
     let Ok(rows) = status::peek(&store) else { return 0 };
-    let alert = if store.is_owner() { alerts(&health::problems()) } else { String::new() };
+    let alert = if store.is_owner() { alerts(&aca_core::gateway::all_health_problems()) } else { String::new() };
     let parts = [text(&rows, &Reads::open(Reads::default_path()), here), alert];
     let line = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  ");
     if !line.is_empty() {

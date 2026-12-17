@@ -11,9 +11,63 @@ use crate::agent::{
     without,
 };
 use crate::config::{Account, Config, Tool};
+use crate::mount;
 use crate::paths::{self, Res};
-use crate::store::Session;
+use crate::runtime::{self, Attempt, MountReceipt, MountState};
+use crate::store::{RouterRole, Session};
 use crate::tr;
+
+pub(crate) struct Rendered {
+    pub launch: Launch,
+    pub receipt: MountReceipt,
+    pub signature: String,
+    pub mail: Vec<crate::inbox::Msg>,
+}
+
+/// prepare_start borrows the staging data before the caller moves out the command.
+pub(crate) struct PreparedLaunch {
+    pub launch: Launch,
+    staged: Rendered,
+    _lease: Option<std::fs::File>,
+}
+
+impl std::ops::Deref for PreparedLaunch {
+    type Target = Rendered;
+
+    fn deref(&self) -> &Rendered {
+        &self.staged
+    }
+}
+
+impl Rendered {
+    fn prepare(mut self, lease: Option<std::fs::File>) -> PreparedLaunch {
+        // Stage only the handoff and the queue identity, without duplicating argv or credentials.
+        let launch = std::mem::take(&mut self.launch);
+        self.launch.env.extend(launch.env.iter().filter(|(k, _)| k == "ACA_QUEUE_LAUNCH").cloned());
+        self.launch.handoff.clone_from(&launch.handoff);
+        PreparedLaunch { launch, staged: self, _lease: lease }
+    }
+}
+
+impl Attempt {
+    pub(crate) fn next(id: &str) -> Res<Self> {
+        let previous = runtime::mounts_for_start(id)?.and_then(|m| m.committed).map_or(0, |c| c.run_gen);
+        let run_gen = runtime::try_load(id)?
+            .run_gen
+            .max(previous)
+            .checked_add(1)
+            .ok_or_else(|| tr!("会话 {id} 的启动代次已用尽", "launch generation exhausted for {id}"))?;
+        Ok(Self { id: runtime::new_attempt_id(), run_gen, token: runtime::new_instance_token() })
+    }
+
+    fn identity(&self, backend: &str) -> [(String, String); 3] {
+        [
+            ("ACA_BACKEND".into(), backend.into()),
+            ("ACA_RUN_GEN".into(), self.run_gen.to_string()),
+            ("ACA_INSTANCE_TOKEN".into(), self.token.clone()),
+        ]
+    }
+}
 
 /// How to start this session this time: the account layer on top of the tool, the command resolved to a full path and
 /// prefixed with an env that removes other sessions' identity, and the session id in the environment
@@ -28,6 +82,10 @@ pub fn launch(cfg: &Config, s: &Session, how: &How, say: Option<&str>) -> Res<La
 /// [`launch`] targeting an explicit backend kind (so a multi-backend TUI can launch Tern or tmux sessions without
 /// changing the process-wide `ACA_BACKEND`).
 pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backend: &str) -> Res<Launch> {
+    Ok(render(cfg, s, how, say, backend, &Attempt::next(&s.id)?)?.launch)
+}
+
+pub(crate) fn render(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backend: &str, attempt: &Attempt) -> Res<PreparedLaunch> {
     let (agent, mut tool) = of(cfg, s)?;
     let layer = account(cfg, &*agent, &s.account)?;
     let store = crate::store::Store::open()?;
@@ -41,7 +99,15 @@ pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backen
     }
     // A sandbox on this Mac starts like any account: the layer already carries its env and config directory
     if cfg.sandbox.get(&layer.sandbox).is_some_and(|b| b.cage()) {
-        return inside_on(cfg, s, how, &*agent, tool, &layer, backend);
+        let mut launch = inside_on(cfg, s, how, &*agent, tool, &layer, backend)?;
+        launch.env.extend(attempt.identity(backend));
+        return Ok(Rendered {
+            launch,
+            receipt: MountReceipt { version: 1, state: MountState::Sandbox, ..Default::default() },
+            signature: String::new(),
+            mail: vec![],
+        }
+        .prepare(None));
     }
     // The account's arguments go after the tool's; each tool includes them when building its command ([`extra`])
     if claude_role.is_some() {
@@ -65,16 +131,33 @@ pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backen
     let mut env = layered_env(&*agent, &tool, &layer)?;
     // What enabled plugins give it (plugin directories, MCP servers; Codex also needs a copy it recognizes prepared)
     let codex_home = (agent.name() == "codex").then(|| codex_home(&env));
-    let m = crate::plugin::mount::plan(agent.name(), &s.tool, &s.account, codex_home.as_deref(), role);
-    if claude_role.is_some() && (m.dirs.is_empty() || !m.mcp.iter().any(|(name, _)| name == crate::plugin::mount::TOOLS_SERVER)) {
-        return Err(tr!("账号未挂载 aca.router", "aca.router is unavailable for this account"));
+    // Refresh registrations at launch, before taking the read-only snapshot.
+    if agent.name() == "agy" {
+        // Registry refresh can repair old entries, but must never replace an unreadable snapshot.
+        crate::plugin::read_registry_ro()?;
+        crate::plugin::registry();
+        mount::agy::sync_agy_global_if_bridged()?;
+    } else if crate::plugin::AGENTS.contains(&agent.name()) || matches!(agent.name(), "pi" | "omp") {
+        crate::plugin::first_party::refresh();
+    } else {
+        crate::plugin::registry();
     }
-    (tool.plugin_dirs, tool.mcp, tool.codex_plugins) = (m.dirs, m.mcp, m.codex_plugins);
-    // Record what was passed this time: when plugins change, the Plugins page uses this to say which running sessions need
-    // a restart
-    let sig = crate::plugin::mount::signature(agent.name(), &s.tool, &s.account, role);
-    if crate::runtime::load(&s.id).mounts != sig {
-        crate::runtime::update(&s.id, |r| r.mounts = sig);
+    let mut catalog = mount::Catalog::load()?;
+    catalog.select_group(&store, s, role);
+    let root = crate::worktree::worktree_root(Path::new(&s.dir)).ok();
+    let ctx = mount::ResolveCtx { kind: agent.name(), tool: &s.tool, account: &s.account, role, project_root: root.as_deref() };
+    let plan = mount::resolve(&catalog, &ctx);
+    let needs_cache = matches!(agent.name(), "claude" | "codex" | "pi" | "omp")
+        && (!plan.dirs.is_empty() || !plan.skills.is_empty() || codex_home.is_some() && (plan.needs_relay() || !plan.mcps.is_empty()));
+    let lease = needs_cache.then(mount::lease).transpose()?;
+    let receipt = plan.receipt(&catalog, agent.name(), Some((&mut tool.bindings, codex_home.as_deref())));
+    if let Some(role) = claude_role {
+        validate_router(s, role, &catalog, &plan, &tool.bindings)?;
+    }
+    let signature = mount::signature(&catalog, &ctx);
+    // Codex builds its fallback MCP environment while rendering argv.
+    if codex_home.is_some() {
+        tool.env.extend(attempt.identity(backend));
     }
     let aca = self_exe();
     let mut cmd = agent.argv(&tool, s, how, &aca)?;
@@ -82,51 +165,21 @@ pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backen
     let lead = say.and_then(|text| Some((agent.opening(text)?, text)));
     let said = lead.is_some();
     if let Some((lead, text)) = lead {
-        let file = opening_file(&s.id, text)?;
-        cmd = [aca.clone(), "exec-saying".to_string(), file].into_iter().chain(cmd).chain(lead).collect();
+        if backend == "tmux" {
+            let file = opening_file(&s.id, text)?;
+            cmd = [aca.clone(), "exec-saying".to_string(), file].into_iter().chain(cmd).chain(lead).collect();
+        } else {
+            // Runner commands already travel in a private file. Spawn the agent itself to observe exec errors.
+            cmd.extend(lead);
+            cmd.push(text.to_string());
+        }
     }
     let more = agent.env(&tool, &aca, &env)?;
     env.extend(more);
-    if let Some(text) = opening.as_deref() {
-        store.set_conv(&s.id, &s.conv)?;
-        crate::runtime::try_update_with(&s.id, |r| {
-            crate::marks::migrate_run(&s.id, r, None)?;
-            r.user_words = None;
-            r.turn_via.clear();
-            r.bell_via = None;
-            r.router_input = Some((crate::inbox::input_hash(text), crate::inbox::opening_words(&handoff_mail)));
-            r.opening_mail = Some(handoff_mail.iter().map(|m| m.id.clone()).collect());
-            r.tools_listed = false;
-            r.shift.clone_from(&s.conv);
-            r.note_conv(&s.conv);
-            r.transcript.clear();
-            r.bell = false;
-            r.status = "idle".into();
-            r.clear_ask();
-            r.clear_error();
-            r.ps = None;
-            r.compacting = 0;
-            r.bg = 0;
-            r.started_file.clear();
-            r.started_len = 0;
-            r.turn = 0;
-            r.done = 0;
-            r.peer.clear();
-            r.started = paths::now();
-            Ok(())
-        })?;
+    if opening.is_some() {
         env.push(("ACA_ROUTER_SHIFT".into(), s.conv.clone()));
-    } else if !crate::runtime::load(&s.id).shift.is_empty() {
-        // A former router now uses the ordinary launch and delivery paths.
-        crate::runtime::update(&s.id, |r| {
-            r.shift.clear();
-            r.router_input = None;
-            r.bell_via = None;
-            r.opening_mail = None;
-            r.tools_listed = false;
-            r.user_words = None;
-        });
     }
+    env.extend(attempt.identity(backend));
     env.extend([
         ("ACA_SESSION_ID".to_string(), s.id.clone()),
         ("ACA_TOOL".to_string(), s.tool.clone()),
@@ -135,19 +188,68 @@ pub fn launch_on(cfg: &Config, s: &Session, how: &How, say: Option<&str>, backen
     // With another directory / another tmux server (tests) / another backend, the session's hooks must write to the same
     // place and ask the same backend too
     for k in PASSED {
-        if k == "ACA_BACKEND" {
-            if backend != crate::backend::get().kind() || std::env::var(k).ok().is_some_and(|v| !v.is_empty()) {
-                env.push((k.to_string(), backend.to_string()));
-            }
-        } else if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
+        if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
             env.push((k.to_string(), v));
         }
     }
     if agent.delivery() == crate::agent::Delivery::Queue {
         env.push(("ACA_QUEUE_LAUNCH".into(), paths::uuid4()));
     }
-    let argv = without(&[FOREIGN], &env, cmd);
-    Ok(Launch { argv: relayed_on(backend, agent.name(), &tool, &aca, argv), env, said, handoff: opening })
+    let argv = session_command(backend, &env, cmd);
+    let launch = Launch { argv: relayed_on(backend, agent.name(), &tool, &aca, argv), env, said, handoff: opening };
+    Ok(Rendered { launch, receipt, signature, mail: handoff_mail }.prepare(lease))
+}
+
+fn validate_router(
+    s: &Session,
+    role: RouterRole,
+    catalog: &mount::Catalog,
+    plan: &mount::Plan<'_>,
+    bindings: &crate::config::LaunchBindings,
+) -> Res<()> {
+    let unavailable = || tr!("账号未挂载 aca.router", "aca.router is unavailable for this account");
+    let eligible = |e: &crate::plugin::Entry| e.reaches(Some(role), catalog.wants.get(&e.id), &s.tool, "claude", &s.account);
+    let permitted = |id: &str| catalog.entries.iter().any(|e| e.id == id && eligible(e));
+    if plan.dirs.iter().any(|(e, _)| !eligible(e))
+        || plan.mcps.iter().any(|m| !m.plugin || !permitted(&m.id))
+        || plan.tools.iter().any(|(id, _)| !permitted(id))
+        || bindings.plugin_dirs.len() != plan.dirs.len()
+        || !bindings.skill_dirs.is_empty()
+    {
+        return Err(unavailable());
+    }
+    let index = plan.dirs.iter().position(|(e, _)| e.id == "aca.router").ok_or_else(unavailable)?;
+    let (entry, source) = plan.dirs[index];
+    let dir = Path::new(&bindings.plugin_dirs[index]);
+    let agent = match role {
+        RouterRole::Desk => crate::t!("desk", "desk-en"),
+        RouterRole::Project => crate::t!("router", "router-en"),
+    };
+    let plugin = std::fs::read(dir.join(".claude-plugin/plugin.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let copy = dir.parent() == Some(mount::claude_root().join("aca-router").as_path())
+        && dir.file_name().is_some_and(|s| s.to_string_lossy().starts_with("v-"));
+    if (dir != Path::new(source) && !copy)
+        || !plugin.is_some_and(|p| p["name"] == "aca-router")
+        || !dir.join("agents").join(format!("{agent}.md")).is_file()
+    {
+        return Err(unavailable());
+    }
+    let allowed = entry.tools_for(catalog.wants.get(&entry.id), Some(role));
+    let route: &[&str] = if plan.gateway_enabled { &["plugin", "gateway", "connect"] } else { &["plugin", "tools"] };
+    if allowed.is_empty()
+        || !plan.tools.iter().any(|(id, tools)| id == &entry.id && *tools == allowed)
+        || !bindings.mcp.iter().any(|(name, args)| name == mount::RELAY_SERVER && args.as_slice() == route)
+        || (plan.gateway_enabled && !crate::gateway::seen_by(&s.id).iter().any(|(spec, off)| spec.tools && !off))
+    {
+        return Err(unavailable());
+    }
+    let actual = crate::plugin::tools::router_tools(s, role);
+    if !allowed.iter().all(|tool| actual.contains(tool)) {
+        return Err(unavailable());
+    }
+    Ok(())
 }
 
 /// [`launch`] for an account bound to a cage (see [`crate::sandbox`]): the tool's own command, run inside over ssh. The
@@ -181,21 +283,21 @@ fn inside_on(cfg: &Config, s: &Session, how: &How, agent: &dyn Agent, mut tool: 
     let mut here =
         vec![("ACA_SESSION_ID".to_string(), s.id.clone()), ("ACA_TOOL".to_string(), s.tool.clone()), ("ACA_BIN".to_string(), aca.clone())];
     for k in PASSED {
-        if k == "ACA_BACKEND" {
-            if backend != crate::backend::get().kind() || std::env::var(k).ok().is_some_and(|v| !v.is_empty()) {
-                here.push((k.to_string(), backend.to_string()));
-            }
-        } else if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
+        if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
             here.push((k.to_string(), v));
         }
     }
-    let argv = without(&[FOREIGN], &here, argv);
+    let argv = session_command(backend, &here, argv);
     Ok(Launch { argv: relayed_on(backend, agent.name(), &tool, &aca, argv), env: here, ..Default::default() })
+}
+
+fn session_command(backend: &str, env: &[(String, String)], argv: Vec<String>) -> Vec<String> {
+    if backend == "tmux" { without(&[FOREIGN, &["ACA_ROUTER_SHIFT"]], env, argv) } else { argv }
 }
 
 /// What a session's agent (its hooks, its MCP servers) gets from the aca that starts it, when set: where aca keeps its things,
 /// which tmux server, which backend
-const PASSED: [&str; 3] = ["ACA_HOME", "ACA_TMUX_SOCKET", "ACA_BACKEND"];
+const PASSED: [&str; 2] = ["ACA_HOME", "ACA_TMUX_SOCKET"];
 
 /// The agents known to report their own state (OSC 7501): Claude Code (2.1.322 on, after the terminal answers its query),
 /// Codex (0.167 on, without asking) and omp (19.5.0, without asking). Only these get the relay by default; for the others it
@@ -261,13 +363,16 @@ pub fn direct(cfg: &Config, spec: &str, args: &[String]) -> Res<Launch> {
             }
         }
         argv.extend([name.to_string(), crate::sandbox::remote(None, &env, &cmd)]);
-        return Ok(Launch { argv: without(&[FOREIGN, OURS], &[], argv), ..Default::default() });
+        return Ok(Launch {
+            argv: without(&[FOREIGN, &["ACA_INSTANCE_TOKEN", "ACA_ATTEMPT_ID", "ACA_ROUTER_SHIFT"], OURS], &[], argv),
+            ..Default::default()
+        });
     }
     let mut cmd = base(&p.def, &p.agent.program());
     cmd[0] = which(&cmd[0]).ok_or_else(|| tr!("PATH 中找不到 {}", "{} isn't on PATH", cmd[0]))?;
     cmd.extend(args.iter().cloned());
     let mut env = account_env(cfg, spec)?;
-    let argv = without(&[FOREIGN, OURS], &env, cmd);
+    let argv = without(&[FOREIGN, &["ACA_INSTANCE_TOKEN", "ACA_ATTEMPT_ID", "ACA_ROUTER_SHIFT"], OURS], &env, cmd);
     let asked = std::env::var_os(LOGIN_LINK).is_some();
     let theirs = std::env::var_os("BROWSER").is_some_and(|b| !b.is_empty());
     let argv = quiet_login(p.agent.name(), args, Seat { asked, theirs, remote: remote(cfg) }, &mut env, argv);
@@ -336,6 +441,40 @@ mod tests {
     use crate::agent::home;
     use crate::config;
     use std::path::PathBuf;
+
+    #[test]
+    fn staging_borrows_the_handoff_and_keeps_the_lease_until_the_command_leaves() {
+        use std::fs::{File, TryLockError};
+        use std::time::{Duration, Instant};
+        let path = std::env::temp_dir().join(paths::uuid4());
+        let lease = File::options().create_new(true).read(true).write(true).open(&path).unwrap();
+        let gc = File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        lease.lock_shared().unwrap();
+        let launch = Launch { argv: vec!["agent".into()], handoff: Some("opening".into()), ..Default::default() };
+        let command = {
+            let rendered = Rendered { launch, receipt: MountReceipt::default(), signature: String::new(), mail: vec![] };
+            let mut prepared = rendered.prepare(Some(lease));
+            let staged: &Rendered = &prepared;
+            assert_eq!(staged.launch.handoff.as_deref(), Some("opening"));
+            assert!(matches!(gc.try_lock(), Err(TryLockError::WouldBlock)));
+            prepared.launch.env.push(("ACA_ATTEMPT_ID".into(), "test".into()));
+            prepared.launch
+        };
+        // A parallel test's child can inherit the lease between fork and exec.
+        let start = Instant::now();
+        loop {
+            match gc.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_millis(500) => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("GC could not acquire the lock after staging: {e:?}"),
+            }
+        }
+        assert_eq!(command.argv, ["agent"]);
+        assert_eq!(command.handoff.as_deref(), Some("opening"));
+    }
 
     #[test]
     fn only_agents_known_to_report_their_state_go_behind_the_relay() {

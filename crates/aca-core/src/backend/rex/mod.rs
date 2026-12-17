@@ -471,8 +471,8 @@ fn runner_argv(run: &Spawn, id: &str) -> Vec<String> {
 }
 
 /// Notes the block a session's runner is to run in, and waits for the runner to say it's up there (it writes its own pid).
-/// Not up in time: what was left for it is taken back
-fn wait_up(id: &str, block: &str) -> Res<()> {
+/// Transactional starts wait for a child acknowledgement even when the runner already owns the pane.
+fn wait_up(id: &str, block: &str, run: &Spawn) -> Res<()> {
     runtime::update(id, |r| {
         let b = r.backend.get_or_insert_with(Default::default);
         b.kind = KIND.into();
@@ -486,22 +486,13 @@ fn wait_up(id: &str, block: &str) -> Res<()> {
             b.server = Some(s);
         }
     });
-    let t = Instant::now();
-    loop {
+    super::again::wait_for_agent(id, run, UP_WITHIN, || {
         let b = runtime::load(id).backend.unwrap_or_default();
-        if b.pane == block && b.runner_pid.is_some_and(alive) {
-            return Ok(());
-        }
-        if t.elapsed() > UP_WITHIN || crate::backend::out_of_time() {
-            take_spawn(id);
-            return Err(tr!(
-                "Rex 标签页里的 aca rex-run 在 {} 秒内没有启动",
-                "aca rex-run didn't start in its Rex tab within {} seconds",
-                t.elapsed().as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        b.kind == KIND && b.pane == block && b.runner_pid.is_some_and(alive)
+    })
+    .inspect_err(|_| {
+        take_spawn(id);
+    })
 }
 
 /// Waits for a new tab's shell to be at its prompt: it's the block's foreground process and has drawn something
@@ -752,6 +743,10 @@ impl Backend for Rex {
         panes_in(&world(), &marks(), &alive)
     }
 
+    fn reachable(&self) -> Res<()> {
+        try_world().map(drop)
+    }
+
     fn server(&self) -> Option<String> {
         server()
     }
@@ -801,8 +796,9 @@ impl Backend for Rex {
             return Err(tr!("rex 没有给出新标签页:{}", "rex gave no new tab: {}", out.trim()));
         };
         let line = shell_line(&runner_env(), &runner_argv(&new.run, new.id));
-        let up =
-            shell_ready(self, &block).and_then(|_| self.paste_and_enter(&block, Paste::Text(&line))).and_then(|_| wait_up(new.id, &block));
+        let up = shell_ready(self, &block)
+            .and_then(|_| self.paste_and_enter(&block, Paste::Text(&line)))
+            .and_then(|_| wait_up(new.id, &block, &new.run));
         if let Err(e) = up {
             take_spawn(new.id);
             let _ = call(&["window", "close", window.as_str()]);
@@ -833,7 +829,7 @@ impl Backend for Rex {
             take_spawn(&id);
             return Err(e);
         }
-        wait_up(&id, pane)
+        wait_up(&id, pane, run)
     }
 
     fn kill_pane(&self, pane: &str) -> Res<()> {

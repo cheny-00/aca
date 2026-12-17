@@ -113,7 +113,7 @@ impl Agent for Opencode {
     fn env(&self, tool: &Tool, aca: &str, set: &[(String, String)]) -> Res<Vec<(String, String)>> {
         let file = super::hook_file("opencode.js", PLUGIN)?;
         let outside = std::env::var(CONTENT).ok();
-        let mcp = opencode_mcp(aca, &tool.mcp);
+        let mcp = opencode_mcp(aca, &tool.bindings.mcp);
         Ok(vec![(CONTENT.to_string(), content(theirs(set, outside).as_deref(), &format!("file://{}", file.display()), mcp))])
     }
 

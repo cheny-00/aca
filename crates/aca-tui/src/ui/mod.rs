@@ -54,7 +54,7 @@ use crate::kit::{
 };
 use crate::mcp;
 use crate::notes::{self, Notes, group_key, is_group_key};
-use crate::ops::{self, Job, Outcome, Target, TaskAct};
+use crate::ops::{Job, Outcome, Target, TaskAct};
 use crate::overlay::{Flow, Fx, Overlay, Setting};
 use crate::pins::Pins;
 use crate::reads::Reads;
@@ -76,6 +76,19 @@ mod jobs;
 mod keys;
 mod list;
 mod notes_page;
+// Notify from the UI worker after the transaction, including when Ctrl-Z runs the inverse job.
+mod ops {
+    pub(super) use crate::ops::*;
+
+    pub(super) fn run(job: &Job) -> Outcome {
+        let out = crate::ops::run(job);
+        if let (Job::GroupMounts { group, .. }, Outcome::Done(_)) = (job, &out) {
+            use aca_core::session::{MountChange, notify_mount_change};
+            notify_mount_change(MountChange::GroupChanged { group: group.clone() });
+        }
+        out
+    }
+}
 mod order;
 mod overlays;
 mod pick;
@@ -654,8 +667,8 @@ pub struct App {
     sheet: Option<crate::sheet::Sheet>,
     /// Rows features add to the settings page (`with_setting`); none by default, unit tests don't touch the real system
     setting_rows: Vec<Box<dyn Setting>>,
-    /// Where `M` reads MCP from (`with_mcp`); empty by default, unit tests don't touch real files
-    mcp_loader: fn(&Session) -> mcp::Info,
+    /// The mount page loader is injected so UI tests never read real catalogs or sessions.
+    mcp_loader: fn(mcp::Source<'_>) -> Result<mcp::View, String>,
     /// The plugins page opened by `P` (`with_plugins`, see plugins.rs); absent in unit tests, which don't touch the real registry
     plugins_page: Option<fn() -> Box<dyn Overlay>>,
     /// What enabled plugins give the `?` sheet (`aca_core::plugin::menu`); none by default, unit tests don't read this machine's
@@ -830,7 +843,7 @@ impl App {
             overlays: vec![],
             sheet: None,
             setting_rows: vec![],
-            mcp_loader: |_| mcp::Info::default(),
+            mcp_loader: |_| Err(tr!("挂载不可用", "mounts unavailable")),
             plugins_page: None,
             plugin_menu: Vec::new,
             groups_loader: Vec::new,
@@ -900,7 +913,7 @@ impl App {
         self
     }
 
-    pub fn with_mcp(mut self, f: fn(&Session) -> mcp::Info) -> Self {
+    pub fn with_mcp(mut self, f: fn(mcp::Source<'_>) -> Result<mcp::View, String>) -> Self {
         self.mcp_loader = f;
         self
     }
@@ -2515,27 +2528,175 @@ mod tests {
         assert_eq!(app.msg.as_ref().unwrap().0, "请稍候:正在重启「闲」…");
     }
 
-    fn fake_mcp(s: &Session) -> mcp::Info {
+    fn fake_mcp(source: mcp::Source<'_>) -> Result<mcp::View, String> {
+        let (t, s) = match source {
+            mcp::Source::Group(group) => {
+                assert!(matches!(group, "work" | "lab"));
+                let mut catalog = aca_core::mount::Catalog::default();
+                catalog.mcps.insert("web".into(), Default::default());
+                catalog.skills.insert("lint".into(), aca_core::config::Skill { global: true, ..Default::default() });
+                catalog.entries.push(aca_core::plugin::Entry {
+                    id: "pack".into(),
+                    enabled: true,
+                    mcp: Some(Default::default()),
+                    ..Default::default()
+                });
+                let mut before = aca_core::store::GroupMounts::default();
+                before.skills.extend(["lint".into(), "unknown".into()]);
+                return Ok(mcp::View::group(group, before, &catalog));
+            }
+            mcp::Source::Session(t, s) => (t, s),
+        };
         let row = |name: &str, kind, on| mcp::Row { name: name.into(), desc: format!("{name} 说明"), kind, on, want: on };
         let rows = if s.agent == Agent::Codex {
             vec![row("lint", mcp::Kind::Global, true)]
         } else {
             vec![row("alpha", mcp::Kind::Project, false), row("beta", mcp::Kind::Project, true), row("shared", mcp::Kind::Global, true)]
         };
-        mcp::Info { home: String::new(), rows }
+        let gateway = if s.agent == Agent::Agy { vec![] } else { vec![row("docs", mcp::Kind::Gateway, true)] };
+        let native = matches!(s.agent, Agent::Claude | Agent::Codex).then(|| Box::new(move || Ok(rows.clone())) as mcp::Native);
+        Ok(mcp::View::session(t, s.dir.clone(), "已挂载".into(), gateway, native))
+    }
+
+    #[test]
+    fn shift_m_on_a_group_or_empty_header_edits_only_its_bindings_and_ctrl_z_reverses_them() {
+        for group in ["work", "lab"] {
+            let mut app = with_blank().with_mcp(fake_mcp);
+            jump_to_group(&mut app, group);
+            press(&mut app, KeyCode::Char('M'));
+            shows(&reader_rows(&mut app, 80, 20), &["挂载（MCP / Skills）", "[ ] web", "[✓] lint", "全局", "pack", "插件 · P"]);
+            for c in [' ', 'j', ' ', 'j', ' '] {
+                press(&mut app, KeyCode::Char(c));
+            }
+            assert_eq!(said(&app), "此项只读");
+            press(&mut app, KeyCode::Enter);
+            let job = app.take_job().unwrap();
+            let Job::GroupMounts { group: g, before, after } = &job else { panic!("{job:?}") };
+            assert_eq!(g, group);
+            assert_eq!(after.mcps, ["web".into()].into());
+            assert_eq!(after.skills, ["unknown".into()].into());
+            app.job_done(&job, Outcome::Done("已修改".into()), sessions());
+            assert!(matches!(app.undo.last(), Some(Undo::GroupMounts { .. })));
+            ctrl(&mut app, 'z');
+            assert_eq!(app.take_job(), Some(Job::GroupMounts { group: group.into(), before: after.clone(), after: before.clone() }));
+        }
+    }
+
+    #[test]
+    fn shift_m_ignores_virtual_group_headers_and_the_all_groups_rail_row() {
+        let mut v = sessions();
+        v[0].group = crate::data::UNGROUPED.into();
+        v.push(Session { profile: String::new(), deck_id: String::new(), ..mk("plain", "-", State::Idle, 10) });
+        let mut app = App::new(String::new(), v).with_mcp(|_| panic!("virtual group reached the loader"));
+        for g in [crate::data::UNGROUPED, "-"] {
+            jump_to_group(&mut app, g);
+            press(&mut app, KeyCode::Char('M'));
+            assert!(app.overlays.is_empty() && app.job.is_none());
+        }
+        app.rail = Some(RailAt::Here);
+        app.group = None;
+        press(&mut app, KeyCode::Char('M'));
+        assert!(app.overlays.is_empty());
+    }
+
+    #[test]
+    fn shift_m_reads_the_confirmed_receipt_and_rejects_an_unregistered_header() {
+        use aca_core::runtime::{CommittedMount, MountReceipt, MountState, SessionMountRecord};
+        use aca_core::store::Store;
+
+        let id = aca_core::paths::uuid4();
+        let mut s = mk("pi", &id, State::Idle, 0);
+        s.agent = Agent::Pi;
+        s.tool = "pi".into();
+        s.deck_id = id.clone();
+        let mut app = App::new(String::new(), vec![s]).with_mcp(mcp::load);
+        jump_to_group(&mut app, &id);
+        press(&mut app, KeyCode::Char('M'));
+        assert!(app.overlays.is_empty() && said(&app).contains(&id));
+        let store = Store::open().unwrap();
+        store.insert(&aca_core::store::Session { id: id.clone(), group: id.clone(), tool: "pi".into(), ..Default::default() }).unwrap();
+        select(&mut app, "pi");
+        let file = aca_core::paths::state_dir().join(format!("mounts/{id}.json"));
+        for (state, label) in [
+            (MountState::Unstarted, "未启动"),
+            (MountState::Adopted, "外部启动"),
+            (MountState::Sandbox, "沙箱受限"),
+            (MountState::Committed, "已挂载"),
+        ] {
+            let mut receipt = MountReceipt { version: 1, state, ..Default::default() };
+            if state == MountState::Committed {
+                receipt.direct_mcps.push("direct-web".into());
+                receipt.plugins.push("pack".into());
+                receipt.has_relay = true;
+                receipt.notes.push("sample-note".into());
+            }
+            let record = SessionMountRecord {
+                version: 1,
+                committed: Some(CommittedMount { instance_token: "unlisted-token".into(), receipt, ..Default::default() }),
+                pending: None,
+            };
+            aca_core::paths::write_private(&file, &serde_json::to_string(&record).unwrap()).unwrap();
+            press(&mut app, KeyCode::Char('M'));
+            let rows = reader_rows(&mut app, 90, 28);
+            shows(&rows, &[label]);
+            assert!(!rows.iter().any(|r| r.contains("unlisted-token")));
+            if state == MountState::Committed {
+                shows(&rows, &["direct-web", "pack", "已挂载中继", "sample-note"]);
+            }
+            press(&mut app, KeyCode::Esc);
+        }
+        std::fs::remove_file(file).unwrap();
+        store.remove(&id).unwrap();
+        store.group_drop(&id).unwrap();
+    }
+
+    #[test]
+    fn shift_m_session_switches_are_separate_from_native_edits_and_undo_one_server() {
+        for agent in [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Omp, Agent::Opencode, Agent::Agy] {
+            let mut v = sessions();
+            v[3].agent = agent;
+            let mut app = App::new(String::new(), v).with_mcp(fake_mcp);
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('M'));
+            let rows = reader_rows(&mut app, 80, 20);
+            shows(&rows, &["挂载（MCP / Skills）", "已挂载"]);
+            assert_eq!(rows.iter().any(|r| r.contains("原生项目配置")), matches!(agent, Agent::Claude | Agent::Codex));
+            assert!(!rows.iter().any(|r| r.contains("alpha")));
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::Char('n'));
+            press(&mut app, KeyCode::Enter);
+            if agent == Agent::Agy {
+                assert!(app.job.is_none());
+                continue;
+            }
+            let switch = |off| Job::SessionMcpOff { session: "id-闲".into(), server: "docs".into(), off };
+            let job = app.take_job().unwrap();
+            assert_eq!(job, switch(true));
+            app.job_done(&job, Outcome::Done("已修改".into()), sessions());
+            assert!(matches!(app.undo.last(), Some(Undo::SessionMcpOff { was_off: false, .. })));
+            ctrl(&mut app, 'z');
+            assert_eq!(app.take_job(), Some(switch(false)));
+        }
+    }
+
+    // M now opens session mounts. Enter Native project config with n before exercising the original editor assertions.
+    fn open_native_mcp(app: &mut App) {
+        press(app, KeyCode::Char('M'));
+        shows(&reader_rows(app, 80, 20), &["原生项目配置"]);
+        press(app, KeyCode::Char('n'));
     }
 
     #[test]
     fn shift_m_toggles_project_mcps_and_applies_only_the_changes() {
         let mut app = fixture().with_mcp(fake_mcp);
         select(&mut app, "闲");
-        press(&mut app, KeyCode::Char('M'));
+        open_native_mcp(&mut app);
         shows(&reader_rows(&mut app, 80, 20), &["MCP · 闲", "[ ] alpha", "[✓] beta", "·  shared", "全局", "空格 切换", "⏎ 应用"]);
         // Enter with nothing changed: does nothing
         press(&mut app, KeyCode::Enter);
         assert!(app.job.is_none() && app.overlays.is_empty());
         assert_eq!(app.msg.as_ref().unwrap().0, "MCP 未修改");
-        press(&mut app, KeyCode::Char('M'));
+        open_native_mcp(&mut app);
         press(&mut app, KeyCode::Char(' ')); // attach alpha
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char(' ')); // detach beta
@@ -2550,7 +2711,7 @@ mod tests {
         app.job_done(&job, Outcome::Done("已挂载 alpha · 已卸载 beta · 重启后生效".into()), sessions());
         assert!(app.busy.is_none());
         // Esc changes nothing
-        press(&mut app, KeyCode::Char('M'));
+        open_native_mcp(&mut app);
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Esc);
         assert!(app.job.is_none() && app.overlays.is_empty());
@@ -2562,12 +2723,16 @@ mod tests {
         v[3].agent = Agent::Codex;
         let mut app = App::new(String::new(), v).with_mcp(fake_mcp);
         select(&mut app, "闲");
-        press(&mut app, KeyCode::Char('M'));
+        open_native_mcp(&mut app);
         let rows = reader_rows(&mut app, 80, 20);
         shows(&rows, &["MCP · 闲", "·  lint", "全局", "Esc 关闭"]);
         assert!(!rows.iter().any(|r| r.contains("应用")), "{rows:#?}");
         // On a phone it rises from the bottom and still fits
         shows(&reader_rows(&mut app, 44, 30), &["MCP · 闲", "·  lint"]);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(said(&app), "此项只读");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.job.is_none() && app.overlays.is_empty());
     }
 
     #[test]
@@ -3933,6 +4098,9 @@ mod tests {
                 })
                 .unwrap();
         }
+        store.group_bind_mcp(group, "docs").unwrap();
+        store.group_bind_skill(group, "review").unwrap();
+        let bindings = store.group_mounts(group).unwrap();
         let note = store.note_add(group, "original", "").unwrap();
         store.group_set_router(group, "first").unwrap();
         let mut app = App::new(String::new(), crate::data::collect_first().sessions)
@@ -3963,6 +4131,7 @@ mod tests {
         assert!(store.sessions(true).unwrap().iter().all(|s| s.group == group));
         assert_eq!(store.routers().unwrap(), [(group.into(), "first".into())]);
         assert_eq!(store.get("first").unwrap().history, 0);
+        assert_eq!(store.group_mounts(group).unwrap(), bindings);
         assert_eq!(store.get("before").unwrap().history, 23);
         assert!(store.get("again").unwrap().history > 0);
         assert_eq!(runtime::load("again").history_token, second);

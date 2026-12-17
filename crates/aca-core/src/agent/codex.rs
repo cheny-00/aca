@@ -79,6 +79,12 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
     } else {
         let mut env =
             vec![("ACA_SESSION_ID".to_string(), s.id.clone()), ("ACA_TOOL".into(), s.tool.clone()), ("ACA_BIN".into(), aca.to_string())];
+        // Only these launch-owned values belong in a fallback server, never the account's environment.
+        for k in ["ACA_BACKEND", "ACA_RUN_GEN", "ACA_INSTANCE_TOKEN"] {
+            if let Some(v) = tool.env.get(k) {
+                env.push((k.into(), v.clone()));
+            }
+        }
         for k in ["ACA_HOME", "ACA_TMUX_SOCKET"] {
             if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
                 env.push((k.to_string(), v));
@@ -95,8 +101,8 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
         bypass_hook_trust: tool.hook_trust == "bypass",
         aca_bin: aca,
         env: &env,
-        mcp: &tool.mcp,
-        plugins: &tool.codex_plugins,
+        mcp: &tool.bindings.mcp,
+        plugins: &tool.bindings.codex_plugins,
         extra_args: &extra_args,
     })
 }
@@ -104,8 +110,12 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
 /// Whether this value after `-c` was passed by aca (hooks, plugins, plugins' MCP servers, the session variables for commands)
 fn ours(v: &str) -> bool {
     v.starts_with("hooks.")
-        || (v.starts_with("plugins.") && v.contains("@aca."))
+        || v.strip_prefix("plugins.").and_then(|key| key.strip_suffix("@aca.enabled=true")).is_some_and(|name| {
+            // Native, mcp- and user- plugins all use the same sanitized cache names.
+            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
         || v.starts_with("mcp_servers.aca")
+        || (v.starts_with("mcp_servers.") && v.contains("ACA_INSTANCE_TOKEN") && v.contains(r#"["mcp", "exec","#))
         || v.starts_with("shell_environment_policy.set.ACA_")
         || v.strip_prefix("shell_environment_policy.set.").and_then(|s| s.split_once('=')).is_some_and(|(k, _)| TERN_VARS.contains(&k))
 }
@@ -519,7 +529,7 @@ impl Agent for Codex {
 }
 
 /// The `-c` value for one MCP server on the Codex side: `mcp_servers.<name>={ command = …, args = […], env = {…} }`.
-/// Used only when the copy can't be made (conversation titles will fail, see [`crate::plugin::mount::codex_mcp_copy`])
+/// Used only when the copy can't be made (conversation titles will fail, see [`crate::mount::codex_mcp_copy`])
 #[cfg(test)]
 pub fn codex_mcp_flag(name: &str, aca: &str, args: &[String], env: &[(String, String)]) -> String {
     aca_harness::codex::mcp_flag(name, aca, args, env)
@@ -528,6 +538,25 @@ pub fn codex_mcp_flag(name: &str, aca: &str, args: &[String], env: &[(String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adoption_recognizes_only_our_plugin_switches() {
+        for name in ["user-my-skill", "mcp-aca", "aca-delegate", "custom_1"] {
+            assert!(ours(&format!("plugins.{name}@aca.enabled=true")));
+        }
+        assert!(!ours("plugins.user-my-skill@another.enabled=true"));
+        assert!(!ours("plugins.user-my-skill@aca.enabled=false"));
+    }
+
+    #[test]
+    fn adoption_drops_a_direct_user_fallback_and_its_instance_identity_only() {
+        let args = ["mcp", "exec", "demo", "--digest", "abc"].map(String::from);
+        let flag = codex_mcp_flag("demo", "/bin/aca", &args, &[("ACA_INSTANCE_TOKEN".into(), "test".into())]);
+        assert!(ours(&flag));
+        assert!(!ours(&codex_mcp_flag("demo", "custom", &args, &[])));
+        let custom = codex_mcp_flag("demo", "custom", &args[3..], &[("ACA_INSTANCE_TOKEN".into(), "test".into())]);
+        assert!(!ours(&custom));
+    }
 
     fn lines(s: &str) -> Vec<String> {
         s.lines().map(String::from).collect()

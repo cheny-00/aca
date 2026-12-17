@@ -38,7 +38,8 @@ pub(super) fn target_of(s: &Session) -> Target {
 
 /// The step of a done job that can be undone (moving sessions to History is recorded separately, see `job_done`). locked: whether
 /// the title lock was on before the rename
-fn undo_of(job: &Job, locked: bool) -> Option<Undo> {
+fn undo_of(job: &Job, locked: bool, out: &Outcome) -> Option<Undo> {
+    let Outcome::Done(msg) = out else { return None };
     match job {
         // A closed pane / plain tmux session: can't be undone, but still recorded as a step (see undo.rs)
         Job::Remove { t, .. } => Some(Undo::Gone { title: t.title.clone() }),
@@ -47,6 +48,13 @@ fn undo_of(job: &Job, locked: bool) -> Option<Undo> {
         Job::Move { t, from, groups, .. } => Some(Undo::Move { t: t.clone(), from: from.clone(), groups: groups.clone() }),
         Job::Rename { t, .. } => Some(Undo::Rename { t: t.clone(), from: t.title.clone(), unlock: !locked }),
         Job::Mcp { t, dir, on, off } => Some(Undo::Mcp { t: t.clone(), dir: dir.clone(), on: off.clone(), off: on.clone() }),
+        Job::GroupMounts { group, before, after } => {
+            Some(Undo::GroupMounts { group: group.clone(), before: before.clone(), after: after.clone() })
+        }
+        // An idempotent switch returns no change message and must not undo somebody else's edit.
+        Job::SessionMcpOff { session, server, off } if !msg.is_empty() => {
+            Some(Undo::SessionMcpOff { session: session.clone(), server: server.clone(), was_off: !off })
+        }
         Job::Group(a) => a.undo().map(Undo::Group),
         _ => None,
     }
@@ -190,16 +198,19 @@ impl App {
             }
             other => other,
         };
-        if let Outcome::Done(_) = &out
-            && let Some(u) = undo_of(job, locked)
-        {
+        if let Some(u) = undo_of(job, locked, &out) {
             self.remember(u);
         }
         // Successful operations in a batch are undone together.
         if let (Job::Many(jobs), Outcome::Many(outs)) = (job, &out) {
             let done = || jobs.iter().zip(outs).filter(|(_, o)| matches!(o, Outcome::Done(_))).map(|(j, _)| j);
-            let us: Vec<Undo> = done().filter_map(|j| undo_of(j, true)).collect();
-            if !us.is_empty() {
+            let us: Vec<Undo> = jobs.iter().zip(outs).filter_map(|(j, o)| undo_of(j, true, o)).collect();
+            if matches!(jobs.first(), Some(Job::SessionMcpOff { .. })) {
+                // Native file edits and session switches always have independent undo steps.
+                for u in us {
+                    self.remember(u);
+                }
+            } else if !us.is_empty() {
                 self.remember(Undo::Many(us));
             }
             for j in done() {
@@ -462,6 +473,20 @@ impl App {
                 let m = tr!("已撤销重命名:恢复为「{}」", "undid the rename: back to “{}”", short(&from));
                 self.revert(Job::Rename { t, to: from, unlock }, u, Some(m));
             }
+            Undo::GroupMounts { group, before, after } => {
+                self.revert(
+                    Job::GroupMounts { group, before: after, after: before },
+                    u,
+                    Some(tr!("已撤销分组挂载修改", "undid group mount changes")),
+                );
+            }
+            Undo::SessionMcpOff { session, server, was_off } => {
+                self.revert(
+                    Job::SessionMcpOff { session, server, off: was_off },
+                    u,
+                    Some(tr!("已撤销会话 MCP 修改", "undid session MCP change")),
+                );
+            }
             Undo::Mcp { t, dir, on, off } => {
                 let Some((t, _)) = self.still_here(&t) else { return };
                 let m = tr!(
@@ -612,5 +637,58 @@ impl App {
         };
         self.set_sessions(fresh);
         self.flash(&m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_undo_never_schedules_a_native_mcp_edit() {
+        let mut app = App::new(String::new(), vec![]);
+        let id = aca_core::paths::uuid4();
+        let root = std::env::temp_dir().join(format!("aca-undo-{id}"));
+        let exclude = root.join(".git/info/exclude");
+        let native = root.join(".mcp.json");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&native, "{}").unwrap();
+        std::fs::write(&exclude, "keep").unwrap();
+        let store = aca_core::store::Store::open().unwrap();
+        store.group_create(&id, root.to_str().unwrap()).unwrap();
+        store
+            .insert(&aca_core::store::Session {
+                id: id.clone(),
+                group: id.clone(),
+                dir: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut after = aca_core::store::GroupMounts::default();
+        after.mcps.insert("x".into());
+        for job in [
+            Job::GroupMounts { group: id.clone(), before: Default::default(), after },
+            Job::SessionMcpOff { session: id.clone(), server: "x".into(), off: true },
+        ] {
+            let done = ops::run(&job);
+            assert!(matches!(done, Outcome::Done(_)));
+            app.job_done(&job, done, vec![]);
+            app.undo_last();
+            let undo = app.take_job().unwrap();
+            assert!(matches!(undo, Job::GroupMounts { .. } | Job::SessionMcpOff { .. }));
+            let out = ops::run(&undo);
+            assert!(matches!(out, Outcome::Done(_)));
+            app.job_done(&undo, out, vec![]);
+            assert!(store.group_mounts(&id).unwrap().mcps.is_empty());
+            assert!(aca_core::gateway::session_off_list(&id).unwrap().is_empty());
+            assert_eq!(std::fs::read_to_string(&native).unwrap(), "{}");
+            assert_eq!(std::fs::read_to_string(&exclude).unwrap(), "keep");
+        }
+        store.remove(&id).unwrap();
+        store.group_drop(&id).unwrap();
+        for ext in ["json", "lock"] {
+            let _ = std::fs::remove_file(aca_core::gateway::dir().join("off").join(format!("{id}.{ext}")));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

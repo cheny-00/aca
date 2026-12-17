@@ -8,10 +8,10 @@
 
 pub mod references;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::acl::{self, Actor, CallerEnv, GroupPolicy, Visibility};
 use crate::paths::{self, Res};
@@ -42,6 +42,36 @@ pub struct Session {
     pub created: u64,
     pub archived: u64,
     pub history: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GroupMounts {
+    pub skills: BTreeSet<String>,
+    pub mcps: BTreeSet<String>,
+}
+
+impl GroupMounts {
+    fn parse(path: &str, raw: &str) -> Res<Self> {
+        let invalid = || tr!("分组 {path} 的 mounts 数据损坏", "invalid mounts data in group {path}");
+        if !raw.trim_start().starts_with('{') {
+            return Err(invalid());
+        }
+        serde_json::from_str(raw).map_err(|_| invalid())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupRestoreSpec {
+    pub path: String,
+    pub order: i64,
+    pub dir: String,
+    pub mounts: GroupMounts,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GroupRestoreReport {
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
@@ -168,6 +198,20 @@ create table if not exists groups(
 );
 ";
 
+const ADD_MOUNTS: &str = "alter table groups add column mounts text not null default '{}'";
+
+// A restore receipt belongs to this incarnation of a group, even if another client deletes or moves it.
+const MOUNT_TABLES: &str = "
+create table if not exists v1_forbidden(session_id text primary key);
+create table if not exists group_restores(group_path text primary key, op_id text not null);
+create trigger if not exists forget_deleted_restore after delete on groups begin
+  delete from group_restores where group_path = old.path;
+end;
+create trigger if not exists forget_moved_restore after update of path on groups when old.path != new.path begin
+  delete from group_restores where group_path = old.path;
+end;
+";
+
 /// The notes table (version 3). `gone_with`: the key of the trash entry it was deleted along with (a deleted group's); empty
 /// = deleted on its own
 const NOTES: &str = "
@@ -212,8 +256,8 @@ const TASK_COLS: &str =
     "n, group_path, title, criteria, note, session, author, given_by, given_at, say, result, created_at, done_at, watch";
 
 /// Registry version (`pragma user_version`). 2: adds `fork_of`. 3: adds the notes table. 4: adds a group's `router`.
-/// 5: adds the tasks table. 6: opt-in notifications for individual tickets. 7: session history.
-const VERSION: i64 = 7;
+/// 5: adds the tasks table. 6: opt-in notifications for individual tickets. 7: session history. 8: mounts, restore receipts and v1 exclusions.
+const VERSION: i64 = 8;
 const ADD_HISTORY: &str = "alter table sessions add column history_at integer not null default 0
     check (history_at >= 0 and (history_at = 0 or archived_at = 0))";
 const ADD_WATCH: &str = "alter table tasks add column watch integer not null default 0";
@@ -296,9 +340,12 @@ impl Store {
     }
 
     pub fn open() -> Res<Store> {
-        let path = paths::db();
+        Self::open_at(&paths::db())
+    }
+
+    fn open_at(path: &std::path::Path) -> Res<Store> {
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", path.display()))?;
-        let mut store = Store::at(Connection::open(&path).map_err(e)?)?;
+        let mut store = Store::at(Connection::open(path).map_err(e)?)?;
         store.disk = true;
         Ok(store)
     }
@@ -816,7 +863,9 @@ impl Store {
                 conn.execute_batch("pragma journal_mode = wal")?;
                 let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
                 if version(&tx)? == 0 {
-                    tx.execute_batch(&format!("{SCHEMA_V6} {NOTES} {TASKS} {ADD_WATCH}; {ADD_HISTORY}; pragma user_version = {VERSION}"))?;
+                    tx.execute_batch(&format!(
+                        "{SCHEMA_V6} {NOTES} {TASKS} {ADD_WATCH}; {ADD_HISTORY}; {ADD_MOUNTS}; {MOUNT_TABLES} pragma user_version = {VERSION}"
+                    ))?;
                 }
                 tx.commit()
             };
@@ -862,11 +911,38 @@ impl Store {
             }
             tx.commit().map_err(e)?;
         }
+        if v < 8 {
+            let tx = store.write_tx()?;
+            if version(&tx).map_err(e)? < 8 {
+                let has_mounts: bool = tx
+                    .query_row("select exists(select 1 from pragma_table_info('groups') where name = 'mounts')", [], |r| r.get(0))
+                    .map_err(e)?;
+                if !has_mounts {
+                    tx.execute_batch(ADD_MOUNTS).map_err(e)?;
+                }
+                tx.execute_batch(&format!("{MOUNT_TABLES} pragma user_version = 8")).map_err(e)?;
+            }
+            tx.commit().map_err(e)?;
+        }
         for (id, from) in moved {
             let _ = store.place_after(&id, &from);
         }
         store.upgrade_references()?;
         Ok(store)
+    }
+
+
+    fn write_tx(&self) -> Res<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(e)
+    }
+
+    pub fn forbid_v1(&self, session_id: &str) -> Res<()> {
+        self.conn.execute("insert or ignore into v1_forbidden(session_id) values(?1)", [session_id]).map_err(e)?;
+        Ok(())
+    }
+
+    pub fn is_v1_forbidden(&self, session_id: &str) -> Res<bool> {
+        self.conn.query_row("select exists(select 1 from v1_forbidden where session_id = ?1)", [session_id], |r| r.get(0)).map_err(e)
     }
 
     /// Main, or all registered sessions when requested, in group order.
@@ -1205,11 +1281,165 @@ impl Store {
         Ok(())
     }
 
+    pub fn group_mounts(&self, path: &str) -> Res<GroupMounts> {
+        if !self.can_see_group(path)? {
+            return Err(tr!("没有分组 {path}", "no group {path}"));
+        }
+        let raw: String = self
+            .conn
+            .query_row("select mounts from groups where path = ?1", [path], |r| r.get(0))
+            .optional()
+            .map_err(e)?
+            .ok_or_else(|| tr!("没有分组 {path}", "no group {path}"))?;
+        GroupMounts::parse(path, &raw)
+    }
+
+    fn edit_mounts(&self, path: &str, edit: impl FnOnce(&mut GroupMounts) -> Res<()>) -> Res<()> {
+        let tx = self.write_tx()?;
+        let mut mounts = self.group_mounts(path)?;
+        edit(&mut mounts)?;
+        tx.execute("update groups set mounts = ?2 where path = ?1", params![path, serde_json::to_string(&mounts).unwrap()]).map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    /// Whole-set edits (including undo) must be based on the current value.
+    pub fn group_set_mounts(&self, path: &str, expected: &GroupMounts, next: &GroupMounts) -> Res<()> {
+        self.edit_mounts(path, |current| {
+            if current != expected {
+                return Err(tr!("分组 {path} 的挂载已变更，请刷新", "mounts changed in group {path}, refresh first"));
+            }
+            current.clone_from(next);
+            Ok(())
+        })
+    }
+
+    pub fn group_bind_skill(&self, path: &str, name: &str) -> Res<()> {
+        self.edit_mounts(path, |m| {
+            m.skills.insert(name.into());
+            Ok(())
+        })
+    }
+
+    pub fn group_unbind_skill(&self, path: &str, name: &str) -> Res<()> {
+        self.edit_mounts(path, |m| {
+            m.skills.remove(name);
+            Ok(())
+        })
+    }
+
+    pub fn group_bind_mcp(&self, path: &str, name: &str) -> Res<()> {
+        self.edit_mounts(path, |m| {
+            m.mcps.insert(name.into());
+            Ok(())
+        })
+    }
+
+    pub fn group_unbind_mcp(&self, path: &str, name: &str) -> Res<()> {
+        self.edit_mounts(path, |m| {
+            m.mcps.remove(name);
+            Ok(())
+        })
+    }
+
+    /// Return the restore data and the exact JSON revision from the same SQLite snapshot.
+    pub fn group_snapshot(&self, path: &str) -> Res<Vec<(GroupRestoreSpec, String)>> {
+        if !self.is_owner() {
+            self.check_group_remove(path)?;
+        }
+        let mut st = self
+            .conn
+            .prepare_cached(
+                "select path, sort_order, default_path, mounts from groups
+             where path = ?1 or substr(path, 1, length(?2)) = ?2 order by path",
+            )
+            .map_err(e)?;
+        let rows = st
+            .query_map(params![path, format!("{path}/")], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)))
+            .map_err(e)?;
+        rows.map(|row| {
+            let (path, order, dir, raw) = row.map_err(e)?;
+            let mounts = GroupMounts::parse(&path, &raw)?;
+            Ok((GroupRestoreSpec { path, order, dir, mounts }, raw))
+        })
+        .collect()
+    }
+
+    pub fn group_drop_checked(&self, path: &str, expected_snapshot: &[(String, String)]) -> Res<()> {
+        self.group_drop_checked_with_notes(path, expected_snapshot, "")
+    }
+
+    pub fn group_drop_checked_with_notes(&self, path: &str, expected: &[(String, String)], trash_id: &str) -> Res<()> {
+        let tx = self.write_tx()?;
+        let current = self.group_snapshot(path)?;
+        if current.first().is_none_or(|(g, _)| g.path != path)
+            || !current.iter().map(|(g, raw)| (&g.path, raw)).eq(expected.iter().map(|(name, raw)| (name, raw)))
+        {
+            return Err(tr!("分组 {path} 或子组的挂载已变更，未删除", "group {path} or its subtree changed, deletion cancelled"));
+        }
+        if !trash_id.is_empty() {
+            let live: bool = tx
+                .query_row(
+                    "select exists(select 1 from sessions where archived_at = 0 and
+                 (group_path = ?1 or substr(group_path, 1, length(?2)) = ?2))",
+                    params![path, format!("{path}/")],
+                    |r| r.get(0),
+                )
+                .map_err(e)?;
+            if live {
+                return Err(tr!("分组 {path} 仍有未归档会话，未删除", "group {path} still has active sessions, deletion cancelled"));
+            }
+            self.notes_bin_group(path, trash_id)?;
+        }
+        self.group_drop(path)?;
+        tx.commit().map_err(e)
+    }
+
+    pub fn group_restore_atomic(&self, op_id: &str, groups: &[GroupRestoreSpec]) -> Res<GroupRestoreReport> {
+        // History undo also restores registrations and notes in the same immediate transaction.
+        if self.conn.is_autocommit() {
+            return self.edit(|| self.group_restore_atomic(op_id, groups));
+        }
+        let tx = &self.conn;
+        let mut report = GroupRestoreReport::default();
+        let mut ordered: Vec<_> = groups.iter().collect();
+        ordered.sort_by_key(|g| &g.path);
+        for g in ordered {
+            let path = &g.path;
+            self.can_create_in_group(path)?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "select coalesce(r.op_id, '') from groups g left join group_restores r on r.group_path = g.path where g.path = ?1",
+                    [path],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(e)?;
+            if let Some(previous) = previous {
+                if op_id.is_empty() || previous != op_id {
+                    report.conflicts.push(path.clone());
+                }
+                continue;
+            }
+            self.group_create(path, "")?;
+            self.group_order(path, g.order)?;
+            // A directory claimed by another group while this one was in the trash stays with its new owner.
+            let dir = if self.dir_owner(path, &g.dir)?.is_none() { g.dir.as_str() } else { "" };
+            tx.execute(
+                "update groups set default_path = ?2, mounts = ?3 where path = ?1",
+                params![path, dir, serde_json::to_string(&g.mounts).unwrap()],
+            )
+            .map_err(e)?;
+            tx.execute("insert into group_restores(group_path, op_id) values(?1, ?2)", params![path, op_id]).map_err(e)?;
+        }
+        Ok(report)
+    }
+
     /// Remove a group: its sessions (including those in subgroups) move up one level
     pub fn group_remove(&self, path: &str) -> Res<usize> {
         let path = acl::normalize_group(path);
-        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        let tx = self.write_tx()?;
         self.can_remove_group_to(&path)?;
+        self.group_snapshot(&path)?;
         let prefix = format!("{path}/");
         let up = path.rsplit_once('/').map_or("", |x| x.0);
         let dropped: Vec<String> = {
@@ -1268,11 +1498,13 @@ impl Store {
     /// Decide the group by directory (see [`Store::dir_group`]), creating it if missing; a group with no default directory yet gets
     /// this directory
     pub fn group_claim(&self, dir: &str) -> Res<(String, bool)> {
+        let tx = self.write_tx()?;
         let (g, new) = self.dir_group(dir)?;
         self.group_create(&g, "")?;
         self.conn
             .execute("update groups set default_path = ?2 where path = ?1 and default_path = ''", [&g, &paths::real(dir)])
             .map_err(e)?;
+        tx.commit().map_err(e)?;
         Ok((g, new))
     }
 
@@ -1280,6 +1512,7 @@ impl Store {
     /// default directory and order unchanged; a missing parent of the new path is created. Returns how many sessions moved
     pub fn group_rename(&self, from: &str, to: &str) -> Res<usize> {
         let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
+        let tx = self.write_tx()?;
         let policy = self.visibility_policy()?;
         let groups = self.raw_groups()?;
         if !groups.iter().any(|g| g.path == from) || !policy.can_see_group(&self.viewer, from) {
@@ -1313,7 +1546,6 @@ impl Store {
         let was_private = policy.effective_visibility(from) == Visibility::Private;
         let has_vis = self.conn.table_exists(None, "group_visibility").map_err(e)?;
         // Itself and "it/…"; no like: _ and % in a group name would be taken as wildcards
-        let tx = self.conn.unchecked_transaction().map_err(e)?;
         tx.execute(
             "update groups set path = ?2 || substr(path, length(?1) + 1)
              where path = ?1 or substr(path, 1, length(?1) + 1) = ?1 || '/'",
@@ -1357,15 +1589,18 @@ impl Store {
             [from, to],
         )
         .map_err(e)?;
-        tx.commit().map_err(e)?;
         // Moved under a parent that doesn't exist yet: create the parent
         self.group_create(to, "")?;
+        tx.commit().map_err(e)?;
         Ok(moved)
     }
 
     /// Change a group's default directory (empty = no longer recorded). A directory is the default of only one group: `-g .` finds
     /// the group by it
     pub fn group_set_dir(&self, path: &str, dir: &str) -> Res<()> {
+        if self.conn.is_autocommit() {
+            return self.edit(|| self.group_set_dir(path, dir));
+        }
         let policy = self.visibility_policy()?;
         if !policy.can_see_group(&self.viewer, path) {
             return Err(tr!("没有分组 {path}", "no group {path}"));
@@ -1378,27 +1613,33 @@ impl Store {
     /// Create a group that works in `dir`. Nothing is created when that directory is already another group's default; a group
     /// that's already there keeps the default directory it has
     pub fn group_create_in(&self, path: &str, dir: &str) -> Res<()> {
+        let tx = self.write_tx()?;
         self.can_create_in_group(path)?;
         self.dir_free(path, dir)?;
         self.group_create(path, "")?;
-        self.conn.execute("update groups set default_path = ?2 where path = ?1 and default_path = ''", [path, dir]).map_err(e)?;
-        Ok(())
+        tx.execute("update groups set default_path = ?2 where path = ?1 and default_path = ''", [path, dir]).map_err(e)?;
+        tx.commit().map_err(e)
     }
 
     /// `dir` may become the default directory of group `path`: no other group has it (empty = none, always free)
     fn dir_free(&self, path: &str, dir: &str) -> Res<()> {
-        if dir.is_empty() {
-            return Ok(());
-        }
-        let policy = self.visibility_policy()?;
-        let real = paths::real(dir);
-        match self.raw_groups()?.iter().find(|g| g.path != path && !g.default_path.is_empty() && paths::real(&g.default_path) == real) {
-            Some(g) if policy.can_see_group(&self.viewer, &g.path) => {
-                Err(tr!("{dir} 已是分组 {} 的默认目录", "{dir} is already the default directory of group {}", g.path))
-            }
-            Some(_) => Err(tr!("无法将 {dir} 设为默认目录", "cannot use {dir} as a default directory")),
+        match self.dir_owner(path, dir)? {
+            Some(owner) if !self.can_see_group(&owner)? => Err(tr!("无法将 {dir} 设为默认目录", "cannot use {dir} as a default directory")),
+            Some(owner) => Err(tr!("{dir} 已是分组 {owner} 的默认目录", "{dir} is already the default directory of group {owner}")),
             None => Ok(()),
         }
+    }
+
+    fn dir_owner(&self, path: &str, dir: &str) -> Res<Option<String>> {
+        if dir.is_empty() {
+            return Ok(None);
+        }
+        let real = paths::real(dir);
+        Ok(self
+            .raw_groups()?
+            .into_iter()
+            .find(|g| g.path != path && !g.default_path.is_empty() && paths::real(&g.default_path) == real)
+            .map(|g| g.path))
     }
 
     fn note_rows(&self, rest: &str, args: impl rusqlite::Params) -> Res<Vec<Note>> {
@@ -1558,11 +1799,16 @@ impl Store {
 
     /// Delete for good the notes deleted at `before` or earlier
     pub fn notes_purge(&self, before: u64) -> Res<usize> {
+        self.notes_purge_except(before, &[])
+    }
+
+    pub(crate) fn notes_purge_except(&self, before: u64, protected: &[&str]) -> Res<usize> {
+        let protected = serde_json::to_string(protected).unwrap();
         let policy = self.visibility_policy()?;
         if !self.viewer.is_owner() {
-            let mut st = self.conn.prepare_cached("select id, group_path from notes where gone_at > 0 and gone_at <= ?1").map_err(e)?;
+            let mut st = self.conn.prepare_cached("select id, group_path from notes where gone_at > 0 and gone_at <= ?1 and gone_with not in (select value from json_each(?2))").map_err(e)?;
             let doomed: Vec<String> = st
-                .query_map([before as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map(params![before as i64, protected], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(e)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(e)?
@@ -1576,7 +1822,12 @@ impl Store {
             }
             return Ok(n);
         }
-        self.conn.execute("delete from notes where gone_at > 0 and gone_at <= ?1", [before as i64]).map_err(e)
+        self.conn
+            .execute(
+                "delete from notes where gone_at > 0 and gone_at <= ?1 and gone_with not in (select value from json_each(?2))",
+                params![before as i64, protected],
+            )
+            .map_err(e)
     }
 
     /// Every ticket, by number
@@ -2127,8 +2378,8 @@ mod tests {
     /// delegated workers stay
     #[test]
     fn an_older_registry_gains_fork_of_and_forks_stop_being_children() {
-        let v1 = v3_schema().replace(",\n  fork_of text not null default ''", "");
-        assert_ne!(v1, v3_schema());
+        let v1 = V3_BASE.replace(",\n  fork_of text not null default ''", "");
+        assert_ne!(v1, V3_BASE);
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!("{v1} pragma user_version = 1;")).unwrap();
         let add = |id: &str, parent: &str, order: i64| {
@@ -2159,8 +2410,7 @@ mod tests {
     #[test]
     fn opening_an_older_registry_upgrades_it_in_place() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&format!("{} pragma user_version = 1;", v3_schema().replace(",\n  fork_of text not null default ''", "")))
-            .unwrap();
+        conn.execute_batch(&format!("{} pragma user_version = 1;", V3_BASE.replace(",\n  fork_of text not null default ''", ""))).unwrap();
         conn.execute("insert into sessions(id, title, tool, dir, created_at) values('a1', 'a', 'claude', '/p', 1)", []).unwrap();
         let st = Store::at(conn).unwrap();
         assert_eq!(st.get("a1").unwrap().fork_of, "");
@@ -2170,18 +2420,282 @@ mod tests {
         assert!(st.routers().unwrap().is_empty());
     }
 
-    /// The tables as they were through version 3: a group had no router
-    fn v3_schema() -> String {
-        let old = SCHEMA_V6.replace(",\n  router text not null default ''", "");
-        assert_ne!(old, SCHEMA_V6);
-        old
+    // Frozen schemas: migration tests must not pick up columns from the current registry.
+    const V3_BASE: &str = "
+create table if not exists sessions(
+  id text primary key,
+  title text not null,
+  title_locked integer not null default 0,
+  group_path text not null default '',
+  sort_order integer not null default 0,
+  tool text not null,
+  account text not null default '',
+  dir text not null,
+  args text not null default '[]',
+  conv text not null default '',
+  parent text not null default '',
+  created_at integer not null,
+  archived_at integer not null default 0,
+  fork_of text not null default ''
+);
+create table if not exists groups(
+  path text primary key,
+  sort_order integer not null default 0,
+  default_path text not null default ''
+);
+";
+    const V3_NOTES: &str = "
+create table if not exists notes(
+  id text primary key,
+  group_path text not null,
+  body text not null,
+  author text not null default '',
+  created_at integer not null,
+  updated_at integer not null,
+  pinned integer not null default 0,
+  gone_at integer not null default 0,
+  gone_with text not null default ''
+);
+";
+    const V4_ROUTER: &str = "alter table groups add column router text not null default '';";
+    const V5_TASKS: &str = "
+create table if not exists tasks(
+  n integer primary key autoincrement,
+  group_path text not null,
+  title text not null,
+  criteria text not null default '',
+  note text not null default '',
+  session text not null default '',
+  author text not null default '',
+  given_by text not null default '',
+  given_at integer not null default 0,
+  say text not null default '',
+  result text not null default '',
+  created_at integer not null,
+  done_at integer not null default 0
+);
+";
+    const V6_WATCH: &str = "alter table tasks add column watch integer not null default 0;";
+
+    fn historical(version: i64) -> String {
+        assert!((3..=6).contains(&version));
+        let steps = [V3_BASE, V3_NOTES, V4_ROUTER, V5_TASKS, V6_WATCH];
+        format!("{} pragma user_version = {version};", steps[..version as usize - 1].concat())
+    }
+
+    #[test]
+    fn concurrent_v6_open_claims_and_incremental_edits_use_the_latest_registry() {
+        let (root, dirs) = dirs(&["a/repo", "b/repo"]);
+        let db = root.join("v6.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(&historical(6)).unwrap();
+        conn.execute_batch(
+            "alter table groups add column rex_session text not null default '';
+            insert into groups(path, rex_session) values('team', 'keep')",
+        )
+        .unwrap();
+        drop(conn);
+        let ready = std::sync::Barrier::new(2);
+        let run = |i: usize| {
+            let conn = Connection::open(&db).unwrap();
+            ready.wait();
+            let st = Store::at(conn).unwrap();
+            assert_eq!(st.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+            let (name, new) = st.group_claim(&dirs[i]).unwrap();
+            assert!(new);
+            assert_eq!(default_dir(&st, &name), dirs[i]);
+            st.group_bind_mcp("team", &name).unwrap();
+            st.forbid_v1(&name).unwrap();
+            name
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| run(0));
+            let b = run(1);
+            assert_ne!(a.join().unwrap(), b);
+        });
+        let st = Store::at(Connection::open(&db).unwrap()).unwrap();
+        assert_eq!(st.group_rex("team").unwrap(), "keep");
+        assert_eq!(st.group_mounts("team").unwrap().mcps, BTreeSet::from(["repo".into(), "repo-2".into()]));
+        assert!(!st.is_v1_forbidden("other").unwrap());
+        for id in ["repo", "repo-2"] {
+            assert!(st.is_v1_forbidden(id).unwrap());
+            st.forbid_v1(id).unwrap();
+        }
+        drop(st);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_v8_rolls_back_only_mounts_and_can_retry_from_v7() {
+        let (root, _) = dirs(&["registry"]);
+        let db = root.join("registry/aca.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(&historical(6)).unwrap();
+        // Force a name conflict after ALTER TABLE and creation of v1_forbidden.
+        conn.execute_batch("create index group_restores on groups(path)").unwrap();
+        drop(conn);
+        assert!(Store::open_at(&db).is_err());
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+        assert!(conn.column_exists(None, "sessions", "history_at").unwrap());
+        assert!(!conn.column_exists(None, "groups", "mounts").unwrap());
+        assert!(!conn.table_exists(None, "v1_forbidden").unwrap());
+        conn.execute_batch("drop index group_restores").unwrap();
+        drop(conn);
+        Store::open_at(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+        assert!(conn.column_exists(None, "groups", "mounts").unwrap());
+        drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v7_session_history_upgrades_to_v8_with_all_rows_and_mounts() {
+        let (root, _) = dirs(&["registry"]);
+        let db = root.join("registry/aca.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "{SCHEMA_V6} {NOTES} {TASKS} {ADD_WATCH}; {ADD_HISTORY};
+             create table inbox_heads(session text primary key, ledger text not null);
+             insert into groups(path, sort_order, default_path, rex_session) values('team', 3, '/work', 'tab');
+             insert into sessions(id, title, tool, dir, group_path, created_at, history_at)
+               values('one', 'kept', 'shell', '/work', 'team', 1, 42);
+             insert into inbox_heads values('one', 'receipt');
+             insert into notes(id, group_path, body, created_at, updated_at) values('n', 'team', 'memo', 2, 3);
+             insert into tasks(group_path, title, created_at, watch) values('team', 'ticket', 4, 1);
+             pragma user_version = 7;"
+        )).unwrap();
+        assert!(!conn.column_exists(None, "groups", "mounts").unwrap());
+        for table in ["v1_forbidden", "group_restores"] {
+            assert!(!conn.table_exists(None, table).unwrap());
+        }
+        drop(conn);
+        let open = || {
+            let st = Store::open_at(&db).unwrap();
+            assert_eq!(st.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+            assert_eq!(st.groups().unwrap(), [Group { path: "team".into(), order: 3, default_path: "/work".into(), router: String::new() }]);
+            assert_eq!(st.group_rex("team").unwrap(), "tab");
+            let row = st.get("one").unwrap();
+            assert_eq!((row.title.as_str(), row.group.as_str(), row.history), ("kept", "team", 42));
+            assert_eq!(st.receipt_head("one").unwrap().as_deref(), Some("receipt"));
+            assert_eq!(st.note("n").unwrap().text, "memo");
+            let ticket = st.task(1).unwrap();
+            assert!(ticket.watch && ticket.title == "ticket");
+            for table in ["v1_forbidden", "group_restores"] {
+                assert!(st.conn.table_exists(None, table).unwrap());
+            }
+            st
+        };
+        let st = open();
+        assert_eq!(st.group_snapshot("team").unwrap()[0].1, "{}");
+        st.group_bind_skill("team", "review").unwrap();
+        st.group_bind_mcp("team", "docs").unwrap();
+        assert!(!st.is_v1_forbidden("one").unwrap());
+        st.forbid_v1("one").unwrap();
+        drop(st);
+        let st = open();
+        let mounts = st.group_mounts("team").unwrap();
+        assert!(mounts.skills.contains("review") && mounts.mcps.contains("docs"));
+        assert!(st.is_v1_forbidden("one").unwrap());
+        st.group_unbind_mcp("team", "docs").unwrap();
+        st.group_unbind_skill("team", "review").unwrap();
+        assert_eq!(st.group_mounts("team").unwrap(), GroupMounts::default());
+        drop(st);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v8_keeps_existing_mounts_and_refuses_to_replace_corrupt_json() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&historical(6)).unwrap();
+        conn.execute_batch(
+            "alter table groups add column mounts text not null default '{}';
+            insert into groups(path, mounts) values('old', '{\"skills\":[\"x\"]}'), ('bad', '{')",
+        )
+        .unwrap();
+        let st = Store::at(conn).unwrap();
+        assert!(st.group_mounts("old").unwrap().skills.contains("x"));
+        assert!(st.group_mounts("bad").is_err());
+        assert!(st.group_bind_skill("bad", "x").is_err());
+        assert!(st.group_set_mounts("bad", &GroupMounts::default(), &GroupMounts::default()).is_err());
+        assert!(st.group_snapshot("bad").is_err());
+        assert_eq!(st.conn.query_row("select mounts from groups where path = 'bad'", [], |r| r.get::<_, String>(0)).unwrap(), "{");
+    }
+
+    #[test]
+    fn renamed_subtree_keeps_bindings_and_stale_edits_cannot_erase_them() {
+        let st = Store::memory();
+        st.group_create("team/sub", "").unwrap();
+        st.group_bind_mcp("team", "a").unwrap();
+        st.group_bind_skill("team/sub", "s").unwrap();
+        let old = st.group_mounts("team").unwrap();
+        st.group_bind_mcp("team", "b").unwrap();
+        assert!(st.group_set_mounts("team", &old, &GroupMounts::default()).is_err());
+        st.group_rename("team", "new/project").unwrap();
+        st.group_create("new/project/sub", "").unwrap();
+        assert_eq!(st.group_mounts("new").unwrap(), GroupMounts::default());
+        st.group_unbind_mcp("new/project", "b").unwrap();
+        assert_eq!(st.group_mounts("new/project").unwrap(), old);
+        assert!(st.group_mounts("new/project/sub").unwrap().skills.contains("s"));
+        st.group_unbind_skill("new/project/sub", "s").unwrap();
+        assert_eq!(st.group_mounts("new/project/sub").unwrap(), GroupMounts::default());
+    }
+
+    #[test]
+    fn checked_drop_detects_subtree_changes_and_restore_is_atomic_across_retries() {
+        let st = Store::memory();
+        st.group_create("p/c", "").unwrap();
+        let snapshot = || st.group_snapshot("p").unwrap().into_iter().map(|(g, raw)| (g.path, raw)).collect::<Vec<_>>();
+        let before = snapshot();
+        st.group_bind_mcp("p/c", "db").unwrap();
+        assert!(st.group_drop_checked("p", &before).is_err());
+        let bound = snapshot();
+        st.group_create("p/extra", "").unwrap();
+        assert!(st.group_drop_checked("p", &bound).is_err());
+        let specs: Vec<_> = st.group_snapshot("p").unwrap().into_iter().rev().map(|(g, _)| g).collect();
+        st.group_drop_checked("p", &snapshot()).unwrap();
+        st.conn
+            .execute_batch(
+                "create trigger fail_write before update of mounts on groups when new.path = 'p/c'
+            begin select raise(abort, 'simulated failure'); end;",
+            )
+            .unwrap();
+        assert!(st.group_restore_atomic("op", &specs).is_err());
+        assert!(st.groups().unwrap().is_empty());
+        st.conn.execute_batch("drop trigger fail_write").unwrap();
+        assert!(st.group_restore_atomic("op", &specs).unwrap().conflicts.is_empty());
+        assert!(st.group_mounts("p/c").unwrap().mcps.contains("db"));
+        st.group_bind_skill("p", "new").unwrap();
+        assert!(st.group_restore_atomic("op", &specs).unwrap().conflicts.is_empty());
+        assert!(st.group_mounts("p").unwrap().skills.contains("new"));
+        st.group_drop("p/c").unwrap();
+        st.group_create("p/c", "").unwrap();
+        st.group_bind_mcp("p/c", "other").unwrap();
+        assert_eq!(st.group_restore_atomic("op", &specs).unwrap().conflicts, ["p/c"]);
+        assert_eq!(st.group_mounts("p/c").unwrap().mcps, BTreeSet::from(["other".into()]));
+    }
+
+    #[test]
+    fn removing_a_group_treats_sql_wildcards_literally() {
+        let st = Store::memory();
+        for (id, group) in [("a", "top/a_%/sub"), ("b", "top/abc"), ("c", "top/a_1"), ("d", "top/a_%x")] {
+            st.insert(&s(id, id, group)).unwrap();
+            st.group_bind_skill(group, "keep").unwrap();
+        }
+        assert_eq!(st.group_remove("top/a_%").unwrap(), 1);
+        assert_eq!(st.get("a").unwrap().group, "top");
+        for id in ["b", "c", "d"] {
+            let group = st.get(id).unwrap().group;
+            assert!(st.group_mounts(&group).unwrap().skills.contains("keep"));
+        }
     }
 
     /// A version 3 database: opening it lets its groups name a router, and what it held is as it was
     #[test]
     fn a_registry_whose_groups_had_no_router_gains_the_column_and_keeps_its_groups() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&format!("{} {NOTES} pragma user_version = 3;", v3_schema())).unwrap();
+        conn.execute_batch(&historical(3)).unwrap();
         conn.execute("insert into groups(path, sort_order, default_path) values('work', 2, '/p')", []).unwrap();
         conn.execute("insert into sessions(id, title, group_path, tool, dir, created_at) values('a1', 'a', 'work', 'claude', '/p', 1)", [])
             .unwrap();
@@ -2257,12 +2771,13 @@ mod tests {
     fn v5_tickets_gain_watch_once_with_false_as_the_default() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!(
-            "{SCHEMA_V6} {NOTES} {TASKS} pragma user_version=5;
-            insert into tasks(group_path,title,created_at) values('p','keep me',1)"
+            "{}
+            insert into tasks(group_path,title,created_at) values('p','keep me',1)",
+            historical(5)
         ))
         .unwrap();
         let store = Store::at(conn).unwrap();
-        assert_eq!(store.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+        assert_eq!(store.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
         let t = store.task(1).unwrap();
         assert_eq!(t.title, "keep me");
         assert!(!t.watch);
@@ -2275,7 +2790,7 @@ mod tests {
     #[test]
     fn a_registry_from_before_tickets_gains_their_table_and_keeps_what_it_held() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&format!("{SCHEMA_V6} {NOTES} pragma user_version = 4;")).unwrap();
+        conn.execute_batch(&historical(4)).unwrap();
         conn.execute("insert into groups(path, sort_order, router) values('work', 2, 'a1')", []).unwrap();
         conn.execute("insert into sessions(id, title, group_path, tool, dir, created_at) values('a1', 'a', 'work', 'claude', '/p', 1)", [])
             .unwrap();
@@ -2368,7 +2883,7 @@ mod tests {
     #[test]
     fn a_registry_without_notes_gains_the_table_and_keeps_its_sessions() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(&format!("{} pragma user_version = 2;", v3_schema())).unwrap();
+        conn.execute_batch(&format!("{V3_BASE} pragma user_version = 2;")).unwrap();
         conn.execute(
             "insert into sessions(id, title, tool, dir, parent, created_at, fork_of) values('a1', 'a', 'claude', '/p', 'p0', 1, 'b2')",
             [],
@@ -2653,38 +3168,38 @@ mod tests {
     /// column comes the first time a Rex session is asked about; the version doesn't change
     #[test]
     fn an_older_registry_gets_rex_session_on_first_use_and_keeps_what_it_held() {
-        let old = SCHEMA_V6.replace(",\n  rex_session text not null default ''", "");
+        let old = historical(6);
         assert!(!old.contains("rex_session"));
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!(
-            "{old} {NOTES} {TASKS} {ADD_WATCH}; pragma user_version = 6;
+            "{old}
             insert into groups(path, sort_order, default_path, router) values('work', 3, '/w', 'a1');
             insert into sessions(id, title, group_path, tool, dir, created_at) values('a1', 'keep me', 'work', 'claude', '/w', 1)"
         ))
         .unwrap();
         let st = Store::at(conn).unwrap();
         let version = |st: &Store| st.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(version(&st), 7);
+        assert_eq!(version(&st), 8);
         let was = st.groups().unwrap();
         assert_eq!(was, [Group { path: "work".into(), order: 3, default_path: "/w".into(), router: "a1".into() }]);
-        // Not there until asked for: opening adds nothing
+        // Opening adds mounts but still defers rex_session.
         let cols = |st: &Store| st.conn.prepare("select name from pragma_table_info('groups')").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().count();
-        assert_eq!(cols(&st), 4);
-        assert_eq!(st.group_rex("work").unwrap(), "");
         assert_eq!(cols(&st), 5);
+        assert_eq!(st.group_rex("work").unwrap(), "");
+        assert_eq!(cols(&st), 6);
         st.group_set_rex("work", "session:s1").unwrap();
         assert_eq!(st.group_rex("work").unwrap(), "session:s1");
         // Everything else as it was, the version too
         assert_eq!(st.groups().unwrap(), was);
         assert_eq!(st.get("a1").unwrap().title, "keep me");
-        assert_eq!(version(&st), 7);
+        assert_eq!(version(&st), 8);
         // Opened again (and by a second process): nothing added twice
         let again = Store::at(st.conn).unwrap();
         again.rex_column().unwrap();
         assert_eq!(again.group_of_rex("session:s1").unwrap(), Some("work".into()));
         // A new registry has the column from the start
         let fresh = Store::memory();
-        assert_eq!(cols(&fresh), 5);
+        assert_eq!(cols(&fresh), 6);
         assert_eq!(version(&fresh), VERSION);
     }
 

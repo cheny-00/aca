@@ -434,6 +434,41 @@ pub(crate) fn carry(argv: &[String], skip: impl FnMut(&[String]) -> usize) -> Op
     carry_valued(argv, &[], skip)
 }
 
+/// pi and omp append their opening message after "--". Only parse the preceding options.
+fn skill_options(argv: &[String]) -> &[String] {
+    &argv[..argv.iter().position(|a| a == "--").unwrap_or(argv.len())]
+}
+
+fn carry_skills(argv: &[String], ours: &dyn Fn(&str) -> bool, skip: fn(&[String]) -> usize) -> Option<Vec<String>> {
+    const FLAGS: &[&str] = &[
+        "--skill",
+        "-e",
+        "--extension",
+        "--hook",
+        "-m",
+        "--model",
+        "--models",
+        "--provider",
+        "--thinking",
+        "--tools",
+        "--session-dir",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--prompt-template",
+        "--theme",
+        "--mode",
+    ];
+    carry_valued(argv, FLAGS, |rest| {
+        let n = valued(rest, &["--skill"]);
+        let path = match n {
+            1 => rest[0].strip_prefix("--skill="),
+            2 => rest.get(1).map(String::as_str),
+            _ => return skip(rest),
+        };
+        if path.is_some_and(ours) { n } else { 0 }
+    })
+}
+
 /// With a known flag list, preserve each whole option and value, including spaces. Other bare words are positional messages.
 pub(crate) fn carry_valued(argv: &[String], flags: &[&str], mut skip: impl FnMut(&[String]) -> usize) -> Option<Vec<String>> {
     let mut rest = argv.get(1..)?;

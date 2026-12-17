@@ -12,6 +12,8 @@ use serde_json::Value;
 mod compact;
 mod context;
 mod discord_threads;
+mod gateway_auth;
+mod mounts;
 mod services;
 mod x1_context;
 mod x2_basket;
@@ -259,7 +261,7 @@ impl Sandbox {
     }
 
     /// Wait until it's true, at most 8 seconds (the background delivery processes take a moment)
-    fn until(&self, ok: impl Fn() -> bool) -> bool {
+    fn until(&self, mut ok: impl FnMut() -> bool) -> bool {
         for _ in 0..80 {
             if ok() {
                 return true;
@@ -2740,14 +2742,31 @@ struct GwConn {
 
 impl GwConn {
     fn open(sb: &Sandbox, session: &str) -> GwConn {
-        let mut child = sb
-            .cmd()
-            .args(["plugin", "gateway", "connect"])
-            .env("ACA_SESSION_ID", session)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        Self::connect(sb.cmd(), session)
+    }
+
+    fn open_v2(sb: &Sandbox, session: &str) -> GwConn {
+        Self::connect(Self::v2_cmd(sb, session), session)
+    }
+
+    fn v2_cmd(sb: &Sandbox, session: &str) -> Command {
+        let file = sb.home.join(format!("state/mounts/{session}.json"));
+        let record: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let run = if record["pending"].is_object() { &record["pending"] } else { &record["committed"] };
+        let mut cmd = sb.cmd();
+        cmd.env("ACA_BACKEND", run["backend_kind"].as_str().unwrap())
+            .env("ACA_RUN_GEN", run["run_gen"].as_u64().unwrap().to_string())
+            .env("ACA_INSTANCE_TOKEN", run["instance_token"].as_str().unwrap());
+        cmd.env("ACA_SESSION_ID", session);
+        cmd
+    }
+
+    fn connect(mut cmd: Command, session: &str) -> GwConn {
+        Self::start(cmd.args(["plugin", "gateway", "connect"]).env("ACA_SESSION_ID", session))
+    }
+
+    fn start(cmd: &mut Command) -> GwConn {
+        let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let out = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2888,8 +2907,8 @@ fn with_the_gateway_on_an_agent_mounts_one_server_and_a_shared_mcp_runs_once_for
     assert_eq!(mcp["mcpServers"]["aca"]["args"], serde_json::json!(["plugin", "gateway", "connect"]));
 
     // Two sessions connected at once: the same tools; on a call, the plugin command gets the session that called it
-    let mut ca = GwConn::open(&sb, &a);
-    let mut cb = GwConn::open(&sb, &b);
+    let mut ca = GwConn::open_v2(&sb, &a);
+    let mut cb = GwConn::open_v2(&sb, &b);
     let names = ca.tools();
     for want in ["t-gw__who", "t-ses__who", "t-gw__t-gw__who", "t-ses__t-ses__who"] {
         assert!(names.iter().any(|n| n == want), "{want}:{names:?}");
@@ -4557,7 +4576,7 @@ fn routers_get_only_their_own_tools_and_dispatch_literal_text() {
 
     sb.aca(&["plugin", "install", "aca.gateway"]);
     for (who, expected) in [(&desk, want.as_slice()), (&router, &want[..13])] {
-        let mut c = GwConn::open(&sb, who);
+        let mut c = if who == &router { GwConn::open_v2(&sb, who) } else { GwConn::open(&sb, who) };
         assert_eq!(c.tools(), expected);
         assert!(c.call(3, "aca-router__notes").contains("remember") || who == &desk);
         c.close();
@@ -7277,7 +7296,7 @@ fn watch_tools_ring_on_each_turn_until_the_pair_hits_the_brake() {
 
 #[test]
 #[ignore = "set ACA_V5_BIN to an installed schema-5 aca binary"]
-fn an_installed_v5_binary_reads_and_updates_a_v6_registry() {
+fn an_installed_v5_binary_reads_and_updates_a_v8_registry() {
     let Some(sb) = Sandbox::new("router-v5") else { return };
     let binary = std::env::var_os("ACA_V5_BIN").expect("ACA_V5_BIN");
     let old = |args: &[&str]| {
@@ -7295,7 +7314,7 @@ fn an_installed_v5_binary_reads_and_updates_a_v6_registry() {
     assert_eq!(old(&["task", "add", "-g", "p", "-t", "old"]), "#1");
     assert_eq!(version(), 5);
     assert_eq!(sb.json(&["task", "show", "1", "--json"])["watch"], false);
-    assert_eq!(version(), 6);
+    assert_eq!(version(), 8);
     sb.aca(&["task", "set", "1", "--watch"]);
     assert!(old(&["task", "ls"]).contains("old"));
     old(&["task", "set", "1", "--note", "old writer"]);
@@ -7304,8 +7323,8 @@ fn an_installed_v5_binary_reads_and_updates_a_v6_registry() {
     assert_eq!(ticket["note"], "old writer");
     assert_eq!(ticket["watch"], true);
     assert_eq!(sb.json(&["task", "show", "2", "--json"])["watch"], false);
-    assert_eq!(version(), 6);
-    println!("v5 -> v6: existing ticket defaults off; old writer preserved watch and added an unwatched ticket");
+    assert_eq!(version(), 8);
+    println!("v5 -> v8: existing ticket defaults off; old writer preserved watch and added an unwatched ticket");
 }
 
 fn shift_fixture(sb: &Sandbox) -> String {
@@ -7691,7 +7710,13 @@ printf '%s\0' "$@" > "$ACA_HOME/codex-args"
 exec sleep 600
 "#,
     );
-    add_config(&sb, &format!("[tools.cx]\nkind='codex'\ncmd=['/bin/sh',{:?}]\n[router]\nidle='1s'\n", sb.home.join("cx.sh")));
+    // Only the MCP fallback carries the instance token in argv. A normal plugin inherits it by name.
+    let home = sb.home.join("codex-home");
+    std::fs::create_dir_all(home.join("plugins/cache/aca")).unwrap();
+    add_config(&sb, &format!(
+        "[tools.cx]\nkind='codex'\ncmd=['/bin/sh',{:?}]\nenv={{CODEX_HOME={home:?}}}\n[router]\nidle='1s'\n",
+        sb.home.join("cx.sh")
+    ));
     let id = sb.aca(&["new", "cx", &sb.proj(), "-g", "p", "--hold"]);
     sb.aca(&["group", "router", "p", &id]);
     sb.aca(&["msg", &id, "held"]);
@@ -7710,7 +7735,44 @@ exec sleep 600
     let before = read_resume();
     assert!(before.windows(7).any(|w| w == b"resume\0"));
     let after = read_resume();
-    assert_eq!(after, before);
+    // Each stop/start increments ACA_RUN_GEN and rotates ACA_INSTANCE_TOKEN; every other resume argument must stay identical.
+    let extract_identity = |raw: &[u8]| {
+        let mut items: Vec<String> = raw.split(|&b| b == 0).map(|s| String::from_utf8(s.to_vec()).unwrap()).collect();
+        let mut run_gen = None;
+        let mut token = None;
+        let take_quoted = |s: &str, needle: &str| {
+            let start = s.find(needle)? + needle.len();
+            let end = start + s[start..].find('"')?;
+            Some((start, end, s[start..end].to_string()))
+        };
+        for item in &mut items {
+            for needle in ["ACA_RUN_GEN=\"", "ACA_RUN_GEN = \""] {
+                while let Some((s, e, val)) = take_quoted(item, needle) {
+                    if val == "<GEN>" {
+                        break;
+                    }
+                    let parsed: u64 = val.parse().unwrap();
+                    assert_eq!(*run_gen.get_or_insert(parsed), parsed, "mismatched ACA_RUN_GEN in {item}");
+                    item.replace_range(s..e, "<GEN>");
+                }
+            }
+            for needle in ["ACA_INSTANCE_TOKEN=\"", "ACA_INSTANCE_TOKEN = \""] {
+                while let Some((s, e, val)) = take_quoted(item, needle) {
+                    if val == "<TOKEN>" {
+                        break;
+                    }
+                    assert_eq!(token.get_or_insert_with(|| val.clone()), &val, "mismatched ACA_INSTANCE_TOKEN in {item}");
+                    item.replace_range(s..e, "<TOKEN>");
+                }
+            }
+        }
+        (run_gen.expect("missing ACA_RUN_GEN"), token.expect("missing ACA_INSTANCE_TOKEN"), items)
+    };
+    let (gen_before, tok_before, norm_before) = extract_identity(&before);
+    let (gen_after, tok_after, norm_after) = extract_identity(&after);
+    assert_eq!(gen_after, gen_before + 1);
+    assert!(!tok_before.is_empty() && !tok_after.is_empty() && tok_after != tok_before);
+    assert_eq!(norm_after, norm_before);
     assert!(!String::from_utf8(after).unwrap().contains("交接"));
     std::thread::sleep(std::time::Duration::from_secs(2));
     sb.aca(&["stop", "--idle", "1s"]);
@@ -8958,11 +9020,22 @@ fn v03_c1_migrate_twice() {
     assert!(marks::migrate(id, None).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "{");
     write(&path, "{}");
-    let tmp = path.with_file_name(format!(".{id}.json.{}.tmp", std::process::id()));
-    fs::create_dir(&tmp).unwrap();
-    assert!(marks::migrate(id, None).is_err());
+    // paths::write_as uses unique pid+seq temp names, so deny writes on the parent directory to inject an atomic-write failure.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().unwrap();
+    let orig_mode = fs::metadata(dir).unwrap().permissions();
+    struct RestorePerm<'a>(&'a Path, fs::Permissions);
+    impl Drop for RestorePerm<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, self.1.clone());
+        }
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let restore = RestorePerm(dir, orig_mode);
+    let migrated = marks::migrate(id, None);
+    drop(restore);
+    assert!(migrated.is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
-    fs::remove_dir(&tmp).unwrap();
     marks::migrate(id, None).unwrap();
     assert_eq!(snapshot(&file), ui);
     assert!(!paths::events_log().exists());
@@ -9801,7 +9874,7 @@ fn inbox_take_requires_a_persisted_receipt() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let temp = dir.join(format!(".{id}.state.{}.tmp", child.id()));
+    let temp = dir.join(format!(".{id}.state.{}.0.tmp", child.id()));
     std::fs::create_dir(&temp).unwrap();
     let blocked = child.wait_with_output().unwrap();
     assert_eq!(blocked.status.code(), Some(1));

@@ -257,6 +257,21 @@ pub fn env_var(pid: u32, name: &str) -> Option<String> {
     }
 }
 
+/// The leader can exit on TERM while descendants still hold pipes open.
+pub(crate) fn terminate_group(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    unsafe { libc::killpg(pid, libc::SIGTERM) };
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        if child.try_wait().ok().flatten().is_some() && unsafe { libc::killpg(pid, 0) } != 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    unsafe { libc::killpg(pid, libc::SIGKILL) };
+    let _ = child.wait();
+}
+
 /// Put in the background without waiting for it: its own process group (it keeps running if whoever started it exits or the
 /// terminal goes away); the caller decides where its three standard streams go. When it exits, a thread reaps it — otherwise an
 /// interface open for days would collect one more zombie for every session started / deleted, until the interface exits

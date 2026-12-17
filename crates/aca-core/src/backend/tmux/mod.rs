@@ -86,10 +86,11 @@ impl Backend for Tmux {
         // same command the pane is replaced with the agent (see `respawn_args`). The placeholder exits by itself: if that last
         // step doesn't run, the pane is left "not running", same as an agent that exits right away, and it can be started
         // again in place
-        let mut a: Vec<String> = ["new-session", "-d", "-s", &name, "-n", &name, "-c", new.run.dir, "/usr/bin/env", "sleep", "5"]
-            .iter()
-            .map(|x| x.to_string())
-            .collect();
+        let mut a: Vec<String> =
+            ["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", &name, "-n", &name, "-c", new.run.dir, "/usr/bin/env", "sleep", "5"]
+                .iter()
+                .map(|x| x.to_string())
+                .collect();
         // Set in the same command: if the agent exits right after starting (bad arguments), the pane is already kept, so the
         // error can be seen
         for opt in [
@@ -103,7 +104,10 @@ impl Backend for Tmux {
         }
         a.push(";".into());
         a.extend(respawn_args(&target, &new.run));
-        run(&a)?;
+        let pane = run(&a)?;
+        if !pane.trim().starts_with('%') {
+            return Err(tr!("tmux 未返回目标窗格", "tmux returned no target pane"));
+        }
         Ok(name)
     }
 
@@ -429,7 +433,17 @@ fn cmd() -> Command {
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy();
         if ["ACA_SETTING_", "ACA_PLUGIN_", "ACA_ARG_", "ACA_SESSION_", "ACA_ROUTER_"].iter().any(|p| name.starts_with(p))
-            || matches!(name.as_ref(), "ACA_INPUT_FILE" | "ACA_INVOKED_BY" | "ACA_ENV" | "ACA_TOOL" | "ACA_BIN")
+            || matches!(
+                name.as_ref(),
+                "ACA_INPUT_FILE"
+                    | "ACA_INVOKED_BY"
+                    | "ACA_ENV"
+                    | "ACA_TOOL"
+                    | "ACA_BIN"
+                    | "ACA_RUN_GEN"
+                    | "ACA_INSTANCE_TOKEN"
+                    | "ACA_ATTEMPT_ID"
+            )
         {
             c.env_remove(key);
         }

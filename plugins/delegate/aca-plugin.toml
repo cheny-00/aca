@@ -60,6 +60,11 @@ for = ["claude", "codex"]
 dir = "claude"
 auto = "auto"
 
+[agent.skills]
+for = ["pi", "omp", "agy"]
+[agent.skills.items]
+agy = ["delegate"]
+
 # A worker that was sent out (has a parent) failed a turn, transiently (rate limit, overload, dropped stream): after a while,
 # say "continue" for it
 [[events]]

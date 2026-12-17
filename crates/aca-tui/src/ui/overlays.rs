@@ -4,16 +4,31 @@
 use super::*;
 
 impl App {
-    /// M: this session's MCP
+    /// A header can point at the first session or at a blank placeholder. Resolve it before asking for a session.
     pub(super) fn open_mcp(&mut self) {
-        let Some(t) = self.deck_target(t!("查看 MCP", "view the MCPs of")) else { return };
-        let Some(s) = self.current() else { return };
-        if !matches!(s.agent, Agent::Claude | Agent::Codex) {
-            return self.flash(t!("只有 Claude / Codex 会话有 MCP", "only Claude / Codex sessions have MCPs"));
+        let source = if let Some(g) = self.group_row() {
+            if matches!(g, "" | "-" | crate::data::UNGROUPED) {
+                return self.flash(t!("请选择已登记的分组", "select a registered group"));
+            }
+            if let Some(b) = self.doing() {
+                return self.flash(&tr!("请稍候:{b}", "still busy: {b}"));
+            }
+            mcp::Source::Group(g)
+        } else {
+            if self.on_rail() {
+                return;
+            }
+            let Some(t) = self.deck_target(t!("查看 MCP", "view the MCPs of")) else { return };
+            let Some(s) = self.current() else { return };
+            if matches!(s.agent, Agent::None | Agent::Other) {
+                return self.flash(t!("只有 Claude / Codex 会话有 MCP", "only Claude / Codex sessions have MCPs"));
+            }
+            mcp::Source::Session(t, s)
+        };
+        match (self.mcp_loader)(source) {
+            Ok(view) => self.open(Box::new(view)),
+            Err(e) => self.flash(&e),
         }
-        let info = (self.mcp_loader)(s);
-        let v = mcp::View::new(t, s.dir.clone(), info.rows);
-        self.open(Box::new(v));
     }
 
     /// P: the mounts / remote tasks menu (not aimed at a session, opens on a group too)

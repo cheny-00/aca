@@ -135,7 +135,7 @@ pub(crate) fn all() -> Vec<State> {
 
 /// The label in launchd: `com.aca.service.<plugin>.<command>` (dots and colons turned into -)
 pub fn label(plugin: &str, run: &str) -> String {
-    format!("com.aca.service.{}.{}", super::mount::safe(plugin), super::mount::safe(run))
+    format!("com.aca.service.{}.{}", super::safe(plugin), super::safe(run))
 }
 
 /// Whether services can run on this system: launchd keeps them up, so macOS only (tests, which don't touch launchd,

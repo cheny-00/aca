@@ -144,7 +144,7 @@ pub(crate) fn all() -> Vec<State> {
 
 /// The label in launchd: `com.aca.timer.<plugin>.<command>` (dots and colons turned into -)
 pub fn label(plugin: &str, run: &str) -> String {
-    format!("com.aca.timer.{}.{}", super::mount::safe(plugin), super::mount::safe(run))
+    format!("com.aca.timer.{}.{}", super::safe(plugin), super::safe(run))
 }
 
 /// Tests and benchmarks don't touch launchd (services follow the same rule)

@@ -96,7 +96,8 @@ pub fn launch_argv(plan: &LaunchPlan<'_>) -> Vec<String> {
     // The commands it runs need these too (`aca msg --in` and `aca new` find the session by them): a config that inherits only a
     // few basic variables, like `shell_environment_policy.inherit = "core"`, won't pass them on from the launch environment, so
     // set them directly (verified 2026-10-29)
-    for (k, v) in plan.env {
+    // Instance tokens belong to MCP children only. The plugin path inherits them by name.
+    for (k, v) in plan.env.iter().filter(|(k, _)| k != "ACA_INSTANCE_TOKEN") {
         argv.extend(["-c".to_string(), format!("shell_environment_policy.set.{k}={}", toml::Value::String(v.clone()))]);
     }
     for (name, args) in plan.mcp {

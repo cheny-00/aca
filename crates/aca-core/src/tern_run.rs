@@ -190,11 +190,18 @@ fn go(id: &str) -> Res<i32> {
     // Paused for a change in between and nothing came in time: ends as stopped
     let mut let_go = false;
     let (status, last_gen) = loop {
-        let (mut sp, started) = match tern::take_spawn(&s.id) {
-            Some(sp) => (sp, None),
+        let mut recovery = None;
+        let mut sp = match tern::take_spawn(&s.id) {
+            Some(sp) => sp,
             None => {
-                let (dir, l, started) = crate::session::relaunch(&store, &cfg, id)?;
-                (Spawned { dir, env: l.env, argv: l.argv }, Some(started))
+                let mut start = crate::session::relaunch(&cfg, &store, &s.id)?;
+                let sp = Spawned {
+                    dir: start.session.dir.clone(),
+                    env: std::mem::take(&mut start.launch.env),
+                    argv: std::mem::take(&mut start.launch.argv),
+                };
+                recovery = Some(start);
+                sp
             }
         };
         let run_gen =
@@ -202,11 +209,7 @@ fn go(id: &str) -> Res<i32> {
         if let Some(a) = &agent {
             a.tern_argv(&mut sp.argv, &|k| std::env::var(k).ok());
         }
-        let ran = term.run_with_start(command(&sp), &s.id, Some(&AGAIN), || {
-            if let Some(started) = started {
-                started();
-            }
-        });
+        let ran = crate::session::run_prepared(&term, command(&sp), &s.id, &AGAIN, &sp.env, &store, recovery)?;
         if AGAIN.swap(false, Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
             let _ = out.write_all(RESET.as_bytes());
             // Paused for a change in between (another account): wait here for the next command, or end as stopped
@@ -267,13 +270,7 @@ fn stdout() -> std::fs::File {
 
 /// The agent's command as prepared: its own environment on top of ours, never the resume token
 fn command(sp: &Spawned) -> Command {
-    let (prog, args) = sp.argv.split_first().map_or(("false", &[][..]), |(p, a)| (p.as_str(), a));
-    let mut c = Command::new(prog);
-    c.args(args).envs(sp.env.iter().map(|(k, v)| (k, v))).env_remove(TOKEN);
-    if !sp.dir.is_empty() {
-        c.current_dir(&sp.dir);
-    }
-    c
+    crate::relay::runner_command(&sp.argv, &sp.env, &sp.dir, TOKEN)
 }
 
 /// An OSC 7577 report: Tern may run `words` to bring this process (`pid`) back

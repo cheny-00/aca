@@ -1,26 +1,16 @@
-//! The gateway page (`m` on the gateway row of the `P` plugins page): managing the gateway is managing MCPs. One row per
-//! server under it — MCPs that plugins bring, the server for plugin commands, `[mcps.*]` from config.toml that are served;
-//! `[mcps.*]` not served yet are listed too (dimmed).
-//! Each row: running / not started / crashed, how many tools, calls in the last day, how many sessions use it.
-//!
-//! - Space: serve / unserve an `[mcps.*]` through the gateway (edits the gateway's `servers` setting in plugins.toml;
-//!   connected agents re-fetch the tool list)
-//! - `r` restarts this one, `R` restarts all (started again when next needed); `l` shows its log; `s` stops the gateway
-//!   (started again when the next agent connects)
-//! - `o` turns the gateway on / off (i.e. enables / disables the `aca.gateway` plugin): while off, newly started agents
-//!   don't go through it and mount MCPs directly
-//!
-//! These are all small local actions (control socket, editing one file), done on the spot and reloaded, not in the background.
+//! Gateway instances, plugin servers and unserved user MCPs on the plugins page.
 
 use std::collections::HashMap;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use serde_json::{Value, json};
+use serde_json::json;
 use unicode_width::UnicodeWidthStr;
 
-use aca_core::gateway;
+use aca_core::config::Scope;
+use aca_core::gateway::{self, InstanceView, ProcessState, Selector, Status};
+use aca_core::mount::Catalog;
 use aca_core::{t, tr};
 
 use crate::ops::Job;
@@ -40,11 +30,7 @@ pub struct Srv {
     pub catalog: bool,
     /// Under the gateway
     pub served: bool,
-    pub per_session: bool,
-    /// ready / idle / failed; empty when the gateway isn't running
-    pub state: String,
-    pub tools: u64,
-    pub error: String,
+    pub instance: InstanceView,
     /// Calls in the last day, how many sessions use it
     pub calls: usize,
     pub users: usize,
@@ -57,91 +43,69 @@ pub struct Info {
     /// Running: (how many connected, seconds up); None = not running
     pub running: Option<(usize, u64)>,
     pub rows: Vec<Srv>,
+    pub banner: String,
 }
 
-/// Read: the catalog (what should be mounted), the status the running one reports, call records, config.toml's `[mcps.*]`
 pub fn load() -> Info {
     let owner = aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner());
-    let status = owner.then(|| gateway::ctl(json!({ "cmd": "status" })).ok()).flatten();
+    let status = owner.then(|| gateway::status().ok()).flatten();
     let usage = if owner { gateway::usage() } else { HashMap::new() };
-    let cfg: toml::Table =
-        std::fs::read_to_string(aca_core::paths::config_dir().join("config.toml")).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
-    let mcps: Vec<(String, String, bool)> = cfg
-        .get("mcps")
-        .and_then(|m| m.as_table())
-        .into_iter()
-        .flatten()
-        .map(|(n, d)| {
-            let desc = d.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            (n.clone(), desc, d.get("scope").and_then(|s| s.as_str()) == Some("session"))
-        })
-        .collect();
-    let info = build(gateway::catalog(), &mcps, &gateway::settings().servers, status.as_ref(), &usage);
-    Info { on: gateway::enabled(), ..info }
+    let catalog = Catalog::load().unwrap_or_default();
+    let mut info = build(&catalog, gateway::catalog_specs(&catalog), status.as_ref(), &usage);
+    info.banner = banner(gateway::session_refresh_hints(status.as_ref()));
+    info
 }
 
-/// Build one row each (kept separate so it's easy to test)
-pub fn build(
-    catalog: Vec<gateway::Spec>,
-    mcps: &[(String, String, bool)],
-    served: &[String],
-    status: Option<&Value>,
-    usage: &HashMap<String, (usize, Vec<String>)>,
-) -> Info {
-    let live = |name: &str| -> (String, u64, String) {
-        let Some(v) = status else { return Default::default() };
-        // A per-session one has several entries: running if any copy runs, and say so if any copy crashed
-        let mine: Vec<&Value> = v["servers"].as_array().into_iter().flatten().filter(|s| s["name"] == json!(name)).collect();
-        let st = |x: &str| mine.iter().any(|s| s["state"] == json!(x));
-        let state = if st("failed") {
-            "failed"
-        } else if st("ready") {
-            "ready"
-        } else {
-            "idle"
-        };
-        let tools = mine.iter().filter_map(|s| s["tools"].as_u64()).max().unwrap_or(0);
-        let error = mine.iter().filter_map(|s| s["error"].as_str()).find(|e| !e.is_empty()).unwrap_or("").to_string();
-        (state.to_string(), tools, error)
-    };
+pub(crate) fn banner(hints: impl IntoIterator<Item = (String, gateway::Refresh)>) -> String {
+    hints
+        .into_iter()
+        .filter(|(_, hint)| *hint != gateway::Refresh::FRESH)
+        .map(|(id, hint)| {
+            let label = hint.label();
+            if hint.restart_reason.is_some() && !id.is_empty() { format!("{label} · aca restart {id}") } else { format!("{label} {id}") }
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+fn build(catalog: &Catalog, specs: Vec<gateway::Spec>, status: Option<&Status>, usage: &HashMap<String, (usize, Vec<String>)>) -> Info {
+    let mut live = status.map(|s| s.servers.clone()).unwrap_or_default();
+    live.sort_by(|a, b| (&a.name, &a.session, &a.project_root).cmp(&(&b.name, &b.session, &b.project_root)));
     let mut rows = vec![];
-    for s in &catalog {
-        let (what, cat) = match (&s.plugin, s.tools) {
-            // The name already comes from the plugin id, so it isn't written again
-            (Some(_), _) => (t!("来自插件", "from a plugin").to_string(), false),
-            (None, true) => (t!("插件提供给 agent 的工具", "plugin tools for agents").to_string(), false),
-            (None, false) => {
-                (mcps.iter().find(|m| aca_core::plugin::mount::safe(&m.0) == s.name).map(|m| m.1.clone()).unwrap_or_default(), true)
-            }
+    let mut add = |instance: InstanceView, served: bool, plugin: bool| {
+        let (calls, users) = usage.get(&instance.name).map(|(n, who)| (*n, who.len())).unwrap_or_default();
+        let user = catalog.mcps.iter().find(|(name, _)| !plugin && aca_core::plugin::safe(name) == instance.name);
+        let (name, what) = match user {
+            Some((name, m)) => (name.clone(), m.description.clone()),
+            None if instance.name == "tools" => (instance.name.clone(), t!("插件提供给 agent 的工具", "plugin tools for agents").into()),
+            None => (instance.name.clone(), t!("来自插件", "from a plugin").into()),
         };
-        let (state, tools, error) = live(&s.name);
-        let (calls, users) = usage.get(&s.name).map(|(n, who)| (*n, who.len())).unwrap_or_default();
-        rows.push(Srv {
-            name: s.name.clone(),
-            what,
-            catalog: cat,
-            served: true,
-            per_session: s.per_session,
-            state,
-            tools,
-            error,
-            calls,
-            users,
-        });
-    }
-    // A served [mcps.*] uses its original name; the catalog's name has characters replaced, so compare against both
-    for (name, desc, per_session) in mcps {
-        let safe = aca_core::plugin::mount::safe(name);
-        if let Some(r) = rows.iter_mut().find(|r| r.catalog && r.name == safe) {
-            r.name = name.clone();
-            continue;
+        rows.push(Srv { name, what, catalog: user.is_some(), served, instance, calls, users });
+    };
+    for s in &specs {
+        let mut instances = live.iter().filter(|v| v.name == s.name).peekable();
+        if instances.peek().is_none() {
+            add(
+                InstanceView { name: s.name.clone(), scope: s.scope, lazy: s.lazy, ..Default::default() },
+                true,
+                s.plugin.is_some() || s.tools,
+            );
         }
-        if !served.contains(name) {
-            rows.push(Srv { name: name.clone(), what: desc.clone(), catalog: true, per_session: *per_session, ..Default::default() });
+        for v in instances {
+            add(v.clone(), true, s.plugin.is_some() || s.tools);
         }
     }
-    let running = status.map(|v| (v["clients"].as_array().map_or(0, Vec::len), v["up"].as_u64().unwrap_or(0)));
-    Info { on: true, running, rows }
+    // Group-only instances need not appear in the global inventory.
+    for v in live.iter().filter(|v| !specs.iter().any(|s| s.name == v.name)) {
+        add(v.clone(), true, false);
+    }
+    for (name, m) in &catalog.mcps {
+        let name = aca_core::plugin::safe(name);
+        if !specs.iter().any(|s| s.name == name) && !live.iter().any(|v| v.name == name) {
+            add(InstanceView { name, scope: m.scope.unwrap_or_default(), lazy: m.lazy, ..Default::default() }, false, false);
+        }
+    }
+    Info { on: catalog.gateway_enabled, running: status.map(|s| (s.clients.len(), s.up)), rows, ..Default::default() }
 }
 
 pub struct Page {
@@ -160,39 +124,51 @@ impl Page {
         self.info.rows.get(self.sel)
     }
 
+    fn control(&self, c: char) -> Option<(&'static str, Selector)> {
+        if c == 'R' {
+            return Some(("restart", Selector { all: true, ..Default::default() }));
+        }
+        let v = &self.cur()?.instance;
+        if v.instance_id.is_empty() {
+            return None;
+        }
+        Some((if c == 's' { "stop" } else { "restart" }, Selector { instance_id: v.instance_id.clone(), ..Default::default() }))
+    }
+
     fn row(&self, r: &Srv, w: usize) -> Line<'static> {
         // In the gateway or not is what space switches: [✓] / [ ]; a served one that crashed or hasn't started says so instead
-        let (mark, st) = match (r.served, r.state.as_str()) {
+        let (mark, st) = match (r.served, r.instance.process_state) {
             (false, _) => ("[ ]", kit::dim()),
-            (true, "ready") => ("[✓]", theme::accent()),
-            (true, "failed") => (" ✕ ", theme::warn()),
+            (true, ProcessState::Ready) => ("[✓]", theme::accent()),
+            (true, ProcessState::Failed) => (" ✕ ", theme::warn()),
             (true, _) => (" ◌ ", Style::new()),
         };
         let mut facts = vec![];
         if !r.served {
             facts.push(t!("未加入", "not served").to_string());
         } else {
-            facts.push(match r.state.as_str() {
-                "ready" => tr!("运行中 · {} 个工具", "running · {} tools", r.tools),
-                "failed" => t!("已崩溃", "crashed").to_string(),
-                _ => t!("空闲", "idle").to_string(),
-            });
-            if r.calls > 0 {
+            facts.push(r.instance.label());
+            if r.instance.process_state == ProcessState::Ready {
+                facts.push(tr!("{} 个工具", "{} tools", r.instance.tools));
+            }
+            if r.calls > 0 && w >= 100 {
                 facts.push(tr!("每天 {} 次 · {} 个会话", "{} calls/day · {} sessions", r.calls, r.users));
             }
         }
-        if r.per_session {
+        if r.instance.scope == Scope::Session && w >= 100 {
             facts.push(t!("每个会话独立", "per session").to_string());
         }
         let right = facts.join(" · ");
         let room = w.saturating_sub(right.width() + 8);
+        let id = r.instance.instance_id.chars().take(8).collect::<String>();
+        let name = format!("{}  {}  {id}", r.name, r.instance.scope_label(true));
         let name_st = if r.served { Style::new().add_modifier(Modifier::BOLD) } else { kit::dim() };
         kit::spread(
             vec![
                 Span::raw(" "),
                 Span::styled(mark, st),
                 Span::raw(" "),
-                Span::styled(kit::clip(&r.name, room).trim_end().to_string(), name_st),
+                Span::styled(kit::clip(&name, room).trim_end().to_string(), name_st),
             ],
             vec![Span::styled(right, kit::dim())],
             w,
@@ -208,8 +184,8 @@ impl Page {
             key("o", if self.info.on { t!("关闭", "turn off") } else { t!("开启", "turn on") }),
             key(t!("空格", "space"), t!("加入/移出", "serve/unserve")),
             key("r R", t!("重启/全部", "restart/all")),
-            key("z", t!("日志", "log")),
-            key("s", t!("停止进程", "stop process")),
+            key("l", t!("日志", "log")),
+            key("s S", t!("停止实例/网关", "stop instance/gateway")),
             more("↑↓", t!("选择", "select")),
             more("Esc", t!("返回插件页", "back to the plugins page")),
         ]
@@ -238,6 +214,9 @@ impl Overlay for Page {
             Line::styled(format!(" {head}"), head_st),
             Line::raw(""),
         ];
+        if !self.info.banner.is_empty() {
+            out.extend(wrap(&self.info.banner, theme::warn()));
+        }
         if self.info.rows.is_empty() {
             out.extend(wrap(
                 t!("暂无 MCP · 在 config.toml 中添加 [mcps.<名字>]", "No MCPs yet · add [mcps.<name>] to config.toml"),
@@ -251,11 +230,17 @@ impl Overlay for Page {
         }
         out.push(Line::raw(""));
         if let Some(r) = self.cur() {
+            if r.calls > 0 && w < 100 {
+                out.extend(wrap(&tr!("每天 {} 次 · {} 个会话", "{} calls/day · {} sessions", r.calls, r.users), kit::dim()));
+            }
             if !r.what.is_empty() {
                 out.extend(wrap(&r.what, kit::dim()));
             }
-            if !r.error.is_empty() {
-                out.extend(wrap(&r.error, theme::warn()));
+            if !r.instance.instance_id.is_empty() {
+                out.extend(wrap(&format!("{}  {}", r.instance.scope_label(false), r.instance.instance_id), kit::dim()));
+            }
+            if !r.instance.error.is_empty() {
+                out.extend(wrap(&r.instance.error, theme::warn()));
             }
         }
         out.push(Line::raw(""));
@@ -285,20 +270,23 @@ impl Overlay for Page {
                 Some(_) => fx.say(t!("来自插件的项随插件开关", "a plugin's own goes on and off with the plugin")),
                 None => {}
             },
-            KeyCode::Char(c @ ('r' | 'R')) => {
-                let name =
-                    if c == 'r' { self.cur().map(|r| aca_core::plugin::mount::safe(&r.name)).unwrap_or_default() } else { String::new() };
-                match gateway::ctl(json!({ "cmd": "restart", "server": name })) {
-                    Ok(v) => fx.say(tr!("已重启 {} 个", "restarted {}", v["restarted"])),
-                    Err(e) => fx.say(e),
+            KeyCode::Char(c @ ('r' | 'R' | 's')) => {
+                if let Some((cmd, selector)) = self.control(c) {
+                    match gateway::status().and_then(|s| selector.control(cmd, &s)) {
+                        Ok(v) if c == 's' => fx.say(tr!("已停止 {} 个", "stopped {}", v["stopped"])),
+                        Ok(v) => fx.say(tr!("已重启 {} 个", "restarted {}", v["restarted"])),
+                        Err(e) => fx.say(e),
+                    }
+                    self.reload();
+                } else {
+                    fx.say(t!("尚无实例", "no instance yet"));
                 }
-                self.reload();
             }
-            KeyCode::Char('z') => {
+            KeyCode::Char('l' | 'z') => {
                 if !aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner()) {
                     fx.say(t!("只有所有者可以查看 gateway 日志", "only the owner can view gateway logs"));
                 } else if let Some(r) = self.cur() {
-                    let log = gateway::log_of(&aca_core::plugin::mount::safe(&r.name));
+                    let log = r.instance.log_path();
                     if log.exists() {
                         fx.external = Some(crate::view::External::View { path: log.to_string_lossy().into_owned(), line: 1, temp: false });
                     } else {
@@ -309,7 +297,7 @@ impl Overlay for Page {
             // On / off = enable / disable this plugin: in the background (like space on the plugins page), this page reloads
             // when done
             KeyCode::Char('o') => fx.job = Some(Job::Plugins(Act::Enable(gateway::PLUGIN.into(), !self.info.on))),
-            KeyCode::Char('s') => {
+            KeyCode::Char('S') => {
                 match gateway::ctl(json!({ "cmd": "stop" })) {
                     Ok(_) => fx.say(t!("已停止 gateway 进程", "stopped the gateway process")),
                     Err(e) => fx.say(e),
@@ -322,9 +310,9 @@ impl Overlay for Page {
     }
 
     fn reload(&mut self) {
-        let was = self.cur().map(|r| r.name.clone());
+        let was = self.cur().map(|r| (r.name.clone(), r.instance.instance_id.clone()));
         self.info = (self.load)();
-        let same = was.and_then(|n| self.info.rows.iter().position(|r| r.name == n));
+        let same = was.and_then(|(n, id)| self.info.rows.iter().position(|r| r.name == n && r.instance.instance_id == id));
         self.sel = same.unwrap_or(self.sel).min(self.info.rows.len().saturating_sub(1));
     }
 }
@@ -336,11 +324,14 @@ mod tests {
 
     fn spec(name: &str, plugin: Option<&str>, tools: bool, per_session: bool) -> gateway::Spec {
         gateway::Spec {
+            provider_id: name.into(),
+            lazy: false,
+            idle_minutes: None,
             name: name.into(),
             command: "x".into(),
             args: vec![],
             env: vec![],
-            per_session,
+            scope: if per_session { aca_core::config::Scope::Session } else { aca_core::config::Scope::Shared },
             plugin: plugin.map(String::from),
             tools,
         }
@@ -358,23 +349,40 @@ mod tests {
                 spec("tools", None, true, false),
                 spec("web", None, false, true),
             ];
-            let mcps = vec![("web".to_string(), "网页搜索".to_string(), true), ("github".to_string(), "GitHub".to_string(), false)];
-            let status = json!({ "clients": [{}, {}], "up": 70, "servers": [
-                { "name": "web", "session": "a", "state": "ready", "tools": 3, "error": "" },
-                { "name": "web", "session": "b", "state": "idle", "tools": 0, "error": "" },
-                { "name": "aca-delegate", "session": "", "state": "failed", "tools": 0, "error": "exit 1 (×5)" },
-            ]});
+            let mut config = Catalog { gateway_enabled: true, ..Default::default() };
+            for (name, description, scope) in [("web", "网页搜索", Scope::Session), ("github", "GitHub", Scope::Shared)] {
+                config.mcps.insert(
+                    name.into(),
+                    aca_core::config::Mcp { description: description.into(), scope: Some(scope), ..Default::default() },
+                );
+            }
+            let status: Status = serde_json::from_value(json!({ "clients": [{}, {}], "up": 70, "servers": [
+                { "name": "web", "session": "a", "scope":"session", "instance_id":"first", "process_state": "ready", "tools": 3, "error": "" },
+                { "name": "web", "session": "b", "scope":"session", "instance_id":"second", "process_state": "stopped", "tools": 0, "error": "" },
+                { "name": "aca-delegate", "session": "", "process_state": "failed", "tools": 0, "error": "exit 1 (×5)" },
+            ]})).unwrap();
             let usage = HashMap::from([("web".to_string(), (7, vec!["a".to_string(), "b".to_string()]))]);
-            let info = build(catalog, &mcps, &["web".into()], Some(&status), &usage);
+            let info = build(&config, catalog, Some(&status), &usage);
             assert_eq!(info.running, Some((2, 70)));
             let names: Vec<&str> = info.rows.iter().map(|r| r.name.as_str()).collect();
-            assert_eq!(names, ["aca-delegate", "tools", "web", "github"]);
+            assert_eq!(names, ["aca-delegate", "tools", "web", "web", "github"]);
             let web = &info.rows[2];
             assert!(
-                web.served && web.catalog && web.per_session && web.state == "ready" && web.tools == 3 && web.calls == 7 && web.users == 2
+                web.served
+                    && web.catalog
+                    && web.instance.scope == Scope::Session
+                    && web.instance.process_state == ProcessState::Ready
+                    && web.instance.tools == 3
+                    && web.calls == 7
+                    && web.users == 2
             );
-            assert!(info.rows[0].state == "failed" && info.rows[0].error.contains("×5") && !info.rows[0].catalog);
-            assert!(!info.rows[3].served && info.rows[3].catalog);
+            assert!(
+                info.rows[0].instance.process_state == ProcessState::Failed
+                    && info.rows[0].instance.error.contains("×5")
+                    && !info.rows[0].catalog
+            );
+            assert!(info.rows[3].served && info.rows[3].catalog && info.rows[3].instance.session == "b");
+            assert!(!info.rows[4].served && info.rows[4].catalog);
             let p = Page { load: Info::default, info, sel: 2 };
             let t: String = p.lines(100).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect();
             assert!(
@@ -391,6 +399,44 @@ mod tests {
     }
 
     #[test]
+    fn instances_have_independent_controls_logs_and_refresh_warnings() {
+        crate::test_home();
+        i18n::with(Lang::Zh, || {
+            let status: Status = serde_json::from_value(json!({"servers":[
+                {"name":"docs","instance_id":"one","scope":"project","project_root":"/work/a","lazy":true,"schema_state":"valid"},
+                {"name":"docs","instance_id":"two","scope":"project","project_root":"/work/b","process_state":"ready","attached_conns":3}
+            ],"clients":[
+                {"session":"a","refresh_state":"waiting_refresh"},
+                {"session":"b","refresh_state":"restart_required"}
+            ]}))
+            .unwrap();
+            let mut info = build(&Catalog::default(), vec![], Some(&status), &HashMap::new());
+            info.banner = banner(status.clients.iter().map(|c| (c.session.clone(), c.refresh())));
+            let mut p = Page { load: Info::default, info, sel: 0 };
+            let text = p.lines(100).iter().map(ToString::to_string).collect::<String>();
+            for expected in ["已缓存 · 尚未启动", "共享中 · 3 连接", "project:a", "project:b", "等待工具刷新", "需重启会话 · aca restart b"]
+            {
+                assert!(text.contains(expected), "{text}");
+            }
+            let (cmd, one) = p.control('r').unwrap();
+            assert_eq!((cmd, one.instance_id.as_str()), ("restart", "one"));
+            let first = p.cur().unwrap().instance.log_path();
+            p.sel = 1;
+            let (cmd, two) = p.control('s').unwrap();
+            assert_eq!((cmd, two.instance_id.as_str()), ("stop", "two"));
+            assert!(p.control('R').unwrap().1.all);
+            let second = p.cur().unwrap().instance.log_path();
+            assert_ne!(first, second);
+            std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+            std::fs::write(&second, "selected instance").unwrap();
+            let mut fx = Fx::default();
+            p.on_key(KeyEvent::from(KeyCode::Char('l')), &mut fx);
+            assert!(matches!(fx.external, Some(crate::view::External::View { path, temp: false, .. }) if path == second.to_string_lossy()));
+            std::fs::remove_file(second).unwrap();
+        });
+    }
+
+    #[test]
     fn o_switches_the_gateway_on_and_off_and_the_top_line_says_which() {
         i18n::with(Lang::Zh, || {
             let text = |p: &Page| -> String {
@@ -402,9 +448,9 @@ mod tests {
             p.on_key(KeyEvent::from(KeyCode::Char('o')), &mut fx);
             assert_eq!(fx.job, Some(Job::Plugins(Act::Enable("aca.gateway".into(), false))));
             // Off with connections left: says how many are still connected
-            p.info = Info { on: false, running: Some((2, 5)), rows: vec![] };
+            p.info = Info { on: false, running: Some((2, 5)), ..Default::default() };
             assert!(text(&p).contains("已关闭 · 仍有 2 个连接\n") && text(&p).contains("o 开"), "{}", text(&p));
-            p.info = Info { on: false, running: None, rows: vec![] };
+            p.info = Info { on: false, running: None, ..Default::default() };
             assert!(text(&p).contains(" 已关闭\n"), "{}", text(&p));
             let mut fx = Fx::default();
             p.on_key(KeyEvent::from(KeyCode::Char('o')), &mut fx);

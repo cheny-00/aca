@@ -22,13 +22,13 @@ LAYERS = [
     ("storage", ["runtime", "store", "backend", "config", "marks"]),
     ("adapters", ["agent", "proc"]),
     ("environment", ["sandbox", "schedule", "worktree", "trust", "import"]),
-    ("plugins", ["event", "plugin", "gateway"]),
+    ("plugins", ["event", "plugin", "mount", "gateway"]),
     # The top layer works on sessions together and its modules call each other by design: looking at a session's state
     # fills in the hook event an agent didn't report, which goes through the inbox, which looks at the state again
     ("sessions", ["relay", "rex_run", "tern_run", "status", "hook", "launch", "inbox", "session", "adopt", "answer", "thread", "router", "task", "trash", "boot"]),
 ]
 # Pairs below the top layer that reference each other and are meant to: every other cycle there is reported
-PAIRS = {("event", "plugin"), ("gateway", "plugin")}
+PAIRS = {("event", "plugin")}
 
 
 def modules(crate):

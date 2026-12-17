@@ -165,6 +165,8 @@ const FREE: &[&str] = &[
     "版本",
     "名字=值…",
     "服务",
+    "实例ID",
+    "INSTANCE-ID",
     "能力…",
     "目标",
     "键",
@@ -644,6 +646,36 @@ mod tests {
 
     fn has(s: &str, kind: &str, val: &str) -> bool {
         got(s).iter().any(|(k, v)| k == kind && v == val)
+    }
+
+    #[test]
+    fn mount_commands_complete_in_both_languages() {
+        for lang in [Lang::Zh, Lang::En] {
+            with(lang, || {
+                for cmd in ["skill", "mcp"] {
+                    assert!(has("", "command", cmd));
+                    for sub in ["ls", "bind", "unbind"] {
+                        assert!(has(&format!("{cmd} "), "sub", sub));
+                    }
+                    assert!(has(&format!("{cmd} ls --group "), "group", "<分组>"));
+                    assert!(has(&format!("{cmd} bind name "), "group", "<分组>"));
+                }
+                assert!(has("skill ", "sub", "sync"));
+                for sub in ["on", "off", "status", "restart", "log", "stop"] {
+                    assert!(has("mcp ", "sub", sub));
+                }
+                for sub in ["status", "restart", "log", "stop"] {
+                    assert!(has(&format!("mcp {sub} --session "), "session", "<会话>"));
+                    assert!(has(&format!("mcp {sub} --project "), "dirs", ""));
+                }
+                assert!(has("mcp off ", "session", "<会话>"));
+                assert!(has("mcp stop -", "flag", "--all"));
+                assert!(has("show -", "flag", "--mounts"));
+                for mode in ["on", "off"] {
+                    assert!(has("setup --agy-skills ", "sub", mode));
+                }
+            });
+        }
     }
 
     #[test]
