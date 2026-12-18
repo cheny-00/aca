@@ -10024,6 +10024,9 @@ PATH="$TEST_TMUX_PATH" exec tmux "$@"
         "> UNSENTDRAFT\n? for shortcuts",
         "unknown",
         "Working esc to cancel\n>\n? for shortcuts",
+        "FramedDraft\n──────────────\n> unsent\n──── ctx 10% ──\n? for shortcuts  auto",
+        "SecondLine\n──────────────\n>\n  unsent\n──── ctx 10% ──\n? for shortcuts  auto",
+        "StillBusy\n──────────────\n>\n──── ctx 10% ──\nesc to cancel  auto",
         "Requesting permission for:\npwd\nRun this command?\n> 1. Yes, run command\n4. No, cancel\n↑/↓ Navigate",
     ] {
         sb.set_screen(&id, &pane, screen);
@@ -10041,6 +10044,15 @@ PATH="$TEST_TMUX_PATH" exec tmux "$@"
     sb.aca(&["msg", &id, "MAILPROBE"]);
     assert!(sb.wait_screen(&pane, "MAILPROBE").contains("MAILPROBE"));
     assert!(sb.json(&["inbox", &id, "--json"]).as_array().unwrap().iter().all(|m| m["stage"] == "unconfirmed"));
+    let composer = "──────────────────────\n\x1b[0;38;2;126;86;12m>\x1b[m \x1b[0;38;2;78;101;86m\
+                    Plan mode: research & plan only (shift+tab to cycle)\x1b[m\n──────────── ctx 10% ──\n? for shortcuts        plan · Gemini";
+    sb.set_screen(&id, &pane, &format!("readythree\n{composer}"));
+    sb.aca(&["send", &id, "-m", "AGYDIRECT"]);
+    assert!(sb.wait_screen(&pane, "AGYDIRECT").contains("AGYDIRECT"));
+    sb.set_screen(&id, &pane, &format!("readyfour\n{composer}"));
+    sb.aca(&["msg", &id, "AGYMAIL"]);
+    assert!(sb.wait_screen(&pane, "AGYMAIL").contains("AGYMAIL"));
+    assert_eq!(sb.json(&["inbox", &id, "--json"]).as_array().unwrap().last().unwrap()["stage"], "unconfirmed");
     assert!(delivery_methods(&sb, &id).is_empty());
 }
 

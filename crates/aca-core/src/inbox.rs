@@ -44,6 +44,8 @@ use crate::i18n::Tr;
 use crate::paths::{self, Res};
 use crate::runtime::{self, Run, UserWords, clip};
 use crate::schedule::Due;
+pub use crate::screen::draft;
+use crate::screen::plain;
 use crate::status::{self, State};
 use crate::store::{Session, Store};
 use crate::backend;
@@ -783,78 +785,6 @@ fn queued_in(id: &str, thread: Option<&str>, prompt: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether the input box has unsent text of yours: find the last line starting with `mark` (that's the input box) and look
-/// for non-gray (dim) text after the mark. Both tools' hints (`Try "…"`, `Ask Codex to do anything`) are gray (tested
-/// 2026-10-08). None = no input box found on the screen
-pub fn draft(mark: char, lines: &[String]) -> Option<bool> {
-    let line = lines.iter().rev().find(|l| plain(l).trim_start().starts_with(mark))?;
-    let mut dim = false;
-    let mut seen_mark = false;
-    let mut cs = line.chars().peekable();
-    while let Some(c) = cs.next() {
-        if c == '\x1b' {
-            if cs.peek() == Some(&'[') {
-                cs.next();
-                let mut seq = String::new();
-                for d in cs.by_ref() {
-                    if d.is_ascii_alphabetic() {
-                        if d == 'm' {
-                            dim = sgr_dim(&seq, dim);
-                        }
-                        break;
-                    }
-                    seq.push(d);
-                }
-            }
-            continue;
-        }
-        if !seen_mark {
-            seen_mark = c == mark;
-            continue;
-        }
-        if !c.is_whitespace() && !dim {
-            return Some(true);
-        }
-    }
-    Some(false)
-}
-
-/// Strips colors
-fn plain(line: &str) -> String {
-    let mut out = String::new();
-    let mut cs = line.chars().peekable();
-    while let Some(c) = cs.next() {
-        if c == '\x1b' && cs.peek() == Some(&'[') {
-            cs.next();
-            for d in cs.by_ref() {
-                if d.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// Whether it's still gray after one SGR (the part inside `ESC[…m`): 2 is gray, 0 / 22 / empty cancel it; what follows 38
-/// or 48 is a color, skipped
-fn sgr_dim(seq: &str, mut dim: bool) -> bool {
-    let ps: Vec<&str> = seq.split(';').collect();
-    let mut i = 0;
-    while i < ps.len() {
-        match ps[i] {
-            "" | "0" | "22" => dim = false,
-            "2" => dim = true,
-            "38" | "48" | "58" => i += if ps.get(i + 1) == Some(&"5") { 2 } else { 4 },
-            _ => {}
-        }
-        i += 1;
-    }
-    dim
-}
-
 /// How the sender is shown to people: `ab12「修登录」claude:sub`
 pub fn who(s: &Session, r: &Run) -> String {
     let acct = if s.account.is_empty() { s.tool.clone() } else { format!("{}:{}", s.tool, agent::account_label(&s.account)) };
@@ -1376,7 +1306,7 @@ pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, owner: &dyn backend:
     if !agent.composer_visible(&plain_lines) {
         return Some(unknown);
     }
-    match agent.prompt_mark().and_then(|m| draft(m, &lines)) {
+    match agent.composer_draft(&lines) {
         Some(false) => None,
         Some(true) => Some(t!("输入框中有你未发送的内容", "its input box has text you haven't sent")),
         None => Some(unknown),
@@ -2249,13 +2179,6 @@ mod tests {
         assert!(notice_text("w2", "agent.waiting", &perm).ends_with("aca answer w2 yes|no"));
         let multi = Run { ask_multi: true, ..ask };
         assert!(notice_text("w2", "agent.waiting", &multi).contains("界面里答"));
-    }
-
-    #[test]
-    fn sgr_turns_dim_on_and_off() {
-        assert!(sgr_dim("2", false) && sgr_dim("1;2", false) && !sgr_dim("0", true) && !sgr_dim("22", true) && !sgr_dim("", true));
-        assert!(!sgr_dim("38;5;2", false) && sgr_dim("38;5;8;2", false));
-        assert_eq!(plain("\x1b[1m›\x1b[0m hi"), "› hi");
     }
 
     #[test]

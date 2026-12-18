@@ -106,7 +106,9 @@ For programs:
 
 Both commands check the destination before typing. A draft, an unrecognized input box, a busy
 session or a confirmation prompt blocks typing. This includes tools without a known prompt.
-For agy the supported empty composer is a bare `>` above `? for shortcuts`.
+For agy, ACA accepts a bare `>` above `? for shortcuts` or a single input line between
+horizontal rules above the shortcuts and status footer. The framed prompt must be empty
+or show only a recognized, colored mode hint.
 
 `aca send` reports a keyboard operation. `aca msg` stores mail first. Pasted mail stays
 `unconfirmed` even after Enter. A connected Claude can also collect mail via its doorbell.
