@@ -116,14 +116,14 @@ pub(super) struct Prompt {
 pub(super) enum Ask {
     /// `r`: new title
     Rename(Target),
-    /// `G`: new group name; after Enter, go on to fill in the path
-    NewGroup,
+    /// `^N`: new group name; after Enter, go on to fill in the path (backend toggled via `^B`)
+    NewGroup { backend: Option<aca_core::backend::Kind> },
     /// `e`: the note (key in `notes::key`); orig: the note when opened, if it changed when done, record an undo step
     Note { key: String, title: String, orig: String },
     /// `s`: a reply to send it. Written to its note as typed (key, title, orig as for `Note`); t / pane: whom ⏎ sends it to
     Reply { key: String, title: String, orig: String, t: Target, pane: String },
-    /// `f`: what to call the forked session (what follows is what a Claude session must check before forking, see `Job::Fork`)
-    Fork(Target),
+    /// `f`: what to call the forked session (backend toggled via `^B`; see `Job::Fork`)
+    Fork { t: Target, backend: Option<aca_core::backend::Kind> },
     /// ^R in S: the workspace's new name
     Space(char),
     /// Settings page: the default directory of `^N`
@@ -579,7 +579,7 @@ impl App {
         if !self.current().is_some_and(list::can_fork) {
             return self.flash(t!("该工具不支持分叉", "this agent can't fork"));
         }
-        self.prompt = Some(Prompt { text: fork_title(&t.title), ask: Ask::Fork(t), hint: String::new() });
+        self.prompt = Some(Prompt { text: fork_title(&t.title), ask: Ask::Fork { t, backend: None }, hint: String::new() });
     }
 
     /// X: switch account and carry on — the box shows its current account and quota and the accounts it can switch to
@@ -999,7 +999,7 @@ impl App {
     /// ^N: name the new group first, after Enter go straight into fzf to pick a directory (first row is the default directory);
     /// the new session opens in this group
     pub(super) fn ask_new_group(&mut self) {
-        self.prompt = Some(Prompt { ask: Ask::NewGroup, text: String::new(), hint: String::new() });
+        self.prompt = Some(Prompt { ask: Ask::NewGroup { backend: None }, text: String::new(), hint: String::new() });
     }
 
     /// The new group named with ^N: created in the background (when done the highlight goes to its heading, see `job_done`).
@@ -1095,6 +1095,14 @@ impl App {
                 let cut = t.rfind([' ', '/']).map_or(0, |i| i + 1);
                 p.text.truncate(cut);
             }
+            KeyCode::Char('b') if ctrl => match &mut p.ask {
+                Ask::NewGroup { backend } | Ask::Fork { backend, .. } => {
+                    let cur = backend.unwrap_or_else(crate::data::default_new_backend);
+                    *backend = Some(crate::host::next_create_backend(cur));
+                    return;
+                }
+                _ => return,
+            },
             KeyCode::Char(c) if !ctrl => p.text.push(c),
             _ => return,
         }
@@ -1112,14 +1120,15 @@ impl App {
                     self.job = Some(Job::Rename { t, to, unlock: false });
                 }
             }
-            Ask::Fork(t) => {
+            Ask::Fork { t, backend } => {
                 let to = text.trim().to_string();
                 if to.is_empty() {
-                    self.prompt = Some(Prompt { ask: Ask::Fork(t), text, hint: t!("标题不能为空", "the title is empty").into() });
+                    self.prompt =
+                        Some(Prompt { ask: Ask::Fork { t, backend }, text, hint: t!("标题不能为空", "the title is empty").into() });
                 } else {
                     // Unchanged: use the default (not locked, Claude can still change it later); changed: lock it
                     let title = (to != fork_title(&t.title)).then_some(to);
-                    self.job = Some(Job::Fork { t, title });
+                    self.job = Some(Job::Fork { t, title, backend });
                 }
             }
             // Enter in a note is a newline, in a reply it sends: neither gets here
@@ -1188,10 +1197,13 @@ impl App {
                 };
                 self.flash(&m);
             }
-            Ask::NewGroup => {
+            Ask::NewGroup { backend } => {
                 let Some(mut name) = ops::clean_group(&text) else {
-                    self.prompt =
-                        Some(Prompt { ask: Ask::NewGroup, text, hint: t!("分组名不能为空", "the group name is empty").into() });
+                    self.prompt = Some(Prompt {
+                        ask: Ask::NewGroup { backend },
+                        text,
+                        hint: t!("分组名不能为空", "the group name is empty").into(),
+                    });
                     return;
                 };
                 match self.draft() {
@@ -1203,6 +1215,7 @@ impl App {
                             None => self.add_group(&name),
                         }
                         d.start_group(name, &(self.new_group_dir)());
+                        d.backend = backend;
                         d.load_model(&aca_core::config::load());
                         self.new_draft = Some(d);
                         self.pick = true; // Esc out of it lands in the input box with the default directory filled
@@ -1586,7 +1599,7 @@ pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
     let reply = reply_keys();
     let (title, keys): (String, &[(&str, &str)]) = match &p.ask {
         Ask::Rename(_) => (t!("重命名", "Rename").into(), &[("⏎", t!("确定", "ok"))]),
-        Ask::NewGroup => (t!("新建分组", "New group").into(), &[("⏎", t!("下一步", "next"))]),
+        Ask::NewGroup { .. } => (t!("新建分组", "New group").into(), &[("⏎", t!("下一步", "next"))]),
         // A note's Esc means done (not cancel): like the bottom bar when writing a note in the preview, first in the key line
         Ask::Note { title, key, .. } => (
             // One in a group's notebook: called by the group (a new one) or by its own name
@@ -1594,7 +1607,9 @@ pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
             &[("Esc", t!("保存", "done")), ("⏎", t!("换行", "newline")), ("^G", t!("编辑器", "editor"))],
         ),
         Ask::Reply { title, .. } => (tr!("↩ 回话 · {title}", "↩ Reply · {title}"), &reply),
-        Ask::Fork(t) => (tr!("分叉 · {}", "Fork · {}", t.title), &[("⏎", t!("分叉", "fork")), ("^U", t!("清空重写", "clear and rename"))]),
+        Ask::Fork { t, .. } => {
+            (tr!("分叉 · {}", "Fork · {}", t.title), &[("⏎", t!("分叉", "fork")), ("^U", t!("清空重写", "clear and rename"))])
+        }
         Ask::Space(c) => (tr!("重命名工作区 {c}", "Rename workspace {c}"), &[("⏎", t!("确定", "ok"))]),
         Ask::GroupDir => (t!("新分组目录", "new group directory").into(), &[("⏎", t!("确定", "ok")), ("Tab", t!("补全", "complete"))]),
         Ask::ScratchDir { .. } => (
@@ -1624,6 +1639,10 @@ pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
     let esc = if matches!(p.ask, Ask::Note { .. } | Ask::Reply { .. }) { vec![] } else { esc_hint(t!("取消", "cancel")) };
     modal(f, 64, theme::pal().accent, |w| {
         let mut out = vec![modal_title(&title, theme::accent(), esc.clone(), w), Line::raw("")];
+        if let Ask::NewGroup { backend } | Ask::Fork { backend, .. } = p.ask {
+            out.push(super::draft::backend_line(backend.unwrap_or_else(crate::data::default_new_backend), w));
+            out.push(Line::raw(""));
+        }
         if let Ask::Note { .. } | Ask::Reply { .. } = p.ask {
             // Multi-line: at most 8 lines, keeping the last few (where the cursor is)
             let mut body: Vec<String> = p.text.split('\n').flat_map(|l| wrap_width(l, w.saturating_sub(1))).collect();
@@ -3336,5 +3355,56 @@ mod tests {
         assert_eq!(app.focus_origin(&origin), NavigateResult::Applied);
         assert_eq!(app.current().map(|s| s.title.as_str()), Some("甲"));
         assert!(app.filter.is_empty());
+    }
+
+    #[test]
+    fn creation_modals_default_to_active_backend_and_toggle_via_ctrl_b() {
+        let def = crate::data::default_new_backend();
+        let other = crate::host::next_create_backend(def);
+        assert_ne!(def, other);
+
+        // Draft::from / Draft::in_group do not inherit a highlighted session's other backend.
+        let mut s = mk("跑", "work", State::Idle, 10);
+        s.backend = Some(other);
+        s.last_backend = Some(other);
+        let d = crate::create::Draft::in_group(&s, "work", "/p/work", Default::default);
+        assert_eq!(d.backend, None);
+        assert_eq!(d.effective_backend(), def);
+
+        // ^N (new group) shows backend, toggles via ^B, preserves it across empty submit, and carries it into Draft + DirPick.
+        let mut app = App::new(String::new(), vec![s.clone()]);
+        select(&mut app, "跑");
+        ctrl(&mut app, 'n');
+        let rows = reader_rows(&mut app, 64, 16);
+        shows(&rows, &["新建分组", "后端", def.as_str(), "^B 切换"]);
+        ctrl(&mut app, 'b');
+        press(&mut app, KeyCode::Enter); // empty name keeps toggled backend
+        shows(&reader_rows(&mut app, 64, 16), &["分组名不能为空", other.as_str()]);
+        typ(&mut app, "fresh");
+        press(&mut app, KeyCode::Enter);
+        let draft = app.new_draft.as_ref().expect("new group opens draft");
+        assert_eq!(draft.backend, Some(other));
+        assert_eq!(app.dir_pick_from(vec![], 100, 30).unwrap().backend, other.as_str());
+        press(&mut app, KeyCode::Esc);
+
+        // Without ^B, ^N on a session from another backend still defaults to the active host backend.
+        let mut app = App::new(String::new(), vec![s.clone()]);
+        select(&mut app, "跑");
+        ctrl(&mut app, 'n');
+        typ(&mut app, "fresh2");
+        press(&mut app, KeyCode::Enter);
+        let draft = app.new_draft.as_ref().unwrap();
+        assert_eq!((draft.backend, draft.effective_backend()), (None, def));
+        press(&mut app, KeyCode::Esc);
+
+        // f (fork) shows backend, defaults to None (active host), and emits toggled backend in Job::Fork.
+        let mut app = App::new(String::new(), vec![s]);
+        select(&mut app, "跑");
+        press(&mut app, KeyCode::Char('f'));
+        shows(&reader_rows(&mut app, 64, 16), &["分叉", "后端", def.as_str(), "^B 切换"]);
+        ctrl(&mut app, 'b');
+        shows(&reader_rows(&mut app, 64, 16), &[other.as_str()]);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.job, Some(Job::Fork { backend, .. }) if backend == Some(other)), "{:?}", app.job);
     }
 }

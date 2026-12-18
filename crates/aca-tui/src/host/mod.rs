@@ -330,11 +330,31 @@ pub fn current() -> &'static dyn HostSurface {
         &tern::TernHost
     } else if tmux::is_active() {
         &tmux::TmuxHost
-    } else if backend::current_kind() == Kind::Rex {
+    } else if rex::is_active() {
         &rex::RexHost
     } else {
         &plain::PlainHost
     }
+}
+
+/// Backends cycled by `^B` when creating a session.
+/// Rex is included only when active/selected because TernHost does not collect or open Rex panes.
+pub(crate) fn create_backends_with(include_rex: bool) -> &'static [Kind] {
+    static TWO: [Kind; 2] = [Kind::Tern, Kind::Tmux];
+    static THREE: [Kind; 3] = [Kind::Tern, Kind::Tmux, Kind::Rex];
+    if include_rex { &THREE } else { &TWO }
+}
+
+/// Next backend in the `^B` creation cycle after `current`.
+pub(crate) fn next_create_backend_with(current: Kind, include_rex: bool) -> Kind {
+    let list = create_backends_with(include_rex || current == Kind::Rex);
+    let idx = list.iter().position(|&k| k == current).unwrap_or(0);
+    list[(idx + 1) % list.len()]
+}
+
+/// Next backend in the `^B` creation cycle for the current process/host.
+pub fn next_create_backend(current: Kind) -> Kind {
+    next_create_backend_with(current, rex::is_active())
 }
 
 /// True when `aca-tui` is currently running in resident mode inside a host tab/panel.
@@ -505,6 +525,8 @@ echo '{"sessions":[]}'
         .env_remove("ACA_ROUTER_SHIFT")
         .env_remove("ACA_INVOKED_BY")
         .env_remove("TERN_PANE")
+        .env_remove("TMUX")
+        .env_remove("REX_BLOCK")
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .output()
         .unwrap();
@@ -536,6 +558,19 @@ mod tests {
             assert!(!a.remove_unregistered_note().is_empty());
         }
         assert_eq!(ALL_ADAPTERS.len(), 3);
+    }
+
+    #[test]
+    fn create_backend_cycle_includes_rex_only_when_active_or_selected() {
+        assert_eq!(create_backends_with(false), &[Kind::Tern, Kind::Tmux]);
+        assert_eq!(next_create_backend_with(Kind::Tern, false), Kind::Tmux);
+        assert_eq!(next_create_backend_with(Kind::Tmux, false), Kind::Tern);
+        assert_eq!(next_create_backend_with(Kind::Rex, false), Kind::Tern);
+
+        assert_eq!(create_backends_with(true), &[Kind::Tern, Kind::Tmux, Kind::Rex]);
+        assert_eq!(next_create_backend_with(Kind::Tern, true), Kind::Tmux);
+        assert_eq!(next_create_backend_with(Kind::Tmux, true), Kind::Rex);
+        assert_eq!(next_create_backend_with(Kind::Rex, true), Kind::Tern);
     }
 
     #[test]

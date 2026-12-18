@@ -2261,3 +2261,76 @@ fn tern_history_lifecycle_releases_block_and_sidebar_undo() {
     let replay = lab.aca_with(&[], &["tern", "op", "undo", "--item", &undo_token]);
     assert!(!replay.status.success(), "replaying undo token must fail: {}", out_said(&replay));
 }
+
+#[test]
+fn tern_auto_detects_backend_and_syncs_group_rename() {
+    let Some(lab) = Lab::new("autorename") else { return };
+    let dir = lab.home.join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_s = dir.to_str().unwrap();
+
+    // Open a plain Tern tab to provide a real $TERN_PANE.
+    let seed = lab.tern(&["new", "session", "seed", "--json", "--", "exec cat"]);
+    assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
+    let seed_block = serde_json::from_slice::<Value>(&seed.stdout).unwrap()["block"].to_string();
+
+    // Without ACA_BACKEND, running inside $TERN_PANE auto-detects Tern and creates the group's Tern session.
+    let out = Command::new(env!("CARGO_BIN_EXE_aca"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &lab.home)
+        .env("ACA_HOME", &lab.home)
+        .env("ACA_LANG", "en")
+        .env("ACA_TMUX_SOCKET", &lab.tmux)
+        .env("TERN_EXE", &lab.tern)
+        .env("TERN_DAEMON_SOCKET", lab.socket())
+        .env("TERN_PANE", &seed_block)
+        .args(["new", "fake", dir_s, "-g", "team", "-t", "worker"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", out_said(&out));
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (block, _) = lab.at(&id);
+    let (sess, _, _) = lab.block(&block).expect("session must open in Tern");
+    assert_eq!(sess, "team");
+
+    // Renaming the group syncs the corresponding Tern session name.
+    let ren = lab.aca_with(&[("TERN_PANE", &seed_block)], &["group", "rename", "team", "core"]);
+    assert!(ren.status.success(), "{}", out_said(&ren));
+    let (sess_after, _, _) = lab.block(&block).expect("renamed session must remain in Tern");
+    assert_eq!(sess_after, "core");
+
+    // `aca tern tui` forwards ACA_BACKEND=tern into the launched resident ACA tab command.
+    let tui = lab.aca_with(&[("ACA_BACKEND", "tmux")], &["tern", "tui"]);
+    assert!(tui.status.success(), "{}", out_said(&tui));
+    let tui_pane = serde_json::from_slice::<Value>(&tui.stdout).unwrap()["pane"].as_str().unwrap().to_string();
+    let (_, _, b) = lab.block(&tui_pane).expect("ACA tab must exist");
+    let cmd = b["command"].as_str().unwrap_or_default();
+    assert!(cmd.contains("ACA_BACKEND=tern"), "{cmd}");
+
+    // When $TMUX is set alongside $TERN_PANE, tmux wins (does not spawn into Tern).
+    let nested = Command::new(env!("CARGO_BIN_EXE_aca"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &lab.home)
+        .env("ACA_HOME", &lab.home)
+        .env("ACA_LANG", "en")
+        .env("ACA_TMUX_SOCKET", &lab.tmux)
+        .env("TERN_EXE", &lab.tern)
+        .env("TERN_DAEMON_SOCKET", lab.socket())
+        .env("TERN_PANE", &seed_block)
+        .env("TMUX", "/tmp/nonexistent-tmux,1,0")
+        .args(["new", "fake", dir_s, "-g", "core", "-t", "in-tmux"])
+        .output()
+        .unwrap();
+    assert!(nested.status.success(), "{}", out_said(&nested));
+    let nested_id = String::from_utf8_lossy(&nested.stdout).trim().to_string();
+    let run = lab.run_state(&nested_id);
+    assert_ne!(run["backend"]["kind"].as_str(), Some("tern"), "{run}");
+    let panes = Command::new("tmux")
+        .args(["-L", &lab.tmux, "list-panes", "-a", "-F", "#{@aca_id}"])
+        .output()
+        .unwrap();
+    let panes = String::from_utf8_lossy(&panes.stdout);
+    assert!(panes.lines().any(|line| line == nested_id), "expected {nested_id} in tmux panes, got: {panes}");
+}

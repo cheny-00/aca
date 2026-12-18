@@ -2307,7 +2307,7 @@ mod tests {
         shows(&reader_rows(&mut app, 46, 12), &["标题不能为空"]);
         typ(&mut app, "试试 看");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.job.take(), Some(Job::Fork { t: target("闲"), title: Some("试试 看".into()) }));
+        assert_eq!(app.job.take(), Some(Job::Fork { t: target("闲"), title: Some("试试 看".into()), backend: None }));
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Esc);
         assert!(app.job.is_none() && app.prompt.is_none());
@@ -2385,7 +2385,24 @@ mod tests {
         assert_eq!((from.sid.as_str(), from.note.as_deref()), ("sid-跑", Some("顺便补测试")));
         // The new session opens in its directory and group, with the tool / account picked in the menu
         assert_eq!((req.dir.as_str(), req.group.as_str(), req.spec().as_str()), ("/p/work", "work", "codex:cx"));
+        assert_eq!(req.backend, None);
         assert_eq!((to, note.as_deref()), (Agent::Codex, Some("id-跑")));
+
+        // H ignores a source session's other backend by default and toggles target backend via ^B.
+        let def = crate::data::default_new_backend();
+        let other = crate::host::next_create_backend(def);
+        let mut mixed = sessions();
+        mixed[2].backend = Some(other);
+        mixed[2].last_backend = Some(other);
+        let mut app_h = fixture().with_tools(handoff_tools).with_handoff(fake_source).with_group_hints(hints);
+        app_h.set_sessions(mixed);
+        select(&mut app_h, "跑");
+        press(&mut app_h, KeyCode::Char('H'));
+        shows(&reader_rows(&mut app_h, 60, 18), &["后端", def.as_str(), "^B 切换"]);
+        ctrl(&mut app_h, 'b');
+        shows(&reader_rows(&mut app_h, 60, 18), &[other.as_str()]);
+        press(&mut app_h, KeyCode::Char('2'));
+        assert!(matches!(app_h.job, Some(Job::Handoff { ref req, .. }) if req.backend == Some(other)), "{:?}", app_h.job);
         let job = app.take_job().unwrap();
         assert_eq!(app.busy.as_deref(), Some("正在交接「跑」…"));
 

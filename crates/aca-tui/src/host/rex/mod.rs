@@ -15,6 +15,16 @@ use crate::host::{BackendAdapter, DirectOpen, HiddenFilter, HostSurface, OpenOut
 pub struct RexHost;
 pub struct RexAdapter;
 
+/// True when running directly inside a Rex terminal block (excluding nested tmux panes/popups).
+pub fn in_rex_pane() -> bool {
+    std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty()) && !super::tmux::in_tmux()
+}
+
+/// True when Rex is configured or the UI runs directly inside a Rex block on the default tmux backend.
+pub fn is_active() -> bool {
+    backend::current_kind() == Kind::Rex || (backend::current_kind() == Kind::Tmux && in_rex_pane())
+}
+
 impl HostSurface for RexHost {
     fn managed_backends(&self) -> &'static [Kind] {
         static REX: [Kind; 1] = [Kind::Rex];

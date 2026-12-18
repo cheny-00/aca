@@ -991,7 +991,7 @@ fn launch_saying_on(
             }
             // Where the backend holds groups (Rex), in the one holding this session's group
             match b.holds_groups() {
-                true => held_for(&Store::open()?, &s.group)?,
+                true => held_for_on(&Store::open()?, target, &s.group)?,
                 false => None,
             }
         }
@@ -2652,7 +2652,8 @@ pub fn send_fresh(store: &Store, cfg: &Config, key: &str, text: &str, wait: Dura
     send_fresh_on(store, cfg, key, text, wait, backend::current_kind())
 }
 
-fn send_fresh_on(store: &Store, cfg: &Config, key: &str, text: &str, wait: Duration, target: backend::Kind) -> Res<()> {
+/// Like [`send_fresh`], explicitly targeting `target` instead of [`backend::current_kind`].
+pub fn send_fresh_on(store: &Store, cfg: &Config, key: &str, text: &str, wait: Duration, target: backend::Kind) -> Res<()> {
     let s = store.get(key)?;
     send_when_ready_on(cfg, &s, backend::Paste::Text(text), wait, target)
 }
@@ -2711,10 +2712,14 @@ fn send_when_ready_on(cfg: &Config, s: &Session, source: backend::Paste<'_>, wai
 /// The backend's session holding group `group` (empty: none, None): the recorded one while the backend has it, else a new one,
 /// recorded. None too where the backend doesn't hold groups
 fn held_for(store: &Store, group: &str) -> Res<Option<String>> {
-    if group.is_empty() || !backend::get().holds_groups() {
+    held_for_on(store, backend::current_kind(), group)
+}
+
+fn held_for_on(store: &Store, target: backend::Kind, group: &str) -> Res<Option<String>> {
+    if group.is_empty() || !backend::of(target).holds_groups() {
         return Ok(None);
     }
-    hold_group(store, group, "").map(Some)
+    hold_group_on(store, target, group, "").map(Some)
 }
 
 /// The group of where this command is run from: the one the backend's session of this terminal holds (Rex: the Rex session
@@ -2727,7 +2732,11 @@ fn group_here(store: &Store) -> String {
 /// Makes sure the backend holds group `group` and records which of its sessions does (`aca group rex`); a new one gets a
 /// shell in `dir` (empty: none). Its handle
 pub fn hold_group(store: &Store, group: &str, dir: &str) -> Res<String> {
-    let b = backend::get();
+    hold_group_on(store, backend::current_kind(), group, dir)
+}
+
+fn hold_group_on(store: &Store, target: backend::Kind, group: &str, dir: &str) -> Res<String> {
+    let b = backend::of(target);
     if !b.holds_groups() {
         return Err(backend::unsupported(b.kind()));
     }
@@ -2736,27 +2745,48 @@ pub fn hold_group(store: &Store, group: &str, dir: &str) -> Res<String> {
         return Err(t!("需要一个分组", "needs a group").into());
     }
     let recorded = store.group_rex(group)?;
-    let held = backend::get().hold_group(group, &recorded, dir)?;
+    let held = b.hold_group(group, &recorded, dir)?;
     if held != recorded {
         store.group_set_rex(group, &held)?;
         // Its letter for jumping on its name (Rex), once it's recorded as the group's. Not having it is no reason to fail
-        let _ = backend::get().show_letters();
+        let _ = b.show_letters();
     }
     Ok(held)
 }
 
-/// Group `to` was just renamed, its subgroups with it: the backend's sessions holding them take the new names
-pub fn groups_renamed(store: &Store, to: &str) -> Res<()> {
-    if !backend::get().holds_groups() {
-        return Ok(());
+fn has_tern_sessions_under(store: &Store, top: &str) -> bool {
+    let marks = backend::tern::marks();
+    if marks.is_empty() {
+        return false;
     }
-    let to = to.trim_matches('/');
-    let under = |p: &str| p == to || p.strip_prefix(to).is_some_and(|rest| rest.starts_with('/'));
-    for (path, held) in store.groups_rex()?.into_iter().filter(|(p, _)| under(p)) {
-        backend::get().rename_held(&held, &path)?;
+    let ids: std::collections::HashSet<&str> = marks.iter().map(|(id, _)| id.as_str()).collect();
+    store
+        .sessions(true)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|s| ids.contains(s.id.as_str()) && (s.group == top || s.group.strip_prefix(top).is_some_and(|r| r.starts_with('/'))))
+}
+
+/// Group `from` was just renamed to `to`, its subgroups with it: the backend's sessions holding them take the new names
+pub fn groups_renamed(store: &Store, from: &str, to: &str) -> Res<()> {
+    let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
+    if backend::get().holds_groups() {
+        let under = |p: &str| p == to || p.strip_prefix(to).is_some_and(|rest| rest.starts_with('/'));
+        for (path, held) in store.groups_rex()?.into_iter().filter(|(p, _)| under(p)) {
+            backend::get().rename_held(&held, &path)?;
+        }
+        // The letters again: the new names may give the groups other ones
+        let _ = backend::get().show_letters();
     }
-    // The letters again: the new names may give the groups other ones
-    let _ = backend::get().show_letters();
+    let cur = backend::current_kind();
+    if store.is_disk()
+        && !from.is_empty()
+        && !to.is_empty()
+        && from != to
+        && (cur == backend::Kind::Tern || (cur == backend::Kind::Tmux && has_tern_sessions_under(store, to)))
+    {
+        backend::tern::rename_groups(from, to)?;
+    }
     Ok(())
 }
 

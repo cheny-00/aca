@@ -45,6 +45,7 @@ pub struct NewSpec {
     pub group: String,
     pub dir: String,
     pub title: String,
+    pub backend: Option<aca_core::backend::Kind>,
 }
 
 /// Background delivery action dispatched only after explicit preview confirmation.
@@ -125,6 +126,7 @@ impl BasketAct {
                     group: spec.group.clone(),
                     parent: "-".into(),
                     by_you: active_store.is_owner(),
+                    backend: Some(crate::create::resolved_backend(spec.backend)),
                     ..Default::default()
                 };
                 match session::create_saying(active_store, active_cfg, n, &delivered.handoff_note) {
@@ -253,6 +255,8 @@ pub struct Basket {
     group_idx: usize,
     /// Working directory for `N`.
     new_dir: String,
+    /// Optional target backend override for `N` (`^B` toggles; `None` uses active host default).
+    new_backend: Option<aca_core::backend::Kind>,
     /// Live ACL-visible sources (cleared on every reload/error).
     sources: Vec<SourceEntry>,
     source_sel: usize,
@@ -303,6 +307,7 @@ impl Basket {
             groups,
             group_idx: 0,
             new_dir,
+            new_backend: None,
             sources: Vec::new(),
             source_sel: 0,
             turns_for: String::new(),
@@ -349,6 +354,14 @@ impl Basket {
         }
     }
 
+    fn effective_backend(&self) -> aca_core::backend::Kind {
+        crate::create::resolved_backend(self.new_backend)
+    }
+
+    fn toggle_backend(&mut self) {
+        self.new_backend = Some(crate::host::next_create_backend(self.effective_backend()));
+    }
+
     fn current_new_spec(&self) -> NewSpec {
         let (tool, account) = self.current_tool();
         NewSpec {
@@ -357,6 +370,7 @@ impl Basket {
             group: self.current_group().to_string(),
             dir: self.new_dir.clone(),
             title: String::new(),
+            backend: self.new_backend,
         }
     }
 
@@ -1108,9 +1122,10 @@ impl Basket {
             let acct_s = if acct.is_empty() { t!("(默认)", "(default)") } else { acct };
             let grp = self.current_group();
             let grp_s = if grp.is_empty() { t!("(未分组)", "(ungrouped)") } else { grp };
+            let backend_s = self.effective_backend().as_str();
             let cfg_line = tr!(
-                "工具:{tool} · 账号:{acct_s} · 分组:{grp_s}",
-                "Tool: {tool} · Account: {acct_s} · Group: {grp_s}"
+                "工具:{tool} · 账号:{acct_s} · 分组:{grp_s} · 后端:{backend_s}",
+                "Tool: {tool} · Account: {acct_s} · Group: {grp_s} · Backend: {backend_s}"
             );
             out.push(Line::from(Span::styled(
                 kit::clip(&cfg_line, w).trim_end().to_string(),
@@ -1181,6 +1196,7 @@ impl Basket {
         if is_new {
             keys.push(sheet::key("t", t!("切换工具/账号", "tool/account")));
             keys.push(sheet::key("g", t!("切换分组", "group")));
+            keys.push(sheet::key("^B", t!("切换后端", "backend")));
         }
         keys.push(sheet::key("Esc", t!("返回修改", "back")));
         keys.push(sheet::more("↑↓ jk", t!("滚动预览", "scroll preview")));
@@ -1269,6 +1285,7 @@ impl Overlay for Basket {
                 },
                 KeyCode::Char('t') if is_new => self.cycle_new_tool(fx),
                 KeyCode::Char('g') if is_new => self.cycle_new_group(fx),
+                KeyCode::Char('b') if is_new && k.modifiers.contains(KeyModifiers::CONTROL) => self.toggle_backend(),
                 KeyCode::Enter => {
                     if is_new {
                         let spec = self.current_new_spec();
@@ -1742,6 +1759,30 @@ mod tests {
             h.basket.on_key(key(KeyCode::Char('d')), &mut fx);
             assert_eq!(h.basket.items.len(), MAX_SELECTIONS);
             assert!(fx.flash.as_deref().is_some_and(|m| m.contains("limit")));
+        });
+    }
+
+    #[test]
+    fn confirm_new_shows_default_backend_and_toggles_via_ctrl_b() {
+        let def = crate::data::default_new_backend();
+        let other = crate::host::next_create_backend(def);
+        let mut h = setup("backend-toggle", 1);
+        i18n::with(Lang::En, || {
+            h.basket.on_key(key(KeyCode::Char('j')), &mut Fx::default());
+            h.basket.on_key(key(KeyCode::Char('l')), &mut Fx::default());
+            h.basket.on_key(key(KeyCode::Char(' ')), &mut Fx::default());
+            h.basket.on_key(key(KeyCode::Char('N')), &mut Fx::default());
+            let before = render_text(&h.basket);
+            assert!(before.contains(&format!("Backend: {}", def.as_str())), "{before}");
+            h.basket.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), &mut Fx::default());
+            let after = render_text(&h.basket);
+            assert!(after.contains(&format!("Backend: {}", other.as_str())), "{after}");
+            let mut fx = Fx::default();
+            assert_eq!(h.basket.on_key(key(KeyCode::Enter), &mut fx), Flow::Close);
+            match fx.job {
+                Some(Job::Basket(BasketAct::NewSession { spec, .. })) => assert_eq!(spec.backend, Some(other)),
+                other_job => panic!("expected NewSession job, got {other_job:?}"),
+            }
         });
     }
 }

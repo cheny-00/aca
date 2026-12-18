@@ -245,6 +245,11 @@ impl App {
                     self.open(page(crate::acctpage::Opening::Adding));
                 }
             }
+            KeyCode::Char('b') if ctrl => {
+                if let Some(p) = self.handoff.as_mut() {
+                    p.draft.toggle_backend();
+                }
+            }
             // The special environments' rows, switched to from n's (a hand off in progress carries on there)
             KeyCode::Char('e') if k.modifiers.contains(KeyModifiers::CONTROL) && !self.tool_more.is_empty() => {
                 let more = std::mem::take(&mut self.tool_more);
@@ -357,8 +362,8 @@ pub(super) fn draw_tools(
         let esc = if matches!(set, Set::Special { back: true, .. }) { t!("返回", "back") } else { t!("取消", "cancel") };
         let mut out = vec![modal_title(&title, Style::new().fg(color), esc_hint(esc), w), Line::raw("")];
         if let Some(p) = pass {
-            // Each on its own line: what running on means (as X says it, wrapped on a phone), then that the note goes along
-            let mut said = vec![];
+            // Target backend first, then what running on means (wrapped on a phone), then that the note goes along
+            let mut said = vec![super::draft::backend_line(p.draft.effective_backend(), w)];
             if p.busy {
                 let warn = t!("⚠ 原会话仍在运行,两边会同时修改这个目录", "⚠ still running: both would change this directory at once");
                 said.extend(crate::kit::wrap_width(warn, w).into_iter().map(|l| Line::styled(l, theme::warn())));
@@ -366,10 +371,8 @@ pub(super) fn draw_tools(
             if p.note.is_some() {
                 said.push(Line::styled(t!("带上便签", "with the draft"), dim()));
             }
-            if !said.is_empty() {
-                out.extend(said);
-                out.push(Line::raw(""));
-            }
+            out.extend(said);
+            out.push(Line::raw(""));
         }
         for (i, t) in menu.iter().enumerate().skip(start).take(TOOL_ROWS) {
             // An environment's first row (or the first one shown): its heading
@@ -464,6 +467,9 @@ fn tool_keys(cur: Option<&Tool>, pass: bool, logins: &HashMap<String, Login>, se
     if !pass && !special {
         keys.insert(0, key("⇧↑↓", t!("移动", "move")));
         keys.push(key("+", t!("添加账号", "add account")));
+    }
+    if pass {
+        keys.push(key("^B", t!("切换后端", "backend")));
     }
     if set == Set::Here(true) {
         keys.push(key("^E", t!("特殊环境", "special environments")));

@@ -19,6 +19,11 @@ use crate::host::{
 pub struct TmuxHost;
 pub struct TmuxAdapter;
 
+/// True when this process runs inside any tmux pane or popup (`$TMUX` is set and non-empty).
+pub fn in_tmux() -> bool {
+    std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
+}
+
 /// True when `aca-tui` is running inside a tmux pane or popup on the tmux backend.
 pub fn is_active() -> bool {
     backend::current_kind() == Kind::Tmux && backend::of(Kind::Tmux).here() != Here::Outside

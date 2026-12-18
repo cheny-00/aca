@@ -932,7 +932,7 @@ fn tui_home(args: &[String]) -> Res<Value> {
     if let Some(pane) = tern::live_tui_home(&world).map(|home| home.pane).or_else(|| launching(&lock, &world)) {
         return focus(&pane);
     }
-    let mut words: Vec<String> = vec!["env".into()];
+    let mut words: Vec<String> = vec!["env".into(), format!("ACA_BACKEND={}", tern::KIND)];
     for var in ["ACA_HOME", "ACA_TMUX_SOCKET", "TERN_DAEMON_SOCKET", "ACA_LANG"] {
         if let Ok(v) = std::env::var(var)
             && !v.is_empty()

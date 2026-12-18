@@ -44,8 +44,8 @@ pub fn renamed(g: &str, from: &str, to: &str) -> Option<String> {
 /// notes). Returns how many sessions moved
 pub fn rename_all(store: &Store, from: &str, to: &str) -> Res<usize> {
     let n = store.group_rename(from, to)?;
-    // Where the backend holds groups (Rex sessions), they take the new names; not doing so isn't a failure of the rename
-    let _ = aca_core::session::groups_renamed(store, to);
+    // Where the backend holds groups (Rex / Tern sessions), they take the new names; not doing so isn't a failure of the rename
+    let _ = aca_core::session::groups_renamed(store, from, to);
     // The interface's records not updating isn't a failure: at worst this group goes back to the default workspace, folded ones
     // unfold, notes stay under the old name
     let _ = crate::spaces::Spaces::open(crate::spaces::Spaces::default_path()).rename_group(crate::data::REGISTERED, from, to);

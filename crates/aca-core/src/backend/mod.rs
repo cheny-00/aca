@@ -4,7 +4,8 @@
 //! only ever handed back to the backend that gave them out, and how aca's marks are kept on a session is the backend's
 //! business.
 //!
-//! Callers ask [`get`] for the backend in use: `ACA_BACKEND`, else `[backend] kind` in config.toml, else tmux ([`chosen`]).
+//! Callers ask [`get`] for the backend in use: `ACA_BACKEND`, else `[backend] kind` in config.toml (`"auto"` or unset
+//! detects the enclosing terminal via `$TMUX`, `$TERN_PANE`, `$REX_BLOCK`), else tmux ([`chosen_with`]).
 //! This module is in the same layer as `config`, which already uses it: it reads that one key itself, through `paths`.
 
 pub mod again;
@@ -533,16 +534,38 @@ pub fn of(kind: Kind) -> &'static dyn Backend {
     }
 }
 
-/// Which backend: `env` (`ACA_BACKEND`) if set, else `[backend] kind` in the config file's `text`, else tmux. A value that
-/// names no backend is an error with that value in it (case and spaces around don't matter)
-pub fn chosen(env: Option<&str>, text: Option<&str>) -> Result<Kind, String> {
+/// Detects the enclosing multiplexer/terminal from environment variables.
+/// `$TMUX` wins over `$TERN_PANE` and `$REX_BLOCK` so a tmux pane or popup nested inside Tern or Rex targets tmux.
+pub fn detect_in(var: impl Fn(&str) -> Option<String>) -> Option<Kind> {
+    let has = |k: &str| var(k).is_some_and(|v| !v.trim().is_empty());
+    if has("TMUX") {
+        Some(Kind::Tmux)
+    } else if has("TERN_PANE") {
+        Some(Kind::Tern)
+    } else if has("REX_BLOCK") {
+        Some(Kind::Rex)
+    } else {
+        None
+    }
+}
+
+/// Detects the enclosing multiplexer/terminal from this process's environment ([`detect_in`]).
+pub fn detect() -> Option<Kind> {
+    detect_in(|k| std::env::var(k).ok())
+}
+
+/// Which backend: `env` (`ACA_BACKEND`) if set, else `[backend] kind` in the config file's `text`, else `detected`
+/// (also used when `"auto"` or blank), else tmux. A value that names no backend is an error with that value in it
+/// (case and spaces around don't matter).
+pub fn chosen_with(env: Option<&str>, text: Option<&str>, detected: Option<Kind>) -> Result<Kind, String> {
     let from_file = || {
         let v: toml::Value = toml::from_str(text?).ok()?;
         v.get("backend")?.get("kind")?.as_str().map(String::from)
     };
     let set = env.map(str::trim).filter(|v| !v.is_empty()).map(String::from).or_else(from_file);
     match set.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
-        None => Ok(Kind::Tmux),
+        None => Ok(detected.unwrap_or(Kind::Tmux)),
+        Some(v) if v.is_empty() || v == "auto" => Ok(detected.unwrap_or(Kind::Tmux)),
         Some(v) if v == "tmux" => Ok(Kind::Tmux),
         Some(v) if v == "rex" => Ok(Kind::Rex),
         Some(v) if v == "tern" => Ok(Kind::Tern),
@@ -550,7 +573,12 @@ pub fn chosen(env: Option<&str>, text: Option<&str>) -> Result<Kind, String> {
     }
 }
 
-/// The backend in use, picked once per process ([`chosen`]). A value that names no backend is taken as tmux, said once on
+/// Like [`chosen_with`] without an enclosing-terminal hint (falls back to tmux).
+pub fn chosen(env: Option<&str>, text: Option<&str>) -> Result<Kind, String> {
+    chosen_with(env, text, None)
+}
+
+/// The backend in use, picked once per process ([`chosen_with`]). A value that names no backend is taken as tmux, said once on
 /// stderr when that's a terminal (a hook's stderr can end up in front of the agent)
 pub fn get() -> &'static dyn Backend {
     static PICKED: std::sync::OnceLock<Kind> = std::sync::OnceLock::new();
@@ -561,9 +589,15 @@ pub fn get() -> &'static dyn Backend {
             Some(_) => None,
             None => std::fs::read_to_string(crate::paths::config_dir().join("config.toml")).ok(),
         };
-        chosen(env.as_deref(), text.as_deref()).unwrap_or_else(|v| {
+        chosen_with(env.as_deref(), text.as_deref(), detect()).unwrap_or_else(|v| {
             if unsafe { libc::isatty(2) } == 1 {
-                eprintln!("{}", crate::tr!("没有后端「{v}」(可选 tmux / rex / tern),按 tmux 处理", "no backend \"{v}\" (tmux / rex / tern); using tmux"));
+                eprintln!(
+                    "{}",
+                    crate::tr!(
+                        "没有后端「{v}」(可选 auto / tmux / rex / tern),按 tmux 处理",
+                        "no backend \"{v}\" (auto / tmux / rex / tern); using tmux"
+                    )
+                );
             }
             Kind::Tmux
         })
@@ -719,6 +753,27 @@ mod tests {
         assert_eq!(chosen(Some("zellij"), file), Err("zellij".to_string()));
         assert_eq!(chosen(None, Some("[backend]\nkind = \"kitty\"")), Err("kitty".to_string()));
         assert_eq!(chosen(None, Some("[backend\nkind = ")), Ok(Kind::Tmux));
+        // Auto-detection applies when unset or set to "auto"; explicit values still win.
+        assert_eq!(chosen_with(None, None, Some(Kind::Tern)), Ok(Kind::Tern));
+        assert_eq!(chosen_with(None, Some("[backend]\nkind = \"auto\""), Some(Kind::Rex)), Ok(Kind::Rex));
+        assert_eq!(chosen_with(Some("auto"), file, Some(Kind::Tern)), Ok(Kind::Tern));
+        assert_eq!(chosen_with(Some(""), Some("[backend]\nkind = \"\""), Some(Kind::Tern)), Ok(Kind::Tern));
+        assert_eq!(chosen_with(None, file, Some(Kind::Tern)), Ok(Kind::Rex));
+        assert_eq!(chosen_with(Some("tmux"), None, Some(Kind::Tern)), Ok(Kind::Tmux));
+        assert_eq!(chosen_with(Some("auto"), None, None), Ok(Kind::Tmux));
+    }
+
+    #[test]
+    fn host_detection_prefers_nested_tmux_over_outer_terminals() {
+        let of = |pairs: &'static [(&'static str, &'static str)]| {
+            detect_in(move |k| pairs.iter().find(|(pk, _)| *pk == k).map(|(_, v)| (*v).to_string()))
+        };
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[("TMUX", ""), ("TERN_PANE", "  ")]), None);
+        assert_eq!(of(&[("TERN_PANE", "42")]), Some(Kind::Tern));
+        assert_eq!(of(&[("REX_BLOCK", "block:1")]), Some(Kind::Rex));
+        assert_eq!(of(&[("TERN_PANE", "42"), ("TMUX", "/tmp/tmux-1/default,1,0")]), Some(Kind::Tmux));
+        assert_eq!(of(&[("REX_BLOCK", "block:1"), ("TMUX", "/tmp/tmux-1/default,1,0")]), Some(Kind::Tmux));
     }
 
     #[test]

@@ -21,9 +21,9 @@ use crate::host::{
 pub struct TernHost;
 pub struct TernAdapter;
 
-/// True when running inside a Tern terminal pane (excluding tmux popups).
+/// True when running directly inside a Tern terminal pane (excluding nested tmux panes/popups).
 pub fn in_tern_pane() -> bool {
-    std::env::var_os("TERN_PANE").is_some_and(|v| !v.is_empty()) && !crate::data::in_popup()
+    std::env::var_os("TERN_PANE").is_some_and(|v| !v.is_empty()) && !super::tmux::in_tmux() && !crate::data::in_popup()
 }
 
 /// True when Tern should be managed alongside tmux: either Tern is configured, or the UI runs inside a Tern pane
