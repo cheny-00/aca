@@ -685,13 +685,58 @@ fn live_tui_home_in(world: &World, path: &std::path::Path, win: &str, srv: Optio
     live.then_some(rec)
 }
 
-/// Renames a Tern block's tab directly (used by `aca-tui` for unregistered Tern tabs).
+/// Renames a Tern block's tab (or a Tern session by id) directly.
 pub fn rename_block(block: &str, title: &str) -> Res<()> {
     let mut args = vec!["rename".to_string(), block.to_string(), title.to_string()];
     if let Some(win) = window() {
         args.extend(["--window".into(), win]);
     }
     call(&args).map(drop)
+}
+
+/// Computes `(session_id, new_name)` updates for Tern sessions whose name matches `from` or sits under `from/`.
+/// Skips any target name already owned by another Tern session to avoid clobbering unrelated sessions.
+pub fn rename_group_plan(world: &World, from: &str, to: &str) -> Vec<(u64, String)> {
+    let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
+    if from.is_empty() || to.is_empty() || from == to {
+        return vec![];
+    }
+    let within = |name: &str| name == from || name.strip_prefix(from).is_some_and(|r| r.starts_with('/'));
+    let mut out: Vec<(u64, String)> = vec![];
+    for s in &world.sessions {
+        let cur = s.label().trim_matches('/');
+        if !within(cur) {
+            continue;
+        }
+        let next = format!("{to}{}", &cur[from.len()..]);
+        let collides = world.sessions.iter().any(|o| o.id != s.id && o.label().trim_matches('/') == next)
+            || out.iter().any(|(_, n)| n == &next);
+        if !collides {
+            out.push((s.id, next));
+        }
+    }
+    out
+}
+
+/// Best-effort sync of Tern session names after renaming group `from` (and its subgroups) to `to`.
+pub fn rename_groups(from: &str, to: &str) -> Res<()> {
+    if !available() {
+        return Ok(());
+    }
+    let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
+    if from.is_empty() || to.is_empty() || from == to {
+        return Ok(());
+    }
+    let world = try_world()?;
+    let mut first_err = None;
+    for (id, next) in rename_group_plan(&world, from, to) {
+        if let Err(e) = rename_block(&id.to_string(), &next)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
 }
 
 /// Opens a tab running `line` inside the `home` Tern session (creating `home` if missing), names it `title`,
@@ -1364,6 +1409,22 @@ mod tests {
             Some(Made { tab: 21474836481, block: 21474836482 })
         );
         assert_eq!(made("17179869186\n"), None);
+    }
+
+    #[test]
+    fn rename_group_plan_renames_matching_subtree_and_skips_collisions() {
+        let mk = |id: u64, name: &str| TernSession { id, name: Some(name.into()), ..Default::default() };
+        let w = World { sessions: vec![mk(1, "fun"), mk(2, "fun/aca"), mk(3, "funny"), mk(4, "ops"), mk(5, "play/taken")], detached: vec![] };
+        assert_eq!(rename_group_plan(&w, "fun", "play"), vec![(1, "play".into()), (2, "play/aca".into())]);
+        // Case-only rename on the same session stays allowed.
+        assert_eq!(rename_group_plan(&w, "ops", "OPS"), vec![(4, "OPS".into())]);
+        // Colliding target name on a different session is skipped.
+        assert_eq!(rename_group_plan(&w, "fun", "ops"), vec![(2, "ops/aca".into())]);
+        let w2 = World { sessions: vec![mk(1, "fun"), mk(2, "fun/taken"), mk(5, "play/taken")], detached: vec![] };
+        assert_eq!(rename_group_plan(&w2, "fun", "play"), vec![(1, "play".into())]);
+        // Empty or unchanged input is a no-op.
+        assert!(rename_group_plan(&w, "", "play").is_empty());
+        assert!(rename_group_plan(&w, "fun", "fun").is_empty());
     }
 
     #[test]

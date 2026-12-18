@@ -97,12 +97,13 @@ pub fn run_within(from: &Source, req: &NewReq, _to: Agent, by: Option<Instant>) 
     };
     let found = aca_records::workdir::find_in(&from.w, (!from.conf.is_empty()).then_some(from.conf.as_str()));
     let msg = prompt(from, &digest, text.lines().count(), &found);
+    let target = crate::create::resolved_backend(req.backend);
     let id = match crate::create::create(req) {
         Ok(made) => made.id,
         Err(e) => return Outcome::Failed(tr!("新建失败:{e}", "creating it failed: {e}")),
     };
     let wait = by.map_or(SEND_WAIT, |t| t.saturating_duration_since(Instant::now()));
-    match send(&id, &msg, wait) {
+    match send(&id, &msg, wait, target) {
         Ok(()) => Outcome::Made { msg: t!("已交接", "handed off").into(), id },
         Err(e) => Outcome::Handed {
             msg: tr!("发送失败:{e} · 交接说明已存入便签,s 回话发出", "not sent: {e} · the draft has it, s replies with it"),
@@ -115,9 +116,9 @@ pub fn run_within(from: &Source, req: &NewReq, _to: Agent, by: Option<Instant>) 
 /// A new session takes a while to start: wait until it has drawn its screen and gone idle before sending
 const SEND_WAIT: Duration = Duration::from_secs(60);
 
-fn send(id: &str, text: &str, wait: Duration) -> Result<(), String> {
+fn send(id: &str, text: &str, wait: Duration, target: aca_core::backend::Kind) -> Result<(), String> {
     let store = aca_core::store::Store::open_scoped()?;
-    aca_core::session::send_fresh(&store, &aca_core::config::load(), id, text, wait)
+    aca_core::session::send_fresh_on(&store, &aca_core::config::load(), id, text, wait, target)
 }
 
 /// The handoff note written for the new session

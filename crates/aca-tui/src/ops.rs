@@ -50,7 +50,7 @@ pub enum Job {
     Answer { t: Target, reply: String, shown: aca_core::answer::Asking },
     /// f / F: fork a new session carrying the conversation. Empty title = the default "<title> (fork)", unlocked (Claude can
     /// still name it later); a given one is locked
-    Fork { t: Target, title: Option<String> },
+    Fork { t: Target, title: Option<String>, backend: Option<aca_core::backend::Kind> },
     /// M: attach / detach project-level MCPs (writes .mcp.json under dir); dir is the registered directory, tidied up afterwards
     Mcp { t: Target, dir: String, on: Vec<String>, off: Vec<String> },
     ToHistory { t: Target, mode: HistoryMode },
@@ -418,10 +418,13 @@ pub fn run(job: &Job) -> Outcome {
             Err(Unanswered::Changed) => Outcome::Failed(changed_msg()),
             Err(Unanswered::Failed(e)) => Outcome::Failed(tr!("未回答:{e}", "not answered: {e}")),
         },
-        Job::Fork { t, title } => match session::fork(&store, &cfg, &t.id, title.as_deref().unwrap_or("")) {
-            Ok(s) => Outcome::Made { msg: tr!("已分叉「{}」", "forked “{}”", short(&s.title)), id: s.id },
-            Err(e) => Outcome::Failed(tr!("分叉失败:{e}", "fork failed: {e}")),
-        },
+        Job::Fork { t, title, backend } => {
+            let target = crate::create::resolved_backend(*backend);
+            match session::fork_on(&store, &cfg, &t.id, title.as_deref().unwrap_or(""), Some(target)) {
+                Ok(s) => Outcome::Made { msg: tr!("已分叉「{}」", "forked “{}”", short(&s.title)), id: s.id },
+                Err(e) => Outcome::Failed(tr!("分叉失败:{e}", "fork failed: {e}")),
+            }
+        }
         Job::Mcp { dir, on, off, .. } => crate::mcp::apply(dir, on, off),
         Job::ToHistory { t, mode } => {
             let result = move_to_history(&store, &cfg, &t.id, *mode);
@@ -506,7 +509,7 @@ pub fn run(job: &Job) -> Outcome {
         {
             Outcome::Failed(t!("会话已不在历史中", "session is no longer in History").into())
         }
-        Job::Start { id, .. } => match session::start(&store, &cfg, id) {
+        Job::Start { id, .. } => match session::start_on(&store, &cfg, id, crate::create::start_backend_for(id)) {
             Ok(msg) => Outcome::Done(msg.into()),
             Err(e) => Outcome::Failed(e),
         },

@@ -41,7 +41,14 @@ impl App {
                 }
             })
             .collect();
-        Some(DirPick { rows, what: d.label.clone(), query: d.pick_query(), width, height })
+        Some(DirPick {
+            rows,
+            what: d.label.clone(),
+            backend: d.effective_backend().as_str().to_string(),
+            query: d.pick_query(),
+            width,
+            height,
+        })
     }
 
     /// fzf is back: Enter / double click opens there; → fills the path box to
@@ -353,17 +360,7 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
             ));
         }
         out.push(Line::from(group_line));
-        let backend_kind = d.effective_backend();
-        let backend_style = if crate::host::adapter(backend_kind).accent_badge() {
-            theme::accent().add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().add_modifier(Modifier::BOLD)
-        };
-        out.push(spread(
-            vec![lab(t!("后端", "backend")), Span::styled(backend_kind.as_str().to_string(), backend_style)],
-            vec![Span::styled(t!("^B 切换", "^B switch"), dim())],
-            w,
-        ));
+        out.push(backend_line(d.effective_backend(), w));
         out.push(Line::raw(""));
         let field = w.saturating_sub(7);
         let mut input = input_row(&d.text, mark, field);
@@ -398,6 +395,18 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
         out.push(keys_line(&keys, vec![button(t!("⏎ 新建", "⏎ create"), theme::pal().accent)], w));
         out
     });
+}
+
+/// Target backend row shared by creation modals (`N`/`n`/`o`, `^N`, `f`, `H`).
+pub(super) fn backend_line(kind: aca_core::backend::Kind, w: usize) -> Line<'static> {
+    let label = t!("后端", "backend");
+    let lab = Span::styled(format!("{label}{}", " ".repeat(7usize.saturating_sub(label.width()).max(2))), dim());
+    let style = if crate::host::adapter(kind).accent_badge() {
+        theme::accent().add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    };
+    spread(vec![lab, Span::styled(kind.as_str().to_string(), style)], vec![Span::styled(t!("^B 切换", "^B switch"), dim())], w)
 }
 
 #[cfg(test)]
@@ -621,7 +630,7 @@ mod tests {
         // Name it first: prefilled with the default, Enter uses it as is (not locked)
         assert!(app.job.is_none() && app.typing());
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.job, Some(Job::Fork { t: target("闲"), title: None }));
+        assert_eq!(app.job, Some(Job::Fork { t: target("闲"), title: None, backend: None }));
         let job = app.take_job().unwrap();
         assert_eq!(app.busy.as_deref(), Some("正在分叉「闲」…"));
         // The fork goes last in the group, the highlight follows it

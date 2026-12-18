@@ -146,7 +146,7 @@ impl Draft {
             default_model: None,
             model_override: None,
             model_agent: String::new(),
-            backend: s.and_then(|s| s.backend.or(s.last_backend)),
+            backend: None,
         }
     }
 
@@ -155,9 +155,9 @@ impl Draft {
         self.backend.unwrap_or_else(crate::data::default_new_backend)
     }
 
-    /// Cycle target backend via the active adapter (`^B`).
+    /// Cycle target backend for creation (`^B`).
     pub fn toggle_backend(&mut self) {
-        self.backend = Some(crate::host::adapter(self.effective_backend()).next_create_backend());
+        self.backend = Some(crate::host::next_create_backend(self.effective_backend()));
     }
 
     /// `^N`: go into the named group, picking from its default directory (the input box holds it; fzf has no query while the path is
@@ -559,6 +559,8 @@ pub struct DirPick {
     pub rows: Vec<DirRow>,
     /// What's being created ("Claude·main"); empty = the default tool
     pub what: String,
+    /// Target backend name shown in the fzf header when non-empty (e.g. "tern" / "tmux")
+    pub backend: String,
     /// The query made from the path edited in the input box
     pub query: String,
     /// Terminal size: big enough gets the desktop layout (preview on the right), otherwise the phone layout
@@ -633,6 +635,7 @@ impl DirPick {
 
     fn args(&self) -> Vec<String> {
         let what = if self.what.is_empty() { t!("会话", " session").to_string() } else { format!(" {}", self.what) };
+        let via = if self.backend.is_empty() { String::new() } else { format!(" · {}", self.backend) };
         let mut a: Vec<String> = [
             "--ansi",
             "--delimiter=\t",
@@ -654,7 +657,7 @@ impl DirPick {
             a.extend([
                 "--style=full:rounded".into(),
                 "--margin=1,2".into(),
-                tr!("--input-label= 新建{what} ", "--input-label= New{what} "),
+                tr!("--input-label= 新建{what}{via} ", "--input-label= New{what}{via} "),
                 format!("--preview={PREVIEW}"),
                 // Hide the preview window below 40 columns
                 "--preview-window=right,40%,<40(hidden)".into(),
@@ -667,7 +670,7 @@ impl DirPick {
                 "--no-scrollbar".into(),
                 "--info=inline-right".into(),
                 "--border=top".into(),
-                tr!("--border-label= 新建{what} ", "--border-label= New{what} "),
+                tr!("--border-label= 新建{what}{via} ", "--border-label= New{what}{via} "),
                 "--border-label-pos=2".into(),
                 "--footer-border=line".into(),
                 r"--bind=focus:transform-footer(printf '%s' {3} | tr '\037' '\n')".into(),
@@ -861,10 +864,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
         std::fs::create_dir_all(&req.dir).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", tilde(&req.dir)))?;
     }
     let store = Store::open_scoped()?;
-    let target_backend = req.backend.or_else(|| {
-        let def = crate::data::default_new_backend();
-        (def != aca_core::backend::current_kind()).then_some(def)
-    });
+    let target_backend = Some(resolved_backend(req.backend));
     if let Some(agent) = router {
         let scratch = crate::groups::scratch(&store).unwrap_or_default();
         // The scratch group's router is the desk: it has a name and a brief of its own
@@ -914,9 +914,22 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
     Ok(Created { id: s.id, unsaid: None })
 }
 
-/// Start a registered session (⏎ after stopping it with D): if the pane is still there, start in place, continuing the old conversation
+/// Resolves an optional creation override against the active host's default backend.
+pub fn resolved_backend(override_kind: Option<aca_core::backend::Kind>) -> aca_core::backend::Kind {
+    override_kind.unwrap_or_else(crate::data::default_new_backend)
+}
+
+/// Target backend when starting an existing stopped/historical session: its recorded backend, else the active host's default.
+pub fn start_backend_for(id: &str) -> aca_core::backend::Kind {
+    aca_core::runtime::load(id)
+        .backend
+        .and_then(|b| aca_core::backend::Kind::parse(&b.kind))
+        .unwrap_or_else(crate::data::default_new_backend)
+}
+
+/// Start a registered session (⏎ / ^Z / undo): resumes on its recorded backend when known, else the active host's default.
 pub fn start(id: &str) -> Result<(), String> {
-    start_on(id, None)
+    start_on(id, Some(start_backend_for(id)))
 }
 
 /// Start a registered session on an explicit target backend when given (or the default backend when None).
@@ -1066,6 +1079,7 @@ mod tests {
                 row("~", '↗', "~", true, &[]),
             ],
             what: "Claude·甲".into(),
+            backend: String::new(),
             query: String::new(),
             width,
             height,
@@ -1120,6 +1134,11 @@ mod tests {
         let mut plain = pick(40, 16);
         plain.what.clear();
         assert!(plain.args().contains(&"--border-label= 新建会话 ".to_string()));
+        plain.backend = "tern".into();
+        assert!(plain.args().contains(&"--border-label= 新建会话 · tern ".to_string()));
+        let mut desk_via = pick(120, 30);
+        desk_via.backend = "tmux".into();
+        assert!(desk_via.args().contains(&"--input-label= 新建 Claude·甲 · tmux ".to_string()));
     }
 
     #[test]
