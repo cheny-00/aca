@@ -234,6 +234,11 @@ pub trait Agent: Sync {
         true
     }
 
+    /// Check the verified composer for unsent text, preserving ANSI styling for placeholders.
+    fn composer_draft(&self, lines: &[String]) -> Option<bool> {
+        self.prompt_mark().and_then(|mark| crate::screen::draft(mark, lines))
+    }
+
     /// Reject unsafe restart arguments before attaching to a live process.
     fn validate_adoption(&self, _tool: &Tool, _session: &Session, _live: &Live, _argv: &[String]) -> Res<()> {
         Ok(())

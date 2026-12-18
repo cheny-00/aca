@@ -337,11 +337,46 @@ impl Agent for Agy {
     }
 
     fn composer_visible(&self, lines: &[String]) -> bool {
-        // The same '>' selects options in permission prompts. Require the known composer footer.
-        let mut rows = lines.iter().rev().map(|l| l.trim()).filter(|l| !l.is_empty());
-        rows.next() == Some("? for shortcuts")
-            && rows.next() == Some(">")
-            && !rows.take(8).any(|l| l.to_ascii_lowercase().contains("esc to cancel") || l.contains("Run this command?"))
+        // The same '>' selects options in permission prompts. Only accept a single input row.
+        let mut rows = lines.iter().rev().map(|l| l.trim()).skip_while(|l| l.is_empty());
+        let Some(footer) = rows.next() else { return false };
+        let Some(status) = footer.strip_prefix("? for shortcuts") else { return false };
+        if !status.is_empty() && !status.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let bar = |l: &str| l.starts_with("───") && l.ends_with('─') && l.chars().filter(|&c| c == '─').count() * 2 > l.chars().count();
+        let visible = match rows.next() {
+            Some(">") => status.is_empty(),
+            Some(bottom) if bar(bottom) => rows.next().is_some_and(|l| l.starts_with('>')) && rows.next().is_some_and(bar),
+            _ => false,
+        };
+        let busy = |l: &str| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("esc to cancel") || lower.contains("esc to interrupt") || l.contains("Run this command?")
+        };
+        visible && !busy(footer) && !rows.filter(|l| !l.is_empty()).take(8).any(busy)
+    }
+
+    fn composer_draft(&self, lines: &[String]) -> Option<bool> {
+        // agy paints mode hints with a foreground color rather than SGR dim.
+        let line = lines.iter().rev().find(|l| crate::screen::plain(l).trim_start().starts_with('>'))?;
+        let plain = crate::screen::plain(line);
+        let text = plain.trim_start().strip_prefix('>')?.trim();
+        let hint = text.strip_suffix(" (shift+tab to cycle)");
+        if !matches!(
+            hint,
+            Some(
+                "Auto mode: edits & safe commands auto-approved"
+                    | "Plan mode: research & plan only"
+                    | "Accept-edits mode: file edits auto-approved"
+                    | "Best-of-N mode: parallel arms, /model to pick models"
+            )
+        ) {
+            return Some(!text.is_empty());
+        }
+        let (prefix, _) = line.split_once('>')?.1.split_once(text)?;
+        let painted = prefix.rsplit_once("\x1b[").is_some_and(|(_, sgr)| sgr.ends_with('m') && sgr.contains("38;"));
+        Some(!painted)
     }
 
     fn validate_adoption(&self, tool: &Tool, s: &Session, live: &Live, argv: &[String]) -> Res<()> {
@@ -737,6 +772,28 @@ mod tests {
         state["conversation_id"] = json!("c2");
         state["agent_state"] = json!("idle");
         assert_eq!(redraw(&mut r, &home, &state.to_string())[0].0, "conversation.changed");
+    }
+
+    #[test]
+    fn agy_accepts_only_an_idle_frame_and_a_blank_or_painted_mode_hint() {
+        let visible = |rows: &[&str]| Agy.composer_visible(&strings(rows));
+        let bar = "──────────────────";
+        let footer = "? for shortcuts   auto · Gemini";
+        assert!(visible(&[bar, ">", bar, footer, ""]));
+        assert!(!visible(&[">", bar, footer]));
+        assert!(!visible(&[bar, ">", "", bar, footer]));
+        assert!(!visible(&[bar, ">", bar, "? for shortcutsXYZ"]));
+        assert!(!visible(&[bar, ">", bar, footer, "menu"]));
+        assert!(!visible(&["Run this command?", bar, ">", bar, footer]));
+        assert!(!visible(&[bar, ">", bar, "? for shortcuts   esc to interrupt"]));
+
+        let draft = |prompt: &str| Agy.composer_draft(&strings(&[bar, prompt, bar, footer]));
+        let hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+        assert_eq!(draft(">"), Some(false));
+        assert_eq!(draft(&format!(">\x1b[m \x1b[0;38;2;78;101;86m{hint}\x1b[m")), Some(false));
+        assert_eq!(draft(&format!(">\x1b[m {hint}")), Some(true));
+        assert_eq!(draft(&format!("> \x1b[38;5;42m{hint}\x1b[m!")), Some(true));
+        assert_eq!(draft("> \x1b[2munsent\x1b[m"), Some(true));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Reading the screen to tell the state: waiting for you (with the question it asks) or running (with seconds run so far).
-//! Each tool's screen looks different, and how to read it lives in its own `agent/<name>.rs`; this file only has the shared
-//! result type, the spinner character in the pane title, and the numbered-option prompts any tool can show ([`gate`]).
+//! Each tool's screen looks different, and how to read it lives in its own `agent/<name>.rs`; this file has the shared
+//! result type, ANSI draft detection, the spinner character in the pane title, and the numbered-option prompts any tool can show ([`gate`]).
 //!
 //! Hooks know things more precisely, but there are two things Claude's hooks don't know: pressing Esc to interrupt sends
 //! no event, and neither does approving a permission prompt. Both show on the screen, so the list goes by the screen, and
@@ -32,6 +32,78 @@ pub enum Seen {
 
 pub fn spinning(pane_title: &str) -> bool {
     pane_title.chars().next().is_some_and(|c| SPINNER.contains(c))
+}
+
+/// Whether the input box has unsent text of yours: find the last line starting with `mark` (that's the input box) and look
+/// for non-gray (dim) text after the mark. Both tools' hints (`Try "…"`, `Ask Codex to do anything`) are gray (tested
+/// 2026-10-08). None = no input box found on the screen
+pub fn draft(mark: char, lines: &[String]) -> Option<bool> {
+    let line = lines.iter().rev().find(|l| plain(l).trim_start().starts_with(mark))?;
+    let mut dim = false;
+    let mut seen_mark = false;
+    let mut cs = line.chars().peekable();
+    while let Some(c) = cs.next() {
+        if c == '\x1b' {
+            if cs.peek() == Some(&'[') {
+                cs.next();
+                let mut seq = String::new();
+                for d in cs.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        if d == 'm' {
+                            dim = sgr_dim(&seq, dim);
+                        }
+                        break;
+                    }
+                    seq.push(d);
+                }
+            }
+            continue;
+        }
+        if !seen_mark {
+            seen_mark = c == mark;
+            continue;
+        }
+        if !c.is_whitespace() && !dim {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Strips colors
+pub(crate) fn plain(line: &str) -> String {
+    let mut out = String::new();
+    let mut cs = line.chars().peekable();
+    while let Some(c) = cs.next() {
+        if c == '\x1b' && cs.peek() == Some(&'[') {
+            cs.next();
+            for d in cs.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Whether it's still gray after one SGR (the part inside `ESC[…m`): 2 is gray, 0 / 22 / empty cancel it; what follows 38
+/// or 48 is a color, skipped
+fn sgr_dim(seq: &str, mut dim: bool) -> bool {
+    let ps: Vec<&str> = seq.split(';').collect();
+    let mut i = 0;
+    while i < ps.len() {
+        match ps[i] {
+            "" | "0" | "22" => dim = false,
+            "2" => dim = true,
+            "38" | "48" | "58" => i += if ps.get(i + 1) == Some(&"5") { 2 } else { 4 },
+            _ => {}
+        }
+        i += 1;
+    }
+    dim
 }
 
 /// A prompt recognized only from the screen (the gates at startup)
@@ -86,6 +158,13 @@ pub(crate) fn gate_keys(g: &Gate, n: usize) -> Vec<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sgr_turns_dim_on_and_off() {
+        assert!(sgr_dim("2", false) && sgr_dim("1;2", false) && !sgr_dim("0", true) && !sgr_dim("22", true) && !sgr_dim("", true));
+        assert!(!sgr_dim("38;5;2", false) && sgr_dim("38;5;8;2", false));
+        assert_eq!(plain("\x1b[1m›\x1b[0m hi"), "› hi");
+    }
 
     #[test]
     fn a_spinner_at_the_start_of_the_pane_title_means_working() {

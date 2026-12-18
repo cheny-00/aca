@@ -309,6 +309,35 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 #[test]
+fn agy_sessions_receive_each_others_messages_in_tern() {
+    let Some(lab) = Lab::new("agy") else { return };
+    let proj = lab.home.join("proj");
+    let script = lab.home.join("agent.sh");
+    let config = format!("[tools.fake]\nkind = \"agy\"\ncmd = [\"/bin/sh\", \"{}\"]\n", script.display());
+    std::fs::write(lab.home.join("config/config.toml"), config).unwrap();
+    std::fs::write(
+        script,
+        "#!/bin/sh\nprintf '──────────────────────\\n\\033[0;38;2;126;86;12m>\\033[m \\033[0;38;2;78;101;86m\
+         Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\\033[m\\n\
+         ──────────── ctx 10%% ──\\n? for shortcuts        auto · Gemini\\n'\nexec cat > typed-$ACA_SESSION_ID\n",
+    )
+    .unwrap();
+    let start = || lab.aca(&["new", "fake", proj.to_str().unwrap()]);
+    let (a, b) = (start(), start());
+    lab.focus_observer();
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        wait_for("agy composer", || lab.aca(&["screen", to]).contains("? for shortcuts"));
+        let msg = format!("hello from {from}");
+        let out = lab.aca_with(&[("ACA_SESSION_ID", from)], &["msg", to, &msg]);
+        assert!(out.status.success(), "{out:?}");
+        wait_for("incoming message and Enter", || lab.lines(&format!("typed-{to}")).contains(&msg));
+        let mail = lab.aca_json(&["inbox", to, "--json"]);
+        assert_eq!(mail[0]["from"], from.as_str());
+        assert_eq!(mail[0]["stage"], "unconfirmed");
+    }
+}
+
+#[test]
 fn a_session_runs_in_a_tab_of_its_groups_tern_session_and_goes_with_rm() {
     let Some(lab) = Lab::new("a") else { return };
     let proj = lab.home.join("proj");
