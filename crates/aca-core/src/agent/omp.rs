@@ -62,6 +62,7 @@ fn plan(tool: &Tool, s: &Session, how: &How, ext: &str, mcp: Option<&str>) -> Ve
     if let Some(dir) = mcp {
         a(&["-e", dir]);
     }
+    argv.extend(tool.bindings.skill_dirs.iter().map(|dir| format!("--skill={dir}")));
     argv.extend(super::extra(tool, s));
     argv
 }
@@ -162,7 +163,7 @@ impl Agent for Omp {
 
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>> {
         let ext = super::hook_file("omp.ts", EXTENSION)?;
-        let mcp = mcp_dir(aca, &tool.mcp)?;
+        let mcp = mcp_dir(aca, &tool.bindings.mcp)?;
         Ok(plan(tool, s, how, &ext.to_string_lossy(), mcp.as_deref().map(|d| d.to_str().unwrap_or_default())))
     }
 
@@ -182,13 +183,14 @@ impl Agent for Omp {
         (!r.hook_title.is_empty()).then(|| r.hook_title.clone()).or_else(|| pane_title(pane, &r.cwd))
     }
 
-    fn live(&self, _pid: u32, _home: Option<&str>, argv: &[String], _ours: &dyn Fn(&str) -> bool) -> Live {
+    fn live(&self, _pid: u32, _home: Option<&str>, argv: &[String], ours: &dyn Fn(&str) -> bool) -> Live {
+        let argv = super::skill_options(argv);
         let value = |flags: &[&str]| {
             let at = argv.iter().position(|a| flags.contains(&a.as_str()))?;
             argv.get(at + 1).filter(|v| uuid(v)).cloned()
         };
         let conv = value(&["--session-id"]).or_else(|| value(&["-r", "--resume", "--session", "--restore"])).unwrap_or_default();
-        Live { conv, args: super::carry(argv, not_carried), ..Default::default() }
+        Live { conv, args: super::carry_skills(argv, ours, not_carried), ..Default::default() }
     }
 
     fn last_reply(&self, r: &Run) -> Option<String> {

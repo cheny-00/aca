@@ -6,7 +6,7 @@
 
 use aca_core::answer::Unanswered;
 use aca_core::session::{self, HistoryMode, ToHistoryOutcome, Unsent};
-use aca_core::store::Store;
+use aca_core::store::{GroupMounts, Store};
 use aca_core::{t, tr};
 use aca_records::agent::Agent;
 
@@ -53,6 +53,8 @@ pub enum Job {
     Fork { t: Target, title: Option<String>, backend: Option<aca_core::backend::Kind> },
     /// M: attach / detach project-level MCPs (writes .mcp.json under dir); dir is the registered directory, tidied up afterwards
     Mcp { t: Target, dir: String, on: Vec<String>, off: Vec<String> },
+    GroupMounts { group: String, before: GroupMounts, after: GroupMounts },
+    SessionMcpOff { session: String, server: String, off: bool },
     ToHistory { t: Target, mode: HistoryMode },
     AutoHistory { ts: Vec<Target>, after: u64 },
     FromHistory { entries: Vec<(Target, bool, String)> },
@@ -205,6 +207,8 @@ impl Job {
             | Job::Start { .. }
             | Job::PutBack { .. }
             | Job::DropHistory { .. }
+            | Job::GroupMounts { .. }
+            | Job::SessionMcpOff { .. }
             | Job::Group(_)
             | Job::Plugins(_)
             | Job::Task(_)
@@ -231,6 +235,8 @@ impl Job {
             Job::AutoHistory { ts, .. } => tr!("正在将 {} 个会话移入历史…", "moving {} sessions to History…", ts.len()),
             Job::FromHistory { entries } => tr!("正在恢复 {} 个会话…", "restoring {} sessions…", entries.len()),
             Job::GroupRestore(snapshot) => tr!("正在恢复分组 {}…", "restoring group {}…", snapshot.group),
+            Job::GroupMounts { group, .. } => tr!("正在修改分组 {group} 的挂载…", "changing mounts in {group}…"),
+            Job::SessionMcpOff { server, .. } => tr!("正在修改会话 MCP {server}…", "changing session MCP {server}…"),
             Job::Remove { t, pane: Some(_) } => tr!("正在关闭「{}」…", "closing “{}”…", short(&t.title)),
             Job::ToHistory { t, .. } | Job::Remove { t, pane: None } => tr!("正在删除「{}」…", "deleting “{}”…", short(&t.title)),
             Job::Order { t, .. } => tr!("正在移动「{}」…", "moving “{}”…", short(&t.title)),
@@ -251,6 +257,7 @@ impl Job {
                 let n = jobs.len();
                 match jobs.first() {
                     Some(Job::Plugins(a)) => a.doing(),
+                    Some(Job::SessionMcpOff { .. }) => tr!("正在修改 MCP…", "changing MCPs…"),
                     Some(Job::ToHistory { .. } | Job::Remove { .. }) => tr!("正在删除 {n} 个…", "deleting {n}…"),
                     Some(Job::PutBack { .. }) => tr!("正在恢复 {n} 个…", "restoring {n}…"),
                     Some(Job::DropHistory { .. }) => tr!("正在移除 {n} 个历史登记…", "removing {n} from History…"),
@@ -288,6 +295,7 @@ pub fn many_msg(jobs: &[Job], outs: &[Outcome]) -> String {
     let mut msg = match jobs.first() {
         Some(Job::Plugins(crate::plugins::Act::Enable(_, on))) if n == 0 => return crate::channels::switched(*on),
         Some(Job::Plugins(_)) => tr!("已修改 {ok} 个插件", "changed {ok} plugins"),
+        Some(Job::SessionMcpOff { .. }) => tr!("已修改 MCP · Codex 重启后生效", "MCPs changed · Codex picks it up after a restart"),
         Some(Job::Stop { .. }) => tr!("已停止 {ok} 个", "stopped {ok}"),
         Some(Job::PutBack { .. }) => tr!("已将 {ok} 个放回主列表", "restored {ok} to the main list"),
         Some(Job::DropHistory { .. }) => tr!("已移除 {ok} 个历史登记", "removed {ok} from History"),
@@ -426,6 +434,20 @@ pub fn run(job: &Job) -> Outcome {
             }
         }
         Job::Mcp { dir, on, off, .. } => crate::mcp::apply(dir, on, off),
+        Job::GroupMounts { group, before, after } => match store.group_set_mounts(group, before, after) {
+            Ok(()) => Outcome::Done(tr!("已修改分组 {group} 的挂载", "changed mounts in group {group}")),
+            Err(e) => Outcome::Failed(e),
+        },
+        Job::SessionMcpOff { session, server, off } => match store.get(session).and_then(|s| {
+            if s.id != *session {
+                return Err(tr!("没有会话 {session}", "no session {session}"));
+            }
+            aca_core::gateway::set_session_off(session, server, *off)
+        }) {
+            Ok(was_off) if was_off == *off => Outcome::Done(String::new()),
+            Ok(_) => Outcome::Done(tr!("已修改 · Codex 重启后生效", "changed · Codex picks it up after a restart")),
+            Err(e) => Outcome::Failed(e),
+        },
         Job::ToHistory { t, mode } => {
             let result = move_to_history(&store, &cfg, &t.id, *mode);
             history_result(*mode, [(t, result)])
@@ -458,7 +480,12 @@ pub fn run(job: &Job) -> Outcome {
             Outcome::Done(msg)
         }
         Job::GroupRestore(snapshot) => match crate::groups::restore(&store, snapshot) {
-            Ok(msg) => Outcome::Done(msg),
+            Ok(msg) => {
+                if let Ok(path) = crate::groups::group_undo_path(&snapshot.undo_key) {
+                    let _ = std::fs::remove_file(path);
+                }
+                Outcome::Done(msg)
+            }
             Err(e) => Outcome::Failed(tr!("恢复失败:{e}", "restore failed: {e}")),
         },
         Job::Remove { t, pane } => match crate::create::remove(t, pane.as_deref()) {
@@ -618,7 +645,9 @@ fn many(jobs: &[Job]) -> Outcome {
         return history_result(HistoryMode::Manual, results);
     }
     // Plugin switches share the registry and plugins.toml, so write them in order.
-    if jobs.iter().any(|j| matches!(j, Job::Move { .. } | Job::Plugins(_) | Job::PutBack { .. } | Job::DropHistory { .. })) {
+    if jobs.iter().any(|j| {
+        matches!(j, Job::Move { .. } | Job::Plugins(_) | Job::PutBack { .. } | Job::DropHistory { .. } | Job::SessionMcpOff { .. })
+    }) {
         return Outcome::Many(jobs.iter().map(run).collect());
     }
     Outcome::Many(std::thread::scope(|sc| {
@@ -646,28 +675,39 @@ fn restore(store: &Store, item: &aca_core::trash::Item, _start: &[String]) -> Ou
         }
         return Outcome::Done(tr!("已恢复{what}", "restored {what}"));
     }
-    for g in &item.groups {
-        if had.contains(&g.path) {
-            continue;
-        }
-        if let Err(e) = store.group_create(&g.path, "") {
-            return Outcome::Failed(tr!("恢复失败:{e}", "restore failed: {e}"));
-        }
-        let _ = store.group_order(&g.path, g.order);
-        // If the directory became another group's default meanwhile: don't take it
-        if !g.dir.is_empty() {
-            let _ = store.group_set_dir(&g.path, &g.dir);
+    let mut conflicts = vec![];
+    if !item.groups.is_empty() {
+        let groups: Vec<_> = item
+            .groups
+            .iter()
+            .map(|g| aca_core::store::GroupRestoreSpec { path: g.path.clone(), order: g.order, dir: g.dir.clone(), mounts: g.mounts.clone() })
+            .collect();
+        match store.group_restore_atomic(item.op_id.as_deref().unwrap_or(&item.id), &groups) {
+            Ok(report) => {
+                conflicts = report.conflicts;
+                if let Some(first) = item.groups.first() {
+                    session::notify_mount_change(session::MountChange::GroupChanged { group: first.path.clone() });
+                }
+            }
+            Err(e) => return Outcome::Failed(tr!("恢复分组失败：{e}", "group restore failed: {e}")),
         }
     }
     // The notes deleted along with it are back in their notebooks, beside any written there meanwhile. An entry from before
     // notebooks carries the group's one note as text: it becomes a note (once: bringing back may be tried again)
-    let _ = store.notes_unbin_with(&item.id);
+    if let Err(e) = store.notes_unbin_with(&item.id) {
+        return Outcome::Failed(tr!("恢复笔记失败：{e}", "note restore failed: {e}"));
+    }
     for g in item.groups.iter().filter(|g| !g.note.trim().is_empty()) {
         if !store.notes_in(&g.path).is_ok_and(|v| v.iter().any(|n| n.text == g.note)) {
             let _ = store.note_add(&g.path, &g.note, "");
         }
     }
-    Outcome::Done(tr!("已恢复{}", "restored {}", item.name()))
+    let mut msg = tr!("已恢复{}", "restored {}", item.name());
+    if !conflicts.is_empty() {
+        let names = conflicts.join(", ");
+        msg += &tr!(" · 同名分组已存在，保留现有挂载：{names}", " · kept current mounts of recreated groups: {names}");
+    }
+    Outcome::Done(msg)
 }
 
 /// Renumber ids in the given order (1, 2, 3...): order within a group and the order of groups are both kept this way
@@ -898,7 +938,14 @@ mod tests {
         let store = Store::memory();
         store.group_create("fun/x", "").unwrap();
         store.note_add("fun", "整体的想法", "").unwrap();
-        let rec = |path: &str, note: &str| GroupRec { path: path.into(), order: 1, dir: String::new(), space: None, note: note.into() };
+        let rec = |path: &str, note: &str| GroupRec {
+            path: path.into(),
+            order: 1,
+            dir: String::new(),
+            space: None,
+            note: note.into(),
+            mounts: Default::default(),
+        };
         // The entry of an older version carries the one note a group had as text (here: fun/x's)
         let item =
             Item { id: "x1".into(), group: "fun".into(), groups: vec![rec("fun", ""), rec("fun/x", "旧版的便签")], ..Item::default() };
@@ -1116,7 +1163,7 @@ mod legacy_tests {
     }
 
     fn item(id: &str, at: u64, group: &str, sessions: Vec<Gone>) -> Item {
-        Item { id: id.into(), at, profile: "default".into(), group: group.into(), groups: vec![], sessions, note: None }
+        Item { id: id.into(), at, profile: "default".into(), group: group.into(), sessions, ..Default::default() }
     }
 
     fn temp(name: &str) -> PathBuf {

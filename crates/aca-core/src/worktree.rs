@@ -31,6 +31,22 @@ fn git(dir: &Path, args: &[&str]) -> Res<String> {
     }
 }
 
+/// Resolve this worktree, keeping linked checkouts separate even when they share a git directory.
+pub fn worktree_root(dir: &Path) -> Res<PathBuf> {
+    let inaccessible = |e| tr!("无法访问 {}:{e}", "can't access {}: {e}", dir.display());
+    dir.read_dir().map_err(inaccessible)?;
+    // Listing a directory alone does not check permission to traverse it.
+    dir.join(".").metadata().map_err(inaccessible)?;
+    let dir = dir.canonicalize().map_err(inaccessible)?;
+    match git(&dir, &["rev-parse", "--show-toplevel"]) {
+        Ok(root) => Path::new(&root).canonicalize().map_err(|e| tr!("无法访问 {root}:{e}", "can't access {root}: {e}")),
+        Err(e) if crate::sandbox::holding(&crate::config::load(), &dir).is_some() || dir.ancestors().any(|p| p.join(".git").exists()) => {
+            Err(tr!("无法确定 {} 的工作树根目录:{e}", "can't determine the worktree root of {}: {e}", dir.display()))
+        }
+        Err(_) => Ok(dir),
+    }
+}
+
 /// The main repository's root (found from inside a worktree too), git's common directory, and this directory's position relative
 /// to its working tree
 fn repo(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
@@ -113,6 +129,36 @@ pub fn note(dir: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::i18n::{self, Lang};
+
+    #[test]
+    fn worktree_root_keeps_linked_checkouts_separate_and_requires_a_local_directory() {
+        let tmp = std::env::temp_dir().join(format!("aca-worktree-root-{}", crate::paths::short_id()));
+        assert!(worktree_root(&tmp).is_err());
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = tmp.canonicalize().unwrap();
+        assert_eq!(worktree_root(&tmp).unwrap(), tmp);
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&tmp)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init", "-q"]);
+        run(&["commit", "-qm", "base", "--allow-empty"]);
+        run(&["worktree", "add", "-q", "--detach", "linked"]);
+        let linked = tmp.join("linked");
+        std::fs::create_dir(linked.join("sub")).unwrap();
+        std::os::unix::fs::symlink(linked.join("sub"), tmp.join("alias")).unwrap();
+        assert_eq!(worktree_root(&tmp.join("alias")).unwrap(), linked);
+        assert_eq!(worktree_root(&tmp).unwrap(), tmp);
+        assert!(worktree_root(&linked.join(".git")).is_err());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn a_directory_outside_git_is_told_in_the_interface_language() {

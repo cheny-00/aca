@@ -20,8 +20,7 @@
 //! - `l` shows its log (event hook output)
 //!
 //! Install, update, remove, on / off run in the background (`Job::Plugins`, see `aca_core::plugin`); the page reloads when done.
-//! The bottom flags which open sessions started with something different from now (need a restart to pick it up, see
-//! `mount::stale`): "takes effect after a restart" is said only here, not elsewhere (section titles, done messages).
+//! The footer combines static mount changes with the gateway's per-session refresh hints.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -127,7 +126,7 @@ pub fn load() -> Vec<Row> {
     // aca was just upgraded: swap the bundled ones for the new ones first, so this page lists what's current
     plugin::first_party::refresh();
     let owner = aca_core::store::Store::open_scoped().is_ok_and(|s| s.is_owner());
-    let (problems, now) = (if owner { plugin::health::problems() } else { vec![] }, aca_core::paths::now());
+    let (problems, now) = (if owner { aca_core::gateway::all_health_problems() } else { vec![] }, aca_core::paths::now());
     plugin::registry()
         .into_iter()
         .map(|e| {
@@ -137,7 +136,8 @@ pub fn load() -> Vec<Row> {
                 plugin::user::SOURCE => Origin::Mine,
                 _ => Origin::Git,
             };
-            let mut r = Row { id: e.id.clone(), enabled: e.enabled, from, path: e.path.clone(), ..Default::default() };
+            let alerts = problems.iter().filter(|p| p.plugin == e.id).map(|p| p.text(now)).collect();
+            let mut r = Row { id: e.id.clone(), enabled: e.enabled, from, path: e.path.clone(), alerts, ..Default::default() };
             match plugin::read_manifest(Path::new(&e.path)) {
                 Ok((m, _)) => {
                     if owner && e.id == aca_core::gateway::PLUGIN {
@@ -148,7 +148,6 @@ pub fn load() -> Vec<Row> {
                         .iter()
                         .map(|s| format!("{} {}", s.id.rsplit_once('.').map_or(s.id.as_str(), |(_, run)| run), s.state()))
                         .collect();
-                    r.alerts = problems.iter().filter(|p| p.plugin == e.id).map(|p| p.text(now)).collect();
                     (r.name, r.version, r.description) = (m.name, m.version, m.description);
                     if from == Origin::Mine && r.description.is_empty() {
                         r.description = t!("你自己写的命令、窗格、视图", "commands, panes and views you write yourself").into();
@@ -234,7 +233,7 @@ impl Act {
 
 /// What the run loop puts in the background (`Job::Plugins`)
 pub fn job(a: &Act) -> Outcome {
-    match a {
+    let result = match a {
         Act::Install(src) => match plugin::install(src, None) {
             Ok((m, warn)) => {
                 let warn = if warn.is_empty() { String::new() } else { tr!(" · 提醒:{}", " · note: {}", warn.join(t!(";", "; "))) };
@@ -269,7 +268,7 @@ pub fn job(a: &Act) -> Outcome {
             Ok(said) => Outcome::Done(tr!("已修改:{}", "saved: {}", said.join(" · "))),
             Err(e) => Outcome::Failed(tr!("plugins.toml 有问题:{e} · e 再改", "plugins.toml has a problem: {e} · e to fix it")),
         },
-        Act::Tool(id, tool, on) => match plugin::yours::allow(id, tool, *on) {
+        Act::Tool(id, tool, on) => match plugin::yours::allow(id, tool, *on).inspect(|_| aca_core::gateway::notify_tools_changed()) {
             Ok(_) if *on => Outcome::Done(tr!("已将「{}」提供给 agent", "agents get “{}”", called(id, Some(tool)))),
             Ok(_) => Outcome::Done(tr!("已停止向 agent 提供「{}」", "agents no longer get “{}”", called(id, Some(tool)))),
             Err(e) => Outcome::Failed(e),
@@ -290,7 +289,14 @@ pub fn job(a: &Act) -> Outcome {
             Ok(()) => Outcome::Done(tr!("{label} 已恢复默认", "{label} is back to its default")),
             Err(e) => Outcome::Failed(e),
         },
+    };
+    if !matches!(a, Act::Key(..) | Act::Tool(..))
+        && let Outcome::Done(message) = &result
+        && let Err(err) = aca_core::mount::agy::sync_agy_global_if_bridged()
+    {
+        return Outcome::Failed(tr!("{message} · agy 技能同步失败，{err}", "{message} · agy skill sync failed, {err}"));
     }
+    result
 }
 
 /// The file e opened and its mtime before opening: sync on return only if changed
@@ -329,7 +335,13 @@ pub fn back_from(ed: Edited, fx: &mut Fx) {
     match (mtime(&ed.path) != ed.before, ed.sync) {
         (false, _) => {}
         (true, true) => fx.job = Some(Job::Plugins(Act::AfterEdit)),
-        (true, false) => fx.say(t!("已修改", "saved")),
+        (true, false) => {
+            if ed.path == plugin::user::dir().join(plugin::MANIFEST) {
+                plugin::registry();
+                aca_core::mount::agy::on_plugin_changed();
+            }
+            fx.say(t!("已修改", "saved"));
+        }
     }
 }
 
@@ -373,7 +385,8 @@ pub struct Page {
     typing: Option<String>,
     /// Open sessions that need a restart to pick up plugin changes: titles
     stale: Vec<String>,
-    stale_of: fn() -> Vec<String>,
+    refresh: String,
+    stale_of: fn() -> (Vec<String>, String),
     /// Where plugins.toml doesn't match this machine
     drift: Vec<String>,
     drift_of: fn() -> Vec<String>,
@@ -385,10 +398,19 @@ pub struct Page {
     tall: usize,
 }
 
-/// Open sessions that started with something different from now (titles)
-pub fn stale() -> Vec<String> {
-    let Ok(store) = aca_core::store::Store::open_scoped() else { return vec![] };
-    plugin::mount::stale_in(&store).into_iter().map(|(_, title)| title).collect()
+fn stale() -> (Vec<String>, String) {
+    let Ok(store) = aca_core::store::Store::open_scoped() else { return Default::default() };
+    if !store.is_owner() {
+        return (aca_core::mount::stale_in(&store).into_iter().map(|(_, title)| title).collect(), String::new());
+    }
+    let live = aca_core::gateway::status().ok();
+    let hints = aca_core::gateway::session_refresh_hints(live.as_ref());
+    let titles = hints
+        .iter()
+        .filter(|(_, hint)| hint.restart_reason == Some("mounts_changed"))
+        .map(|(id, _)| store.get(id).ok().map_or_else(|| id.clone(), |s| s.title))
+        .collect();
+    (titles, crate::gwpage::banner(hints.into_iter().filter(|(_, h)| h.restart_reason != Some("mounts_changed"))))
 }
 
 /// What the list and the right-side title call it: the manifest's name; your own one is 「你自己的」 ("Your own")
@@ -442,7 +464,12 @@ impl Page {
         Page::with(load, stale, plugin::drift, crate::plugtune::load)
     }
 
-    pub fn with(load: fn() -> Vec<Row>, stale_of: fn() -> Vec<String>, drift_of: fn() -> Vec<String>, tune: fn(&str) -> Tune) -> Page {
+    pub fn with(
+        load: fn() -> Vec<Row>,
+        stale_of: fn() -> (Vec<String>, String),
+        drift_of: fn() -> Vec<String>,
+        tune: fn(&str) -> Tune,
+    ) -> Page {
         let mut p = Page {
             load,
             rows: vec![],
@@ -452,6 +479,7 @@ impl Page {
             armed: false,
             typing: None,
             stale: vec![],
+            refresh: String::new(),
             stale_of,
             drift: vec![],
             drift_of,
@@ -745,11 +773,18 @@ impl Page {
             )));
         }
         // Plugins changed (on / off, tools for the agent), open sessions need a restart to pick it up: said only here, once, naming which
+        if !self.refresh.is_empty() {
+            out.extend(wrap(&self.refresh));
+        }
         if !self.stale.is_empty() {
             let names: Vec<String> = self.stale.iter().take(3).map(|t| format!("「{t}」")).collect();
             let (n, rest) = (self.stale.len(), self.stale.len().saturating_sub(3));
             let more = if rest > 0 { tr!("等 {n} 个", " and {rest} more") } else { String::new() };
-            out.extend(wrap(&tr!("{}{more}重启后启用新插件", "restart {}{more} to pick up the plugin changes", names.join(t!("", ", ")))));
+            out.extend(wrap(&tr!(
+                "需重启会话 · {}{more}重启后启用新插件",
+                "session restart required · restart {}{more} to pick up the plugin changes",
+                names.join(t!("", ", "))
+            )));
         }
         out
     }
@@ -982,7 +1017,7 @@ impl Overlay for Page {
     fn reload(&mut self) {
         let was = self.cur().map(|r| r.id.clone());
         self.rows = (self.load)();
-        self.stale = (self.stale_of)();
+        (self.stale, self.refresh) = (self.stale_of)();
         self.drift = (self.drift_of)();
         // The highlight follows the same one; if it's gone (just removed) it stays at the same position
         let same = was.and_then(|id| self.rows.iter().position(|r| r.id == id));
@@ -1049,8 +1084,8 @@ mod tests {
         REG.with(|r| r.borrow().clone())
     }
 
-    fn fake_stale() -> Vec<String> {
-        STALE.with(|r| r.borrow().clone())
+    fn fake_stale() -> (Vec<String>, String) {
+        (STALE.with(|r| r.borrow().clone()), String::new())
     }
 
     fn fake_drift() -> Vec<String> {

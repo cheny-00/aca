@@ -435,6 +435,9 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
     let json_out = args.iter().any(|a| a == "--json");
     let kw = args.iter().filter(|a| !a.starts_with('-')).cloned().collect::<Vec<_>>().join(" ");
     let tty = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    if tty && !dry && !list_only {
+        let _ = std::thread::Builder::new().spawn(aca_core::session::maybe_gc);
+    }
 
     if let Some(id) = args.iter().find_map(|a| if a == "--accounts" { Some("") } else { a.strip_prefix("--accounts=") }) {
         if !kw.is_empty() || dry || list_only || json_out {

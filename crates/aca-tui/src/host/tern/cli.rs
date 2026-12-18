@@ -1271,14 +1271,6 @@ fn switch(args: &[String]) -> Res<Value> {
     Ok(json!({ "id": r.id, "title": r.title, "to": done.to, "copied": done.copied, "note": done.note }))
 }
 
-/// Sidebar requests run in separate processes. Only a random handle crosses the CLI boundary.
-fn group_undo_path(key: &str) -> Res<PathBuf> {
-    if key.len() != 36 || !key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        return Err(t!("无效的分组撤销凭据", "invalid group undo token").into());
-    }
-    Ok(paths::state_dir().join("ui/group-undo").join(key))
-}
-
 fn undo_op(store: &Store, item: &str) -> Res<Value> {
     let invalid = || t!("撤销凭据无效或已使用", "invalid or already used undo token").to_string();
     if let Some((id, token)) = item.strip_prefix("history:").and_then(|s| s.split_once(':')) {
@@ -1289,7 +1281,7 @@ fn undo_op(store: &Store, item: &str) -> Res<Value> {
         return Ok(json!({ "msg": tr!("已恢复会话 {id}", "restored session {id}") }));
     }
     let key = item.strip_prefix("group:").ok_or_else(invalid)?;
-    let path = group_undo_path(key)?;
+    let path = crate::groups::group_undo_path(key)?;
     let file = File::open(&path).map_err(|_| invalid())?;
     file.try_lock().map_err(|_| invalid())?;
     if !path.exists() {
@@ -1447,13 +1439,6 @@ fn op(args: &[String]) -> Res<Value> {
             Ok(json!({ "msg": msg, "undo": format!("history:{}:{token}", t.id) }))
         }
         Outcome::GroupDeleted { msg, snapshot } => {
-            let path = group_undo_path(&snapshot.undo_key)?;
-            let text = serde_json::to_string(&(store.caller_id(), &snapshot)).map_err(|e| e.to_string())?;
-            if let Err(e) = paths::write_private(&path, &text) {
-                let restored = crate::groups::restore(&store, &snapshot)
-                    .unwrap_or_else(|error| tr!("恢复分组失败:{error}", "group restore failed: {error}"));
-                return Err(tr!("无法保存撤销凭据:{e} · {restored}", "couldn't save undo token: {e} · {restored}"));
-            }
             Ok(json!({ "msg": msg, "undo": format!("group:{}", snapshot.undo_key) }))
         }
         Outcome::Failed(e) => Err(e),
@@ -1836,11 +1821,21 @@ mod tests {
         let note = store.note_add("work/sub/nested", "original", "").unwrap();
         store.group_set_dir(group, "/tmp").unwrap();
         store.group_order(group, 17).unwrap();
+        store.group_bind_mcp(group, "docs").unwrap();
+        store.group_bind_skill("work/sub/nested", "review").unwrap();
         store.group_set_visibility("work/sub/nested", aca_core::acl::Visibility::Private).unwrap();
         assert!(remove().unwrap_err().contains("private"));
         assert_eq!(store.get("new").unwrap().history, 0);
         assert_eq!(store.notes().unwrap(), std::slice::from_ref(&note));
         store.group_set_visibility("work/sub/nested", aca_core::acl::Visibility::Share).unwrap();
+        let undo_dir = paths::state_dir().join("ui/group-undo");
+        std::fs::create_dir_all(undo_dir.parent().unwrap()).unwrap();
+        std::fs::write(&undo_dir, "blocked").unwrap();
+        assert!(remove().is_err());
+        assert!(store.group_mounts(group).unwrap().mcps.contains("docs"));
+        assert_eq!(store.get("new").unwrap().history, 0);
+        assert_eq!(store.notes().unwrap(), std::slice::from_ref(&note));
+        std::fs::remove_file(undo_dir).unwrap();
         let result = remove().unwrap();
         let item = result["undo"].as_str().unwrap();
         assert!(item.starts_with("group:"));
@@ -1857,6 +1852,8 @@ mod tests {
         assert!(undo(item).is_err());
         let g = store.groups().unwrap().into_iter().find(|g| g.path == group).unwrap();
         assert_eq!((g.order, g.default_path.as_str()), (17, "/tmp"));
+        assert!(store.group_mounts(group).unwrap().mcps.contains("docs"));
+        assert!(store.group_mounts("work/sub/nested").unwrap().skills.contains("review"));
         assert_eq!(store.notes().unwrap(), [note]);
         assert_eq!(store.get("new").unwrap().group, group);
         assert_eq!(store.get("new").unwrap().history, 0);

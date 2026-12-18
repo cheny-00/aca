@@ -73,7 +73,7 @@ if-shell)
     if ! test -f stuck; then rm -f panes; fi ;;
 new-session)
     if test -f fail; then echo "spawn failed" >&2; exit 1; fi
-    touch spawned ;;
+    touch spawned && echo %1 ;;
 esac
 "#;
 

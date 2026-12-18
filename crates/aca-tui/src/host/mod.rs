@@ -493,7 +493,7 @@ fn history_fixture(backend: &str) -> bool {
             "tmux",
             r#"#!/bin/sh
 if test -f "$ACA_HOME/offline"; then echo offline >&2; exit 1; fi
-if test "$3" = new-session; then touch "$ACA_HOME/spawned"; fi
+if test "$3" = new-session; then touch "$ACA_HOME/spawned" && echo %1; fi
 if test -f "$ACA_HOME/live" && test "$3" = list-panes; then cat "$ACA_HOME/live"; fi
 if test "$3" = if-shell || test "$3" = kill-pane; then touch "$ACA_HOME/killed"; fi
 exit 0

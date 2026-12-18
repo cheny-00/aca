@@ -72,7 +72,8 @@ Every section, and where to read more:
 | `[login]` | Which browsers a login link can open in; logging in on another device when you are on SSH | `aca help config` |
 | `[ui]` | Language; order of the `n` menu, and entries hidden from it | `aca help config` |
 | `[sandbox.<name>]` | A cage reached over ssh, with directories of this Mac mounted at the same path; an account bound to it starts only inside | [Accounts](accounts.md#an-account-kept-in-a-sandbox) |
-| `[mcps.<name>]` | Your catalog of MCP servers: attach one to a project with `M`, or serve it to every agent through the gateway plugin | [docs/plugins.md](plugins.md) |
+| `[skills.<name>]` | A local skill or directory of skills | [Skills and MCP servers](#skills-and-mcp-servers) |
+| `[mcps.<name>]` | A server you can share across sessions or attach directly | [Skills and MCP servers](#skills-and-mcp-servers) |
 | `[theme]` `[ime]` `[new_group]` | Theme, input method switching (macOS only), default directory for new groups | Set on the settings page (`Ctrl+S`) |
 
 - `aca help config` shows every setting with an example, and `aca names` the account and tool names you can
@@ -81,3 +82,97 @@ Every section, and where to read more:
   [docs/plugins.md](plugins.md).
 - Environment variables win over the file for one terminal: `ACA_LANG` (`en` / `zh`), `ACA_THEME`, `ACA_IME`.
   `ACA_HOME` moves all of aca's files to another directory, which is handy for trying things out.
+
+## Skills and MCP servers
+
+Suppose the `team` group uses a review checklist and a search server. Install and enable `aca.gateway` for the
+server in this example. Put these two entries in `~/.config/aca/config.toml` and bind them to the group.
+
+```toml
+[skills.review]
+path = "~/skills/review"
+global = false
+agents = ["claude:work", "codex"]
+
+[mcps.search]
+description = "Search this checkout"
+command = "~/bin/search-mcp"
+args = ["--stdio"]
+env = { INDEX_MODE = "local" }
+global = false
+agents = ["claude:work", "codex"]
+via = "auto"
+scope = "project"
+lazy = true
+idle_minutes = 5
+```
+
+```sh
+aca skill bind review team
+aca mcp bind search team
+aca skill sync
+aca show <id> --mounts
+```
+
+Use `aca skill ls` and `aca mcp ls` to see the catalog. Use `unbind` in place of `bind` to remove a binding.
+In the interface, press `M` to change bindings. These changes leave the project's `.mcp.json` alone.
+
+A skill's `path` can point at a directory containing `SKILL.md` and its assets, or a collection of skill
+directories. `aca skill sync` checks the sources and rebuilds managed copies. For MCP, `description` is the
+label, `command` the executable, `args` a list of arguments and `env` a table of strings. A server with
+`url` uses HTTP or SSE. Keep it in the client's native configuration. aca mounts stdio servers only.
+
+### How aca picks a mount
+
+1. **Select it.** `global = true` makes an entry available in every group. With `global = false`, only an
+   explicit binding in the session's exact group counts. A parent group's bindings don't carry over.
+   Omitting `global` works like false for skills. For an unbound MCP with `global` omitted, the old
+   `[plugins."aca.gateway"] settings.servers` list in `plugins.toml` still selects it for the gateway alone.
+   Explicit false overrides that list. In all cases `agents` limits access to the tool or agent kind and,
+   optionally, account (`claude`, `claude:work`, `claude:*`). Empty or omitted allows all supported agents.
+   Routers and the desk use their role-specific plugins.
+2. **Check the definition.** Invalid entries are reported individually. `via = "direct"` conflicts with
+   `lazy = true`, `scope = "project"` and selection solely through the old gateway list.
+3. **Choose one route.** `via = "gateway"` requires the gateway. `"direct"` starts a separate server for
+   each client. The default `"auto"` uses the gateway when enabled and otherwise attaches directly.
+   Project scope, lazy discovery and entries selected only by the old list stay unavailable when the
+   gateway is off. To make a legacy entry direct, remove it from the list and bind it or set `global = true`.
+
+Gateway `scope` is `"shared"` (one process), `"project"` (one per worktree root) or `"session"` (one per
+session). The connected idle limits in minutes default to 10, 5 and 0 respectively. Zero disables the
+connected timeout. `lazy` defaults to false. With a valid cached schema, true lets clients list tools
+without starting the server. See [gateway controls and timeouts](plugins.md#mcp-gateway).
+
+Claude, pi, omp and opencode can refresh a connected gateway's tool list in place. A client stays marked
+as waiting until it fetches the new list. For Codex run `aca restart <id>`. Restart any client after
+a change to skills, direct servers or the relay itself. Check `aca show <id> --mounts` for the reason.
+
+### Upgrading and recovering
+
+aca upgrades `~/.local/share/aca/aca.db` to SQLite schema v8 on open. Back up the database while aca is
+closed before a downgrade. The transactional upgrade keeps existing groups, sessions and v7 History timestamps. It adds
+`groups.mounts` for skill and MCP bindings, `v1_forbidden` to prevent tokenless reconnects after a
+session has used v2 or been released, and `group_restores` to make interrupted restores safe to retry.
+Reopen aca after an interruption. Leave the tables and old `servers` list in place. Session switches in
+`<state>/gateway/off/<id>.json` survive archiving and moves to History. They are removed on `rm` or `release`.
+
+Once a day at most, the interface or a regular CLI command cleans up unreferenced aca copies and staging
+directories at least 30 days old, plus invalid or expired tool schemas. The default `<state>` is
+`~/.local/state/aca`. The sweep leaves source directories and native agent caches alone. If a running
+session has an unknown mount record, restart it to rebuild the record before the next sweep.
+
+- **Codex.** `aca setup` shows the status of each account's `CODEX_HOME/plugins/cache/aca` link to
+  `~/.local/share/aca/codex-plugins`. Launch creates a missing link or repairs a dangling one. For a
+  conflict, inspect and back up the existing file or directory before moving it aside. Relaunch Codex
+  and check the link again. Until then, only MCP servers can be attached there.
+- **Antigravity (agy).** The global bridge is off by default. `aca setup --agy-skills on` adds an
+  `inherits` entry to `~/.gemini/config/skills.json` pointing to `<data_dir>/agy-skills.json`. All agy
+  projects see the index. Only global skills allowing agy without an account restriction and explicitly
+  exported plugin skills qualify. Group bindings and `agy:work` alone never grant global access.
+- **Undo or recover.** Run `aca setup --agy-skills off`. With no subsequent edits aca restores the
+  original bytes or removes the file it created. After unrelated edits it removes just its own entry.
+  A pre-existing reference stays yours. After an interrupted write, retry the desired switch with the
+  same home directories. If aca reports a conflict, back up both `~/.gemini/config/skills.json` and
+  `<state>/setup/agy-skills.json`. Compare the target, `original_bytes_backup` and `inserted_entry_json`
+  before reconciling the entry and retrying `off`. Keep later edits and any user-supplied filters.
+  If the record is damaged, restore a known-good backup of it before retrying.

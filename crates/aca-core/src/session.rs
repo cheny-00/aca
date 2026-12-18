@@ -8,6 +8,8 @@
 //! recreates it and picks up the conversation.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,7 @@ use crate::event;
 use crate::i18n::Tr;
 use crate::paths::{self, Res};
 use crate::proc;
-use crate::runtime::{self, Run};
+use crate::runtime::{self, Attempt, Confirmation, Run};
 use crate::status::{self, State};
 use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
@@ -27,6 +29,157 @@ use crate::{t, tr};
 
 mod history;
 pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, observe_stopped, to_history};
+
+/// Sweep both caches independently. A missing receipt must never make a running copy look unused.
+pub fn run_gc(min_age: Duration) -> Res<(usize, usize)> {
+    use crate::mount::{Catalog, ResolveCtx, resolve};
+    use crate::runtime::MountState;
+
+    if paths::state_dir().is_symlink() || paths::data_dir().is_symlink() {
+        return Ok((0, 0));
+    }
+    let store = Store::open()?;
+    let cfg = crate::config::load_ro()?.unwrap_or_default();
+    let mut catalog = Catalog::from_config(cfg.clone())?;
+    let mut safe = catalog.diagnostics.is_empty() && catalog.entries.iter().all(|e| e.schema >= crate::plugin::SCHEMA);
+    let mut live_refs = vec![];
+    let mut live_keys = HashSet::new();
+    // Include global offerings even when no session currently uses that harness.
+    for &kind in crate::plugin::MCP_AGENTS {
+        let ctx = ResolveCtx { kind, tool: kind, ..Default::default() };
+        live_refs.extend(resolve(&catalog, &ctx).receipt(&catalog, kind, None).artifacts.into_iter().map(|a| a.path));
+    }
+    live_keys.extend(crate::gateway::live_schema_keys(&catalog, &ResolveCtx::default(), &Session::default(), None));
+    for s in store.sessions(true)? {
+        let record = match runtime::load_mount_record(&s.id) {
+            Ok(record) => record,
+            Err(_) => {
+                safe = false;
+                None
+            }
+        };
+        // A pending launch cannot prove what an older, still-running process is using.
+        if s.archived == 0 && s.history == 0 {
+            safe &= match &record {
+                Some(r) => r.pending.is_none() && r.committed.as_ref().is_some_and(|c| c.receipt.state != MountState::Unknown),
+                None => runtime::mount_state(&s.id) == MountState::Legacy,
+            };
+        }
+        if let Some(r) = &record {
+            if let Some(c) = &r.committed
+                && (!c.instance_token.is_empty() || r.pending.is_some())
+            {
+                live_refs.extend(c.receipt.artifacts.iter().map(|a| a.path.clone()));
+            }
+            if let Some(p) = &r.pending {
+                live_refs.extend(p.receipt.artifacts.iter().map(|a| a.path.clone()));
+            }
+        }
+        let kind = agent::tool(&cfg, &s.tool).map(|t| t.kind).unwrap_or_default();
+        let role = store.router_role(&s.id)?;
+        catalog.select_group(&store, &s, role);
+        let ctx = ResolveCtx { kind: &kind, tool: &s.tool, account: &s.account, role, project_root: None };
+        if safe {
+            live_refs.extend(resolve(&catalog, &ctx).receipt(&catalog, &kind, None).artifacts.into_iter().map(|a| a.path));
+        }
+        live_keys.extend(crate::gateway::live_schema_keys(&catalog, &ctx, &s, record.as_ref()));
+    }
+    let mounts = if safe { crate::mount::gc_sweep(&live_refs, min_age) } else { Ok(0) };
+    let schemas = crate::gateway::gc(&live_keys, min_age)?;
+    Ok((mounts?, schemas))
+}
+
+/// Opportunistic daily maintenance. The winner rechecks the stamp under the cross-process lock.
+pub fn maybe_gc() {
+    const DAY: u64 = 86_400;
+    let state = paths::state_dir();
+    let stamp = state.join("gc.stamp");
+    let recent = || {
+        let now = paths::now();
+        fs::read_to_string(&stamp)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .is_some_and(|t| now.saturating_sub(paths::not_future(t, now)) < DAY)
+    };
+    if state.is_symlink() || paths::data_dir().is_symlink() || recent() || fs::create_dir_all(&state).is_err() {
+        return;
+    }
+    let Ok(lock) = fs::File::options().create(true).append(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(state.join("gc.lock"))
+    else {
+        return;
+    };
+    if lock.try_lock().is_ok() && !recent() && run_gc(Duration::from_secs(30 * DAY)).is_ok() {
+        let _ = paths::write_atomic(&stamp, &paths::now().to_string());
+    }
+}
+
+/// Report a successful mutation here, above Store and plugin, after releasing their locks.
+pub enum MountChange {
+    GroupChanged { group: String },
+    PluginChanged { plugin: Option<String> },
+    SessionRevoked { session: String, run_gen: u64, instance_token: String },
+}
+
+/// A stopped or unresponsive gateway must not affect the operation that triggered this.
+pub fn notify_mount_change(change: MountChange) {
+    match change {
+        MountChange::SessionRevoked { session, run_gen, instance_token } => {
+            crate::gateway::revoke(&session, run_gen, &instance_token);
+        }
+        MountChange::GroupChanged { .. } => {
+            let _ = crate::gateway::ctl_within(json!({ "cmd": "changed" }), Duration::from_millis(300));
+        }
+        MountChange::PluginChanged { .. } => {
+            crate::mount::agy::on_plugin_changed();
+            let _ = crate::gateway::ctl_within(json!({ "cmd": "changed" }), Duration::from_millis(300));
+        }
+    }
+}
+
+fn disconnect_legacy(id: &str) {
+    notify_mount_change(MountChange::SessionRevoked { session: id.into(), run_gen: 0, instance_token: String::new() });
+}
+
+fn commit_start(key: &Attempt, id: &str, target: backend::Kind) -> Res<Confirmation> {
+    let previous = runtime::load_mount_record(id)?.and_then(|r| r.committed);
+    let result = key.commit_start(id, backend::of(target).server())?;
+    if result == Confirmation::Committed
+        && let Some(old) = previous.filter(|c| !c.instance_token.is_empty())
+    {
+        notify_mount_change(MountChange::SessionRevoked { session: id.into(), run_gen: old.run_gen, instance_token: old.instance_token });
+    }
+    Ok(result)
+}
+
+fn rollback_start(key: &Attempt, id: &str, store: &Store) -> Res<()> {
+    if key.rollback_start(id, store)? == Confirmation::RolledBack {
+        notify_mount_change(MountChange::SessionRevoked { session: id.into(), run_gen: key.run_gen, instance_token: key.token.clone() });
+    }
+    Ok(())
+}
+
+/// Preserve the generation and receipt for restart and GC, but never revive a stopped token on unarchive.
+fn revoke_mount(id: &str) -> Res<()> {
+    let revoked = runtime::update_mount_record(id, |record| {
+        let mut identities = vec![];
+        if let Some(c) = &mut record.committed
+            && !c.instance_token.is_empty()
+        {
+            identities.push((c.run_gen, std::mem::take(&mut c.instance_token)));
+        }
+        if let Some(p) = record.pending.take() {
+            identities.push((p.run_gen, p.instance_token));
+        }
+        for (run_gen, token) in &identities {
+            crate::gateway::record_revocation(id, *run_gen, token)?;
+        }
+        Ok(identities)
+    })?;
+    for (run_gen, instance_token) in revoked {
+        notify_mount_change(MountChange::SessionRevoked { session: id.into(), run_gen, instance_token });
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct New {
@@ -172,8 +325,15 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
     // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
     let guard = crate::router::lock_shift(&s.id)?;
     store.insert(&s)?;
-    if n.router
-        && let Err(e) = store.claim_router(&s)
+    if n.router {
+        if let Err(e) = store.claim_router(&s) {
+            store.remove(&s.id)?;
+            return Err(e);
+        }
+        notify_mount_change(MountChange::GroupChanged { group: s.group.clone() });
+    }
+    if n.hold
+        && let Err(e) = runtime::record_unlaunched(&s.id, runtime::MountState::Unstarted)
     {
         store.remove(&s.id)?;
         return Err(e);
@@ -206,7 +366,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         return Ok((s, unsaid));
     }
     let target_kind = n.backend.unwrap_or_else(backend::current_kind);
-    match launch_saying_on(store, cfg, &s, None, How::Fresh, say.as_deref(), target_kind) {
+    match launch_saying_on(store, cfg, &s, None, How::Fresh, say.as_deref(), false, target_kind) {
         Ok(said) => {
             drop(guard);
             let unsaid = say.filter(|_| !said).and_then(|text| send_fresh_on(store, cfg, &s.id, &text, Duration::from_secs(60), target_kind).err());
@@ -214,7 +374,9 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         }
         Err(e) => {
             // Undo the registration on failed launch. Leave any worktree and its contents intact.
-            if backend::find_in(target_kind, &s.id).is_none() {
+                    if backend::find_in(target_kind, &s.id).is_none()
+                && runtime::load_mount_record(&s.id).is_ok_and(|m| m.is_none_or(|r| r.pending.is_none() && r.committed.is_none()))
+            {
                 if let Some((old, watch)) = previous
                     && store.undo_task_start(&old, &s.id, watch)?
                 {
@@ -279,7 +441,7 @@ fn inside_record(cfg: &Config, s: &Session, conv: &str, r: &Run) -> Option<Run> 
 
 /// Starts the agent on `target`: in place if there's a pane, otherwise creates a session named after the title
 fn launch_on(store: &Store, cfg: &Config, s: &Session, pane: Option<&Pane>, how: How, target: backend::Kind) -> Res<()> {
-    launch_saying_on(store, cfg, s, pane, how, None, target).map(drop)
+    launch_saying_on(store, cfg, s, pane, how, None, false, target).map(drop)
 }
 
 /// [`backend::elsewhere_for`], looked at twice: a runner another backend recorded counts only while that process still is the
@@ -906,7 +1068,11 @@ fn is_router_shift(store: &Store, cfg: &Config, s: &Session) -> Res<bool> {
 /// Acquires the per-session lifecycle lock on canonical `s.id`, reloads the session inside the lock,
 /// and reports whether it uses Claude router shifts without re-acquiring the lock.
 fn lock_session(store: &Store, cfg: &Config, key: &str) -> Res<(std::fs::File, Session, bool)> {
-    let (guard, s) = lock_registered(store, key)?;
+    let (guard, mut s) = lock_registered(store, key)?;
+    if reconcile_start(store, &s.id)? {
+        // A rollback can have restored the previous conversation.
+        s = store.get(&s.id)?;
+    }
     let router_shift = is_router_shift(store, cfg, &s)?;
     Ok((guard, s, router_shift))
 }
@@ -922,45 +1088,155 @@ fn lock_registered(store: &Store, key: &str) -> Res<(std::fs::File, Session)> {
     Ok((guard, s))
 }
 
-/// Migrates legacy read state (preserving unread deltas), allocates the next `run_gen`, and clears stale per-process
-/// state under a short runtime lock released before spawning any backend or runner process.
-fn prepare_start(id: &str, pane: Option<&Pane>, env: &[(String, String)]) -> Res<(Run, Run)> {
-    let (before, after, ()) = runtime::try_update_with(id, |r| {
-        crate::marks::migrate_run(id, r, pane)?;
-        r.run_gen = r.run_gen.saturating_add(1);
-        r.queue_launch = env.iter().rev().find(|(k, _)| k == "ACA_QUEUE_LAUNCH").map(|(_, v)| v.clone()).unwrap_or_default();
-        r.queue_first_thread.clear();
-        r.queue_binding = None;
-        r.ps = None;
-        r.codex_submit_pid = None;
-        r.clear_error();
-        r.clear_ask();
-        r.bell = false;
-        r.idle_stopped = 0;
-        if r.status == "ended" {
-            r.status = "idle".into();
+/// Called with the lifecycle lock held. A late acknowledgement still owns its pending attempt.
+fn reconcile_start(store: &Store, id: &str) -> Res<bool> {
+    if let Some(p) = runtime::mounts_for_start(id)?.and_then(|r| r.pending) {
+        p.reconcile(store, id, backend::find(id).as_ref())?;
+        if p.attempt().confirmation(id)? == Confirmation::PendingUnconfirmed {
+            return Err(unconfirmed(id));
         }
-        // A previous agy process may have exited mid-turn; its final redraw is not part of this launch.
-        if r.agy.is_some() {
-            r.agy = None;
-            r.agy_quota = None;
-            if matches!(r.status.as_str(), "running" | "waiting") {
-                r.status = "idle".into();
-                r.clear_ask();
-            }
-        }
-        Ok(())
-    })?;
-    Ok((before, after))
+        return Ok(true);
+    }
+    Ok(false)
 }
 
-/// Reverts a failed spawn's `run_gen` and cleared fields if nothing else mutated the state since [`prepare_start`].
-fn rollback_start(id: &str, before: &Run, prepared: &Run) {
-    let _ = runtime::try_update(id, |r| {
-        if r == prepared {
-            *r = before.clone();
+fn unconfirmed(id: &str) -> String {
+    tr!("{id} 的启动尚未确认,请稍后查看状态", "launch of {id} is still unconfirmed, check its status later")
+}
+
+fn stage_run(r: &mut Run, s: &Session, rendered: &crate::launch::Rendered, reset: bool, generation: u64) {
+    r.run_gen = generation;
+    r.mounts.clone_from(&rendered.signature);
+    r.queue_launch = rendered.launch.env.iter().rev().find(|(k, _)| k == "ACA_QUEUE_LAUNCH").map(|(_, v)| v.clone()).unwrap_or_default();
+    r.queue_first_thread.clear();
+    r.queue_binding = None;
+    if let Some(text) = &rendered.launch.handoff {
+        r.user_words = None;
+        r.turn_via.clear();
+        r.bell_via = None;
+        r.router_input = Some((crate::inbox::input_hash(text), crate::inbox::opening_words(&rendered.mail)));
+        r.opening_mail = Some(rendered.mail.iter().map(|m| m.id.clone()).collect());
+        r.tools_listed = false;
+        r.shift.clone_from(&s.conv);
+        r.note_conv(&s.conv);
+        r.transcript.clear();
+        r.status = "idle".into();
+        r.compacting = 0;
+        r.bg = 0;
+        r.started_file.clear();
+        r.started_len = 0;
+        r.turn = 0;
+        r.done = 0;
+        r.peer.clear();
+        r.started = paths::now();
+    } else {
+        if reset {
+            r.conv.clear();
+            r.transcript.clear();
         }
+        if !r.shift.is_empty() {
+            r.shift.clear();
+            r.router_input = None;
+            r.bell_via = None;
+            r.opening_mail = None;
+            r.tools_listed = false;
+            r.user_words = None;
+        }
+    }
+    r.ps = None;
+    r.codex_submit_pid = None;
+    r.clear_error();
+    r.clear_ask();
+    r.bell = false;
+    r.idle_stopped = 0;
+    if r.status == "ended" {
+        r.status = "idle".into();
+    }
+    if r.agy.take().is_some() {
+        r.agy_quota = None;
+        if matches!(r.status.as_str(), "running" | "waiting") {
+            r.status = "idle".into();
+        }
+    }
+}
+
+/// Persist the undo data before either the registry or Run is changed. Neither lock escapes this function.
+pub(crate) fn prepare_start(
+    store: &Store,
+    s: &Session,
+    pane: Option<&Pane>,
+    key: &Attempt,
+    rendered: &crate::launch::Rendered,
+    reset: bool,
+    target: backend::Kind,
+) -> Res<Run> {
+    let id = &s.id;
+    let backend = backend::of(target);
+    let endpoint =
+        if backend.kind() == "tmux" { std::env::var("ACA_TMUX_SOCKET").unwrap_or_default() } else { backend.server().unwrap_or_default() };
+    let lock = runtime::MountLock::acquire(id)?;
+    let mut record = runtime::mounts_for_start(id)?.unwrap_or(runtime::SessionMountRecord { version: 1, ..Default::default() });
+    if record.pending.is_some() || record.committed.as_ref().is_some_and(|c| c.run_gen >= key.run_gen) {
+        return Err(unconfirmed(id));
+    }
+    let conv = if reset || rendered.launch.handoff.is_some() { Some((store.get(id)?.conv, s.conv.clone())) } else { None };
+    // A child can connect as soon as pending is visible, even if the launch later rolls back.
+    store.forbid_v1(id)?;
+    let was_legacy = record.committed.as_ref().is_some_and(|c| c.run_gen == 0);
+    let prepared = runtime::try_update_with(id, |r| {
+        if r.run_gen >= key.run_gen {
+            return Err(unconfirmed(id));
+        }
+        crate::marks::migrate_run(id, r, pane)?;
+        let old = r.clone();
+        stage_run(r, s, rendered, reset, key.run_gen);
+        record.pending = Some(runtime::PendingMount {
+            attempt_id: key.id.clone(),
+            run_gen: key.run_gen,
+            instance_token: key.token.clone(),
+            backend_kind: backend.kind().into(),
+            backend_endpoint: endpoint,
+            receipt: rendered.receipt.clone(),
+            pre_start_fields: runtime::PreStartSnapshot::capture(&old, r, conv.clone()),
+            prepared_at: paths::now(),
+        });
+        lock.save(&record)?;
+        if conv.is_some() {
+            store.set_conv(id, &s.conv)?;
+        }
+        Ok(())
     });
+    drop(lock);
+    if was_legacy {
+        disconnect_legacy(id);
+    }
+    match prepared {
+        Ok((_, after, ())) => Ok(after),
+        Err(e) => {
+            rollback_start(key, id, store)?;
+            Err(e)
+        }
+    }
+}
+
+fn prepare_launch(
+    store: &Store,
+    cfg: &Config,
+    s: &Session,
+    pane: Option<&Pane>,
+    how: &How,
+    say: Option<&str>,
+    reset: bool,
+    target: backend::Kind,
+) -> Res<(Attempt, agent::Launch, Run)> {
+    reconcile_start(store, &s.id)?;
+    let key = Attempt::next(&s.id)?;
+    let mut rendered = crate::launch::render(cfg, s, how, say, target.as_str(), &key)?;
+    let run = prepare_start(store, s, pane, &key, &rendered, reset, target)?;
+    if target != backend::Kind::Tmux {
+        rendered.launch.env.push(("ACA_ATTEMPT_ID".into(), key.id.clone()));
+    }
+    Ok((key, rendered.launch, run))
 }
 
 /// [`launch_on`], with the opening prompt. Returns whether the launch has already sent it.
@@ -971,6 +1247,7 @@ fn launch_saying_on(
     pane: Option<&Pane>,
     how: How,
     say: Option<&str>,
+    reset: bool,
     target: backend::Kind,
 ) -> Res<bool> {
     // Running under another backend (the registry is shared): not a second agent on the same conversation. Also with a pane
@@ -996,11 +1273,7 @@ fn launch_saying_on(
             }
         }
     };
-    let mut l = crate::launch::launch_on(cfg, s, &how, say, target.as_str())?;
-    // Migrate and bump run_gen after the command is prepared and before spawning so early hooks match the new generation.
-    // The runtime file lock is released before calling into the backend or waiting on a runner child process.
-    let (before, prepared) = prepare_start(&s.id, pane, &l.env)?;
-    l.env.push(("ACA_RUN_GEN".to_string(), prepared.run_gen.to_string()));
+    let (key, l, prepared) = prepare_launch(store, cfg, s, pane, &how, say, reset, target)?;
     let title = status::title(s, &prepared);
     let run = backend::Spawn { dir: &s.dir, env: &l.env, argv: &l.argv };
     let spawned = match pane {
@@ -1008,49 +1281,98 @@ fn launch_saying_on(
         None => b.create_in(&backend::New { title: &title, id: &s.id, group: &s.group, run }, held.as_deref()).map(drop),
     };
     if let Err(e) = spawned {
-        rollback_start(&s.id, &before, &prepared);
+        rollback_start(&key, &s.id, store)?;
         return Err(e);
     }
-    started_on(store, cfg, s, &how, target)?;
+    let result = if b.kind() == "tmux" { commit_start(&key, &s.id, target)? } else { key.confirmation(&s.id)? };
+    match result {
+        Confirmation::Committed => started_on(store, cfg, s, &how, target, key.run_gen)?,
+        Confirmation::PendingUnconfirmed => return Err(unconfirmed(&s.id)),
+        Confirmation::RolledBack => return Err(tr!("无法启动 {} 的 agent", "couldn't start the agent for {}", s.id)),
+        Confirmation::Ignored => return Err(tr!("{} 的启动命令已过期", "launch command for {} is obsolete", s.id)),
+    }
     if pane.is_none() {
         b.ensure_keys(&crate::plugin::hotkey_binds);
     }
     if let Some(text) = l.handoff {
-        submit_handoff_on(cfg, s, &text, target)?;
+        submit_handoff_on(cfg, s, &text, target, key.run_gen)?;
         return Ok(true);
     }
     Ok(l.said)
 }
 
-/// What to start for a session whose pane is already there and runs nothing yet: the runner in its Rex tab (`aca rex-run`)
-/// when Rex brought it back after a restart, or someone ran it by hand. Worked out as [`start`] would (resume the
-/// conversation). The runner holds the lifecycle lock through spawn and commits only on success.
-pub(crate) fn relaunch<'a>(store: &'a Store, cfg: &'a Config, id: &str) -> Res<(String, crate::agent::Launch, impl FnOnce() + 'a)> {
-    let (guard, s, shift) = lock_session(store, cfg, id)?;
+/// A runner starting without a parent owns the lifecycle lock through the handoff.
+pub(crate) struct Recovery {
+    cfg: Config,
+    pub session: Session,
+    how: How,
+    pub launch: agent::Launch,
+    guard: std::fs::File,
+}
+
+pub(crate) fn relaunch(cfg: &Config, store: &Store, id: &str) -> Res<Recovery> {
+    let (guard, s, router) = lock_session(store, cfg, id)?;
     if s.id != id {
         return Err(location_conflict(id));
     }
-    let target = backend::current_kind();
-    let (how, conv) = if shift { (How::Fresh, agent::of(cfg, &s)?.0.new_conv()) } else { how_to_resume(cfg, &s, &runtime::try_load(id)?) };
-    let s = Session { conv, ..s };
-    let mut l = crate::launch::launch_on(cfg, &s, &how, None, target.as_str())?;
-    let (_, prepared) = prepare_start(&s.id, None, &l.env)?;
-    l.env.push(("ACA_RUN_GEN".to_string(), prepared.run_gen.to_string()));
-    Ok((s.dir.clone(), l, move || {
-        if let Err(e) = started_on(store, cfg, &s, &how, target) {
+    let (how, conv) = if router { (How::Fresh, agent::of(cfg, &s)?.0.new_conv()) } else { how_to_resume(cfg, &s, &runtime::try_load(id)?) };
+    let session = Session { conv, ..s };
+    let (_, launch, _) = prepare_launch(store, cfg, &session, None, &how, None, false, backend::current_kind())?;
+    Ok(Recovery { cfg: cfg.clone(), session, how, launch, guard })
+}
+
+pub(crate) fn run_prepared(
+    term: &crate::relay::Term,
+    cmd: std::process::Command,
+    id: &str,
+    stop: &std::sync::atomic::AtomicBool,
+    env: &[(String, String)],
+    store: &Store,
+    recovery: Option<Recovery>,
+) -> Res<crate::relay::Ran> {
+    let Some(key) = Attempt::from_env(env) else {
+        if env.iter().any(|(name, _)| name == "ACA_ATTEMPT_ID") {
+            return Err(unconfirmed(id));
+        }
+        return Ok(term.run(cmd, id, Some(stop)));
+    };
+    if key.confirmation(id)? != Confirmation::PendingUnconfirmed {
+        return Err(tr!("已忽略过期的启动命令 {id}", "ignored obsolete launch command for {id}"));
+    }
+    let report = |spawned: bool| -> Res<()> {
+        if !spawned {
+            rollback_start(&key, id, store)?;
+        } else if commit_start(&key, id, backend::current_kind())? == Confirmation::Committed
+            && let Some(recovery) = recovery
+        {
+            let Recovery { cfg, session, how, launch, guard } = recovery;
+            started_on(store, &cfg, &session, &how, backend::current_kind(), key.run_gen)?;
+            if let Some(text) = launch.handoff {
+                // The relay must pump the new PTY while the router draws its prompt and receives the paste.
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    if let Err(e) = submit_handoff_on(&cfg, &session, &text, backend::current_kind(), key.run_gen) {
+                        eprintln!("aca: {e}");
+                    }
+                });
+            }
+        }
+        Ok(())
+    };
+    Ok(term.run_with_confirm(cmd, id, Some(stop), |spawned| {
+        if let Err(e) = report(spawned) {
             eprintln!("aca: {e}");
         }
-        drop(guard);
     }))
 }
 
 /// The bookkeeping of a start: the state of this run, messages waiting, the trust question, the event
-fn started_on(store: &Store, cfg: &Config, s: &Session, how: &How, target: backend::Kind) -> Res<()> {
-    if s.history > 0 {
-        store.set_history(&s.id, 0)?;
-    }
+fn started_on(store: &Store, cfg: &Config, s: &Session, how: &How, target: backend::Kind, generation: u64) -> Res<()> {
     let now = paths::now();
-    runtime::try_update(&s.id, |r| {
+    let (_, current) = runtime::try_update(&s.id, |r| {
+        if r.run_gen != generation {
+            return;
+        }
         r.mark_started(now);
         // tmux tracks sessions via native marks; drop any stale record left by a previous backend.
         if target == backend::Kind::Tmux {
@@ -1066,7 +1388,11 @@ fn started_on(store: &Store, cfg: &Config, s: &Session, how: &How, target: backe
         r.started_file = r.transcript.clone();
         r.started_len = std::fs::metadata(&r.transcript).map_or(0, |m| m.len());
     })?;
+    if current.run_gen != generation {
+        return Err(unconfirmed(&s.id));
+    }
     if s.history > 0 {
+        store.set_history(&s.id, 0)?;
         event::emit("session.restored", &s.id, json!({}));
     }
     crate::inbox::launched(cfg, s);
@@ -1082,10 +1408,14 @@ fn started_on(store: &Store, cfg: &Config, s: &Session, how: &How, target: backe
 }
 
 /// The caller owns the shift lock until Enter. The MCP writer takes only the runtime lock.
-fn submit_handoff_on(cfg: &Config, s: &Session, text: &str, target: backend::Kind) -> Res<()> {
+fn submit_handoff_on(cfg: &Config, s: &Session, text: &str, target: backend::Kind, generation: u64) -> Res<()> {
     let start = Instant::now();
     let listed = loop {
-        if runtime::load(&s.id).tools_listed {
+        let r = runtime::try_load(&s.id)?;
+        if r.shift != s.conv || r.run_gen != generation {
+            return Err(unconfirmed(&s.id));
+        }
+        if r.tools_listed {
             break true;
         }
         if start.elapsed() >= Duration::from_secs(15) {
@@ -1102,8 +1432,10 @@ fn submit_handoff_on(cfg: &Config, s: &Session, text: &str, target: backend::Kin
     let _ = std::fs::remove_file(file);
     if let Err(e) = sent {
         runtime::update(&s.id, |r| {
-            r.opening_mail = None;
-            r.router_input = None;
+            if r.shift == s.conv && r.run_gen == generation {
+                r.opening_mail = None;
+                r.router_input = None;
+            }
         });
         return Err(e);
     }
@@ -1241,6 +1573,7 @@ fn halt_confirmed(kind: backend::Kind, p: &Pane) -> Res<()> {
 }
 
 fn record_stop(store: &Store, s: &Session, idle: Option<u64>) -> Res<()> {
+    revoke_mount(&s.id)?;
     let now = paths::now();
     runtime::try_update(&s.id, |r| {
         r.status = "ended".into();
@@ -1613,14 +1946,7 @@ pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
     }
     let (how, conv) = how_to_resume(cfg, &s, &runtime::load(&s.id));
     let (how, conv) = if fresh { (How::Fresh, agent::of(cfg, &s)?.0.new_conv()) } else { (how, conv) };
-    if fresh {
-        store.set_conv(&s.id, &conv)?;
-        runtime::update(&s.id, |r| {
-            r.conv.clear();
-            r.transcript.clear();
-        });
-    }
-    launch_on(store, cfg, &Session { conv, ..s }, pane.as_ref(), how, target)
+    launch_saying_on(store, cfg, &Session { conv, ..s }, pane.as_ref(), how, None, fresh, target).map(drop)
 }
 
 /// What switching accounts and carrying on ([`rehome`]) did
@@ -1955,6 +2281,9 @@ fn group_named(store: &Store, s: &Session, group: &str) -> Res<String> {
 /// (`by`; empty = nobody's, you did)
 fn place(store: &Store, s: &Session, group: &str, by: &str) -> Res<()> {
     store.set_group(&s.id, group)?;
+    if s.group != group {
+        notify_mount_change(MountChange::GroupChanged { group: group.into() });
+    }
     let by = if by.is_empty() { serde_json::Value::Null } else { json!(by) };
     event::emit("session.moved", &s.id, json!({ "group": group, "from": s.group, "by": by }));
     // Its tab goes along where the backend holds groups' tabs (Rex: to the group's Rex session, still running)
@@ -2046,9 +2375,11 @@ pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
         if let Some((kind, p)) = live {
             kill_live(kind, &p);
         }
+        revoke_mount(&s.id)?;
     }
     store.set_archived(&s.id, if on { paths::now() } else { 0 })?;
     if on {
+        disconnect_legacy(&s.id);
         event::emit("session.archived", &s.id, json!({}));
     } else {
         runtime::update(&s.id, |r| r.restored = paths::now());
@@ -2064,6 +2395,9 @@ pub fn remove(store: &Store, key: &str) -> Res<(String, Option<String>)> {
 /// The caller holds the lifecycle lock and has already stopped the pane, or never started one.
 fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
     let title = status::title(&s, &runtime::load(&s.id));
+    revoke_mount(&s.id)?;
+    disconnect_legacy(&s.id);
+    crate::gateway::clear_off(&s.id)?;
     store.edit(|| {
         let current = store.get(&s.id)?;
         if current.id != s.id
@@ -2077,6 +2411,7 @@ fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
         store.may_detach(&s.id)?;
         store.remove(&s.id)
     })?;
+    runtime::remove_mount_record(&s.id)?;
     runtime::remove(&s.id);
     crate::inbox::remove(&s.id);
     event::emit("session.removed", &s.id, json!({ "title": title }));
@@ -2136,6 +2471,9 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
 pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
     let (_guard, s) = lock_registered(store, key)?;
     store.may_detach(&s.id)?;
+    store.forbid_v1(&s.id)?;
+    revoke_mount(&s.id)?;
+    disconnect_legacy(&s.id);
     let title = status::title(&s, &runtime::load(&s.id));
     let mut name = String::new();
     if let Ok(Some((kind, p))) = locate_live(&s.id) {
@@ -2145,8 +2483,10 @@ pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
         backend::get().unmark(&p.sid, &p.pane, backend::Unmark::Release)?;
         name = p.session;
     }
-    store.remove(&s.id)?;
+    crate::gateway::clear_off(&s.id)?;
+    runtime::remove_mount_record(&s.id)?;
     runtime::remove(&s.id);
+    store.remove(&s.id)?;
     event::emit("session.removed", &s.id, json!({ "title": title, "released": true }));
     Ok((title, name))
 }
@@ -2770,6 +3110,7 @@ fn has_tern_sessions_under(store: &Store, top: &str) -> bool {
 /// Group `from` was just renamed to `to`, its subgroups with it: the backend's sessions holding them take the new names
 pub fn groups_renamed(store: &Store, from: &str, to: &str) -> Res<()> {
     let (from, to) = (from.trim_matches('/'), to.trim_matches('/'));
+    notify_mount_change(MountChange::GroupChanged { group: to.into() });
     if backend::get().holds_groups() {
         let under = |p: &str| p == to || p.strip_prefix(to).is_some_and(|rest| rest.starts_with('/'));
         for (path, held) in store.groups_rex()?.into_iter().filter(|(p, _)| under(p)) {

@@ -874,7 +874,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     return false;
                 }
                 wake();
-                let sent = alert_tx.send(if owner { aca_core::plugin::health::problems() } else { vec![] }).is_ok();
+                let sent = alert_tx.send(if owner { aca_core::gateway::all_health_problems() } else { vec![] }).is_ok();
                 wake();
                 sent
             });

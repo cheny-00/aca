@@ -50,6 +50,9 @@ fn plan(tool: &Tool, s: &Session, how: &How, ext: &str) -> Vec<String> {
         }
     }
     a(&["-e", ext]);
+    for dir in &tool.bindings.skill_dirs {
+        a(&["--skill", dir]);
+    }
     argv.extend(super::extra(tool, s));
     argv
 }
@@ -135,10 +138,10 @@ impl Agent for Pi {
     /// MCP servers from enabled plugins: a list named by its content, its path in `ACA_PI_MCP`, mounted one by one when aca's
     /// extension starts (for this start only)
     fn env(&self, tool: &Tool, aca: &str, _set: &[(String, String)]) -> Res<Vec<(String, String)>> {
-        if tool.mcp.is_empty() {
+        if tool.bindings.mcp.is_empty() {
             return Ok(vec![]);
         }
-        let text = pi_mcp_config(aca, &tool.mcp);
+        let text = pi_mcp_config(aca, &tool.bindings.mcp);
         let mut h = DefaultHasher::new();
         text.hash(&mut h);
         let file = super::hook_file(&format!("pi-mcp-{:016x}.json", h.finish()), &text)?;
@@ -161,10 +164,11 @@ impl Agent for Pi {
         (!r.hook_title.is_empty()).then(|| r.hook_title.clone()).or_else(|| pane_title(pane))
     }
 
-    fn live(&self, _pid: u32, _home: Option<&str>, argv: &[String], _ours: &dyn Fn(&str) -> bool) -> Live {
+    fn live(&self, _pid: u32, _home: Option<&str>, argv: &[String], ours: &dyn Fn(&str) -> bool) -> Live {
+        let argv = super::skill_options(argv);
         let at = argv.iter().position(|a| a == "--session-id");
         let conv = at.and_then(|i| argv.get(i + 1)).cloned().unwrap_or_default();
-        Live { conv, args: super::carry(argv, not_carried), ..Default::default() }
+        Live { conv, args: super::carry_skills(argv, ours, not_carried), ..Default::default() }
     }
 
     fn last_reply(&self, r: &Run) -> Option<String> {

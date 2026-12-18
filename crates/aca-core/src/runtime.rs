@@ -5,10 +5,338 @@
 //! of the same session arriving back to back don't lose one.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::paths;
+use crate::{paths, t};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountState {
+    Legacy,
+    #[default]
+    Unknown,
+    Unstarted,
+    Adopted,
+    Sandbox,
+    Committed,
+}
+
+impl MountState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Committed => t!("已挂载", "mounted"),
+            Self::Adopted => t!("外部启动", "started externally"),
+            Self::Sandbox => t!("沙箱受限", "sandbox restricted"),
+            Self::Unstarted => t!("未启动", "not started"),
+            Self::Legacy => t!("旧版挂载", "legacy mounts"),
+            Self::Unknown => t!("挂载状态未知", "unknown mount state"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    pub source_id: String,
+    pub kind: String,
+    pub path: std::path::PathBuf,
+    pub hash: String,
+    pub version: String,
+}
+
+/// Static launch results only. The gateway's downstream servers can change at runtime.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountReceipt {
+    pub version: u32,
+    pub state: MountState,
+    pub artifacts: Vec<ArtifactRef>,
+    pub plugins: Vec<String>,
+    pub direct_mcps: Vec<String>,
+    pub has_relay: bool,
+    pub settings_digest: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedMount {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub run_gen: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_token: String,
+    pub backend_kind: String,
+    pub backend_endpoint: String,
+    pub receipt: MountReceipt,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMount {
+    pub attempt_id: String,
+    pub run_gen: u64,
+    pub instance_token: String,
+    pub backend_kind: String,
+    pub backend_endpoint: String,
+    pub receipt: MountReceipt,
+    pub pre_start_fields: PreStartSnapshot,
+    pub prepared_at: u64,
+}
+
+/// Separate from Run so an older writer cannot discard the launch identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMountRecord {
+    pub version: u32,
+    pub committed: Option<CommittedMount>,
+    pub pending: Option<PendingMount>,
+}
+
+// Keep the before and staged values together. A hook can take ownership of any one field during spawn.
+macro_rules! start_fields {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct PreStartSnapshot {
+            pub had_store_conv: bool,
+            pub store_conv: String,
+            pub staged_conv: String,
+            $(pub $field: ($ty, $ty),)+
+        }
+
+        impl PreStartSnapshot {
+            pub(crate) fn capture(old: &Run, staged: &Run, conv: Option<(String, String)>) -> Self {
+                let had_store_conv = conv.is_some();
+                let (store_conv, staged_conv) = conv.unwrap_or_default();
+                Self {
+                    had_store_conv, store_conv, staged_conv,
+                    $($field: (old.$field.clone(), staged.$field.clone()),)+
+                }
+            }
+
+            pub(crate) fn restore(&self, r: &mut Run) {
+                $(if r.$field == self.$field.1 {
+                    r.$field.clone_from(&self.$field.0);
+                })+
+            }
+        }
+    };
+}
+
+start_fields! {
+    queue_binding: Option<(String, String, u32)>, queue_launch: String, queue_first_thread: String,
+    run_gen: u64, mounts: String, conv: String, convs: Vec<String>, transcript: String, status: String,
+    user_words: Option<UserWords>, turn_via: String, bell_via: Option<String>, bell: bool,
+    router_input: Option<(u64, Option<UserWords>)>, opening_mail: Option<Vec<String>>, tools_listed: bool, shift: String,
+    ask: String, ask_kind: String, ask_opts: Vec<String>, ask_multi: bool, ask_seq: u64, error: String, error_kind: String,
+    ps: Option<Program>, compacting: u64, bg: u32, started_file: String, started_len: u64, turn: u64, done: u64, peer: String,
+    started: u64, idle_stopped: u64, codex_submit_pid: Option<u32>, agy: Option<AgyTitle>, agy_quota: Option<u64>,
+}
+
+pub fn new_instance_token() -> String {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .expect(crate::t!("无法生成启动令牌", "cannot generate launch token"));
+    format!("{:032x}", u128::from_be_bytes(bytes))
+}
+
+pub fn new_attempt_id() -> String {
+    paths::uuid4()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    pub id: String,
+    pub run_gen: u64,
+    pub token: String,
+}
+
+impl Attempt {
+    pub(crate) fn from_env(env: &[(String, String)]) -> Option<Self> {
+        let get = |key: &str| env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
+        Some(Self {
+            id: get("ACA_ATTEMPT_ID")?.clone(),
+            run_gen: get("ACA_RUN_GEN")?.parse().ok()?,
+            token: get("ACA_INSTANCE_TOKEN")?.clone(),
+        })
+    }
+
+    pub(crate) fn matches(&self, pending: &PendingMount) -> bool {
+        self.id == pending.attempt_id && self.run_gen == pending.run_gen && self.token == pending.instance_token
+    }
+
+    pub(crate) fn committed(&self, record: &SessionMountRecord) -> bool {
+        record.pending.is_none() && record.committed.as_ref().is_some_and(|c| c.run_gen == self.run_gen && c.instance_token == self.token)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirmation {
+    Committed,
+    RolledBack,
+    PendingUnconfirmed,
+    Ignored,
+}
+
+impl Attempt {
+    pub(crate) fn confirmation(&self, id: &str) -> paths::Res<Confirmation> {
+        let Some(record) = load_mount_record(id)? else { return Ok(Confirmation::Ignored) };
+        Ok(if self.committed(&record) {
+            Confirmation::Committed
+        } else if record.pending.as_ref().is_some_and(|p| self.matches(p)) {
+            Confirmation::PendingUnconfirmed
+        } else if record.pending.is_some() || record.committed.as_ref().is_some_and(|c| c.run_gen >= self.run_gen) {
+            Confirmation::Ignored
+        } else {
+            Confirmation::RolledBack
+        })
+    }
+
+    pub(crate) fn commit_start(&self, id: &str, endpoint: Option<String>) -> paths::Res<Confirmation> {
+        update_mount_record(id, |record| {
+            if !record.pending.as_ref().is_some_and(|p| self.matches(p)) {
+                return Ok(Confirmation::Ignored);
+            }
+            let p = record.pending.take().unwrap();
+            record.committed = Some(CommittedMount {
+                run_gen: p.run_gen,
+                instance_token: p.instance_token,
+                backend_kind: p.backend_kind,
+                backend_endpoint: endpoint.unwrap_or(p.backend_endpoint),
+                receipt: p.receipt,
+            });
+            Ok(Confirmation::Committed)
+        })
+    }
+}
+
+impl PendingMount {
+    pub(crate) fn attempt(&self) -> Attempt {
+        Attempt { id: self.attempt_id.clone(), run_gen: self.run_gen, token: self.instance_token.clone() }
+    }
+}
+
+fn mount_path(id: &str) -> std::path::PathBuf {
+    paths::state_dir().join("mounts").join(format!("{id}.json"))
+}
+
+pub fn load_mount_record(id: &str) -> paths::Res<Option<SessionMountRecord>> {
+    read_mount_record(id, false)
+}
+
+pub(crate) fn mounts_for_start(id: &str) -> paths::Res<Option<SessionMountRecord>> {
+    read_mount_record(id, true)
+}
+
+fn read_mount_record(id: &str, rebuilding: bool) -> paths::Res<Option<SessionMountRecord>> {
+    check_id(id)?;
+    let bytes = match fs::read(mount_path(id)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(crate::tr!("无法读取 {id} 的挂载记录:{e}", "cannot read mount record for {id}: {e}")),
+    };
+    let record: SessionMountRecord = match serde_json::from_slice(&bytes) {
+        Ok(record) => record,
+        Err(e) => {
+            // Only a real start may rebuild a corrupt sidecar. Never overwrite a newer format.
+            if rebuilding
+                && !serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v["version"].as_u64().is_some_and(|n| n > 1))
+            {
+                return Ok(None);
+            }
+            return Err(crate::tr!("{id} 的挂载记录已损坏:{e}", "corrupt mount record for {id}: {e}"));
+        }
+    };
+    if record.version != 1
+        || record.committed.as_ref().is_some_and(|c| c.receipt.version != 1)
+        || record.pending.as_ref().is_some_and(|p| p.receipt.version != 1)
+    {
+        return Err(crate::tr!("{id} 的挂载记录版本不受支持", "unsupported mount record version for {id}"));
+    }
+    Ok(Some(record))
+}
+
+/// Unknown or pending records cannot establish that any previous cache entry is safe to collect.
+pub fn mount_state(id: &str) -> MountState {
+    match load_mount_record(id) {
+        Ok(Some(record)) if record.pending.is_none() => record.committed.map_or(MountState::Unknown, |c| c.receipt.state),
+        // The lock inode survives atomic replacement and loss of an existing sidecar.
+        Ok(None) if !mount_path(id).with_extension("lock").exists() && try_load(id).is_ok_and(|r| !r.mounts.is_empty()) => {
+            MountState::Legacy
+        }
+        _ => MountState::Unknown,
+    }
+}
+
+// When both files are needed, take this lock before the runtime lock.
+pub(crate) struct MountLock<'a> {
+    id: &'a str,
+    _lock: File,
+}
+
+impl<'a> MountLock<'a> {
+    pub(crate) fn acquire(id: &'a str) -> paths::Res<Self> {
+        check_id(id)?;
+        let path = mount_path(id);
+        let lock = (|| {
+            fs::create_dir_all(path.parent().unwrap())?;
+            let lock = File::options().create(true).append(true).mode(0o600).open(path.with_extension("lock"))?;
+            lock.lock()?;
+            Ok::<_, std::io::Error>(lock)
+        })()
+        .map_err(|e| crate::tr!("无法锁定 {id} 的挂载记录:{e}", "cannot lock mount record for {id}: {e}"))?;
+        Ok(Self { id, _lock: lock })
+    }
+
+    pub(crate) fn save(&self, record: &SessionMountRecord) -> paths::Res<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = self.id;
+        let path = mount_path(id);
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let write = || {
+            let mut file = File::options().create_new(true).write(true).mode(0o600).open(&tmp)?;
+            let result = (|| {
+                file.write_all(&serde_json::to_vec(record)?)?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                fs::rename(&tmp, &path)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            result
+        };
+        write().map_err(|e| crate::tr!("无法写入 {id} 的挂载记录:{e}", "cannot write mount record for {id}: {e}"))
+    }
+}
+
+pub fn update_mount_record<T>(id: &str, f: impl FnOnce(&mut SessionMountRecord) -> paths::Res<T>) -> paths::Res<T> {
+    let lock = MountLock::acquire(id)?;
+    let mut record = load_mount_record(id)?.unwrap_or(SessionMountRecord { version: 1, ..Default::default() });
+    let before = record.clone();
+    let result = f(&mut record)?;
+    if record != before {
+        lock.save(&record)?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn record_unlaunched(id: &str, state: MountState) -> paths::Res<()> {
+    update_mount_record(id, |record| {
+        record.pending = None;
+        record.committed = Some(CommittedMount { receipt: MountReceipt { version: 1, state, ..Default::default() }, ..Default::default() });
+        Ok(())
+    })
+}
+
+pub fn remove_mount_record(id: &str) -> paths::Res<()> {
+    let _lock = MountLock::acquire(id)?;
+    match fs::remove_file(mount_path(id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(crate::tr!("无法删除 {id} 的挂载记录:{e}", "cannot remove mount record for {id}: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// A short piece of text a plugin hangs on the session row (`aca meta set`), picked by name in the list row
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -30,7 +358,7 @@ fn is_zero(n: &u64) -> bool {
 }
 
 /// The user's opening words for a router turn, and the sessions that have already received them.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UserWords {
     pub text: String,
     pub chars: usize,
@@ -149,7 +477,7 @@ pub struct Run {
     /// configured
     pub notify: String,
     pub tokens: BTreeMap<String, Token>,
-    /// What plugins gave it on this start (see `plugin::mount::signature`): compared with the current one, a difference means a
+    /// What plugins gave it on this start (see `mount::signature`): compared with the current one, a difference means a
     /// restart is needed to pick it up
     pub mounts: String,
     /// When the agent was started this time (`session::launch`): for a short while after starting, the startup gates get answered
@@ -262,7 +590,7 @@ pub struct BackendState {
     pub server: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AgyTitle {
     pub agent_state: String,
     #[serde(default)]
@@ -272,7 +600,7 @@ pub struct AgyTitle {
 }
 
 /// The agent's own report of its state (OSC 7501's root record)
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Program {
     /// The relay that got it (it's the pane's root process): a report counts only while that process is still the one in the pane,

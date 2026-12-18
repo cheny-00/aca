@@ -1,11 +1,14 @@
 //! Legacy UI deletion records. Standalone session entries migrate to History without expiring anything.
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::paths;
-use crate::store::{Note, Store};
+use crate::paths::{self, Res};
+use crate::store::{GroupMounts, Note, Store};
 use crate::tr;
 
 /// How long deleted ones are kept (seconds)
@@ -22,6 +25,10 @@ pub struct Item {
     /// When it was deleted (seconds)
     pub at: u64,
     pub profile: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
     /// Which group was deleted; empty = a session was deleted
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
@@ -52,6 +59,8 @@ pub struct GroupRec {
     pub path: String,
     /// Order in the registry
     pub order: i64,
+    #[serde(default)]
+    pub mounts: GroupMounts,
     /// Default directory
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dir: String,
@@ -154,7 +163,7 @@ impl Item {
 
     /// Kept long enough: due to be deleted for good
     pub fn expired(&self, now: u64) -> bool {
-        self.at + KEEP <= now
+        !self.pending && self.at.saturating_add(KEEP) <= now
     }
     /// True when this trash entry's group, subgroups, note, and sessions are all visible under `policy`.
     fn visible_with(&self, actor: &crate::acl::Actor, policy: &crate::acl::GroupPolicy) -> bool {
@@ -214,14 +223,144 @@ impl Trash {
     }
 
     pub fn reload(&mut self) {
-        let Some(p) = &self.path else { return };
-        self.items = std::fs::read_to_string(p).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        if self.path.is_none() || self.read(false).is_err() || !self.items.iter().any(|i| i.pending) {
+            return;
+        }
+        // A live deletion holds the lock through the archive. Never offer its unfinished snapshot for restore.
+        if self.path == Self::default_path() && Store::open().and_then(|st| self.reconcile(&st)).is_err() {
+            self.items.retain(|i| !i.pending);
+        }
     }
 
-    fn save(&self) -> std::io::Result<()> {
+    fn read(&mut self, strict: bool) -> io::Result<()> {
         let Some(p) = &self.path else { return Ok(()) };
-        let text: String = self.items.iter().filter_map(|i| serde_json::to_string(i).ok()).map(|l| l + "\n").collect();
-        paths::write_atomic(p, &text)
+        let text = match std::fs::read_to_string(p) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut items = vec![];
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str(line) {
+                Ok(item) => items.push(item),
+                Err(e) if strict => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+                Err(_) => {}
+            }
+        }
+        self.items = items;
+        Ok(())
+    }
+
+    fn lock_and_read(&mut self, wait: bool) -> io::Result<Option<File>> {
+        let Some(p) = &self.path else { return Ok(None) };
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(p.with_extension("lock"))?;
+        if wait {
+            file.lock()?;
+        } else {
+            file.try_lock().map_err(io::Error::other)?;
+        }
+        self.read(true)?;
+        Ok(Some(file))
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let Some(p) = &self.path else { return Ok(()) };
+        let tmp = p.with_extension(format!("{}.tmp", paths::uuid4()));
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let mut write = || -> io::Result<()> {
+            for item in &self.items {
+                serde_json::to_writer(&mut file, item)?;
+                file.write_all(b"\n")?;
+            }
+            file.sync_all()?;
+            std::fs::rename(&tmp, p)?;
+            File::open(p.parent().unwrap())?.sync_all()
+        };
+        let result = write();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+
+    /// Take the snapshot under the same lock as both writes. A second interface must not archive a stale subtree.
+    pub fn delete_group(
+        &mut self,
+        store: &Store,
+        profile: &str,
+        group: &str,
+        space: impl Fn(&str) -> Option<char>,
+        archive: impl FnOnce(&[Gone]) -> Res<()>,
+    ) -> Res<Option<Item>> {
+        let io = |e: io::Error| tr!("无法保存回收站：{e}", "can't save trash: {e}");
+        let _lock = self.lock_and_read(true).map_err(io)?;
+        let snapshot = store.group_snapshot(group)?;
+        if snapshot.first().is_none_or(|(g, _)| g.path != group) {
+            return Ok(None);
+        }
+        let mut expected = Vec::with_capacity(snapshot.len());
+        let groups = snapshot
+            .into_iter()
+            .map(|(g, raw)| {
+                expected.push((g.path.clone(), raw));
+                GroupRec { space: space(&g.path), path: g.path, order: g.order, dir: g.dir, mounts: g.mounts, note: String::new() }
+            })
+            .collect();
+        let sessions = store
+            .sessions(true)?
+            .into_iter()
+            .filter(|s| s.group == group || s.group.strip_prefix(group).is_some_and(|rest| rest.starts_with('/')))
+            .map(|s| Gone {
+                title: crate::status::title(&s, &crate::runtime::load(&s.id)),
+                id: s.id,
+                group: s.group,
+                archived: s.archived != 0,
+            })
+            .collect();
+        let item = Item { group: group.into(), groups, pending: true, op_id: Some(paths::uuid4()), ..Item::sessions(profile, sessions) };
+        self.items.push(item);
+        self.save().map_err(io)?;
+        let item = self.items.last().unwrap();
+        archive(&item.sessions)?;
+        store
+            .group_drop_checked_with_notes(group, &expected, &item.id)
+            .map_err(|e| tr!("{e}，快照在回收站待恢复", "{e}, snapshot pending in trash"))?;
+        self.commit_pending().map(Some)
+    }
+
+    /// Called only under the deletion lock, immediately after the checked drop.
+    fn commit_pending(&mut self) -> Res<Item> {
+        let item = self.items.last_mut().unwrap();
+        item.pending = false;
+        let saved = item.clone();
+        self.save().map_err(|e| tr!("分组已删除，回收站快照待对账：{e}", "group deleted, trash snapshot needs reconciliation: {e}"))?;
+        Ok(saved)
+    }
+
+    /// Only a vanished group confirms the drop. Otherwise keep the snapshot for manual recovery, but never
+    /// treat live sessions or previously archived sessions in the surviving group as victims of this attempt.
+    pub fn reconcile(&mut self, store: &Store) -> Res<()> {
+        let io = |e: io::Error| tr!("无法核对回收站：{e}", "can't reconcile trash: {e}");
+        let _lock = self.lock_and_read(false).map_err(io)?;
+        let groups = store.groups()?;
+        let sessions = store.sessions(true)?;
+        let mut changed = false;
+        for item in self.items.iter_mut().filter(|i| i.pending && !i.group.is_empty()) {
+            if !groups.iter().any(|g| g.path == item.group) {
+                item.pending = false;
+                item.at = paths::now();
+                changed = true;
+            } else {
+                let before = item.sessions.len();
+                item.sessions.retain(|s| !s.archived && sessions.iter().any(|r| r.id == s.id && r.archived != 0));
+                changed |= before != item.sessions.len();
+            }
+        }
+        if changed {
+            self.save().map_err(io)?;
+        }
+        Ok(())
     }
 
     /// This session is in the trash
@@ -251,7 +390,11 @@ impl Trash {
     }
 
     pub fn add(&mut self, item: Item) -> std::io::Result<()> {
-        self.reload();
+        let _lock = self.lock_and_read(true)?;
+        // Older UI callers acknowledge group deletions with add() after the worker has already committed them.
+        if item.op_id.is_some() && !item.pending {
+            return Ok(());
+        }
         self.items.retain(|i| i.id != item.id);
         self.items.push(item);
         self.save()
@@ -259,7 +402,7 @@ impl Trash {
 
     /// Restored / deleted for good
     pub fn forget(&mut self, id: &str) -> std::io::Result<()> {
-        self.reload();
+        let _lock = self.lock_and_read(true)?;
         self.items.retain(|i| i.id != id);
         self.save()
     }
@@ -277,7 +420,7 @@ impl Trash {
 
     /// Take the expired ones out of the file
     pub fn take_due(&mut self, now: u64) -> std::io::Result<Vec<Item>> {
-        self.reload();
+        let _lock = self.lock_and_read(true)?;
         let (due, keep): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.items).into_iter().partition(|i| i.expired(now));
         self.items = keep;
         if !due.is_empty() {
@@ -434,6 +577,51 @@ malformed"#;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture() -> Item {
+        let old = r#"{"id":"entry","at":1,"profile":"default","group":"p","groups":[{"path":"p","order":1}]}"#;
+        let mut item: Item = serde_json::from_str(old).unwrap();
+        assert!(!item.pending && item.op_id.is_none());
+        assert_eq!(item.groups[0].mounts, GroupMounts::default());
+        item.groups[0].mounts.skills.insert("s".into());
+        item
+    }
+
+    #[test]
+    fn a_pending_snapshot_survives_expiry_and_reconciles_after_a_committed_drop() {
+        let dir = std::env::temp_dir().join(format!("aca-trash-{}", paths::uuid4()));
+        let path = dir.join("deleted");
+        let mut bin = Trash::open(Some(path.clone()));
+        let store = Store::memory();
+        store.group_create("p", "").unwrap();
+        store.group_bind_skill("p", "s").unwrap();
+        let result = bin.delete_group(
+            &store,
+            "default",
+            "p",
+            |_| Some('a'),
+            |_| {
+                let saved: Item = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert!(saved.pending && saved.op_id.is_some() && !saved.expired(u64::MAX));
+                assert!(saved.groups[0].mounts.skills.contains("s"));
+                assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+                store.group_drop("p")?;
+                Err("simulated interruption before commit".into())
+            },
+        );
+        assert!(result.is_err());
+        let item = &bin.items[0];
+        let mut again = Trash::open(Some(path.clone()));
+        assert!(again.take_due(u64::MAX).unwrap().is_empty());
+        again.reconcile(&store).unwrap();
+        let restored = again.get(&item.id).unwrap();
+        assert!(!restored.pending && !restored.expired(paths::now()));
+        assert_eq!(restored.op_id, item.op_id);
+        assert_eq!(restored.groups, item.groups);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn v03_a1_retain_visible_hides_private_trash_entries() {
         let store = Store::memory();
@@ -460,5 +648,62 @@ malformed"#;
         let mut t_b = Trash { path: None, items };
         t_b.retain_visible(&st_b).unwrap();
         assert_eq!(t_b.items.len(), 4);
+    }
+
+    #[test]
+    fn a_successful_drop_commits_once_and_preserves_notes_while_pending() {
+        let mut bin = Trash::default();
+        let store = Store::memory();
+        store.group_create("p/c", "").unwrap();
+        store.group_bind_mcp("p/c", "x").unwrap();
+        store.note_add("p/c", "remember", "").unwrap();
+        let item = bin.delete_group(&store, "default", "p", |_| Some('a'), |_| Ok(())).unwrap().unwrap();
+        assert!(!item.pending && item.op_id.is_some());
+        assert_eq!(item.groups[1].space, Some('a'));
+        assert!(item.groups[1].mounts.mcps.contains("x"));
+        assert!(store.groups().unwrap().is_empty());
+        assert!(bin.delete_group(&store, "default", "p", |_| None, |_| panic!()).unwrap().is_none());
+        assert_eq!(bin.items.len(), 1);
+        assert_eq!(store.notes_purge_except(paths::now(), &[&item.id]).unwrap(), 0);
+        assert_eq!(store.notes_unbin_with(&item.id).unwrap(), 1);
+    }
+
+    #[test]
+    fn partial_archives_keep_the_snapshot_and_only_offer_newly_archived_sessions() {
+        let mut bin = Trash::default();
+        let store = Store::memory();
+        let mut item = fixture();
+        for (id, archived, was) in [("live", 0, false), ("old", 10, true), ("taken", 11, false)] {
+            store.insert(&crate::store::Session { id: id.into(), group: "p".into(), archived, ..Default::default() }).unwrap();
+            item.sessions.push(Gone { id: id.into(), title: id.into(), group: "p".into(), archived: was });
+        }
+        item.pending = true;
+        bin.add(item.clone()).unwrap();
+        bin.reconcile(&store).unwrap();
+        assert!(bin.take_due(u64::MAX).unwrap().is_empty());
+        assert_eq!(bin.ids().collect::<Vec<_>>(), ["taken"]);
+        assert_eq!(bin.items[0].groups, item.groups);
+    }
+
+    #[test]
+    fn two_writers_keep_both_records_and_a_bad_line_blocks_overwrite() {
+        let root = std::env::temp_dir().join(format!("aca-trash-{}", paths::uuid4()));
+        let file = root.join("deleted");
+        let barrier = std::sync::Barrier::new(2);
+        let add = |id: &str| {
+            let mut bin = Trash::open(Some(file.clone()));
+            barrier.wait();
+            bin.add(Item { id: id.into(), ..Default::default() }).unwrap();
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| add("first"));
+            add("second");
+        });
+        let mut bin = Trash::open(Some(file.clone()));
+        assert!(bin.get("first").is_some() && bin.get("second").is_some());
+        std::fs::write(&file, "broken").unwrap();
+        assert!(bin.forget("first").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "broken");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

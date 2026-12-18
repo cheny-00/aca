@@ -175,24 +175,56 @@ pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 fn write_as(path: &Path, text: &str, perm: Option<std::fs::Permissions>) -> std::io::Result<()> {
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{}.{}.tmp", path.file_name().unwrap().to_string_lossy(), std::process::id()));
-    match perm {
-        None => std::fs::write(&tmp, text)?,
-        Some(perm) => {
-            // The temporary file is readable only by you from the moment it's created, and gets the wanted permissions after writing:
-            // it may hold secrets, so there's no moment when anyone can read it
-            let _ = std::fs::remove_file(&tmp);
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.write_all(text.as_bytes())?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{seq}.tmp", path.file_name().unwrap().to_string_lossy(), std::process::id()));
+    let mode = if perm.is_some() { 0o600 } else { 0o666 };
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    (|| {
+        f.write_all(text.as_bytes())?;
+        if let Some(perm) = perm {
             f.set_permissions(perm)?;
         }
-    }
-    std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)
+    })()
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_atomic_and_private_writes_leave_only_complete_files() {
+        let dir = std::env::temp_dir().join(uuid4());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("shared");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (value, write) in [("a", write_atomic as fn(&Path, &str) -> _), ("b", write_private)] {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let body = value.repeat(65536);
+                    barrier.wait();
+                    for _ in 0..50 {
+                        write(path, &body).unwrap();
+                        let bytes = std::fs::read(path).unwrap();
+                        assert_eq!(bytes.len(), body.len());
+                        assert!(bytes.iter().all(|&b| b == bytes[0]));
+                    }
+                });
+            }
+        });
+        std::fs::create_dir(dir.join("bad")).unwrap();
+        assert!(write_private(&dir.join("bad"), "x").is_err());
+        std::fs::remove_dir(dir.join("bad")).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn times_from_a_clock_glitch_are_unknown_and_a_jumped_clock_takes_nothing_by_age() {

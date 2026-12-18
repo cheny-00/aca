@@ -245,15 +245,14 @@ On sessions
             (starts again) / m move / r rename / M attach-detach MCP / p pin / u seen-unread /
             Q send to workspace / e draft / r on a group / a batch done with v (all in one step); R restart, s reply,
             f fork, A adopt aren't undone
-  M         MCP: lists this session's MCPs, [ ] editable, · read-only. A Claude session can attach the ones from
-            config.toml ([mcps.<name>], every key but description goes into .mcp.json as-is) to the project (Space
-            toggles, Enter applies; written to .mcp.json in its registered directory, takes effect after a restart).
-            When attaching, .mcp.json goes into this repository's local .git/info/exclude (not committed); detaching
-            all deletes the empty .mcp.json; one already in the repository is left alone. Global ones (in the account
-            directory's .claude.json) and Codex's (CODEX_HOME/config.toml) are listed, not changed. With the gateway
-            plugin on, the top rows are the servers this session sees through the gateway: Space switches one off or
-            on for this session only, Enter applies at once (Claude picks it up now, Codex after a restart); an
-            [mcps.<name>] served by the gateway isn't offered again under project
+  M         On a group, manage its skill and MCP bindings. P manages plugins. On a session, inspect launch mounts,
+            current settings and live gateway instances. [ ] marks editable rows and · marks read-only rows.
+            Space toggles, Enter applies. Gateway switches affect only this session. Wait for a tool refresh or
+            run aca restart <id> if the page says a restart is required.
+            Press n for native project settings. Claude can write MCPs from config.toml to the registered directory's
+            .mcp.json for the next launch. New files go in the local .git/info/exclude. Detaching all removes an empty
+            file and preserves tracked files. The account's .claude.json and Codex's CODEX_HOME/config.toml are
+            read-only. The project list omits MCPs already served by the gateway.
   p         pin / unpin. Pinned ones sit in their own block at the top (earliest pinned first), listed even after a
             day without activity
   u         seen / unread: on ◐ marks it seen, on ○ marks it unread (◐ until you open it); opening it counts as
@@ -398,10 +397,10 @@ Panels and settings
             if you changed it). Your own one (~/.config/aca/user/, nothing to install) opens its manifest instead, which
             applies as soon as it's saved. When plugins.toml doesn't match this machine (changed elsewhere, pulled with
             dotfiles) the difference is named at the bottom and S syncs; running sessions that started with different
-            plugins are named there too. m on the gateway row manages the MCPs under it: one server per row (up / idle /
-            crashed, tools, calls a day, sessions using it); Space serves or unserves an [mcps.<name>] from config.toml,
-            r restarts this one, R all, z shows its log, s stops its process (it starts again on demand), o turns the
-            gateway on / off (new agents then mount their MCPs directly). The command line can do the same: aca help plugin
+            plugins are named there too. Press m on the gateway row for instance scopes, cache state, connections,
+            usage and refresh hints. Space toggles gateway service for [mcps.<name>]. Press r to restart the
+            selected instance, R to restart all and l to read its log. Press s to stop the selected instance until
+            next use, S to stop the gateway process, or o to turn the gateway on or off. See aca help mcp.
   Plugins   the commands, panes and views your plugins give you come first in the list's ? (they can only be pressed
             there), with the plugin named on the right; a key the plugin bound runs at once (it wins over aca's, whose row
             then shows no key; ⏎ still runs it). One with arguments asks for them first (⏎ next field, ⏎ on the last runs; Tab moves). Short output goes to the bottom bar;

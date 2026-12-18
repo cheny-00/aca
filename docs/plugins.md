@@ -153,10 +153,18 @@ for = ["claude", "codex"]        # which agents; default: all
 dir = "agent"                    # a plugin directory in Claude's format (skills, slash commands), relative to the plugin directory
 # auto = "auto"                  # the name of an on/off setting: while it's on, the agent may also use the commands in dir on its own (see below)
 
-[agent.mcp]                      # an MCP server (stdio)
-command = ["./mcp-server"]       # relative to the plugin directory
-via = "auto"                     # auto: registered with the gateway when it's on, otherwise attached to the agent directly; direct / gateway force one
-scope = "shared"                 # in the gateway: shared, one copy for everyone / session, one per session (for servers that keep state)
+[agent.skills]
+for = ["pi", "omp", "agy"]
+items.pi = ["review", "check"]
+items.omp = ["check"]
+items.agy = ["review"]
+
+[agent.mcp]
+command = ["./mcp-server"]
+via = "auto"
+scope = "project"
+lazy = true
+idle_minutes = 5
 ```
 
 A top-level `role = "router"` offers the plugin's agent directories, MCP servers and tools only to sessions registered as a
@@ -168,7 +176,8 @@ Plugins that bring outside messages into aca can declare a `[channel]` table. Se
 `[settings.*]` entries. For example, Discord uses `settings = ["token", "channel", "user|mention"]`. Either
 `user` or `mention` satisfies the last entry. The settings page lists any missing values by label.
 
-`command` is an argument array. It doesn't go through a shell, and it runs in the plugin directory.
+`command` is an argument array. aca starts it without a shell. A program such as `./mcp-server`
+is resolved relative to the plugin directory even when the gateway sets a different working directory.
 
 Fields aca doesn't know don't stop a link, but they are named in a warning (when linking, in `aca plugin check` and on
 the plugins page). Usually it's a typo, or a field that ended up under another table — in TOML, fields written after a
@@ -190,15 +199,30 @@ still works (Claude only).
 setting in `[settings]` whose default is `true` or `false` (toggle it with ⏎ on the plugins page, or with
 `aca plugin setting <id> <name> on|off`). On: Claude gets a copy made by aca with `disable-model-invocation` removed
 from the commands and skills, so their descriptions are in Claude's list and it uses them when you ask in plain words.
-Off: as the files say. Without `auto`: always as the files say. It only affects Claude (Codex's skills are always in
-its list), and a change applies to sessions started or restarted afterwards. The `auto` setting of `aca.delegate` works
-this way.
+When off or omitted, aca keeps the restrictions in the files. Skill exports also honor this setting.
+Codex lists its skills automatically. Restart a running session to pick up a changed copy.
 
 ### How it reaches the agent (mounting)
 
-Everything is passed at launch and holds for that launch only. aca doesn't change the account's config files or write
-into your repository. When no enabled plugin brings anything to a session, its command line has no extra arguments at
-all.
+These are optional additions to `api = 1`. Keep `[agent] for` for Claude and Codex. The old
+`[agents.<agent>] plugin_dir` form for Claude still works. Use a separate `[agent.skills]` table to
+export skills and converted commands to pi, omp or Antigravity (`agy`). Its `for` names the targets.
+`items.<agent>` lists skill directory names or command names without `.md`. Omit the list for pi
+or omp to export all. aca passes the managed copies with `--skill`. A manual-only command needs
+a client that can honor that restriction or an explicit opt-in to automatic use.
+
+For agy, omit `role` and give a nonempty `items.agy` list. These skills are visible across projects
+when the user opts in. An account-specific filter alone cannot grant that access. For example,
+`aca.delegate` exports only `delegate` to agy. opencode takes MCP servers but has no skill projection.
+
+`~/.config/aca/plugins.json` records the derived fields `skill_exports` and `mcp_ext` at the entry
+level (`SCHEMA = 2`). aca reads `SCHEMA = 1` entries and rebuilds missing fields from the manifest
+on a registry refresh, including after an older writer saves the file. No manual conversion is needed.
+Older aca versions reject a manifest with `scope = "project"`. Check the minimum version you support
+before shipping it.
+
+Plugin directories, skills and direct MCP servers are selected at launch. A gateway connection can
+refresh its tools during the session. Ordinary mounts leave your repository and account settings alone.
 
 | | Claude | Codex |
 |---|---|---|
@@ -207,8 +231,10 @@ all.
 | Commands exposed to agents | the MCP server `aca` (`aca plugin tools`); tool names are `mcp__aca__<plugin>__<command>` | the same server and tool names, as the copy `mcp-aca` |
 
 - `<name>` is the plugin id with dots changed to `-` (`aca.delegate` → `aca-delegate`).
-- For both agents, a plugin's MCP server runs as `aca plugin mcp <plugin id>`: aca changes to the plugin directory,
-  adds the plugin's environment (settings, `ACA_SESSION_ID`) and then runs `[agent.mcp] command` in its place.
+- `aca plugin mcp <plugin id>` sets the plugin environment and runs `[agent.mcp] command`. Read assets
+  relative to `ACA_PLUGIN_DIR`. A project server's working directory is the canonical `worktree_root`
+  (the Git checkout root or the session directory outside Git). Two worktrees of one repo get separate
+  processes. Shared servers and project servers read the caller from request metadata.
 - The Codex route depends on Codex's internal plugin cache layout, which is not a public interface. If something else is
   already at `CODEX_HOME/plugins/cache/aca`, aca leaves it alone (only a link whose target no longer exists is
   replaced) and only attaches the MCP servers that time, as
@@ -220,8 +246,15 @@ all.
   `mcp_servers` table in the same layer as `-c`. A server given with `-c` loses its command there, the thread fails
   (`invalid transport in mcp_servers.<name>`) and the conversation never gets a title. Servers from plugins aren't in
   `mcp_servers`, so that thread leaves them alone.
-- After changing a plugin, enabling or disabling it, or changing `agents` in plugins.toml, running sessions need a
-  restart to see it (Codex reads plugins and tools only at launch).
+- Check each account's `CODEX_HOME/plugins/cache/aca` link in `aca setup`. A missing or dangling
+  link is repaired at launch. Inspect a conflicting directory before moving anything aside.
+- **Undo the agy bridge.** `aca setup --agy-skills on` adds the aca index to `inherits` in
+  `~/.gemini/config/skills.json`. Run `aca setup --agy-skills off` to restore the original bytes
+  (or remove a newly created file). With later edits, only aca's entry is removed. A pre-existing
+  reference stays in place. After an interruption, retry with the same `HOME` and `ACA_HOME`.
+  If the entry or link target changed, back up the file and `<state>/setup/agy-skills.json`.
+  Compare `original_bytes_backup`, `inserted_entry_json` and the current file, preserve your changes
+  and resolve the conflict before retrying. See [recovery](configuration.md#upgrading-and-recovering).
 
 ### Commands as agent tools
 
@@ -278,9 +311,9 @@ hotkeys = { mounts = "M-m" }       # hotkeys inside sessions: pane → a tmux ke
 
 - **Agent tools**: aca checks `tools` both when it lists tools and when one is actually called; anything not in it is
   invisible to agents and can't be called. Commands marked `agent?` in the manifest (opening ports, deleting things —
-  anything that changes your machine) aren't given by default. After a change, running sessions need a restart (Codex
-  reads tools only at launch; with the gateway on, Claude switches at once). This is the list of tools for agents,
-  **not a sandbox**: an agent with a shell can still type `aca` commands.
+  anything that changes your machine) aren't given by default. After a change, check
+  `aca show <id> --mounts` for the [gateway refresh status](#mcp-gateway). This list only controls exposed
+  tools. An agent with a shell can still type `aca` commands.
 - **Keys**: when two plugins want the same key, the one you wrote in plugins.toml wins; between two manifests, the
   plugin registered first wins. The loser no longer quietly disappears — `aca plugin ls`, `aca plugin key` and the
   plugins page name it and say where to change it. `/` belongs to `?` itself (to filter) and can't be given.
@@ -378,6 +411,7 @@ are the row's own; other names are looked up in the row's `fields`, then in the 
 | `ACA_BIN` | the full path of the running aca. Always call aca through it |
 | `ACA_ENV` | `1` |
 | `ACA_PLUGIN_ID` / `ACA_PLUGIN_ROOT` | the plugin id, the plugin directory |
+| `ACA_PLUGIN_DIR` | the plugin directory, independent of the server's working directory |
 | `ACA_PLUGIN_CONFIG_DIR` | for configuration the user may edit (`~/.config/aca/plugins/<id>/`) |
 | `ACA_PLUGIN_STATE_DIR` | for the plugin's own state (`~/.local/state/aca/plugins/<id>/`) |
 | `ACA_PLUGIN_CONTEXT_JSON` | `{"session_id", "session_dir", "session_pane", "session_parent", "invocation_source"}` |
@@ -683,23 +717,22 @@ Set `token` and `channel` to send as the bot. Bot mode uses curl and Python 3.8 
 
 ## MCP gateway
 
-The first-party plugin [`plugins/gateway`](../plugins/gateway) (`aca.gateway`) is a registry for MCP servers. While
-it's installed and enabled:
+Install and enable [`aca.gateway`](../plugins/gateway) to share stdio servers. Each agent with gateway
+tools gets an `aca` relay (`aca plugin gateway connect`). The first relay starts the gateway and connects
+over a local Unix socket. Direct servers can run alongside it.
 
-- Agents get a single MCP server, `aca`: a thin relay (`aca plugin gateway connect`) that takes stdio in and connects
-  to the gateway over a local Unix socket.
-- Under the gateway: plugins' MCP servers (`[agent.mcp]` whose `via` isn't `direct`), the commands plugins expose to
-  agents, and the `[mcps.<name>]` entries in config.toml that are named in the gateway's `servers` setting. Tool names
-  are `<server>__<tool>` (a command's tool name is already `<plugin>__<command>`, so nothing is added).
-- Each server starts the first time something needs it. With `scope` `shared` (the default), one copy runs for all
-  sessions; with `session`, there's one per session, shut down when that session disconnects (use this for servers
-  that keep state, such as a browser). A failed connection is retried with backoff; after 5 failures in a row, it stops.
-- Who's calling: the relay reports its session when it connects, and the gateway adds `dev.aca/session` to `_meta` when
-  it forwards a call. Shared plugin MCP servers read the caller from there (per-session ones also have
-  `ACA_SESSION_ID` in their environment). The tools each session sees follow `agents` in plugins.toml.
-- The gateway is started on demand: the first relay that finds it not running starts it (with a lock, so only one
-  starts), and it exits on its own after `idle_minutes` minutes with nobody connected. Its state is in
-  `~/.local/state/aca/gateway/`: one log per server (`logs/`) and one line per call (`calls.jsonl`).
+The gateway offers plugin MCPs, agent commands and selected `[mcps.<name>]` entries. A server's tools
+are named `<server>__<tool>`. Agent commands keep `<plugin>__<command>`. Each client's list follows
+its group, agent, account and per-session switches. Calls carry `dev.aca/session` in `_meta`.
+A session server also gets `ACA_SESSION_ID`.
+
+`[agent.mcp] via` defaults to `"auto"`. It uses the gateway when enabled and attaches directly otherwise.
+`"direct"` and `"gateway"` force a route. Project scope and lazy discovery require the gateway and
+conflict with direct mode. When the gateway is off, these and gateway-only servers stay unavailable.
+For user entries in `[skills.<name>]` and `[mcps.<name>]`, select with `global = true` or bind to the
+exact group. Apply the `agents` filter, validate the definition and then choose the route.
+The old `servers` list still works for unbound user MCPs with `global` omitted. See
+[how aca picks a mount](configuration.md#how-aca-picks-a-mount).
 
 ```toml
 [plugins."aca.gateway"]
@@ -707,21 +740,46 @@ source = "~/src/aca/plugins/gateway"
 settings = { servers = ["web", "playwright"], idle_minutes = 10 }
 ```
 
+| `scope` | One process per | Default connected `idle_minutes` | After the last connection |
+|---|---|---:|---|
+| `shared` (default) | server | 10 | Up to 2 minutes |
+| `project` | worktree root | 5 | Up to 2 minutes |
+| `session` | session instance | 0 | Exit when calls finish |
+
+Set `idle_minutes` on a server to change its connected timeout. Zero keeps it running while connected.
+Initial discovery and real calls count as activity. Repeated listings and pings don't extend the timer.
+Active calls are protected. With no clients or calls left, the gateway's own `settings.idle_minutes`
+(default 10, minimum 1) takes precedence over any remaining grace period and the gateway exits.
+
+With `lazy = true` (default false), the first discovery saves the tool schema under
+`<state>/gateway/schemas/`. A valid hit lets `tools/list` return for up to 24 hours without starting
+that server. The first call starts just the selected instance. If the schema or negotiated protocol
+changed, aca rejects the old call and requests a fresh listing. Claude, pi, omp and opencode can refresh
+in place. Each stays marked as waiting until its new list is delivered. For Codex use `aca restart <id>`.
+Restart any agent to pick up changes to skills, direct mounts or the relay itself.
+
 ```sh
-aca plugin gateway status            # whether it's running, who's connected, each server's state, recent calls
-aca plugin gateway restart [server]  # restart one server under it (it starts again the next time something needs it)
-aca plugin gateway log <server>      # its stderr
-aca plugin gateway stop
-aca plugin gateway add | drop <name> # move a [mcps.<name>] from config.toml into / out of the gateway
-aca plugin gateway off | on <server> [--session id]   # turn a server off / on for one session only
-aca plugin gateway import [--apply]  # list the MCP servers set up in individual accounts; --apply moves them into the gateway
+aca mcp status --json
+aca mcp restart search --project .
+aca mcp log search --project .
+aca mcp stop --session <id>
+aca mcp stop --all
+aca mcp off <id> search
+aca mcp on <id> search
+aca show <id> --mounts
+aca skill ls
+aca skill bind review team
+aca skill unbind review team
+aca skill sync
 ```
 
-- **In the interface**: on the plugins page (`P`), press `m` on the gateway's row to go in: one row per server
-  (running / idle / crashed, how many tools, calls in the last day, how many sessions use it); space moves a
-  `[mcps.*]` in or out, `r` restarts, `z` shows the log, `s` stops. The top of the `M` page lists the servers this
-  session can see through the gateway; space turns one off or on for this session only (Claude switches at once, Codex
-  after a restart). A `[mcps.*]` moved into the gateway is no longer offered a second time under "project".
+Use a server name to select its instances, narrow it with `--project` or `--session`, or use a unique
+instance ID prefix from `aca mcp status`. A log needs a single instance. Restart clears the instance
+for the next request. `aca mcp stop --all` leaves the gateway available. `aca plugin gateway stop`
+also stops the gateway. The older `aca plugin gateway status`, `restart`, `log`, `add`, `drop` and
+`import [--apply]` commands remain available. In the interface use `M` for bindings and session
+switches, or `P` then `m` on the gateway for instance controls.
+
 - **Bringing in MCP servers from your accounts**: `import` reads the top-level `mcpServers` in `.claude.json` in Claude
   account directories and `[mcp_servers]` in `config.toml` in Codex account directories. Entries with the same name
   and the same definition are merged into one; HTTP ones (the gateway only takes stdio for now) and ones defined
@@ -730,8 +788,9 @@ aca plugin gateway import [--apply]  # list the MCP servers set up in individual
   as they are: while the gateway is on, agents see both, so once you've checked that everything works, delete them
   from the accounts yourself.
 
-With this plugin disabled, everything is attached to agents directly, as before (running sessions change after a
-restart).
+Use `aca mcp bind <name> <group>` or `unbind` for group changes. SQLite v8 stores these with skill
+bindings in `groups.mounts`. The automatic migration also adds `v1_forbidden` and `group_restores`
+for legacy connection checks and safe restore retries. See [upgrading](configuration.md#upgrading-and-recovering).
 
 ## plugins.toml: which plugins you want
 

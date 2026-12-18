@@ -56,18 +56,6 @@ impl Want {
     pub fn on(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
-
-    /// Whether this session gets it: `tool` is the session's tool name (the one after `aca new`), `kind` is which built-in
-    /// tool it starts as (claude / codex); either matches. `account` is the account name
-    pub fn reaches(&self, tool: &str, kind: &str, account: &str) -> bool {
-        let named = |t: &str| t == tool || t == kind;
-        self.agents.is_empty()
-            || self.agents.iter().any(|a| match a.split_once(':') {
-                Some((t, "*")) => named(t),
-                Some((t, acc)) => named(t) && acc == account,
-                None => named(a),
-            })
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -88,7 +76,8 @@ pub fn lock_file() -> PathBuf {
 pub fn wants() -> Res<BTreeMap<String, Want>> {
     match std::fs::read_to_string(decl_file()) {
         Ok(text) => parse_decl(&text),
-        Err(_) => Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(tr!("无法读取 plugins.toml:{e}", "can't read plugins.toml: {e}")),
     }
 }
 

@@ -107,7 +107,7 @@ pub const ACTS: &[Act] = &[
     act(3, "B", "切换后端", "switch backend", S),
     act(3, "I", "分组可见性", "group visibility", &["group"]),
     act(3, "A", "接管", "adopt", &[]),
-    act(3, "M", "MCP", "MCP", S),
+    act(3, "M", "挂载（MCP / Skills）", "Mounts (MCP / Skills)", SG),
     act(3, "d", "删除", "delete", SG),
     act(3, "^Z", "撤销", "undo", &[]),
     act(3, "b", "历史", "History", &[]),
@@ -162,6 +162,8 @@ mod tests {
         assert!(f.fits("session") && !f.fits("group") && !f.fits("global"));
         let d = ACTS.iter().find(|a| a.key == "d").unwrap();
         assert!(d.fits("session") && d.fits("group") && !d.fits("global"));
+        let mounts = ACTS.iter().find(|a| a.key == "M").unwrap();
+        assert!(mounts.fits("session") && mounts.fits("group") && !mounts.fits("global") && !mounts.fits("desk"));
         assert!(ACTS.iter().find(|a| a.key == "N").unwrap().fits("global"));
         // o reaches the router of the row's group: a group's own on its row, a session's group's on its row, the desk on the
         // rail's row for all groups

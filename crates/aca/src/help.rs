@@ -29,7 +29,7 @@ pub struct Cmd {
 /// The sections of the overview, in this order
 pub const GROUPS: &[(Tr, &[Cmd])] = &[
     (
-        Tr::new("界面", "Interface"),
+        Tr::new("界面和会话", "Interface and sessions"),
         &[
             Cmd {
                 names: &["ui"],
@@ -131,11 +131,6 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
   zstyle ':fzf-tab:complete:aca:*' fzf-preview '[[ $group == *session* ]] && aca show $word'",
                 ),
             },
-        ],
-    ),
-    (
-        Tr::new("会话", "Sessions"),
-        &[
             Cmd {
                 names: &["new"],
                 short: Tr::new("new <工具[:账号]> [目录]", "new <TOOL[:ACCOUNT]> [DIR]"),
@@ -342,14 +337,16 @@ Without -g, terminal output is laid out and colored: ids show their first 8 char
                     "一个会话的详情:状态、目录、对话 id、最后一条回复",
                     "all about one session: state, dir, conversation id, last reply",
                 ),
-                usage: &[Tr::same("show [id] [--json]")],
+                usage: &[Tr::same("show [id] [--mounts] [--json]")],
                 more: Tr::new(
                     "  id        不写时:在某个会话的 tmux 里另开的窗口中运行,就是那个会话
+  --mounts  查看启动时的挂载、当前分组绑定、工具刷新状态和重启提示
   --json    输出 JSON(供脚本读取)
 
 Claude、Codex 会话还带着上下文用量,到了 [router] compact_at 时多一个「需压缩」(见 aca help ls);--json 里是 context。
 在终端里最后一条回复按 Markdown 排版、代码按语言着色(aca output 也一样);输出到管道或文件时是原文。",
                     "  id        default: typed in a window you opened inside a session's tmux, that session
+  --mounts  show launch mounts, current group bindings, tool refresh state and restart hints
   --json    print as JSON (for scripts)
 
 Claude and Codex sessions also show how full their context is, with \"needs compacting\" at [router] compact_at
@@ -1422,6 +1419,83 @@ Examples:
                 ),
             },
             Cmd {
+                names: &["skill"],
+                short: Tr::same("skill ls | bind | unbind | sync"),
+                brief: Tr::new("查看技能、管理分组绑定、同步技能缓存", "list skills, manage group bindings and sync caches"),
+                usage: &[
+                    Tr::new("skill ls [--group 分组名] [--json]", "skill ls [--group GROUP-NAME] [--json]"),
+                    Tr::new("skill bind | unbind <名字> <分组名>", "skill bind | unbind <NAME> <GROUP-NAME>"),
+                    Tr::same("skill sync [--json]"),
+                ],
+                more: Tr::new(
+                    "  ls         列出用户和插件提供的技能
+  --group    按分组筛选用户技能
+  bind       将用户技能绑定到指定分组，不含子组
+  unbind     解除该分组的绑定
+  sync       校验技能并更新缓存，已接入 agy 时同步全局索引
+  --json     输出 JSON
+
+运行中的会话可用 aca show <id> --mounts 查看是否需要重启。",
+                    "  ls         list user and plugin skills
+  --group    filter user skills by group
+  bind       bind a user skill to one group, excluding subgroups
+  unbind     remove that group binding
+  sync       validate skills, update caches and sync the global agy index when enabled
+  --json     print JSON
+
+Use aca show <id> --mounts to check whether a running session needs a restart.",
+                ),
+            },
+            Cmd {
+                names: &["mcp"],
+                short: Tr::same("mcp ls | status | restart | stop"),
+                brief: Tr::new("管理 MCP 分组绑定、会话开关和网关实例", "manage MCP bindings, session switches and gateway instances"),
+                usage: &[
+                    Tr::new("mcp ls [--group 分组名] [--json]", "mcp ls [--group GROUP-NAME] [--json]"),
+                    Tr::new("mcp bind | unbind <名字> <分组名>", "mcp bind | unbind <NAME> <GROUP-NAME>"),
+                    Tr::new("mcp on | off <id> <服务>", "mcp on | off <id> <SERVER>"),
+                    Tr::new("mcp status [--session id] [--project 目录] [--json]", "mcp status [--session id] [--project DIR] [--json]"),
+                    Tr::new("mcp restart | stop [名字|实例ID] [--session id] [--project 目录] [--all]",
+                            "mcp restart | stop [NAME|INSTANCE-ID] [--session id] [--project DIR] [--all]"),
+                    Tr::new("mcp log <名字|实例ID> [--session id] [--project 目录]", "mcp log <NAME|INSTANCE-ID> [--session id] [--project DIR]"),
+                ],
+                more: Tr::new(
+                    "  ls         列出用户和插件提供的 MCP
+  --group    按分组筛选用户 MCP
+  bind       将用户 MCP 绑定到指定分组，不含子组
+  unbind     解除该分组的绑定
+  on         恢复会话中的网关服务
+  off        在该会话中关闭网关服务
+  status     查看网关、实例、工具刷新状态和重启提示
+  --json     输出 JSON
+  restart    重置匹配实例，下次需要时启动
+  stop       停止匹配的下游进程，保留网关
+  log        查看一个实例的日志
+  --session  选择该会话的独立实例
+  --project  选择该目录所属工作树的项目实例
+  --all      选择所有下游实例
+
+重启或停止时须指定服务名、唯一的实例 ID 前缀或选择选项。停止网关请用 aca plugin gateway stop。",
+                    "  ls         list user and plugin MCPs
+  --group    filter user MCPs by group
+  bind       bind a user MCP to one group, excluding subgroups
+  unbind     remove that group binding
+  on         restore a gateway server for this session
+  off        disable a gateway server for this session
+  status     show the gateway, instances, tool refresh state and restart hints
+  --json     print JSON
+  restart    reset matching instances for startup on next use
+  stop       stop matching downstream processes and keep the gateway running
+  log        read one instance log
+  --session  select instances private to this session
+  --project  select project instances for this directory’s worktree
+  --all      select all downstream instances
+
+Restart and stop require a server name, unique instance ID prefix or selector.
+Use aca plugin gateway stop to stop the gateway itself.",
+                ),
+            },
+            Cmd {
                 names: &["import"],
                 short: Tr::same("import agent-deck"),
                 brief: Tr::new(
@@ -1526,12 +1600,12 @@ asking: aca events -f, or on = \"limits.changed\" in a plugin manifest. Codex's 
                     "安装后的设置:登记账号、各账号是否接入 Claude 的状态栏(一张表)",
                     "after installing: register accounts, wire Claude status bars",
                 ),
-                usage: &[Tr::same("setup [--statusline aca|wrap|off]")],
+                usage: &[Tr::same("setup [--statusline aca|wrap|off] [--agy-skills on|off]")],
                 more: Tr::new(
-                    "  --statusline  不打开表,所有 Claude 账号都按后面指定的方式接入:
+                    "  --agy-skills  管理 agy 全局技能，并在设置表查看 Codex 插件缓存软链状态\n  on            在 Gemini 配置中接入 aca 全局技能索引\n  --statusline  不打开表,所有 Claude 账号都按后面指定的方式接入:
   aca           状态栏由 aca statusline 绘制
   wrap          保留你自己的状态栏,外面套一层 aca limits,只记录额度(没有状态栏的账号不变)
-  off           撤销 aca 的接入,恢复到接入前的样子
+  off           撤销对应的状态栏接入或 agy 全局技能接入
 
 不带参数时打开一张表:每行一个账号(已登记的,以及未登记的 ~/.claude),Claude 账号的右边是状态栏的接入方式。
   ↑↓ 选择账号 · ←→ 切换接入方式(aca 的 / 自己的 + 额度 / 不接入)· a 全部应用此项 · + 添加账号(名字、配置目录)· x 取消添加
@@ -1541,10 +1615,10 @@ asking: aca events -f, or on = \"limits.changed\" in a plugin manifest. Codex's 
 Claude 只通过状态栏的输入提供订阅额度,所以要在它每个账号的 settings.json 里把 statusLine 指向 aca。
 只修改 statusLine 这一项,文件其他内容一个字都不改;你原来的设置保存在 <state>/setup/statusline.json,不接入 / off 时按它恢复。
 已打开的 Claude 会话会立即生效,无需重启。",
-                    "  --statusline  no table; wire every Claude account the way that follows:
+                    "  --agy-skills  manage global agy skills. The setup table also shows the Codex cache link\n  on            include aca’s global skills index in Gemini settings\n  --statusline  no table; wire every Claude account the way that follows:
   aca           the status bar is drawn by aca statusline
   wrap          keep your own status bar, wrapped in aca limits just to record quotas (accounts without one: untouched)
-  off           undo what aca wired, back to how it was before
+  off           undo the selected status bar or global agy skills integration
 
 Without arguments it's a table: one row per account (the registered ones, and an unregistered ~/.claude); Claude
 accounts show how their status bar is wired on the right.
@@ -2341,6 +2415,18 @@ mod tests {
         let at = |needle: &str| o.lines().find(|l| l.contains(needle)).map(|l| width(l.split(needle).next().unwrap())).unwrap();
         assert_eq!(at("列表:状态"), at("新建会话并启动"));
         assert_eq!(at("列表:状态"), at("打开界面"));
+    }
+
+    #[test]
+    fn mount_help_is_available_in_both_languages() {
+        for lang in [Lang::Zh, Lang::En] {
+            with(lang, || {
+                for (name, phrase) in [("skill", "sync"), ("mcp", "--project"), ("setup", "--agy-skills on|off"), ("show", "--mounts")] {
+                    assert!(of(name).unwrap().contains(phrase));
+                    assert!(usage(name).unwrap().contains(phrase));
+                }
+            });
+        }
     }
 
     #[test]

@@ -187,6 +187,8 @@ pub struct Deleted {
     pub group: String,
     pub undo_key: String,
     pub groups: Vec<aca_core::store::Group>,
+    #[serde(default)]
+    pub mounts: HashMap<String, aca_core::store::GroupMounts>,
     /// All registrations, including previously archived and historical ones: id, original group and position.
     pub sessions: Vec<(String, String, i64)>,
     /// Only transitions made by this operation: id and token.
@@ -199,21 +201,32 @@ fn parent(group: &str) -> &str {
     group.rsplit_once('/').map_or("", |(up, _)| up)
 }
 
+/// Sidebar requests run in separate processes. Only a random handle crosses the CLI boundary.
+pub(crate) fn group_undo_path(key: &str) -> Res<std::path::PathBuf> {
+    if key.len() != 36 || !key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err(t!("无效的分组撤销凭据", "invalid group undo token").into());
+    }
+    Ok(aca_core::paths::state_dir().join("ui/group-undo").join(key))
+}
+
 fn delete(store: &Store, group: &str) -> Res<Deleted> {
     store.can_remove_group_to(group)?;
     let subtree = || -> Res<Vec<_>> { Ok(store.groups()?.into_iter().filter(|g| within(&g.path, group)).collect()) };
     let members = || -> Res<Vec<_>> { Ok(store.sessions(true)?.into_iter().filter(|s| within(&s.group, group)).collect()) };
     let sessions = members()?;
+    let bindings = store.group_snapshot(group)?;
     let mut snapshot = Deleted {
         group: group.into(),
         undo_key: aca_core::paths::uuid4(),
         groups: subtree()?,
+        mounts: bindings.iter().map(|(g, _)| (g.path.clone(), g.mounts.clone())).collect(),
         sessions: sessions.iter().map(|s| (s.id.clone(), s.group.clone(), s.order)).collect(),
         ..Deleted::default()
     };
     if !snapshot.groups.iter().any(|g| g.path == group) {
         return Err(tr!("没有分组 {group}", "no group {group}"));
     }
+    let undo = group_undo_path(&snapshot.undo_key)?;
     let cfg = aca_core::config::load();
     let result = (|| {
         for s in sessions.iter().filter(|s| s.archived == 0 && s.history == 0) {
@@ -231,7 +244,8 @@ fn delete(store: &Store, group: &str) -> Res<Deleted> {
         store.edit(|| {
             store.can_remove_group_to(group)?;
             let current = members()?;
-            if subtree()? != snapshot.groups
+            if store.group_snapshot(group)? != bindings
+                || subtree()? != snapshot.groups
                 || current.len() != sessions.len()
                 || current.iter().any(|s| {
                     s.history == 0 && s.archived == 0
@@ -239,6 +253,12 @@ fn delete(store: &Store, group: &str) -> Res<Deleted> {
                 })
             {
                 return Err(t!("分组已变化，请重试", "group changed, retry").into());
+            }
+            // Persist the checked snapshot before dropping any bindings. History never uses the expiring trash.
+            if store.is_disk() {
+                let text = serde_json::to_string(&(store.caller_id(), &snapshot)).map_err(|e| e.to_string())?;
+                aca_core::paths::write_private(&undo, &text)
+                    .map_err(|e| tr!("无法保存撤销凭据:{e}", "couldn't save undo token: {e}"))?;
             }
             for s in current {
                 store.set_group(&s.id, parent(group))?;
@@ -249,6 +269,9 @@ fn delete(store: &Store, group: &str) -> Res<Deleted> {
         })
     })();
     if let Err(mut e) = result {
+        if store.is_disk() {
+            let _ = std::fs::remove_file(undo);
+        }
         for (id, token) in &snapshot.moved {
             if let Err(problem) = session::from_history(store, id, Some(token)) {
                 e += &tr!(" · {id} 恢复失败:{problem}", " · couldn't restore {id}: {problem}");
@@ -260,28 +283,26 @@ fn delete(store: &Store, group: &str) -> Res<Deleted> {
         }
         return Err(e);
     }
+    session::notify_mount_change(session::MountChange::GroupChanged { group: group.into() });
     ops::refresh_cards(snapshot.moved.iter().map(|(id, _)| id.clone()).collect());
     Ok(snapshot)
 }
 
 pub fn restore(store: &Store, snapshot: &Deleted) -> Res<String> {
     let group = &snapshot.group;
-    let existing = store.edit(|| {
-        let existing = store.groups()?;
-        for g in &snapshot.groups {
-            store.can_create_in_group(&g.path)?;
-            if existing.iter().any(|old| old.path == g.path) {
-                continue;
-            }
-            store.group_create(&g.path, "")?;
-            store.group_order(&g.path, g.order)?;
-            // Never take a default directory assigned elsewhere in the meantime.
-            if !g.default_path.is_empty() && store.check_dir_free(&g.path, &g.default_path).is_ok() {
-                store.group_set_dir(&g.path, &g.default_path)?;
-            }
-        }
+    let specs: Vec<_> = snapshot.groups.iter().map(|g| aca_core::store::GroupRestoreSpec {
+        path: g.path.clone(),
+        order: g.order,
+        dir: g.default_path.clone(),
+        mounts: snapshot.mounts.get(&g.path).cloned().unwrap_or_default(),
+    }).collect();
+    let conflicts = store.edit(|| {
+        let report = store.group_restore_atomic(&snapshot.undo_key, &specs)?;
         for (id, path, order) in &snapshot.sessions {
             let current = store.get(id)?;
+            if current.id == *id && current.group == *path && !report.conflicts.contains(path) {
+                continue;
+            }
             if current.id != *id || current.group != parent(group) {
                 return Err(tr!("{id} 的分组已变化", "group changed for {id}"));
             }
@@ -289,9 +310,14 @@ pub fn restore(store: &Store, snapshot: &Deleted) -> Res<String> {
             store.set_order(id, *order)?;
         }
         store.notes_unbin_with(&snapshot.undo_key)?;
-        Ok(existing)
+        Ok(report.conflicts)
     })?;
+    session::notify_mount_change(session::MountChange::GroupChanged { group: group.into() });
     let mut msg = tr!("已恢复分组 {group}", "restored group {group}");
+    if !conflicts.is_empty() {
+        let names = conflicts.join(", ");
+        msg += &tr!(" · 同名分组已存在，保留现有挂载：{names}", " · kept current mounts of recreated groups: {names}");
+    }
     for (id, token) in &snapshot.moved {
         if !aca_core::runtime::try_load(id).is_ok_and(|r| r.history_token == *token) {
             msg += &tr!(" · {id} 历史记录已变更或不可读", " · History changed or unreadable for {id}");
@@ -302,7 +328,7 @@ pub fn restore(store: &Store, snapshot: &Deleted) -> Res<String> {
             continue;
         }
         if let Some(g) = snapshot.groups.iter().find(|g| g.router == *id)
-            && !existing.iter().any(|old| old.path == g.path)
+            && !conflicts.contains(&g.path)
             && let Err(e) = store.group_set_router(&g.path, id)
         {
             msg += &tr!(" · 路由未恢复:{e}", " · router wasn't restored: {e}");
@@ -391,6 +417,20 @@ fn rows_of(store: &Store) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binding_added_during_archival_cancels_the_whole_drop() {
+        let store = Store::memory();
+        store.group_create("a/b", "").unwrap();
+        let mut bin = aca_core::trash::Trash::default();
+        let note = store.note_add("a", "keep", "").unwrap();
+        let result = bin.delete_group(&store, "default", "a", |_| None, |_| store.group_bind_mcp("a/b", "new"));
+        assert!(result.is_err());
+        assert!(store.group_mounts("a/b").unwrap().mcps.contains("new"));
+        assert!(store.note(&note.id).is_ok());
+        assert!(bin.items[0].pending);
+        assert_eq!(bin.items[0].groups.len(), 2);
+    }
 
     #[test]
     fn the_act_knows_what_goes() {

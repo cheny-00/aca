@@ -468,6 +468,20 @@ fn ctrl_z_csi(rest: &[u8]) -> Option<usize> {
     is.then_some(end + 1)
 }
 
+/// Remove inherited identities here so spawn observes the actual agent, not an env wrapper.
+pub(crate) fn runner_command(argv: &[String], env: &[(String, String)], dir: &str, token: &str) -> Command {
+    let (prog, args) = argv.split_first().map_or(("", &[][..]), |(p, a)| (p.as_str(), a));
+    let mut cmd = Command::new(prog);
+    for key in crate::agent::FOREIGN {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("ACA_ROUTER_SHIFT").args(args).envs(env.iter().map(|(k, v)| (k, v))).env_remove(token).env_remove("ACA_ATTEMPT_ID");
+    if !dir.is_empty() {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
 impl Term {
     pub fn open(mode: Mode) -> Term {
         Term { mode, saved: settings(), to_agent: Arc::default(), started: AtomicBool::new(false), retouch: Mutex::new(None) }
@@ -531,12 +545,28 @@ impl Term {
     /// Runs one agent behind the relay until it exits. Its reports are recorded for session `id`. `stop`: once raised, the
     /// agent is hung up as if its terminal closed (it's then up to the caller what comes next)
     pub fn run(&self, cmd: Command, id: &str, stop: Option<&AtomicBool>) -> Ran {
-        self.run_with_start(cmd, id, stop, || {})
+        self.run_with_confirm(cmd, id, stop, |_| {})
     }
 
-    pub(crate) fn run_with_start(&self, mut cmd: Command, id: &str, stop: Option<&AtomicBool>, started: impl FnOnce()) -> Ran {
+    pub(crate) fn run_with_confirm(&self, cmd: Command, id: &str, stop: Option<&AtomicBool>, confirm: impl FnOnce(bool)) -> Ran {
+        self.run_on(cmd, id, stop, open_pty(self.saved.as_ref()), confirm)
+    }
+
+    fn run_on<F: FnOnce(bool)>(
+        &self,
+        mut cmd: Command,
+        id: &str,
+        stop: Option<&AtomicBool>,
+        pty: std::io::Result<(OwnedFd, OwnedFd)>,
+        confirm: F,
+    ) -> Ran {
         let source_gen = cmd_run_gen(&cmd, id);
-        let (master, slave) = match open_pty(self.saved.as_ref()) {
+        let spawn = |cmd: &mut Command, confirm: F| {
+            let result = cmd.spawn();
+            confirm(result.is_ok());
+            result
+        };
+        let (master, slave) = match pty {
             Ok(p) => p,
             // No pty to be had: run it directly, without status reports. Nothing of ours is set up for it (a terminal an
             // earlier agent left raw is put back for it)
@@ -545,21 +575,21 @@ impl Term {
                 if raw {
                     set_raw(self.saved.as_ref(), false);
                 }
-                let st = cmd
-                    .spawn()
-                    .and_then(|mut child| {
-                        started();
-                        child.wait()
-                    })
-                    .map_or(127, code);
+                let ran = match spawn(&mut cmd, confirm) {
+                    Ok(mut child) => Ran::Direct(child.wait().map_or(127, code)),
+                    Err(e) => Ran::NoStart(e.to_string()),
+                };
                 if raw {
                     set_raw(self.saved.as_ref(), true);
                 }
-                return Ran::Direct(st);
+                return ran;
             }
         };
         let io = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
-        let (Ok(i), Ok(o), Ok(e)) = (io(&slave), io(&slave), io(&slave)) else { return Ran::Broken };
+        let (Ok(i), Ok(o), Ok(e)) = (io(&slave), io(&slave), io(&slave)) else {
+            confirm(false);
+            return Ran::Broken;
+        };
         cmd.stdin(i).stdout(o).stderr(e);
         // Its own session with the new pty as its controlling terminal: job control, ^C and SIGWINCH reach it as before
         unsafe {
@@ -570,12 +600,11 @@ impl Term {
                 Ok(())
             });
         }
-        let mut child = match cmd.spawn() {
+        let mut child = match spawn(&mut cmd, confirm) {
             Ok(c) => c,
             Err(e) => return Ran::NoStart(e.to_string()),
         };
         drop(slave);
-        started();
         let first = !self.started.swap(true, Ordering::Relaxed);
         if first {
             set_raw(self.saved.as_ref(), true);
@@ -707,6 +736,121 @@ pub fn run(argv: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_exec_restores_router_state_on_both_terminal_paths_without_losing_hooks() {
+        use crate::runtime::{Attempt, BackendState, CommittedMount, Confirmation, MountReceipt, MountState, Program, Run, UserWords};
+        use crate::store::{Session, Store};
+        paths::keep_in(std::env::temp_dir().join(format!("aca-core-unit-{}", std::process::id())));
+        let term = Term::open(Mode::Pass);
+        for with_pty in [true, false] {
+            let store = Store::memory();
+            let id = paths::short_id();
+            let mut s = Session { id: id.clone(), conv: "registered".into(), ..Default::default() };
+            store.insert(&s).unwrap();
+            s.conv = "next".into();
+            let words = UserWords { text: "old".into(), chars: 3, via: "desk".into(), ts: 10, sent_to: vec![] };
+            let old = Run {
+                state_version: runtime::STATE_VERSION,
+                run_gen: 7,
+                mounts: "previous".into(),
+                conv: "old".into(),
+                convs: vec!["first".into(), "old".into()],
+                transcript: "/old".into(),
+                status: "waiting".into(),
+                user_words: Some(words.clone()),
+                turn_via: "desk".into(),
+                bell_via: Some("channel".into()),
+                bell: true,
+                router_input: Some((99, Some(words))),
+                opening_mail: Some(vec!["old".into()]),
+                tools_listed: true,
+                shift: "old".into(),
+                ask: "still here?".into(),
+                ask_kind: "choice".into(),
+                ask_opts: vec!["yes".into()],
+                ask_multi: true,
+                ask_seq: 8,
+                error: "problem".into(),
+                error_kind: "fatal".into(),
+                ps: Some(Program { pid: 41, ..Default::default() }),
+                compacting: 11,
+                bg: 2,
+                started_file: "old".into(),
+                started_len: 45,
+                turn: 12,
+                done: 13,
+                peer: "socket".into(),
+                started: 10,
+                idle_stopped: 9,
+                codex_submit_pid: Some(42),
+                ..Default::default()
+            };
+            runtime::try_update(&id, |r| *r = old.clone()).unwrap();
+            let receipt = MountReceipt { version: 1, state: MountState::Committed, ..Default::default() };
+            let previous = CommittedMount {
+                run_gen: 7,
+                instance_token: runtime::new_instance_token(),
+                receipt: receipt.clone(),
+                ..Default::default()
+            };
+            runtime::update_mount_record(&id, |m| {
+                m.committed = Some(previous.clone());
+                Ok(())
+            })
+            .unwrap();
+            let rendered = crate::launch::Rendered {
+                launch: crate::agent::Launch { handoff: Some("opening".into()), ..Default::default() },
+                receipt,
+                signature: "current".into(),
+                mail: vec![crate::inbox::Msg { id: "next".into(), ..Default::default() }],
+            };
+            let key = Attempt::next(&id).unwrap();
+            let staged = crate::session::prepare_start(&store, &s, None, &key, &rendered, false, crate::backend::current_kind()).unwrap();
+            assert_eq!(staged.run_gen, 8);
+            assert_eq!(staged.shift, "next");
+            assert_eq!(store.get(&id).unwrap().conv, "next");
+            assert!(!staged.tools_listed && staged.ask.is_empty() && staged.error.is_empty() && staged.ps.is_none());
+            let backend = BackendState { kind: "tern".into(), pane: "7".into(), runner_pid: Some(44), ..Default::default() };
+            runtime::try_update(&id, |r| {
+                r.event = "SessionStart".into();
+                r.backend = Some(backend.clone());
+                r.event_seq = 77;
+                if !with_pty {
+                    r.peer = "early".into();
+                }
+            })
+            .unwrap();
+            let cmd = runner_command(&["/nonexistent/aca-missing-agent".into()], &[], "", "OSC7577_TOKEN");
+            let pty = if with_pty { Ok(open_pty(None).unwrap()) } else { Err(std::io::Error::other("no pty")) };
+            let result = term.run_on(cmd, &id, None, pty, |ok| {
+                assert!(!ok);
+                assert_eq!(key.rollback_start(&id, &store).unwrap(), Confirmation::RolledBack);
+            });
+            assert!(matches!(result, Ran::NoStart(_)));
+            let after = runtime::load_mount_record(&id).unwrap().unwrap();
+            assert!(after.pending.is_none());
+            assert_eq!(after.committed, Some(previous));
+            assert_eq!(store.get(&id).unwrap().conv, "registered");
+            let mut expected = Run { backend: Some(backend), event: "SessionStart".into(), event_seq: 77, ..old };
+            if !with_pty {
+                expected.peer = "early".into();
+            }
+            assert_eq!(runtime::try_load(&id).unwrap(), expected);
+            assert_eq!(key.commit_start(&id, None).unwrap(), Confirmation::Ignored);
+        }
+    }
+
+    #[test]
+    fn direct_spawn_is_acknowledged_before_wait_even_when_the_program_exits_nonzero() {
+        let term = Term::open(Mode::Pass);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 17"]);
+        let mut ack = None;
+        let ran = term.run_on(cmd, "", None, Err(std::io::Error::other("no pty")), |ok| ack = Some(ok));
+        assert!(matches!(ran, Ran::Direct(17)));
+        assert_eq!(ack, Some(true));
+    }
 
     fn feed_all(parts: &[&[u8]]) -> (Vec<u8>, Vec<Seq>) {
         let mut s = Scan::default();

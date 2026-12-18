@@ -30,7 +30,7 @@
 //!   through the environment
 //! - **For agents** `[agent]`: a plugin directory in Claude's format (skills/, commands/), shared by both agents;
 //!   `[agent.mcp]` an MCP server; `auto` names an on/off setting, and while it's on, `disable-model-invocation` in command
-//!   headers doesn't count (see [`super::mount`]) (the old `[agents.claude] plugin_dir` still works, Claude only)
+//!   headers doesn't count (the old `[agents.claude] plugin_dir` still works, Claude only)
 //!
 //! `api` is the plugin API version the plugin was written for (default 1, see [`API`]); one newer than this aca won't
 //! read. Unknown fields don't block anything, they get a warning (usually a typo, or a field that ended up under another
@@ -39,7 +39,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::paths::Res;
 use crate::{t, tr};
@@ -61,6 +61,8 @@ pub const INPUTS: &[&str] = &["reply", "screen", "scrollback"];
 pub const MENU_KEYS_TAKEN: &[&str] = &["/"];
 /// The agents `[agent] for` accepts
 pub const AGENTS: &[&str] = &["claude", "codex"];
+/// Separate from plugin directories and MCP targets: skills are opt-in.
+pub const SKILL_AGENTS: &[&str] = &["pi", "omp", "agy"];
 /// The agents that can take plugin MCP servers at launch (only the [`AGENTS`] ones accept plugin directories)
 pub const MCP_AGENTS: &[&str] = &["claude", "codex", "pi", "omp", "opencode"];
 /// What `contexts` accepts: on a session, on a group, anywhere
@@ -259,8 +261,19 @@ pub struct McpSpec {
     /// How it's mounted: auto (default: registered with the gateway when it's on, otherwise attached to the agent directly)
     /// / direct / gateway
     pub via: String,
-    /// In the gateway: shared (default, one copy for everyone) / session (one per session, for servers that keep state)
+    /// In the gateway: shared (default) / session / project.
+    /// Older aca rejects project, so built-ins must wait until their minimum version supports it.
     pub scope: String,
+    pub lazy: bool,
+    pub idle_minutes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct SkillSpec {
+    #[serde(rename = "for")]
+    pub targets: Vec<String>,
+    pub items: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -276,6 +289,7 @@ pub struct AgentSpec {
     /// `dir` doesn't count (the agent can use them on its own); while off, as the files say. Not written = always as the files
     /// say. Only affects Claude: Codex's skills are all in its list anyway
     pub auto: String,
+    pub skills: Option<SkillSpec>,
     pub mcp: Option<McpSpec>,
 }
 
@@ -832,6 +846,23 @@ pub fn parse(text: &str) -> Res<(Manifest, Vec<String>)> {
     if let Some(a) = m.agent.targets.iter().find(|a| !AGENTS.contains(&a.as_str())) {
         return Err(tr!("[agent] for 值 {a} 无效,只能为 claude / codex", "[agent] for has {a}; only claude / codex"));
     }
+    if let Some(skills) = &m.agent.skills {
+        if let Some(a) = skills.targets.iter().find(|a| !SKILL_AGENTS.contains(&a.as_str())) {
+            return Err(tr!("[agent.skills] for 值 {a} 无效,只能为 pi / omp / agy", "[agent.skills] for has {a}, expected pi / omp / agy"));
+        }
+        if skills.targets.iter().any(|a| a == "agy") {
+            if !m.role.is_empty() {
+                return Err(t!("向 agy 导出技能时 role 必须为空", "exporting skills to agy requires an empty role").into());
+            }
+            if skills.items.get("agy").is_none_or(|names| names.is_empty() || names.iter().any(|s| s.trim().is_empty())) {
+                return Err(t!(
+                    "[agent.skills] 必须明确列出 items.agy 中的技能名",
+                    "[agent.skills] requires explicit skill names in items.agy"
+                )
+                .into());
+            }
+        }
+    }
     if !m.agent.auto.is_empty() {
         let auto = &m.agent.auto;
         if m.agent.dir.is_empty() {
@@ -857,10 +888,10 @@ pub fn parse(text: &str) -> Res<(Manifest, Vec<String>)> {
                 mcp.via
             ));
         }
-        if !matches!(mcp.scope.as_str(), "" | "shared" | "session") {
+        if !matches!(mcp.scope.as_str(), "" | "shared" | "session" | "project") {
             return Err(tr!(
-                "[agent.mcp] scope 值 {} 无效,只能为 shared / session",
-                "[agent.mcp] scope is {}; only shared / session",
+                "[agent.mcp] scope 值 {} 无效,只能为 shared / session / project",
+                "[agent.mcp] scope is {}, expected shared / session / project",
                 mcp.scope
             ));
         }
@@ -909,8 +940,8 @@ const KEY_KEYS: &[&str] = &["key", "run"];
 const TIMER_KEYS: &[&str] = &["run", "every", "manual"];
 const SERVICE_KEYS: &[&str] = &["run"];
 const SETTING_KEYS: &[&str] = &["default", "label", "desc", "secret"];
-const AGENT_KEYS: &[&str] = &["for", "dir", "auto", "mcp"];
-const MCP_KEYS: &[&str] = &["command", "via", "scope"];
+const AGENT_KEYS: &[&str] = &["for", "dir", "auto", "skills", "mcp"];
+const MCP_KEYS: &[&str] = &["command", "via", "scope", "lazy", "idle_minutes"];
 const AGENT_PART_KEYS: &[&str] = &["plugin_dir"];
 
 /// Unknown fields in a manifest, written like `keys[1].requires` (counted from 1). Names you choose yourself, like
@@ -964,6 +995,12 @@ fn unknown_keys(t: &toml::Table) -> Vec<String> {
     }
     if let Some(a) = t.get("agent").and_then(toml::Value::as_table) {
         check(a, "agent", AGENT_KEYS, &mut out);
+        if let Some(s) = a.get("skills").and_then(toml::Value::as_table) {
+            check(s, "agent.skills", &["for", "items"], &mut out);
+            if let Some(items) = s.get("items").and_then(toml::Value::as_table) {
+                check(items, "agent.skills.items", SKILL_AGENTS, &mut out);
+            }
+        }
         if let Some(m) = a.get("mcp").and_then(toml::Value::as_table) {
             check(m, "agent.mcp", MCP_KEYS, &mut out);
         }
@@ -1131,6 +1168,31 @@ scope = "session"
     fn the_old_agents_table_still_brings_a_directory_to_claude_only() {
         let (m, _) = parse("id = \"a\"\nname = \"x\"\nversion = \"1\"\n[agents.claude]\nplugin_dir = \"claude\"").unwrap();
         assert_eq!((m.agent_dir("claude"), m.agent_dir("codex")), (Some("claude"), None));
+    }
+
+    #[test]
+    fn skill_targets_are_separate_and_global_exports_require_an_allowlist() {
+        let read = |s: &str| parse(&format!("id = 'x'\nname = 'X'\nversion = '1'\napi = 1\n{s}"));
+        let agy = "[agent.skills]\nfor = ['agy']\n";
+        for items in ["", "items.agy = []", "items.agy = ['  ']"] {
+            assert!(read(&format!("{agy}{items}")).unwrap_err().contains("items.agy"));
+        }
+        for role in ["router", "desk"] {
+            assert!(read(&format!("role = '{role}'\n{agy}items.agy = ['go']")).unwrap_err().contains("role"));
+        }
+        assert!(read("[agent.skills]\nfor = ['codex']").is_err());
+        assert!(read("[agent]\nfor = ['pi']").is_err());
+        assert!(read("[agent.mcp]\ncommand = ['x']\nscope = 'global'").is_err());
+        assert!(read("[agent.mcp]\ncommand = ['x']\nidle_minutes = -1").is_err());
+        let (m, warn) = read("[agent.skills]\nfor = ['pi']\nitem = []\n[agent.mcp]\ncommand = ['x']").unwrap();
+        assert!(warn.iter().any(|w| w.contains("agent.skills.item")));
+        let mcp = m.agent.mcp.unwrap();
+        assert_eq!((mcp.lazy, mcp.idle_minutes), (false, None));
+        let m = super::super::first_party::manifest("aca.delegate").unwrap();
+        assert_eq!(m.agent.targets, AGENTS);
+        let skills = m.agent.skills.unwrap();
+        assert_eq!(skills.targets, SKILL_AGENTS);
+        assert_eq!(skills.items["agy"], ["delegate"]);
     }
 
     #[test]

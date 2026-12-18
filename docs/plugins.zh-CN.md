@@ -145,10 +145,18 @@ for = ["claude", "codex"]        # 给哪几种 agent;不写 = 全部
 dir = "agent"                    # 一个 Claude 格式的插件目录(skill、斜杠命令),相对于插件目录
 # auto = "auto"                  # 一个开关设置的名字:开启时 agent 也能自行使用 dir 里的命令(见下文)
 
-[agent.mcp]                      # 一个 MCP 服务(stdio)
-command = ["./mcp-server"]       # 相对于插件目录
-via = "auto"                     # auto:gateway 开启时登记到 gateway,否则直接挂到 agent 上;direct / gateway 强制指定
-scope = "shared"                 # 在 gateway 中:shared 所有会话共用一份 / session 每个会话一份(有状态的服务)
+[agent.skills]
+for = ["pi", "omp", "agy"]
+items.pi = ["review", "check"]
+items.omp = ["check"]
+items.agy = ["review"]
+
+[agent.mcp]
+command = ["./mcp-server"]
+via = "auto"
+scope = "project"
+lazy = true
+idle_minutes = 5
 ```
 
 清单顶层写 `role = "router"` 时,插件的 agent 目录、MCP 服务和工具只给登记为分组 router 或总台的会话;
@@ -159,7 +167,7 @@ scope = "shared"                 # 在 gateway 中:shared 所有会话共用一�
 `settings = ["token", "channel", "user|mention"]`,最后一项填 `user` 或 `mention` 均可。
 设置页会列出还缺哪些项,显示它们的 label。
 
-`command` 是参数数组,不经过 shell,工作目录是插件目录。
+`command` 是参数数组,不经过 shell。即使 gateway 指定了别的工作目录,`./mcp-server` 这样的程序路径仍从插件目录算起。
 
 清单里无法识别的字段不会阻止链接,但会被指出来(链接时、`aca plugin check`、插件页):多半是拼错了,或者写到了别的表下面
 —— TOML 中写在 `[[keys]]` 这类表头之后的字段都属于那一条。
@@ -176,11 +184,23 @@ scope = "shared"                 # 在 gateway 中:shared 所有会话共用一�
 `[agent] auto`:想让用户自己决定「agent 能否自行使用这些命令」时写。它指向 `[settings]` 里一个默认值为 `true` / `false` 的设置
 (在插件页按 ⏎ 切换,或者运行 `aca plugin setting <id> <名字> on|off`)。开启时:Claude 拿到的是 aca 生成的一份副本,命令和 skill 开头的
 `disable-model-invocation` 已去掉,它们的描述会进入 Claude 的列表,你说一句它就会用;关闭时:按文件里写的来。不写 `auto` = 始终按文件里写的来。
-只对 Claude 有效(Codex 的 skill 本来就都在它的列表里),修改后对新启动、重启的会话生效。`aca.delegate` 的 `auto` 设置就是这样用的。
+导出 skill 时也会遵循这个设置。Codex 自动列出 skill。修改后重启会话即可使用新副本。
 
 ### 怎么带进 agent(挂载)
 
-全部在启动时带入,只对那一次有效;不修改账号的配置文件,不往你的仓库里写东西。没有已开启的插件给这个会话提供内容时,命令行不会多出任何参数。
+这些都是 `api = 1` 新增的可选项。`[agent] for` 仍然指定 Claude 和 Codex,旧写法 `[agents.<agent>] plugin_dir`
+仍可给 Claude 使用。给 pi、omp、Antigravity(`agy`)导出 skill 和转换后的命令时,另写 `[agent.skills]`。
+`for` 列出要给哪些 agent,`items.<agent>` 填 skill 目录名或不带 `.md` 的命令名。pi、omp 省略清单时全部导出,
+aca 启动时用 `--skill` 带上副本。只允许手动调用的命令,需要客户端能保留这个限制,或由用户明确开启自动调用。
+
+导出给 agy 时,省略 `role`,并在 `items.agy` 里明确列出至少一项。用户开启后所有 agy 项目都能用,
+仅授权某个账号不算全局授权。例如 `aca.delegate` 只向 agy 导出 `delegate`。opencode 可以接入 MCP,没有 skill 投影。
+
+`~/.config/aca/plugins.json` 的每个条目在顶层保存派生字段 `skill_exports` 和 `mcp_ext`(`SCHEMA = 2`)。
+aca 兼容 `SCHEMA = 1`,刷新登记表时从清单补回缺少的字段,旧版写回后也能补,无需手改。
+旧版 aca 会拒绝含 `scope = "project"` 的清单,发布插件前请确认支持的最低版本。
+
+插件目录、skill 和直挂 MCP 在启动时确定,gateway 的工具列表可以在会话中刷新。普通挂载不修改账号配置,也不往仓库写文件。
 
 | | Claude | Codex |
 |---|---|---|
@@ -189,7 +209,9 @@ scope = "shared"                 # 在 gateway 中:shared 所有会话共用一�
 | 提供给 agent 的能力 | MCP 服务 `aca`(`aca plugin tools`),工具名 `mcp__aca__<插件>__<能力>` | 同一个服务、同样的工具名,副本叫 `mcp-aca` |
 
 - `<名字>` 是插件 id 里的点换成 `-`(`aca.delegate` → `aca-delegate`)。
-- 两种 agent 的插件 MCP 都通过 `aca plugin mcp <插件 id>` 启动:aca 切换到插件目录、带上插件的环境(设置、`ACA_SESSION_ID`)后再执行 `[agent.mcp] command`。
+- `aca plugin mcp <插件 id>` 设置插件环境后执行 `[agent.mcp] command`。插件资源从 `ACA_PLUGIN_DIR` 读。
+  `project` 实例的工作目录是 `worktree_root` 解析出的实际工作树根目录,在 Git 仓库外用会话目录。
+  同一仓库的两棵工作树各用一份进程。共享和项目实例从每次请求的元数据里取调用方。
 - Codex 这条路依赖的是它内部的插件缓存布局,不是公开接口。`CODEX_HOME/plugins/cache/aca` 处已经有别的东西时 aca 不动它
   (只有指向的位置已不存在的链接会被替换),这次只挂载 MCP:用 `-c mcp_servers.<名字>={…}`,会话 id 写在 `env` 里,
   原因记在 `~/.local/state/aca/plugin-logs/mount.log`。
@@ -197,7 +219,14 @@ scope = "shared"                 # 在 gateway 中:shared 所有会话共用一�
 - 给 Codex 的 MCP 做成插件副本、而不用 `-c mcp_servers.<名字>={…}` 的原因:Codex(0.162、0.163)给对话生成标题时会另开一个线程,
   它关闭所有 MCP 的办法是在 `-c` 的同一层把整个 `mcp_servers` 替换掉。`-c` 给的服务在那里丢了命令,这个线程无法启动
   (`invalid transport in mcp_servers.<名字>`),对话就一直没有标题。插件带的 MCP 不在 `mcp_servers` 里,这个线程不会动它。
-- 修改插件、开启或关闭插件、修改 plugins.toml 里的 agents 后:正在运行的会话要重启才会生效(Codex 只在启动时读取插件和工具列表)。
+- 在 `aca setup` 查看各账号的 `CODEX_HOME/plugins/cache/aca` 软链状态。缺失或失效的链接在启动时修复,
+  遇到冲突先核对并备份占用该路径的内容。
+- **撤销 agy 接入**。`aca setup --agy-skills on` 把 aca 的索引加到 `~/.gemini/config/skills.json` 的 `inherits`。
+  运行 `aca setup --agy-skills off` 可按原字节还原,文件由 aca 新建且没有其他内容时删除。
+  后来改过其他项,只移除 aca 添加的那一项。原先就有的引用仍由你管理。
+  写到一半中断时,用相同的 `HOME`、`ACA_HOME` 重试。若条目或软链目标变了,先备份该文件和
+  `<state>/setup/agy-skills.json`,对照记录里的 `original_bytes_backup`、`inserted_entry_json` 与当前文件,
+  保留后续修改,解决冲突后再试 `off`。记录损坏时先用可靠的备份恢复记录。
 
 ### 把能力作为工具提供给 agent
 
@@ -243,8 +272,8 @@ hotkeys = { mounts = "M-m" }       # 会话里面的热键:窗格 → tmux 的�
 ```
 
 - **给 agent 的工具**:aca 列出工具、实际调用时都按 `tools` 检查,不在其中的 agent 看不到也调用不了。清单里标 `agent?` 的
-  (开放端口、删除文件这类会改动机器的)默认不提供。修改后正在运行的会话要重启才生效(Codex 只在启动时读取工具;gateway 开启时
-  Claude 立即更新)。这是给 agent 的工具清单,**不是沙箱**:agent 有 shell 的话照样能直接运行 `aca` 命令。
+  (开放端口、删除文件这类会改动机器的)默认不提供。修改后用 `aca show <id> --mounts` 查看 [gateway 刷新状态](#mcp-gateway)。
+  清单只控制提供给 agent 的工具,有 shell 的 agent 仍能直接运行 `aca` 命令。
 - **键**:两个插件要同一个键时,你写的优先;都来自清单时,先登记的优先。没分配到键的不会悄悄消失 ——
   `aca plugin ls`、`aca plugin key`、插件页里会指出来,并告诉你在哪里修改。`/` 是 `?` 自己的(筛选),不能分配。
 - **热键**:分配规则相同(你写的优先)。清单没给热键的窗格,你也可以给它一个 —— 任何插件的任何窗格都可以。
@@ -330,6 +359,7 @@ plugins.toml 里不用写它(sync 不会安装它,也不会删除它);要关闭�
 | `ACA_BIN` | 当前这个 aca 的完整路径。调用 aca 都用它 |
 | `ACA_ENV` | `1` |
 | `ACA_PLUGIN_ID` / `ACA_PLUGIN_ROOT` | 插件 id、插件目录 |
+| `ACA_PLUGIN_DIR` | 插件目录,不随 MCP 实例工作目录改变 |
 | `ACA_PLUGIN_CONFIG_DIR` | 存放用户可修改的配置(`~/.config/aca/plugins/<id>/`) |
 | `ACA_PLUGIN_STATE_DIR` | 存放插件自己的状态(`~/.local/state/aca/plugins/<id>/`) |
 | `ACA_PLUGIN_CONTEXT_JSON` | `{"session_id", "session_dir", "session_pane", "session_parent", "invocation_source"}` |
@@ -596,17 +626,19 @@ plugins.toml 里只写一个 `[plugins."aca.core"]` 表头(不写 source),换台
 
 ## MCP gateway
 
-第一方插件 [`plugins/gateway`](../plugins/gateway)(`aca.gateway`)是 MCP 的注册中心。安装并开启后:
+安装并开启 [`aca.gateway`](../plugins/gateway) 后,多个会话可以共用 stdio 服务。需要 gateway 工具的 agent
+会带上一个名为 `aca` 的转接进程(`aca plugin gateway connect`),第一个转接进程按需启动 gateway,
+经本机 Unix socket 连接。直挂服务可以同时使用。
 
-- agent 上只挂一个 MCP 服务 `aca`:一个很薄的转接层(`aca plugin gateway connect`),从 stdio 进,经本机 Unix socket 连到 gateway。
-- gateway 下面挂着:插件的 MCP(`[agent.mcp]` 中 `via` 不是 `direct` 的)、插件提供给 agent 的能力、config.toml 里
-  在 gateway 的设置 `servers` 中列出的 `[mcps.<名字>]`。工具名是 `<服务>__<工具>`(能力的工具名本来就是 `<插件>__<能力>`,不再加前缀)。
-- 每个服务在第一次被用到时才启动。`scope` 为 `shared`(默认)的只启动一份,所有会话共用;为 `session` 的每个会话一份,
-  该会话断开就回收(有状态的服务用这个,比如浏览器)。连接失败时退避重启,连续失败 5 次后停止。
-- 识别调用者:转接层连上时先报告所属会话;gateway 转发调用时在 `_meta` 里加上 `dev.aca/session`。共用的插件 MCP 从这里读取调用者
-  (每个会话一份的服务,环境里还有 `ACA_SESSION_ID`)。每个会话能看到的工具按 plugins.toml 的 `agents` 计算。
-- gateway 是按需启动的进程:第一个转接层发现它没在运行时就启动它(加锁,只启动一个),没有连接超过 `idle_minutes` 分钟后自动退出。
-  状态在 `~/.local/state/aca/gateway/`:每个服务一份日志(`logs/`),每次调用一行(`calls.jsonl`)。
+gateway 提供插件 MCP、插件给 agent 的能力和选中的 `[mcps.<名字>]`。工具名是 `<服务>__<工具>`,
+插件能力保留 `<插件>__<能力>`。各客户端按分组、agent、账号和会话开关分别计算列表。
+每次转发都在 `_meta` 里带上 `dev.aca/session`。会话实例的环境里还有 `ACA_SESSION_ID`。
+
+`[agent.mcp] via` 默认 `"auto"`,开启 gateway 就经过它,否则直挂。`"direct"` 和 `"gateway"` 强制指定路径。
+项目实例和懒加载都需要 gateway,不能搭配直挂。关闭 gateway 后,这两种和仅限 gateway 的服务都不会挂载。
+用户在 `config.toml` 中用 `[skills.<名字>]`、`[mcps.<名字>]` 声明资源。先按 `global = true` 或当前分组的显式绑定选择,
+再按 `agents` 限定工具和账号,检查配置是否合法,最后决定路径。未绑定且省略 `global` 的 MCP 仍可由旧的
+`settings.servers` 选中,只走 gateway。显式 `global = false` 时必须绑定。
 
 ```toml
 [plugins."aca.gateway"]
@@ -614,25 +646,50 @@ source = "~/src/aca/plugins/gateway"
 settings = { servers = ["web", "playwright"], idle_minutes = 10 }
 ```
 
+| `scope` | 每份进程的范围 | 有连接时默认 `idle_minutes` | 最后一个连接断开后 |
+|---|---|---:|---|
+| `shared`(默认) | 同一服务共用 | 10 | 最多保留 2 分钟 |
+| `project` | 每个工作树根目录 | 5 | 最多保留 2 分钟 |
+| `session` | 每次会话启动 | 0 | 调用结束即退出 |
+
+服务自己的 `idle_minutes` 控制有连接时的空闲期限,0 表示保持连接时不自动回收。首次发现工具和实际调用会重新计时,
+反复列工具和 ping 不会。调用中不回收。没有连接也没有调用后,gateway 自己的 `settings.idle_minutes`
+(默认 10,最少 1)到期时优先退出,同时回收仍在保留期的下游。
+
+`lazy` 默认关闭。设置 `lazy = true` 后,首次发现的工具定义缓存在 `<state>/gateway/schemas/`。
+缓存有效时(最长 24 小时),`tools/list` 无需启动下游,首次调用只启动选中的实例。
+若工具定义或协商的协议版本变了,aca 拒绝旧调用并请求刷新。Claude、pi、omp、opencode 可以在线刷新,
+每个客户端收到新列表前都显示「等待工具刷新」。Codex 请执行 `aca restart <id>`。
+修改 skill、直挂服务或转接进程本身后,各客户端都需重启。
+
 ```sh
-aca plugin gateway status            # 是否在运行、谁连着、每个服务的状态、最近的调用
-aca plugin gateway restart [服务]     # 重启下面的一个服务(下次被用到时再启动)
-aca plugin gateway log <服务>         # 它的 stderr
-aca plugin gateway stop
-aca plugin gateway add | drop <名字>  # 把 config.toml 的 [mcps.<名字>] 加入 / 移出 gateway
-aca plugin gateway off | on <服务> [--session id]   # 只对一个会话关闭 / 开启一个服务
-aca plugin gateway import [--apply]  # 列出各账号里单独配置的 MCP;--apply 加入 gateway
+aca mcp status --json
+aca mcp restart search --project .
+aca mcp log search --project .
+aca mcp stop --session <id>
+aca mcp stop --all
+aca mcp off <id> search
+aca mcp on <id> search
+aca show <id> --mounts
+aca skill ls
+aca skill bind review team
+aca skill unbind review team
+aca skill sync
 ```
 
-- **界面**:在插件页(`P`)的 gateway 那一行按 `m` 进入,每个服务一行(运行中 / 空闲 / 已崩溃、工具数、每天调用次数、使用它的会话数),
-  空格把 `[mcps.*]` 加入 / 移出,`r` 重启、`z` 查看日志、`s` 停止。`M` 页最上面是这个会话从 gateway 能看到的服务,
-  按空格只对这个会话关闭 / 开启(Claude 立即生效,Codex 重启后生效);已加入 gateway 的 `[mcps.*]` 不再在「项目」里重复列出。
+用服务名选中它的实例,加 `--project` 或 `--session` 缩小范围,也可以填 `aca mcp status` 列出的唯一实例 ID 前缀。
+查看日志要选中单个实例。`restart` 重置实例,下次需要时再启动。`aca mcp stop --all` 保留 gateway,
+`aca plugin gateway stop` 连 gateway 一起停。旧的 `aca plugin gateway status`、`restart`、`log`、
+`add`、`drop`、`import [--apply]` 仍可用。界面中按 `M` 改绑定和会话开关,在插件页(`P`)的 gateway 行按 `m` 管理实例。
+
 - **把账号里的 MCP 加入 gateway**:`import` 读取 Claude 账号目录里 `.claude.json` 顶层的 `mcpServers` 和 Codex 账号目录里
   `config.toml` 的 `[mcp_servers]`,同名且写法相同的合并成一个;HTTP 的(gateway 目前只支持 stdio)、几处写法不同的会标出来,不加入。
   `--apply` 写进 aca 的 config.toml `[mcps.<名字>]`(已有的不修改)再加入 gateway。账号里的那份保持原样:
   gateway 开启时 agent 会同时看到两份,确认没问题后请自己去账号里删除。
 
-关闭这个插件后:各个服务恢复为直接挂到 agent 上(正在运行的会话重启后生效)。
+用 `aca mcp bind <名字> <分组>` 或 `unbind` 改分组绑定。SQLite v8 把它和 skill 绑定存在 `groups.mounts`。
+首次打开时自动在事务中升级,同时添加 `v1_forbidden` 防止旧连接绕过身份检查、`group_restores` 记录分组恢复操作。
+升级中断可重新打开 aca,无需删除旧表或修改项目里的 `.mcp.json`。
 
 ## plugins.toml:要用哪些插件
 

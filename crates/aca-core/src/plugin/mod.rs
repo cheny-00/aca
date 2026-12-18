@@ -33,7 +33,7 @@ pub mod dev;
 pub mod first_party;
 pub mod health;
 mod manifest;
-pub mod mount;
+pub mod offer;
 pub mod service;
 pub mod timer;
 pub mod tools;
@@ -49,8 +49,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub use manifest::{
-    AGENTS, ARG_TYPES, Action, AgentPart, AgentSpec, CONTEXTS, Channel, EXPOSE, Hook, INPUTS, Key, MANIFEST, MCP_AGENTS, MENU_KEYS_TAKEN, Manifest,
-    McpSpec, PaneDef, ROW_KEYS_TAKEN, RowKey, Setting, Timer, View, cond_matches, missing_note, parse, parse_user, read_manifest,
+    AGENTS, ARG_TYPES, Action, AgentPart, AgentSpec, CONTEXTS, Channel, EXPOSE, Hook, INPUTS, Key, MANIFEST, MCP_AGENTS, MENU_KEYS_TAKEN,
+    Manifest, McpSpec, PaneDef, ROW_KEYS_TAKEN, RowKey, SKILL_AGENTS, Setting, SkillSpec, Timer, View, cond_matches, missing_note, parse,
+    parse_user, read_manifest,
 };
 
 use crate::backend::{Fill, Here, Hotkey, Open, Opened, Place, Program, Size, Want};
@@ -72,7 +73,8 @@ const AGENTS_WITH_PLUGINS: &[&str] = &["claude"];
 /// manifests would read them all each time.
 ///
 /// 1: role, events, agents, mcp, tools, tools_ask
-pub const SCHEMA: u32 = 1;
+/// 2: skill_exports, mcp_ext
+pub const SCHEMA: u32 = 2;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
@@ -90,6 +92,11 @@ pub struct Entry {
     /// The MCP server for agents (`[agent.mcp]`): how it's mounted and how many copies. The command is read from the manifest
     /// when it starts
     pub mcp: Option<McpEntry>,
+    // Schema 1 preserves unknown fields only at the entry level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_exports: Option<SkillSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_ext: Option<McpExt>,
     /// Commands exposed to agents as tools (action ids with agent in `expose`)
     pub tools: Vec<String>,
     /// Ones that can go to agents but only when you name them (`agent?` in `expose`)
@@ -108,28 +115,27 @@ pub struct Entry {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The router plugin's tools only the desk gets: it looks across every project, a project's router only at its own (listing
-/// the projects; bringing sessions back after a restart, stopping them)
-const DESK_ONLY: &[&str] = &["groups", "restore", "stop"];
+/// Plugin id → a form usable in Codex plugin names and MCP server names: letters, digits, `_`, `-`; anything else becomes
+/// `-` (`aca.delegate` → `aca-delegate`)
+pub fn safe(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect()
+}
 
 impl Entry {
     /// Takes the fields that come from the manifest, and the [`SCHEMA`] they were worked out by, from `d` (made by [`derived`])
-    fn take_derived(&mut self, d: Entry) {
-        let Entry { role, events, agents, mcp, tools, tools_ask, schema, .. } = d;
-        (self.role, self.events, self.agents, self.mcp, self.tools, self.tools_ask, self.schema) =
-            (role, events, agents, mcp, tools, tools_ask, schema);
-    }
-
-    pub fn for_role(&self, role: Option<crate::store::RouterRole>) -> bool {
-        match self.role.as_str() {
-            "router" => role.is_some(),
-            "desk" => role == Some(crate::store::RouterRole::Desk),
-            _ => role.is_none(),
+    fn take_derived(&mut self, mut d: Entry) {
+        if let (Some(old), Some(new)) = (&mut self.mcp, &mut d.mcp) {
+            new.rest = std::mem::take(&mut old.rest);
         }
-    }
-
-    pub fn offers_action(&self, action: &str, role: Option<crate::store::RouterRole>) -> bool {
-        self.for_role(role) && (self.id != "aca.router" || !DESK_ONLY.contains(&action) || role == Some(crate::store::RouterRole::Desk))
+        self.role = d.role;
+        self.events = d.events;
+        self.agents = d.agents;
+        self.mcp = d.mcp;
+        self.skill_exports = d.skill_exports;
+        self.mcp_ext = d.mcp_ext;
+        self.tools = d.tools;
+        self.tools_ask = d.tools_ask;
+        self.schema = d.schema;
     }
 
     /// Installed from git (not linked, not built in)
@@ -143,24 +149,49 @@ impl Entry {
 pub struct McpEntry {
     /// auto / direct / gateway (empty = auto)
     pub via: String,
-    /// shared / session (empty = shared)
+    /// shared / session / project (empty = shared)
     pub scope: String,
     /// Which agents (empty = both)
     pub targets: Vec<String>,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct McpExt {
+    pub lazy: bool,
+    pub idle_minutes: Option<u64>,
 }
 
 fn registry_file() -> PathBuf {
     paths::config_dir().join("plugins.json")
 }
 
-fn parse_registry() -> Vec<Entry> {
-    std::fs::read_to_string(registry_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+/// Always read the revision being edited after acquiring the cross-process lock.
+fn locked_registry() -> Res<(std::fs::File, Vec<Entry>)> {
+    let io = |e| tr!("无法锁定 plugins.json：{e}", "cannot lock plugins.json: {e}");
+    std::fs::create_dir_all(paths::config_dir()).map_err(io)?;
+    let lock = std::fs::OpenOptions::new().create(true).append(true).open(paths::config_dir().join("plugins.json.lock")).map_err(io)?;
+    lock.lock().map_err(io)?;
+    Ok((lock, read_registry_ro()?))
+}
+
+/// Read the exact on-disk snapshot without refreshing user plugins or repairing older entries.
+pub fn read_registry_ro() -> Res<Vec<Entry>> {
+    match std::fs::read_to_string(registry_file()) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+            tr!("无法解析 plugins.json 第 {} 行第 {} 列", "can't parse plugins.json at line {}, column {}", e.line(), e.column())
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(tr!("无法读取 plugins.json:{e}", "can't read plugins.json: {e}")),
+    }
 }
 
 /// The registry as saved. Entries an older aca saved ([`SCHEMA`]) get what comes from their manifests back first, and are
 /// saved like that; otherwise no manifest is read
 fn read_registry() -> Vec<Entry> {
-    let mut reg = parse_registry();
+    let mut reg = read_registry_ro().unwrap_or_default();
     if reg.iter().all(|e| e.schema >= SCHEMA) {
         return reg;
     }
@@ -189,7 +220,7 @@ fn mend(reg: &mut [Entry], read: impl Fn(&Path) -> Res<(Manifest, Vec<String>)>)
 /// Not through [`save`]: hotkeys don't go by these fields, so tmux has nothing to follow. Can't be written = mended again
 /// next time
 fn save_mended(mended: &[Entry]) {
-    let mut now = parse_registry();
+    let Ok((_lock, mut now)) = locked_registry() else { return };
     let mut changed = false;
     for e in now.iter_mut().filter(|e| e.schema < SCHEMA) {
         if let Some(m) = mended.iter().find(|m| m.id == e.id && m.path == e.path && m.schema >= SCHEMA) {
@@ -212,26 +243,25 @@ pub fn registry() -> Vec<Entry> {
 /// Registers (or re-registers) your own one. An unreadable manifest still leaves an empty registration, so listings show
 /// the reason
 fn register_user(dir: &Path, stamp: u64) {
-    if register(dir, Some(user::SOURCE.into())).is_err() && !read_registry().iter().any(|e| e.source == user::SOURCE) {
-        let mut reg = read_registry();
+    let failed = register(dir, Some(user::SOURCE.into())).is_err();
+    let Ok((lock, mut reg)) = locked_registry() else { return };
+    if failed && !reg.iter().any(|e| e.source == user::SOURCE) {
         let path = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().into_owned();
         let enabled = decl::wants().ok().and_then(|w| w.get(user::ID).map(decl::Want::on)).unwrap_or(true);
         // Nothing to work out from a manifest that can't be read: current as it is (not read again on every registry read)
         reg.push(Entry { id: user::ID.into(), path, enabled, source: user::SOURCE.into(), schema: SCHEMA, ..Default::default() });
-        let _ = save(&reg);
     }
-    let mut reg = read_registry();
     if let Some(e) = reg.iter_mut().find(|e| e.source == user::SOURCE) {
         e.stamp = stamp;
-        let _ = save(&reg);
+        let _ = save(lock, &reg);
     }
 }
 
 /// Your own one is gone (the manifest was deleted)
 fn drop_user() {
-    let mut reg = read_registry();
+    let Ok((lock, mut reg)) = locked_registry() else { return };
     reg.retain(|e| e.source != user::SOURCE);
-    let _ = save(&reg);
+    let _ = save(lock, &reg);
     timer::drop_plugin(user::ID);
     service::drop_plugin(user::ID);
     health::clear(user::ID);
@@ -239,9 +269,10 @@ fn drop_user() {
 
 /// Whenever the registry changes (install, remove, enable, disable), the hotkeys in tmux follow: bound when added, unbound
 /// when gone
-fn save(v: &[Entry]) -> Res<()> {
+fn save(lock: std::fs::File, v: &[Entry]) -> Res<()> {
     paths::write_atomic(&registry_file(), &serde_json::to_string_pretty(v).unwrap())
         .map_err(|e| tr!("无法写入 plugins.json:{e}", "can't write plugins.json: {e}"))?;
+    drop(lock);
     bind_hotkeys();
     Ok(())
 }
@@ -260,11 +291,14 @@ fn register(dir: &Path, source: Option<String>) -> Res<(Manifest, Vec<String>)> 
     // directories for agents are inside the plugin
     let dir = &dir.canonicalize().map_err(|e| format!("{}:{e}", dir.display()))?;
     let (m, mut warn) = read_manifest(dir)?;
-    let mut reg = read_registry();
+    let (lock, mut reg) = locked_registry()?;
+    if source.is_none() && !reg.iter().any(|e| e.id == m.id && Path::new(&e.path) == dir) {
+        return Err(tr!("插件 {} 的登记已改变", "registration changed for {}", m.id));
+    }
     // Tool names for agents, Codex plugin names and MCP server names are all derived from the id (dots become -): two that
     // come out the same can't be told apart
-    let name = mount::safe(&m.id);
-    if let Some(other) = reg.iter().find(|e| e.id != m.id && mount::safe(&e.id) == name) {
+    let name = safe(&m.id);
+    if let Some(other) = reg.iter().find(|e| e.id != m.id && safe(&e.id) == name) {
         return Err(tr!(
             "{} 和已链接的 {} 在 agent 中同名({name}):请修改其中一个的 id",
             "{} and the linked {} get the same name on the agent side ({name}): change one id",
@@ -278,27 +312,22 @@ fn register(dir: &Path, source: Option<String>) -> Res<(Manifest, Vec<String>)> 
     }
     // Enabled or not: as plugins.toml says if written there; otherwise registered ones stay as they were and new ones are on
     let wanted = decl::wants().ok().and_then(|w| w.get(&m.id).map(decl::Want::on));
-    let entry = Entry {
-        id: m.id.clone(),
-        path: dir.to_string_lossy().into_owned(),
-        enabled: wanted.unwrap_or(true),
-        source: source.clone().unwrap_or_default(),
-        stamp: 0,
-        ..derived(dir, &m, &mut warn)?
-    };
+    let entry = derived(dir, &m, &mut warn)?;
+    let path = dir.to_string_lossy().into_owned();
     match reg.iter_mut().find(|e| e.id == m.id) {
         // Fields a newer aca added stay; the schema is now this aca's, so that one knows to work its own out again
         Some(e) => {
-            *e = Entry {
-                enabled: wanted.unwrap_or(e.enabled),
-                source: source.unwrap_or_else(|| e.source.clone()),
-                rest: std::mem::take(&mut e.rest),
-                ..entry
+            if let Some(source) = source {
+                e.enabled = wanted.unwrap_or(e.enabled);
+                e.source = source;
             }
+            e.path = path;
+            e.stamp = 0;
+            e.take_derived(entry);
         }
-        None => reg.push(entry),
+        None => reg.push(Entry { id: m.id.clone(), path, enabled: wanted.unwrap_or(true), source: source.unwrap_or_default(), ..entry }),
     }
-    save(&reg)?;
+    save(lock, &reg)?;
     for d in [config_dir(&m.id), state_dir(&m.id)] {
         let _ = std::fs::create_dir_all(d);
     }
@@ -318,7 +347,19 @@ fn derived(dir: &Path, m: &Manifest, warn: &mut Vec<String>) -> Res<Entry> {
         role: m.role.clone(),
         events: m.events.iter().map(|h| h.on.clone()).collect(),
         agents: agent_parts(dir, m, warn)?,
-        mcp: m.agent.mcp.as_ref().map(|x| McpEntry { via: x.via.clone(), scope: x.scope.clone(), targets: m.agent.targets.clone() }),
+        skill_exports: m.agent.skills.clone(),
+        mcp: m.agent.mcp.as_ref().map(|x| McpEntry {
+            via: x.via.clone(),
+            scope: x.scope.clone(),
+            targets: m.agent.targets.clone(),
+            ..Default::default()
+        }),
+        mcp_ext: m
+            .agent
+            .mcp
+            .as_ref()
+            .filter(|x| x.lazy || x.idle_minutes.is_some())
+            .map(|x| McpExt { lazy: x.lazy, idle_minutes: x.idle_minutes }),
         tools: m.actions.iter().filter(|a| a.exposed("agent")).map(|a| a.id.clone()).collect(),
         tools_ask: m.actions.iter().filter(|a| a.agent_opt_in()).map(|a| a.id.clone()).collect(),
         schema: SCHEMA,
@@ -368,12 +409,6 @@ fn agent_parts(dir: &Path, m: &Manifest, warn: &mut Vec<String>) -> Res<BTreeMap
         ));
     }
     Ok(out)
-}
-
-/// Whether this directory is one some plugin brings to agents (so adopting can tell which arguments aca added): the
-/// plugin's own directory, or the copy aca made for Claude
-pub fn is_agent_dir(d: &str) -> bool {
-    Path::new(d).starts_with(mount::claude_root()) || registry().iter().any(|e| e.agents.values().any(|x| x == d))
 }
 
 /// Plugins installed from git live here: `<data dir>/plugins/<id>`
@@ -575,9 +610,12 @@ fn sweep(id: &str) {
 }
 
 fn drop_entry(e: &Entry) -> Res<String> {
-    let mut reg = registry();
+    let (lock, mut reg) = locked_registry()?;
+    if !reg.iter().any(|x| x.id == e.id && x.path == e.path && x.source == e.source) {
+        return Err(tr!("插件 {} 的登记已改变", "registration changed for {}", e.id));
+    }
     reg.retain(|x| x.id != e.id);
-    save(&reg)?;
+    save(lock, &reg)?;
     timer::drop_plugin(&e.id);
     service::drop_plugin(&e.id);
     sweep(&e.id);
@@ -622,16 +660,16 @@ fn mine_stays(e: &Entry) -> Res<()> {
 }
 
 pub fn unlink(id: &str) -> Res<()> {
-    if let Some(e) = registry().into_iter().find(|e| e.id == id) {
-        mine_stays(&e)?;
+    let (lock, mut reg) = locked_registry()?;
+    if let Some(e) = reg.iter().find(|e| e.id == id) {
+        mine_stays(e)?;
     }
-    let mut reg = registry();
     let n = reg.len();
     reg.retain(|e| e.id != id);
     if reg.len() == n {
         return Err(tr!("未链接插件 {id}", "{id} isn't linked"));
     }
-    save(&reg)?;
+    save(lock, &reg)?;
     timer::drop_plugin(id);
     service::drop_plugin(id);
     sweep(id);
@@ -640,9 +678,9 @@ pub fn unlink(id: &str) -> Res<()> {
 }
 
 pub fn enable(id: &str, on: bool) -> Res<()> {
-    let mut reg = registry();
+    let (lock, mut reg) = locked_registry()?;
     reg.iter_mut().find(|e| e.id == id).ok_or_else(|| tr!("未链接插件 {id}", "{id} isn't linked"))?.enabled = on;
-    save(&reg)?;
+    save(lock, &reg)?;
     let _ = timer::sync(id);
     let _ = service::sync(id, false);
     decl::set(id, "enabled", (!on).then_some(false.into()))
@@ -713,11 +751,11 @@ fn sync_add(id: &str, w: &decl::Want, commit: Option<&str>) -> Res<Option<String
         let (_, _, c) = clone_in(&w.source, rev, Some(id))?;
         if w.rev.is_empty() {
             // Installing from the lock doesn't count as pinned: update still pulls later
-            let mut reg = registry();
+            let (lock, mut reg) = locked_registry()?;
             if let Some(e) = reg.iter_mut().find(|e| e.id == id) {
                 e.source = e.source.split('#').next().unwrap_or("").to_string();
                 let dir = PathBuf::from(&e.path);
-                save(&reg)?;
+                save(lock, &reg)?;
                 if commit.is_some() {
                     // Checking out the locked commit leaves HEAD detached: go back to the default branch and put it at that commit, so
                     // update can fast-forward
@@ -766,11 +804,11 @@ fn sync_one(e: &Entry, w: &decl::Want, commit: Option<&str>) -> Res<Option<Strin
 
 /// Only changes the on/off in the registry (plugins.toml already says so)
 fn enable_quiet(id: &str, on: bool) -> Res<()> {
-    let mut reg = registry();
+    let (lock, mut reg) = locked_registry()?;
     if let Some(e) = reg.iter_mut().find(|e| e.id == id) {
         e.enabled = on;
     }
-    save(&reg)?;
+    save(lock, &reg)?;
     let _ = timer::sync(id);
     let _ = service::sync(id, false);
     Ok(())
@@ -1599,14 +1637,20 @@ pub(crate) fn log_line(id: &str, text: &str) {
     }
 }
 
-/// `aca plugin mcp <plugin id>`: what runs when an agent starts this plugin's MCP server (see [`mount`]). Changes to the
+/// `aca plugin mcp <plugin id>`: what runs when an agent starts this plugin's MCP server. Changes to the
 /// plugin directory, adds the plugin's environment (settings; the session id is the one in the environment the agent
 /// gave), and replaces itself with the `[agent.mcp]` command from the manifest
 pub fn exec_mcp(id: &str) -> Res<i32> {
     let (e, m) = find(id)?;
     let spec = m.agent.mcp.as_ref().ok_or_else(|| tr!("{id} 没有 [agent.mcp]", "{id} has no [agent.mcp]"))?;
+    // Also guard stale launch plans: the manifest may have changed since registration.
+    offer::check_mcp(&spec.via, &spec.scope, spec.lazy).map_err(|mode| offer::mcp_warning(id, mode))?;
     let ctx = agent_context();
-    let err = command(&e, &m, &spec.command, &ctx, &[], "").exec();
+    let mut cmd = command(&e, &m, &spec.command, &ctx, &[("ACA_PLUGIN_DIR", e.path.as_str())], "");
+    if spec.scope == "project" || std::env::var_os("ACA_GATEWAY_TOOLS").is_some() {
+        cmd.current_dir(std::env::current_dir().map_err(|e| e.to_string())?);
+    }
+    let err = cmd.exec();
     Err(tr!("无法启动 {}:{err}", "can't start {}: {err}", spec.command[0]))
 }
 
@@ -1777,6 +1821,65 @@ mod tests {
         assert_eq!(serde_json::from_value::<Entry>(back).unwrap(), e);
         let old: Entry = serde_json::from_str(r#"{"id":"x","enabled":true}"#).unwrap();
         assert_eq!((old.schema, old.rest.len(), old.enabled), (0, 0, true));
+    }
+
+    #[test]
+    fn schema_one_saves_keep_new_exports_and_rederiving_them_uses_the_manifest() {
+        #[derive(Serialize, Deserialize)]
+        struct OldMcp {
+            via: String,
+            scope: String,
+            targets: Vec<String>,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct OldEntry {
+            enabled: bool,
+            schema: u32,
+            mcp: OldMcp,
+            #[serde(flatten)]
+            rest: serde_json::Map<String, serde_json::Value>,
+        }
+        let read = |_: &Path| {
+            parse(
+                r#"
+            id = "x"
+            name = "X"
+            version = "1"
+            api = 1
+            [agent.skills]
+            for = ["pi", "omp", "agy"]
+            [agent.skills.items]
+            agy = ["go"]
+            [agent.mcp]
+            command = ["x"]
+            scope = "session"
+            lazy = true
+            idle_minutes = 5
+        "#,
+            )
+        };
+        assert!(read(Path::new(".")).unwrap().1.is_empty());
+        let mut reg: Vec<Entry> = serde_json::from_str(r#"[{"id":"x","enabled":true,"schema":1,"mcp":{"future":3}}]"#).unwrap();
+        assert!(mend(&mut reg, read));
+        assert_eq!(reg[0].schema, 2);
+        let value = serde_json::to_value(&reg[0]).unwrap();
+        assert_eq!(value["mcp"]["future"], 3);
+        assert_eq!(value["skill_exports"]["items"]["agy"], json!(["go"]));
+        assert_eq!(value["mcp_ext"], json!({"lazy":true,"idle_minutes":5}));
+        let mut old: OldEntry = serde_json::from_value(value).unwrap();
+        old.enabled = false;
+        let reload = |old: &OldEntry| serde_json::from_str::<Vec<Entry>>(&serde_json::to_string(&[old]).unwrap()).unwrap();
+        let mut saved = reload(&old);
+        assert!(!mend(&mut saved, |_| panic!("unrelated save")));
+        assert!(!saved[0].enabled);
+        assert_eq!(saved[0].skill_exports, reg[0].skill_exports);
+        assert_eq!(saved[0].mcp_ext, reg[0].mcp_ext);
+        old.schema = 1;
+        old.rest.remove("skill_exports");
+        old.rest.insert("mcp_ext".into(), json!({"lazy":false}));
+        let mut stale = reload(&old);
+        assert!(mend(&mut stale, read));
+        assert_eq!(stale, saved);
     }
 
     /// Mending reads the manifests of the entries an older aca saved and no others — none at all when every entry is this

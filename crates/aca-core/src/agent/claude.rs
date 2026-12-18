@@ -295,7 +295,7 @@ fn plan(tool: &Tool, s: &Session, how: &How, settings: Option<&str>, mods: Optio
     }
     // Claude plugins (commands, skills…) brought by enabled aca plugins: only for this start, not installed into its config
     // directory. Can be passed more than once
-    for d in &tool.plugin_dirs {
+    for d in &tool.bindings.plugin_dirs {
         a(&["--plugin-dir", d]);
     }
     let mut extra = extra(tool, s);
@@ -561,7 +561,7 @@ impl Agent for Claude {
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>> {
         // Inside a sandbox: none of the files below exist there (see crate::sandbox)
         if tool.bare {
-            return Ok(plan(&Tool { plugin_dirs: vec![], ..tool.clone() }, s, how, None, None, None));
+            return Ok(plan(&Tool { bindings: Default::default(), ..tool.clone() }, s, how, None, None, None));
         }
         let ours = settings(aca);
         let theirs = take_settings(&mut extra(tool, s));
@@ -591,10 +591,10 @@ impl Agent for Claude {
         .map(|d| d.to_string_lossy().into_owned());
         // Plugins' MCP servers: one --mcp-config named by its content (the session id is in the environment, not the file: sessions
         // with the same plugins share one)
-        let mcp = match tool.mcp.is_empty() {
+        let mcp = match tool.bindings.mcp.is_empty() {
             true => None,
             false => {
-                let text = claude_mcp_config(aca, &tool.mcp);
+                let text = claude_mcp_config(aca, &tool.bindings.mcp);
                 let mut h = DefaultHasher::new();
                 text.hash(&mut h);
                 Some(super::hook_file(&format!("mcp-{:016x}.json", h.finish()), &text)?.to_string_lossy().into_owned())
@@ -783,8 +783,11 @@ mod tests {
             [(Lang::Zh, Project, "router"), (Lang::Zh, Desk, "desk"), (Lang::En, Project, "router-en"), (Lang::En, Desk, "desk-en")]
         {
             i18n::with(lang, || {
-                let mut tool =
-                    Tool { args: vec!["--account-option".into()], plugin_dirs: vec!["/st/router/agent".into()], ..Default::default() };
+                let mut tool = Tool {
+                    args: vec!["--account-option".into()],
+                    bindings: crate::config::LaunchBindings { plugin_dirs: vec!["/st/router/agent".into()], ..Default::default() },
+                    ..Default::default()
+                };
                 configure_router(&mut tool, &cfg.router, role, "/project".into(), "/account".into());
                 assert_eq!(
                     plan(&tool, &s("c-1"), &How::Fresh, Some("/settings"), Some("/st/aca"), Some("/mcp")),
@@ -951,8 +954,12 @@ mod tests {
             ["/w/cc.sh", "-x", "--settings", "/st/c.json"]
         );
         // Inside a sandbox: only the conversation and your own arguments
-        let bare =
-            Tool { bare: true, plugin_dirs: vec!["/st/p".into()], args: vec!["--model".into(), "opus".into()], ..Default::default() };
+        let bare = Tool {
+            bare: true,
+            bindings: crate::config::LaunchBindings { plugin_dirs: vec!["/st/p".into()], ..Default::default() },
+            args: vec!["--model".into(), "opus".into()],
+            ..Default::default()
+        };
         assert_eq!(
             Claude.argv(&bare, &s("c-1"), &How::Resume("c-9".into()), "/aca").unwrap().join(" "),
             "claude --resume c-9 --model haiku"

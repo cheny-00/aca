@@ -121,6 +121,13 @@ fn count_files(dir: &Path) -> usize {
 /// next to it first, then swapped in: a half-written one is never read
 pub fn unpack(id: &str) -> Res<PathBuf> {
     let b = get(id).ok_or_else(|| tr!("{id} 不是 aca 自带的插件", "{id} isn't a plugin aca ships with"))?;
+    std::fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+    let lock_path = paths::state_dir().join("first-party.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let lock = std::fs::OpenOptions::new().create(true).append(true).open(&lock_path).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
     let dir = root().join(b.dir);
     if dir.is_dir() && !stale(b, &dir) {
         return Ok(dir);
@@ -166,6 +173,11 @@ pub fn refresh() -> Vec<String> {
     super::registry().into_iter().filter(|e| e.source == SOURCE && refresh_one(&e.id)).map(|e| e.id).collect()
 }
 
+pub(crate) fn needs_refresh(id: &str) -> bool {
+    let (Some(b), Some(dir)) = (get(id), dir_of(id)) else { return false };
+    stale(b, &dir) && !crate::agent::replaced()
+}
+
 /// This one: rewrite and re-register if the written copy differs from the built-in one. Also checked before running its
 /// commands (right after an upgrade, before the plugins page has been opened or an agent started, what runs is already
 /// the new one). Only reads its own few small files.
@@ -176,8 +188,7 @@ pub fn refresh() -> Vec<String> {
 /// re-register it and restart its services on old code, then the next new aca would do it all again. It goes on with the
 /// copy on disk instead. Only asked once the copy differs, so dispatching an event costs nothing more
 pub fn refresh_one(id: &str) -> bool {
-    let (Some(b), Some(dir)) = (get(id), dir_of(id)) else { return false };
-    stale(b, &dir) && !crate::agent::replaced() && unpack(id).is_ok() && super::reregister(&dir).is_ok()
+    needs_refresh(id) && unpack(id).is_ok_and(|dir| super::reregister(&dir).is_ok())
 }
 
 #[cfg(test)]

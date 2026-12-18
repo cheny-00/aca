@@ -349,7 +349,7 @@ fn plan_in(store: &Store, cfg: &Config, kind: backend::Kind, w: &World, target: 
     };
     let layer = agent::account(cfg, &*agent, &account)?;
     let argv: &[String] = image.as_ref().map_or(&[], |im| &im.argv);
-    let mut live = agent.live(pid, home.as_deref(), argv, &crate::plugin::is_agent_dir);
+    let mut live = agent.live(pid, home.as_deref(), argv, &|path| crate::mount::owns_path(path.as_ref()));
     let deck_id = var("AGENTDECK_INSTANCE_ID").filter(|x| !x.is_empty());
     let record = import::agent_deck_record(deck_id.as_deref(), &pane.session);
     if deck_id.as_ref().is_some_and(|id| record.as_ref().is_none_or(|r| r.s.id != *id)) {
@@ -558,6 +558,7 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     }
     drop(claim);
     b.ensure_keys(&crate::plugin::hotkey_binds);
+    runtime::record_unlaunched(&s.id, runtime::MountState::Adopted)?;
     let (_, r) = runtime::try_update(&s.id, |r| {
         r.mark_started(paths::now());
         r.locked = s.title_locked;

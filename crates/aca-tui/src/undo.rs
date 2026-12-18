@@ -34,6 +34,8 @@ pub enum Undo {
     Move { t: Target, from: String, groups: Vec<String> },
     /// r: rename back to from; unlock: the title wasn't locked before (renaming locks it)
     Rename { t: Target, from: String, unlock: bool },
+    GroupMounts { group: String, before: aca_core::store::GroupMounts, after: aca_core::store::GroupMounts },
+    SessionMcpOff { session: String, server: String, was_off: bool },
     /// M: attach / detach the other way round
     Mcp { t: Target, dir: String, on: Vec<String>, off: Vec<String> },
     /// p: the position it was pinned at (None = it wasn't pinned). On undo the current row is found by key (`notes::key`)

@@ -10,8 +10,8 @@
 //!   `agent/context` (how full a session's context is, from the end of its record); `proc`: reading
 //!   processes (recognizing the agent and the account), and background child processes nobody waits for
 //! - environment: `sandbox` `worktree` `trust` `import`, and `schedule` (what an agent scheduled for itself)
-//! - plugins: `event` (the event stream), `plugin/` (the plugin host), `gateway/` (the shared MCP registry). `event` and
-//!   `plugin` use each other, as do `gateway` and `plugin`
+//! - plugins: `event` (the event stream), `plugin/` (the plugin host), `mount/` (launch bindings),
+//!   `gateway/` (the shared MCP registry). Only `event` and `plugin` use each other
 //! - sessions: `launch` (putting a session's command together), `session` (operations shared by the interface and the
 //!   CLI), `adopt` (sessions aca didn't start), `hook` `relay` `status` (where the state comes from; `relay`: what the
 //!   agent reports itself, OSC 7501; `rex_run`: the same in a Rex tab, which also tells Rex how to bring it back; `tern_run`: the same in a Tern tab),
@@ -42,6 +42,7 @@ pub mod inbox;
 pub mod key;
 pub mod launch;
 pub mod marks;
+pub mod mount;
 pub mod paths;
 pub mod plugin;
 pub mod proc;

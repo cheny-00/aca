@@ -155,6 +155,23 @@ fn block(f: &Found) -> String {
     s
 }
 
+/// Validate every selection before either config file is changed, even if the scan is stale.
+fn prepare(text: &str, picked: &[&Found]) -> Res<String> {
+    let mut next = text.to_owned();
+    let current = crate::config::parse_ro(text)?;
+    for f in picked {
+        if !current.mcps.contains_key(&f.name) {
+            next.push_str(&block(f));
+        }
+    }
+    let cfg = crate::config::parse_ro(&next)?;
+    for f in picked {
+        let m = cfg.mcps.get(&f.name).ok_or_else(|| tr!("[mcps.{}] 配置无效", "invalid [mcps.{}]", f.name))?;
+        super::check_served(&f.name, m, true)?;
+    }
+    Ok(next)
+}
+
 /// Take them in: append missing ones to aca's config.toml, take all into the gateway. Returns which were taken
 pub fn apply(found: &[Found], only: &[String]) -> Res<Vec<String>> {
     let picked: Vec<&Found> = found.iter().filter(|f| f.problem.is_none() && (only.is_empty() || only.contains(&f.name))).collect();
@@ -162,16 +179,14 @@ pub fn apply(found: &[Found], only: &[String]) -> Res<Vec<String>> {
         return Err(tr!("账号中找不到 {n}", "{n} isn't in any account"));
     }
     let file = paths::config_dir().join("config.toml");
-    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
-    let before = text.clone();
-    for f in picked.iter().filter(|f| !f.known) {
-        text.push_str(&block(f));
-    }
+    let before = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(tr!("无法读取 config.toml：{e}", "can't read config.toml: {e}")),
+    };
+    let text = prepare(&before, &picked)?;
     if text != before {
-        // Before writing, make sure the whole thing still parses; if not, don't write
-        text.parse::<toml::Table>()
-            .map_err(|e| tr!("生成的 config.toml 无法解析,未写入:{e}", "the new config.toml wouldn't parse; not written: {e}"))?;
-        paths::write_atomic(&file, &text).map_err(|e| tr!("无法写入 {}:{e}", "can't write {}: {e}", file.display()))?;
+        paths::write_private(&file, &text).map_err(|e| tr!("无法写入 {}:{e}", "can't write {}: {e}", file.display()))?;
     }
     let mut done = vec![];
     for f in picked {
@@ -185,6 +200,20 @@ pub fn apply(found: &[Found], only: &[String]) -> Res<Vec<String>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn apply_checks_existing_config_before_importing_any_selection() {
+        let new = Found { name: "new".into(), command: "run".into(), ..Default::default() };
+        let old = Found { name: "old".into(), command: "other".into(), ..Default::default() };
+        for (setting, reason) in [("global = false", "global = false"), ("via = 'direct'", "via = direct")] {
+            let text = format!("[mcps.old]\ncommand = 'original'\n{setting}\n");
+            let error = prepare(&text, &[&new, &old]).unwrap_err();
+            assert!(error.contains("[mcps.old]") && error.contains(reason));
+        }
+        let text = "[mcps.old]\ncommand = 'original'\n";
+        assert_eq!(prepare(text, &[&old]).unwrap(), text);
+        assert!(prepare("[broken", &[&new]).is_err());
+    }
 
     #[test]
     fn the_same_server_in_several_accounts_is_one_and_the_odd_ones_are_named() {
