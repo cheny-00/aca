@@ -356,6 +356,16 @@ pub trait Backend: Send + Sync {
     }
     fn kill_pane(&self, pane: &str) -> Res<()>;
     fn kill_session(&self, session: &str) -> Res<()>;
+    /// Whether an aca-opened session owns its whole container/tab (e.g. Tern), so releasing it should still sweep
+    /// sibling split blocks even if the agent block auto-closed on exit. Default: false.
+    fn owns_whole_tab(&self) -> bool {
+        false
+    }
+    /// Releases the backend surface owned by session `id` (`sid` + `pane`) during handover or history retirement.
+    /// Default: closes `pane` only.
+    fn release_session_pane(&self, _id: &str, _sid: &str, pane: &str) -> Res<()> {
+        self.kill_pane(pane)
+    }
     /// The session's name (and its agent window's) follows the title; None when it isn't running. Returns the name.
     /// Default: never renamed (None)
     fn rename(&self, _id: &str, _title: &str) -> Option<String> {

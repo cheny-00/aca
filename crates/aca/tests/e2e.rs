@@ -9364,6 +9364,25 @@ fn v03_tmux_command(sb: &Sandbox, script: &str) -> Command {
     cmd
 }
 
+#[test]
+fn no_current_target_is_empty_only_on_a_verified_empty_tmux_server() {
+    let Some(sb) = Sandbox::new("tmux-target") else { return };
+    sb.tmux(&["start-server", ";", "set-option", "-g", "exit-empty", "off"]);
+    assert_eq!(sb.tmux(&["show-options", "-gv", "exit-empty"]), "off");
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let script = r#"
+case " $* " in
+  *" list-panes "*) echo 'no current target' >&2; exit 1 ;;
+  *" list-sessions "*) if [ "$DENY" = 1 ]; then echo 'permission denied' >&2; exit 1; fi ;;
+esac"#;
+    for deny in ["0", "1"] {
+        let out = v03_tmux_command(&sb, script).env("DENY", deny).args(["rm", &id]).output().unwrap();
+        assert!(!out.status.success(), "removed a session without confirming the server was empty");
+        assert_eq!(sb.pane(&id), pane);
+    }
+}
+
 fn v03_choice(sb: &Sandbox, id: &str, pane: &str) {
     sb.set_screen(id, pane, " ☐ Test\nChoose one\n❯ 1. A\n  2. B\nEnter to select · ↑/↓ to navigate · Esc to cancel");
     sb.hook(

@@ -2339,9 +2339,16 @@ pub fn move_all(store: &Store, keys: &[String], group: &str, tree: bool, by: &st
     Ok(out)
 }
 
-fn kill_live(kind: backend::Kind, p: &Pane) {
+fn kill_live(kind: backend::Kind, p: &Pane) -> Res<()> {
+    let b = backend::of(kind);
+    // A Tern tab can be shared. Keep the owner's identity even if its block disappears as the runner exits.
+    if b.owns_whole_tab() {
+        halt_confirmed(kind, p)?;
+        return b.release_session_pane(&p.id, &p.sid, &p.pane);
+    }
     halt_on(kind, p);
-    let _ = backend::of(kind).kill_session(&p.sid);
+    let _ = b.kill_session(&p.sid);
+    Ok(())
 }
 
 /// Archive: closes the tmux session, keeps the registration (`unarchive` + `start` brings it back, with the conversation
@@ -2373,7 +2380,7 @@ pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
         };
         try_sync_conv(store, &s)?;
         if let Some((kind, p)) = live {
-            kill_live(kind, &p);
+            kill_live(kind, &p)?;
         }
         revoke_mount(&s.id)?;
     }
@@ -2433,7 +2440,7 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
     // Lock in canonical order even when two clients request overlapping batches in opposite orders.
     let ids: BTreeSet<_> = targets.iter().flatten().map(|s| s.id.clone()).collect();
     let mut locks: HashMap<_, _> = ids.into_iter().map(|id| (id.clone(), crate::router::lock_shift(&id))).collect();
-    let found: Vec<Res<_>> = targets
+    let mut found: Vec<Res<_>> = targets
         .into_iter()
         .map(|target| {
             let old = target?;
@@ -2455,10 +2462,13 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
         })
         .collect();
     std::thread::scope(|sc| {
-        for (kind, p) in found.iter().flatten().filter_map(|(_, _, pane)| pane.as_ref()) {
-            let kind = *kind;
+        for target in &mut found {
+            let Ok((_, _, pane)) = target else { continue };
+            let Some((kind, p)) = pane.take() else { continue };
             sc.spawn(move || {
-                kill_live(kind, p);
+                if let Err(e) = kill_live(kind, &p) {
+                    *target = Err(e);
+                }
             });
         }
     });

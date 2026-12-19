@@ -2248,6 +2248,87 @@ fn multi_backend_dynamic_routing_controls_tern_session_from_tmux_backend() {
 }
 
 #[test]
+fn removing_one_session_in_a_shared_tern_tab_leaves_the_other_running() {
+    let Some(lab) = Lab::new("sharedtab") else { return };
+    lab.install_pid_agent();
+    let (first, a, runner, _) = lab.spawn_pid_session("First", "work");
+    let (second, b, other, pid) = lab.spawn_pid_session("Second", "work");
+    let moved = lab.tern(&["move", &b, "right-of", &a]);
+    assert!(moved.status.success(), "{}", out_said(&moved));
+    assert!(lab.tern(&["focus", &b]).status.success());
+    check_front(&lab.inspect(), "work", 1, &b).unwrap();
+
+    lab.aca(&["tern", "op", "restart", "--id", &first]);
+    assert_eq!(lab.at(&first), (a.clone(), runner));
+    lab.assert_pid_session_intact(&second, &b, other, pid);
+    lab.aca(&["rm", &first]);
+    wait_for("the first block to close", || !alive(runner) && lab.block(&a).is_none());
+    lab.assert_pid_session_intact(&second, &b, other, pid);
+}
+
+#[test]
+fn a_failed_tern_close_keeps_its_registration_and_does_not_block_the_rest_of_rm() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(lab) = Lab::new("rmretry") else { return };
+    lab.install_pid_agent();
+    let (id, block, runner, _) = lab.spawn_pid_session("Retry", "work");
+    let (other, peer, _, _) = lab.spawn_pid_session("Other", "work");
+    assert!(lab.tern(&["keep-open", &block, "on"]).status.success());
+    let shim = lab.home.join("tern-wrapper");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$1" = close ] && [ "$2" = "$TARGET" ]; then echo 'close refused' >&2; exit 1; fi
+exec "$REAL_TERN" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = lab.aca_with(
+        &[("TERN_EXE", shim.to_str().unwrap()), ("REAL_TERN", lab.tern.to_str().unwrap()), ("TARGET", &block)],
+        &["rm", &id, &other],
+    );
+    assert!(!out.status.success() && out_said(&out).contains("close refused"), "{}", out_said(&out));
+    assert!(!alive(runner) && lab.block(&block).is_some());
+    assert_eq!(lab.row(&id)["id"], id);
+    assert!(lab.block(&peer).is_none() && lab.row(&other).is_null());
+    lab.aca(&["rm", &id]);
+    assert!(lab.block(&block).is_none() && lab.row(&id).is_null());
+}
+
+#[test]
+fn tern_lifecycle_with_an_empty_running_tmux_server() {
+    let Some(lab) = Lab::new("emptytmux") else { return };
+    lab.install_pid_agent();
+    let (id, block, runner, agent) = lab.spawn_pid_session("EmptyTmux", "work");
+
+    // tmux 3.8 reports "no current target" for list-panes -a and list-clients on a server with zero sessions.
+    let tmux = |args: &[&str]| {
+        let mut c = Command::new("tmux");
+        let out = scrub(&mut c).args(["-L", &lab.tmux, "-f", "/dev/null"]).args(args).output().unwrap();
+        assert!(out.status.success(), "tmux {args:?}: {}", out_said(&out));
+        out.stdout
+    };
+    tmux(&["start-server", ";", "set-option", "-g", "exit-empty", "off"]);
+    assert!(tmux(&["list-sessions"]).is_empty());
+
+    lab.aca(&["tern", "op", "restart", "--id", &id, "--at", "tern"]);
+    wait_for("one replacement agent in the original Tern block", || !alive(agent) && lab.lines(&format!("pids-{id}")).len() == 2);
+    assert_eq!(lab.at(&id), (block.clone(), runner));
+    let removed = lab.aca_json(&["tern", "op", "rm", "--id", &id, "--at", "tern"]);
+    assert!(removed["undo"].as_str().is_some_and(|t| t.starts_with(&format!("history:{id}:"))));
+    wait_for("the runner and its tab to go", || !alive(runner) && lab.block(&block).is_none());
+
+    lab.aca(&["start", &id]);
+    let (new_block, new_runner) = lab.at(&id);
+    wait_for("the agent to resume from History", || lab.lines(&format!("pids-{id}")).len() == 3);
+    lab.aca(&["rm", &id]);
+    wait_for("the restarted tab to close", || !alive(new_runner) && lab.block(&new_block).is_none());
+    assert_eq!(lab.run_state(&id), Value::Null);
+    assert!(tmux(&["list-sessions"]).is_empty());
+}
+
+#[test]
 fn tern_history_lifecycle_releases_block_and_sidebar_undo() {
     let Some(lab) = Lab::new("history") else { return };
     let dir = lab.home.join("proj").display().to_string();

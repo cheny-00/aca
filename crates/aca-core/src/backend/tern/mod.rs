@@ -184,6 +184,14 @@ fn focus_args(block: &str, window: Option<&str>) -> Vec<String> {
     args
 }
 
+fn close_args(block: &str, window: Option<&str>) -> Vec<String> {
+    let mut args = vec!["close".into(), block.into()];
+    if let Some(win) = window {
+        args.extend(["--window".into(), win.into()]);
+    }
+    args
+}
+
 /// Runs `tern` with these arguments; its output, or its message
 fn call<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Res<String> {
     let mut cmd = Command::new(tern_bin());
@@ -273,6 +281,107 @@ fn program_of_block(block: &str) -> Option<u32> {
 /// The blocks an agent was adopted in ([`BackendState::agent_pid`]), from `marks`
 fn adopted_in(marks: &[(String, BackendState)]) -> Vec<String> {
     marks.iter().filter(|(_, m)| m.agent_pid.is_some()).map(|(_, m)| m.pane.clone()).collect()
+}
+
+/// Block `block` is present in `world` (whether still running or already exited)
+fn block_exists(world: &World, block: &str) -> bool {
+    let tabs = world.sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.blocks);
+    tabs.chain(&world.detached).any(|b| b.id.to_string() == block)
+}
+
+/// Orders `blocks` so `self_pane` (if present) is closed last.
+fn order_self_last(blocks: Vec<String>, self_pane: Option<&str>) -> Vec<String> {
+    let Some(sp) = self_pane else { return blocks };
+    let mut had_self = false;
+    let mut out = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        if b == sp {
+            had_self = true;
+        } else {
+            out.push(b);
+        }
+    }
+    if had_self {
+        out.push(sp.to_string());
+    }
+    out
+}
+
+/// Closes one Tern block, passing `--window` when set and tolerating the race where Tern already auto-closed it.
+fn close_block(block: &str) -> Res<()> {
+    match call(&close_args(block, window().as_deref())) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if try_world().is_ok_and(|w| !block_exists(&w, block)) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Unified block selection for closing an aca-owned Tern tab (`owner = Some(id)`) or a tab handle (`owner = None`).
+/// - If `owner` is adopted, or the tab has an adopted block / another aca session: closes only closable owned block(s).
+/// - Otherwise closes every block in the tab (agent, split shells, file/browser/git viewers), ordering `self_pane` last.
+fn tab_blocks_to_close(
+    w: &World,
+    marks: &[(String, BackendState)],
+    owner: Option<&str>,
+    sid: &str,
+    pane: &str,
+    self_pane: Option<&str>,
+    program: &dyn Fn(&str) -> Option<u32>,
+) -> Vec<String> {
+    let single = |target: &str| {
+        if target.is_empty() || !block_exists(w, target) {
+            return vec![];
+        }
+        closable(w, marks, [target], program).into_iter().map(String::from).collect()
+    };
+    if let Some(id) = owner
+        && marks.iter().any(|(mid, m)| mid == id && m.agent_pid.is_some())
+    {
+        return single(pane);
+    }
+    let tab = w.sessions.iter().flat_map(|s| &s.tabs).find(|t| {
+        (!sid.is_empty() && t.handle() == sid) || (!pane.is_empty() && t.blocks.iter().any(|b| b.id.to_string() == pane))
+    });
+    let Some(t) = tab else {
+        let fallback = if !pane.is_empty() { pane } else { sid.strip_prefix("block:").unwrap_or(sid) };
+        return single(fallback);
+    };
+    let ids: Vec<String> = t.blocks.iter().map(|b| b.id.to_string()).collect();
+    match owner {
+        Some(id) => {
+            let shared_or_adopted =
+                marks.iter().any(|(other, m)| ids.iter().any(|b| b == &m.pane) && (other != id || m.agent_pid.is_some()));
+            if shared_or_adopted {
+                return single(pane);
+            }
+            order_self_last(ids, self_pane)
+        }
+        None => {
+            let adopted = adopted_in(marks);
+            let blocks: Vec<&str> = match ids.iter().any(|b| adopted.contains(b)) {
+                true => ids.iter().map(String::as_str).filter(|b| adopted.iter().any(|a| a == b)).collect(),
+                false => ids.iter().map(String::as_str).collect(),
+            };
+            let allowed: Vec<String> = closable(w, marks, blocks, program).into_iter().map(String::from).collect();
+            order_self_last(allowed, self_pane)
+        }
+    }
+}
+
+/// Closes an aca-owned Tern tab (or tab handle when `owner` is `None`).
+fn close_tab_for(owner: Option<&str>, sid: &str, pane: &str) -> Res<()> {
+    let w = try_world()?;
+    let marks = marks();
+    let self_pane = std::env::var("TERN_PANE").ok().filter(|b| !b.is_empty());
+    for b in tab_blocks_to_close(&w, &marks, owner, sid, pane, self_pane.as_deref(), &program_of_block) {
+        close_block(&b)?;
+    }
+    Ok(())
 }
 
 /// Block `block` is there and its program hasn't exited
@@ -1053,25 +1162,15 @@ impl Backend for Tern {
     /// `session` is the tab: every block in it is closed. For a block in no tab, that block. A tab an agent was adopted in
     /// isn't aca's: only that block goes, and only once its program has ended too
     fn kill_session(&self, session: &str) -> Res<()> {
-        let w = try_world()?;
-        let marks = marks();
-        let Some(t) = w.sessions.iter().flat_map(|s| &s.tabs).find(|t| t.handle() == session) else {
-            let block = session.strip_prefix("block:").unwrap_or(session);
-            return match closable(&w, &marks, [block], &program_of_block).is_empty() {
-                true => Ok(()),
-                false => call(&["close", block]).map(drop),
-            };
-        };
-        let ids: Vec<String> = t.blocks.iter().map(|b| b.id.to_string()).collect();
-        let adopted = adopted_in(&marks);
-        let blocks: Vec<&str> = match ids.iter().any(|b| adopted.contains(b)) {
-            true => ids.iter().map(String::as_str).filter(|b| adopted.iter().any(|a| a == b)).collect(),
-            false => ids.iter().map(String::as_str).collect(),
-        };
-        for b in closable(&w, &marks, blocks, &program_of_block) {
-            call(&["close", b])?;
-        }
-        Ok(())
+        close_tab_for(None, session, "")
+    }
+
+    fn owns_whole_tab(&self) -> bool {
+        true
+    }
+
+    fn release_session_pane(&self, id: &str, sid: &str, pane: &str) -> Res<()> {
+        close_tab_for(Some(id), sid, pane)
     }
 
     /// Tern keeps no marks of ours: the block and the agent's process go into the session's state, as a runner records itself
@@ -1574,5 +1673,41 @@ mod tests {
         std::fs::write(&opath, serde_json::to_string(&TuiOrigin { pane: "3".into(), window: "w2".into(), ts: 500 }).unwrap()).unwrap();
         assert_eq!(take_tui_origin_at(&opath, "", 505), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owned_tab_blocks_closes_entire_owned_tab_and_protects_adopted_or_shared_tabs() {
+        let raw = r#"{"sessions":[{"id":1,"name":"work","shown":true,"tabs":[
+            {"id":2,"number":1,"name":"task","shown":true,"blocks":[
+                {"id":3,"title":"codex","cwd":"/p","program":"/bin/zsh","args":["-c","exec '/opt/aca' 'tern-run' 'aaaa'"],
+                 "command":"exec '/opt/aca' 'tern-run' 'aaaa'","rows":24,"exited":null,"focused":true,"live":true},
+                {"id":4,"title":"zsh","cwd":"/p","program":"/bin/zsh","args":[],"command":null,"rows":24,
+                 "exited":null,"focused":false,"live":true},
+                {"id":5,"title":"README.md","cwd":"/p","program":"","args":[],"command":null,"rows":24,
+                 "exited":null,"focused":false,"file":"/p/README.md","live":false}
+            ]}
+        ]}],"detached":[],"panes":[],"clients":[]}"#;
+        let w: World = serde_json::from_str(raw).unwrap();
+        let me = std::process::id();
+        let live_prog = |_: &str| Some(me);
+
+        // Owned tab: every block in the tab closes together, with `self_pane` ordered last.
+        let owned = vec![("aaaa".to_string(), mark("3", Some(4242)))];
+        assert_eq!(tab_blocks_to_close(&w, &owned, Some("aaaa"), "tab:2", "3", None, &live_prog), vec!["3", "4", "5"]);
+        assert_eq!(tab_blocks_to_close(&w, &owned, Some("aaaa"), "tab:2", "3", Some("4"), &live_prog), vec!["3", "5", "4"]);
+        assert_eq!(tab_blocks_to_close(&w, &owned, None, "tab:2", "", Some("4"), &live_prog), vec!["3", "5", "4"]);
+        // Even after block 3 already auto-closed on exit-0, `sid = "tab:2"` still closes remaining sibling blocks 4 & 5.
+        let mut w_after_exit = w.clone();
+        w_after_exit.sessions[0].tabs[0].blocks.retain(|b| b.id != 3);
+        assert_eq!(tab_blocks_to_close(&w_after_exit, &owned, Some("aaaa"), "tab:2", "3", None, &live_prog), vec!["4", "5"]);
+
+        // Tab shared with a second aca session: only closes `aaaa`'s block, leaving `bbbb` and sibling alone.
+        let shared = vec![("aaaa".to_string(), mark("3", Some(4242))), ("bbbb".to_string(), mark("4", Some(4243)))];
+        assert_eq!(tab_blocks_to_close(&w, &shared, Some("aaaa"), "tab:2", "3", None, &live_prog), vec!["3"]);
+
+        // Adopted tab with live user shell: protects the user's shell and sibling blocks.
+        let adopted_marks = vec![("aaaa".to_string(), adopted("3", 7001))];
+        assert!(tab_blocks_to_close(&w, &adopted_marks, Some("aaaa"), "tab:2", "3", None, &live_prog).is_empty());
+        assert!(tab_blocks_to_close(&w, &adopted_marks, None, "tab:2", "", None, &live_prog).is_empty());
     }
 }
