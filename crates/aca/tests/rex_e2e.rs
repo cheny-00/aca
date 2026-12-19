@@ -1,8 +1,6 @@
 //! The Rex backend end to end, on a Rex server this test starts for itself (its own socket, state and config; never the
-//! default one): `aca new` opens a tab with your shell and starts `aca rex-run` in it, which records itself and reports how
-//! Rex brings it back; `aca ls` lists it; `aca stop` leaves the tab at the shell and `aca start` starts it there again;
-//! `aca rm` closes it. With a fake agent, so no account is used. And `aca new` asked from a terminal that isn't on the
-//! server (`REX_BLOCK` of another one) fails without opening anything.
+//! default one). Rex starts the runner as its terminal child. Stop releases the block, start creates a new one,
+//! and an in-place account change keeps the same runner. No real agent account is used.
 //!
 //! Opt-in: runs only with `ACA_TEST_REX=1` and a `rex` program (`$REX_BIN`, PATH, or the Mac app's); skipped otherwise.
 
@@ -72,7 +70,7 @@ impl Lab {
         );
         std::fs::write(home.join("init.lua"), rule).unwrap();
         let mut c = Command::new(&rex);
-        scrub(&mut c).env("ACA_HOME", &home).arg("--autostart=false").args(["server", "run", "--listen"]);
+        scrub(&mut c).env("TMUX_TMPDIR", &home).env("ACA_HOME", &home).arg("--autostart=false").args(["server", "run", "--listen"]);
         c.arg(home.join("rex.sock")).arg("--state-dir").arg(home.join("state")).arg("--config").arg(home.join("init.lua"));
         let server = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let lab = Lab { home, rex, server };
@@ -110,7 +108,14 @@ impl Lab {
     /// The same, with these variables too, whatever it ends with
     fn aca_with(&self, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
-        scrub(&mut c).env("ACA_HOME", &self.home).env("REX_SERVER", self.socket()).envs(env.iter().copied()).args(args).output().unwrap()
+        scrub(&mut c)
+            .env("TMUX_TMPDIR", &self.home)
+            .env("ACA_HOME", &self.home)
+            .env("REX_SERVER", self.socket())
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     /// Every session, window and block on this test's server, by id
@@ -191,14 +196,10 @@ fn a_session_runs_in_a_rex_tab_reports_how_to_come_back_and_goes_with_rm() {
     let want = format!("REX_SERVER={}", lab.socket().display());
     assert!(env.split_whitespace().any(|w| w == want), "{want} not in: {env}");
 
-    // Rex sees the runner in that block, in the foreground over the tab's login shell, and has its resume command: this
-    // build's aca rex-run <id>, trusted and chosen
+    // No intermediate interactive shell, input injection, or prompt probe.
     let p = lab.rex_json(&["block", "call", "-b", &block, "process"]);
     assert_eq!(p["foreground"]["pid"].as_u64(), Some(runner), "{p}");
-    assert_ne!(p["child"]["pid"].as_u64(), Some(runner), "{p}");
-    let shell_under =
-        |p: &Value| p["ancestors"].as_array().is_some_and(|a| a.iter().any(|x| x["argv0"].as_str().is_some_and(|n| n.starts_with('-'))));
-    assert!(shell_under(&p), "{p}");
+    assert_eq!(p["child"]["pid"].as_u64(), Some(runner), "{p}");
     let exe = Path::new(env!("CARGO_BIN_EXE_aca")).to_str().unwrap().to_string();
     wait_for("the resume record", || {
         let r = lab.rex_json(&["block", "call", "-b", &block, "program_resume_records"]);
@@ -216,17 +217,13 @@ fn a_session_runs_in_a_rex_tab_reports_how_to_come_back_and_goes_with_rm() {
     assert_eq!(row["pane"], block.as_str(), "{row}");
     assert!(!matches!(row["state"].as_str(), Some("stopped" | "exited")), "{row}");
 
-    // stop: the agent and its runner end, the tab stays at its shell; start: a new runner in the same tab
+    // Stop releases the terminal. Starting again creates a new direct child.
     lab.aca(&["stop", &id]);
-    wait_for("the runner to exit", || !alive(runner));
-    wait_for("the tab to be at its shell", || {
-        let p = lab.rex_json(&["block", "call", "-b", &block, "process"]);
-        let fg = p["foreground"]["name"].as_str().unwrap_or_default().trim_start_matches('-').to_string();
-        ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "nu"].contains(&fg.as_str())
-    });
+    wait_for("the runner and block to exit", || !alive(runner) && !lab.ids().contains(&block));
     lab.aca(&["start", &id]);
     let again = lab.run_state(&id)["backend"].clone();
-    assert_eq!(again["pane"], block.as_str(), "{again}");
+    assert_ne!(again["pane"], block.as_str(), "{again}");
+    let block = block_of(&lab, &id);
     let runner = again["runner_pid"].as_u64().unwrap();
     assert!(alive(runner));
     let p = lab.rex_json(&["block", "call", "-b", &block, "process"]);
@@ -598,4 +595,174 @@ fn letters_for_jumping_lead_tab_titles_and_group_names_and_go_there() {
     // Renamed, the group's Rex session takes the new name with its letter
     lab.aca(&["group", "rename", "personal", "papers"]);
     assert_eq!(holder(&lab, &block_of(&lab, &b1)).1, "P  papers");
+}
+
+#[test]
+fn simultaneous_returns_share_one_home_and_closing_it_leaves_the_source_alone() {
+    let Some(lab) = Lab::new("home") else { return };
+    let src = lab.rex_json(&["new", "project", "--json", "--shell=none", "--", "/bin/sleep", "300"]);
+    let from = src["initial_windows"][0]["block_ids"][0].as_str().unwrap();
+    let original = lab.ids();
+    let open = || serde_json::from_str::<Value>(&lab.aca(&["rex", "tui", "--from", from])).unwrap();
+    for args in [&["rex", "tui", "--from", "block:gone"][..], &["rex", "tui", "--from", from, "--client", "unknown"]] {
+        assert!(!lab.aca_with(&[], args).status.success());
+        assert_eq!(lab.ids(), original);
+    }
+    let (a, b) = std::thread::scope(|scope| {
+        let other = scope.spawn(open);
+        (open(), other.join().unwrap())
+    });
+    assert_ne!(a["created"], b["created"]);
+    assert_eq!(a["pane"], b["pane"]);
+    assert_ne!(a["session"], src["session_id"]);
+    assert_eq!(lab.ids().len(), original.len() + 3);
+    let pane = a["pane"].as_str().unwrap();
+    assert_eq!(open()["pane"], pane);
+    lab.aca(&["ui", "ctl", "refresh", "--json"]);
+    assert!(lab.rex(&["block", "close", pane]).status.success());
+    wait_for("overview to exit", || !lab.ids().iter().any(|id| id == pane));
+    wait_for("control socket to close", || !lab.aca_with(&[], &["ui", "ctl", "refresh", "--json"]).status.success());
+    let remaining = lab.ids();
+    assert!(original.iter().all(|id| remaining.contains(id)));
+    let next = open();
+    assert_eq!(next["created"], true);
+    assert_ne!(next["pane"], pane);
+    assert_eq!(lab.ids().len(), original.len() + 3);
+    // A key-launched home must not swallow real input during the normal startup quiet period.
+    let second = next["pane"].as_str().unwrap();
+    lab.aca(&["ui", "ctl", "refresh", "--json"]);
+    assert!(lab.rex(&["send-key", "-b", second, "q", "q"]).status.success());
+    wait_for("qq to close the new home", || !lab.ids().iter().any(|id| id == second));
+}
+
+#[test]
+fn raw_rex_terminals_return_the_created_ids_and_never_retarget_a_missing_block() {
+    let Some(lab) = Lab::new("raw") else { return };
+    let work = lab.home.join("proj/with spaces");
+    std::fs::create_dir(&work).unwrap();
+    let open = |args: &[&str]| serde_json::from_str::<Value>(&lab.aca(args)).unwrap();
+    let first = open(&["rex", "session", "new", "Build A", "--cwd", work.to_str().unwrap(), "--json"]);
+    let session = first["session_id"].as_str().unwrap();
+    let block = first["block_id"].as_str().unwrap();
+    assert_eq!(holder(&lab, block), (session.into(), "Build A".into()));
+    assert_eq!(active(&lab, session), first["window_id"]);
+    let split = open(&[
+        "rex", "block", "new", "--beside", block, "--below", "--cwd", work.to_str().unwrap(), "--json", "--", "/bin/sh", "-c",
+        r#"printf '%s\n' "$ACA_BACKEND" "$1" "$2" "$3" > proof; exec /bin/sleep 60"#, "sh", "--help", "--json", "a b",
+    ]);
+    let other = split["block_id"].as_str().unwrap();
+    assert_ne!(block, other);
+    assert_eq!(split["session_id"], session);
+    assert_eq!(split["window_id"], first["window_id"]);
+    wait_for("command in the new block", || {
+        std::fs::read_to_string(work.join("proof")).unwrap_or_default() == "rex\n--help\n--json\na b\n"
+    });
+    let tab = open(&["rex", "block", "new", "--session", session, "--json"]);
+    assert_eq!(tab["session_id"], session);
+    assert_ne!(tab["window_id"], first["window_id"]);
+    let view = lab.rex_json(&["api", "call", "-s", session, "session.view"]);
+    assert_eq!(view["active_window_id"], first["window_id"]);
+    assert_eq!(view["windows"][0]["focused_block_id"], block);
+    let before = lab.ids();
+    assert!(before.contains(&other.to_owned()));
+    assert!(before.contains(&tab["block_id"].as_str().unwrap().to_owned()));
+    for args in [
+        &["rex", "block", "new", "--beside", "block:missing"][..],
+        &["rex", "block", "new", "--session", "Build A"],
+        &["rex", "block", "new", "--session", session, "--beside", block],
+        &["rex", "session", "new", "Bad", "--cwd", "/does-not-exist-aca-rex"],
+    ] {
+        assert!(!lab.aca_with(&[], args).status.success());
+        assert_eq!(before, lab.ids());
+    }
+}
+
+#[test]
+fn new_can_choose_rex_when_the_callers_default_is_tmux() {
+    let Some(lab) = Lab::new("target") else { return };
+    let project = lab.home.join("proj");
+    let call = |kind| lab.aca_with(&[("ACA_BACKEND", "tmux")], &["new", "fake", project.to_str().unwrap(), "--backend", kind, "-g", "demo"]);
+    assert!(!call("unknown").status.success());
+    assert!(lab.ids().is_empty());
+    let created = call("rex");
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let out = String::from_utf8(created.stdout).unwrap();
+    let id = out.trim();
+    let block = block_of(&lab, id);
+    assert_eq!(lab.run_state(id)["backend"]["kind"], "rex");
+    assert_eq!(holder(&lab, &block).1, "demo");
+    let other = lab.aca(&["rex", "block", "new", "--beside", &block]);
+    assert!(other.starts_with("block:"));
+    assert_ne!(other, block);
+    assert_eq!(holder(&lab, &other), holder(&lab, &block));
+    assert_eq!(block_of(&lab, id), block);
+}
+
+#[test]
+fn deleting_a_registered_row_moves_it_to_history_and_leaves_its_split_alive() {
+    let Some(lab) = Lab::new("history") else { return };
+    let project = lab.home.join("proj");
+    let id = lab.aca(&["new", "fake", project.to_str().unwrap(), "-g", "with-split"]);
+    let block = block_of(&lab, &id);
+    let other = lab.aca(&["rex", "block", "new", "--beside", &block, "--", "/bin/sleep", "60"]);
+    let before = lab.rex_json(&["block", "call", "-b", &other, "process"]);
+    assert!(before["child"]["pid"].is_number());
+    let runner = lab.run_state(&id)["backend"]["runner_pid"].as_u64().unwrap();
+    let uri = format!("unix://{}", lab.socket().display());
+    let moved = lab.aca_with(&[("REX_SERVER", &uri)], &["history", "add", &id]);
+    assert!(moved.status.success(), "{}", String::from_utf8_lossy(&moved.stderr));
+    assert!(!alive(runner));
+    assert!(!lab.ids().contains(&block));
+    assert_eq!(lab.rex_json(&["block", "call", "-b", &other, "process"])["child"]["pid"], before["child"]["pid"]);
+    lab.aca(&["history", "restore", &id]);
+    lab.aca(&["start", &id]);
+    assert_ne!(block_of(&lab, &id), block);
+    lab.aca(&["rm", &id]);
+    assert!(lab.ids().contains(&other));
+}
+
+#[test]
+fn a_foreign_terminal_can_stop_and_remove_its_rex_runner_without_closing_the_window() {
+    let Some(lab) = Lab::new("stop") else { return };
+    let project = lab.home.join("proj");
+    let id = lab.aca(&["new", "fake", project.to_str().unwrap()]);
+    let call = |cmd| {
+        let out = lab.aca_with(&[("ACA_BACKEND", "tmux")], &[cmd, &id]);
+        assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let split = |block: &str| lab.aca(&["rex", "block", "new", "--beside", block, "--", "/bin/sleep", "60"]);
+    let block = block_of(&lab, &id);
+    let other = split(&block);
+    call("stop");
+    assert!(!lab.ids().contains(&block));
+    assert!(lab.ids().contains(&other));
+    call("start");
+    let restarted = block_of(&lab, &id);
+    assert_ne!(restarted, block);
+    let next = split(&restarted);
+    call("rm");
+    let ids = lab.ids();
+    assert!(!ids.contains(&restarted));
+    assert!(ids.contains(&other) && ids.contains(&next));
+}
+
+#[test]
+fn d_in_the_resident_overview_closes_the_agent_then_the_remaining_plain_block() {
+    let Some(lab) = Lab::new("delete") else { return };
+    let project = lab.home.join("proj");
+    let id = lab.aca(&["new", "fake", project.to_str().unwrap(), "-t", "focus"]);
+    let block = block_of(&lab, &id);
+    let sibling = lab.aca(&["rex", "block", "new", "--beside", &block, "--", "/bin/sleep", "60"]);
+    let home: Value = serde_json::from_str(&lab.aca(&["rex", "tui", "--from", &block])).unwrap();
+    let pane = home["pane"].as_str().unwrap();
+    let delete = |target: &str| {
+        lab.aca(&["ui", "ctl", "refresh", "--json"]);
+        assert!(lab.rex(&["send-key", "-b", pane, "d", "y"]).status.success());
+        wait_for("selected block to close", || !lab.ids().iter().any(|id| id == target));
+    };
+    delete(&block);
+    assert!(lab.ids().contains(&sibling));
+    wait_for("agent history transition to finish", || lab.aca_with(&[], &["history", "restore", &id]).status.success());
+    delete(&sibling);
+    assert!(lab.ids().iter().any(|id| id == pane));
 }

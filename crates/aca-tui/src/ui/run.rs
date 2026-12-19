@@ -922,7 +922,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         }
     });
 
-    let mut quiet_until = Instant::now() + startup_quiet(accounts.is_some() || crate::data::in_popup() || restarted.is_some());
+    let by_hand = accounts.is_some() || crate::data::in_popup() || restarted.is_some() || host.opened_by_key();
+    let mut quiet_until = Instant::now() + startup_quiet(by_hand);
     // ratatui::init installs its own panic cleanup; take out the original one (std's default) first, and after init swap in exitlog's
     let std_hook = std::panic::take_hook();
     let mut terminal = ratatui::init();

@@ -1478,7 +1478,7 @@ pub fn start_on(store: &Store, cfg: &Config, key: &str, target: backend::Kind) -
             LocalSlot::Stopped(dead) => dead,
         },
         backend::Kind::Rex => {
-            let pane = backend::find_in(target, &s.id);
+            let pane = rex_target(&s.id)?;
             if pane.as_ref().is_some_and(|p| !p.dead) {
                 return Ok(t!("已在运行", "already running"));
             }
@@ -1504,7 +1504,9 @@ pub fn start_on(store: &Store, cfg: &Config, key: &str, target: backend::Kind) -
 
 /// Starts it if not running; returns what was done
 pub fn start(store: &Store, cfg: &Config, key: &str) -> Res<&'static str> {
-    start_on(store, cfg, key, backend::current_kind())
+    let s = store.get(key)?;
+    let target = if recorded_rex(&s.id)?.is_some() { backend::Kind::Rex } else { backend::current_kind() };
+    start_on(store, cfg, &s.id, target)
 }
 
 /// Waits for `gone` to become true, at most 3 seconds; still not true by then = false
@@ -1585,19 +1587,38 @@ fn record_stop(store: &Store, s: &Session, idle: Option<u64>) -> Res<()> {
     Ok(())
 }
 
+fn rex_target(id: &str) -> Res<Option<Pane>> {
+    let Some(m) = recorded_rex(id)? else { return Ok(None) };
+    history::rex_pane(id, &m)
+}
+
+fn recorded_rex(id: &str) -> Res<Option<runtime::BackendState>> {
+    Ok(runtime::try_load(id)?.backend.filter(|m| m.kind == backend::rex::KIND))
+}
+
+/// Explicit operations on a Rex session follow its registration even when
+/// invoked from another terminal. Never infer a missing pane from its label.
+fn close_target(id: &str) -> Res<Option<(backend::Kind, Pane)>> {
+    if let Some(m) = recorded_rex(id)? {
+        return Ok(history::rex_pane(id, &m)?.map(|p| (backend::Kind::Rex, p)));
+    }
+    Ok(match local_kind() {
+        Some(kind) => match locate_local(id, kind)? {
+            LocalSlot::Live(loc) => Some((loc.kind, loc.pane)),
+            LocalSlot::Stopped(Some(dead)) => Some((kind, dead)),
+            LocalSlot::Stopped(None) => None,
+        },
+        None => None,
+    })
+}
+
 pub fn stop(store: &Store, key: &str) -> Res<()> {
     let cfg = crate::config::load();
     let (_guard, s, _) = lock_session(store, &cfg, key)?;
-    let (kind, p) = match local_kind() {
-        Some(kind) => match locate_local(&s.id, kind)? {
-            LocalSlot::Live(loc) => (loc.kind, loc.pane),
-            LocalSlot::Stopped(Some(dead)) => (kind, dead),
-            LocalSlot::Stopped(None) => return Err(t!("未运行", "not running").into()),
-        },
-        None => (backend::current_kind(), backend::find(&s.id).ok_or(t!("未运行", "not running"))?),
-    };
+    let (kind, p) = close_target(&s.id)?.ok_or(t!("未运行", "not running"))?;
     halt_confirmed(kind, &p)?;
-    record_stop(store, &s, None)
+    record_stop(store, &s, None)?;
+    backend::of(kind).close_after_stop(&s.id, &p.sid, &p.pane, p.dead)
 }
 
 /// Why session `s`, whose agent runs in pane `p` on `kind`, can't be handed to another backend right now; None when it can.
@@ -1634,7 +1655,7 @@ fn hand_over_on(store: &Store, cfg: &Config, key: &str, kind: backend::Kind) -> 
     let (_guard, s, _) = lock_session(store, cfg, key)?;
     let Some(p) = (match kind {
         backend::Kind::Tmux | backend::Kind::Tern => locate_current(&s.id, kind)?,
-        backend::Kind::Rex => backend::find_in(kind, &s.id),
+        backend::Kind::Rex => rex_target(&s.id)?,
     }) else {
         return Ok(());
     };
@@ -1645,8 +1666,7 @@ fn hand_over_on(store: &Store, cfg: &Config, key: &str, kind: backend::Kind) -> 
         halt_confirmed(kind, &p)?;
         record_stop(store, &s, None)?;
     }
-    let _ = backend::of(kind).kill_pane(&p.pane);
-    Ok(())
+    backend::of(kind).release_session_pane(&s.id, &p.sid, &p.pane)
 }
 
 /// Stops session `key` here so that another backend can take it ([`take`], which runs this under the backend the session
@@ -1759,12 +1779,14 @@ pub fn stop_idle(store: &Store, cfg: &Config, after: Option<u64>, spare: &dyn Fn
                 Ok(LocalSlot::Live(loc)) if loc.kind == kind => Some(loc.pane),
                 _ => None,
             },
-            None => backend::find(&s.id).filter(|p| !p.dead),
+            None => rex_target(&s.id)?.filter(|p| !p.dead),
         }) else {
             continue;
         };
-        halt_confirmed(backend::current_kind(), &p)?;
+        let kind = backend::current_kind();
+        halt_confirmed(kind, &p)?;
         record_stop(store, &s, Some(idle))?;
+        backend::of(kind).close_after_stop(&s.id, &p.sid, &p.pane, p.dead)?;
         out.push(Idled { id: s.id.clone(), title: row.title.clone(), idle });
     }
     Ok(out)
@@ -1928,12 +1950,16 @@ fn written(r: &Run) -> (u64, u64) {
 /// Restarts in place, resuming the old conversation; `fresh` = start a new one
 pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
     let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
-    let (target, pane) = match local_kind() {
-        Some(kind) => match locate_local(&s.id, kind)? {
-            LocalSlot::Live(loc) => (loc.kind, Some(loc.pane)),
-            LocalSlot::Stopped(dead) => (kind, dead),
-        },
-        None => (backend::current_kind(), backend::find(&s.id)),
+    let (target, pane) = if let Some(m) = recorded_rex(&s.id)? {
+        (backend::Kind::Rex, history::rex_pane(&s.id, &m)?)
+    } else {
+        match local_kind() {
+            Some(kind) => match locate_local(&s.id, kind)? {
+                LocalSlot::Live(loc) => (loc.kind, Some(loc.pane)),
+                LocalSlot::Stopped(dead) => (kind, dead),
+            },
+            None => (backend::current_kind(), None),
+        }
     };
     // Where the backend can, the pane waits for the agent started next (Rex, Tern: the same block, the runner kept)
     if let Some(p) = &pane
@@ -2339,9 +2365,15 @@ pub fn move_all(store: &Store, keys: &[String], group: &str, tree: bool, by: &st
     Ok(out)
 }
 
-fn kill_live(kind: backend::Kind, p: &Pane) {
+fn kill_live(kind: backend::Kind, p: &Pane) -> Res<()> {
+    let b = backend::of(kind);
+    if kind == backend::Kind::Rex {
+        halt_confirmed(kind, p)?;
+        return b.release_session_pane(&p.id, &p.sid, &p.pane);
+    }
     halt_on(kind, p);
-    let _ = backend::of(kind).kill_session(&p.sid);
+    let _ = b.kill_session(&p.sid);
+    Ok(())
 }
 
 /// Archive: closes the tmux session, keeps the registration (`unarchive` + `start` brings it back, with the conversation
@@ -2353,27 +2385,18 @@ pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
             return Err(tr!("{} 已在历史中", "{} is already in history", s.id));
         }
         store.may_detach(&s.id)?;
-        let live = match local_kind() {
-            Some(kind) => match locate_local(&s.id, kind)? {
-                LocalSlot::Live(loc) => Some((loc.kind, loc.pane)),
-                LocalSlot::Stopped(Some(dead)) => Some((kind, dead)),
-                LocalSlot::Stopped(None) => {
-                    if out_of_sight_on(&s, backend::Kind::Tern) {
-                        return Err(t!("会话仍在另一个 Tern 窗口运行", "session is still open in another Tern window").into());
-                    }
-                    None
-                }
-            },
-            None => {
-                if let Some(kind) = elsewhere(&s.id) {
-                    return Err(tr!("{} 仍在 {kind} 运行，请先在那边停止", "{} still runs in {kind}, stop it there first", s.id));
-                }
-                backend::find(&s.id).map(|p| (backend::current_kind(), p))
+        let live = close_target(&s.id)?;
+        if live.is_none() {
+            if local_kind().is_some() && out_of_sight_on(&s, backend::Kind::Tern) {
+                return Err(t!("会话仍在另一个 Tern 窗口运行", "session is still open in another Tern window").into());
             }
-        };
+            if local_kind().is_none() && let Some(kind) = elsewhere(&s.id) {
+                return Err(tr!("{} 仍在 {kind} 运行，请先在那边停止", "{} still runs in {kind}, stop it there first", s.id));
+            }
+        }
         try_sync_conv(store, &s)?;
         if let Some((kind, p)) = live {
-            kill_live(kind, &p);
+            kill_live(kind, &p)?;
         }
         revoke_mount(&s.id)?;
     }
@@ -2433,7 +2456,7 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
     // Lock in canonical order even when two clients request overlapping batches in opposite orders.
     let ids: BTreeSet<_> = targets.iter().flatten().map(|s| s.id.clone()).collect();
     let mut locks: HashMap<_, _> = ids.into_iter().map(|id| (id.clone(), crate::router::lock_shift(&id))).collect();
-    let found: Vec<Res<_>> = targets
+    let mut found: Vec<Res<_>> = targets
         .into_iter()
         .map(|target| {
             let old = target?;
@@ -2443,22 +2466,18 @@ pub fn remove_all(store: &Store, keys: &[String]) -> Vec<Res<(String, Option<Str
                 return Err(location_conflict(&old.id));
             }
             store.may_detach(&s.id)?;
-            let pane = match local_kind() {
-                Some(kind) => match locate_local(&s.id, kind)? {
-                    LocalSlot::Live(loc) => Some((loc.kind, loc.pane)),
-                    LocalSlot::Stopped(Some(dead)) => Some((kind, dead)),
-                    LocalSlot::Stopped(None) => None,
-                },
-                None => backend::find(&s.id).map(|p| (backend::current_kind(), p)),
-            };
+            let pane = close_target(&s.id)?;
             Ok((guard, s, pane))
         })
         .collect();
     std::thread::scope(|sc| {
-        for (kind, p) in found.iter().flatten().filter_map(|(_, _, pane)| pane.as_ref()) {
-            let kind = *kind;
+        for target in &mut found {
+            let Ok((_, _, pane)) = target else { continue };
+            let Some((kind, p)) = pane.take() else { continue };
             sc.spawn(move || {
-                kill_live(kind, p);
+                if let Err(e) = kill_live(kind, &p) {
+                    *target = Err(e);
+                }
             });
         }
     });

@@ -962,7 +962,8 @@ fn was_captured(captured: &[bool], i: usize) -> bool {
 fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Snapshot {
     let now = paths::now();
     let cfg = aca_core::config::load();
-    let Ok(sessions) = store.sessions(false) else { return Snapshot::default() };
+    let Ok(mut sessions) = store.sessions(false) else { return Snapshot::default() };
+    crate::host::current().filter_sessions(&mut sessions);
     let groups = store.groups().unwrap_or_default();
     let routers = store.routers().unwrap_or_default();
     let hidden_filter: Option<crate::host::HiddenFilter<'_>> = (!store.is_owner()).then(|| {

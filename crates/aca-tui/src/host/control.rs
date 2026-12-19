@@ -115,7 +115,7 @@ fn socket_meta(path: &Path) -> io::Result<fs::Metadata> {
 }
 
 // A concurrent spawn can retain the open file description until exec, keeping flock held past close.
-struct LockFile(File);
+pub(super) struct LockFile(File);
 
 impl Drop for LockFile {
     fn drop(&mut self) {
@@ -123,7 +123,7 @@ impl Drop for LockFile {
     }
 }
 
-fn bind_locked(path: &Path) -> io::Result<Option<(LockFile, UnixListener)>> {
+fn open_lock(path: &Path) -> io::Result<File> {
     private_dir(path.parent().unwrap())?;
     let lock = File::options()
         .create(true)
@@ -132,11 +132,23 @@ fn bind_locked(path: &Path) -> io::Result<Option<(LockFile, UnixListener)>> {
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .mode(0o600)
-        .open(path.with_extension("lock"))?;
+        .open(path)?;
     let m = lock.metadata()?;
     if !m.is_file() || m.uid() != uid() || m.nlink() != 1 {
         return Err(ErrorKind::PermissionDenied.into());
     }
+    Ok(lock)
+}
+
+/// Serialize launchers independently of the lock the new TUI needs to register.
+pub(super) fn launch_lock(key: &EndpointKey) -> io::Result<LockFile> {
+    let file = open_lock(&key.socket_path()?.with_extension("launch.lock"))?;
+    file.lock()?;
+    Ok(LockFile(file))
+}
+
+fn bind_locked(path: &Path) -> io::Result<Option<(LockFile, UnixListener)>> {
+    let lock = open_lock(&path.with_extension("lock"))?;
     let lock = match lock.try_lock() {
         Ok(()) => LockFile(lock),
         Err(TryLockError::WouldBlock) => return Ok(None),

@@ -39,3 +39,30 @@ aca new claude --task 9 --no-watch       # 改交给新会话,取消盯单
 
 输出到终端时会排版并着色;通过管道传给其他程序时是纯文本。
 `ls`、`show`、`new`、`adopt` 加上 `--json` 输出供程序读取的 JSON。
+
+## 在 Rex 里创建会话和窗格
+
+先启动本机 Rex。用 `--backend rex` 指定本次启动的位置，保留默认后端。ACA 把同一分组里的 Agent 放在同一个 Rex Session 中，每个 Agent 使用独立的标签页和终端 Block。
+
+```sh
+aca new codex . --backend rex -g app
+```
+
+Rex 直接启动 ACA 的运行进程，无需等待 shell 提示符或粘贴命令。回到 ACA 总览，选中一行后按 `d`、`y` 确认。
+
+| 选中项 | `d` 删除 | `D` 停止 |
+| --- | --- | --- |
+| ACA 管理的对话 | 停止并关闭该窗格，对话移入历史，可按 `Ctrl+Z` 撤销 | 关闭该窗格，保留主列表记录，按 `Enter` 继续 |
+| 普通终端或辅助分屏 | 关闭选中的窗格，无法撤销 | 同样先确认，再关闭该窗格 |
+
+同一标签页中的其他分屏会保留。若旧版留下的 shell 正在运行其他程序，先退出该程序再操作。
+
+若只需要普通终端，可用下面的命令。第一步创建 Rex Session 和第一个终端，第二步在该分组加一个标签页，第三步在新标签页右侧分屏。普通终端不会登记为 ACA Agent。
+
+```sh
+sid=$(aca rex session new playground)
+block=$(aca rex block new --session "$sid")
+aca rex block new --beside "$block" --cwd . --json
+```
+
+加 `--below` 可改为下方分屏。默认打开 shell，在 `--` 后可直接传程序名和参数。创建命令的 `--json` 输出包含 `session_id`、`window_id`、`block_id`。指定目标时使用完整 ID。

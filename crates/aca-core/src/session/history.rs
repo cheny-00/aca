@@ -46,7 +46,7 @@ fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
         && (m.pane.trim().is_empty()
             || m.kind != kind.as_str()
             || m.server.as_deref().is_some_and(|s| s.trim().is_empty())
-            || (kind != Kind::Tmux || m.server.is_some()) && backend::of(kind).server() != m.server)
+            || kind != Kind::Rex && (kind != Kind::Tmux || m.server.is_some()) && backend::of(kind).server() != m.server)
     {
         return Err(location_conflict(id));
     }
@@ -74,34 +74,10 @@ fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
             }
         }
     }
-    if current == Kind::Rex || recorded == Some(Kind::Rex) {
-        let world = backend::rex::read_world(true)?;
-        if let Some(m) = mark.filter(|_| recorded == Some(Kind::Rex)) {
-            let marks = backend::rex::marks();
-            check_mark(id, m, &marks)?;
-            let list = backend::rex::panes_in(&world, &marks, &backend::rex::alive);
-            if let Some(mut p) = exclusive(id, &list)? {
-                let block = world
-                    .sessions
-                    .iter()
-                    .flat_map(|s| &s.windows)
-                    .flat_map(|w| &w.blocks)
-                    .find(|b| b.block_id == p.pane)
-                    .ok_or_else(|| location_conflict(id))?;
-                let procs = block.process.as_ref().ok_or_else(|| location_conflict(id))?;
-                if p.dead {
-                    if procs.child.is_some() || procs.foreground.is_some() {
-                        return Err(location_conflict(id));
-                    }
-                } else if !proc::image(p.pid).is_some_and(|im| im.argv.iter().any(|a| a == "rex-run") && im.argv.iter().any(|a| a == id))
-                    || !procs.child.as_ref().is_some_and(|root| pid_under(&proc::fg_kids(), root.pid, p.pid))
-                {
-                    return Err(location_conflict(id));
-                }
-                p.seen.attached = u32::from(world.clients.iter().any(|c| c.session_ids.contains(&p.space)));
-                found.push((Kind::Rex, p));
-            }
-        }
+    if let Some(m) = mark.filter(|_| recorded == Some(Kind::Rex))
+        && let Some(p) = rex_pane(id, m)?
+    {
+        found.push((Kind::Rex, p));
     }
 
     // A runner outside this window, an ambiguous PID or a second live owner blocks both collection and removal.
@@ -117,6 +93,42 @@ fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
         }
     }
     Ok(found)
+}
+
+/// Rex owns one block, even when its window is shared. Validate both the
+/// runtime claim and the actual terminal child before signaling any PID.
+pub(super) fn rex_pane(id: &str, m: &runtime::BackendState) -> Res<Option<Pane>> {
+    use backend::rex;
+    if m.pane.is_empty() || !rex::manage::on_server(m)? || m.agent_pid.is_some() {
+        return Err(location_conflict(id));
+    }
+    let world = rex::read_world(true)?;
+    let marks = rex::marks();
+    check_mark(id, m, &marks)?;
+    let mut matches = rex::panes_in(&world, &marks, &rex::alive).into_iter().filter(|p| p.pane == m.pane);
+    let Some(mut p) = matches.next() else {
+        return if m.runner_pid.is_some_and(rex::alive) { Err(location_conflict(id)) } else { Ok(None) };
+    };
+    if matches.next().is_some() || p.id != id || p.sid.is_empty() {
+        return Err(location_conflict(id));
+    }
+    let procs = rex::manage::process(&world, &p.pane).ok_or_else(|| location_conflict(id))?;
+    if p.dead {
+        if !rex::manage::idle(procs) {
+            return Err(tr!("{id} 的 Rex 窗格仍有其他程序运行", "another program is running in the Rex block for {id}"));
+        }
+    } else {
+        let runner = proc::image(p.pid).is_some_and(|im| im.argv.windows(2).any(|a| a[0] == "rex-run" && a[1] == id));
+        let in_block = procs.child.as_ref().is_some_and(|root| root.pid == p.pid)
+            || procs.foreground.as_ref().is_some_and(|fg| fg.pid == p.pid)
+            || procs.child.as_ref().is_some_and(|root| pid_under(&proc::fg_kids(), root.pid, p.pid));
+        if !runner || !in_block {
+            return Err(location_conflict(id));
+        }
+    }
+    // Never let automatic history collection close an interactive login shell.
+    p.seen.attached = u32::from(p.dead && procs.child.is_some() || world.clients.iter().any(|c| c.session_ids.contains(&p.space)));
+    Ok(Some(p))
 }
 
 fn check_mark(id: &str, mark: &runtime::BackendState, marks: &[(String, runtime::BackendState)]) -> Res<()> {
@@ -197,7 +209,7 @@ fn release(store: &Store, s: &Session, mode: HistoryMode, resources: Vec<(Kind, 
         }
         match kind {
             Kind::Tmux => backend::tmux::close_dead(&p.pane)?,
-            _ => backend::of(kind).kill_pane(&p.pane)?,
+            _ => backend::of(kind).release_session_pane(&s.id, &p.sid, &p.pane)?,
         }
     }
     let observed = runtime::try_load(&s.id)?;

@@ -282,6 +282,10 @@ impl App {
         if s.pane.is_empty() || (s.sub.is_none() && !s.deck_id.is_empty()) {
             return false;
         }
+        if s.backend.is_some_and(|k| crate::host::adapter(k).closes_single_block()) {
+            self.ask_remove();
+            return true;
+        }
         if let Some(b) = self.doing() {
             self.flash(&tr!("请稍候:{b}", "still busy: {b}"));
             return true;
@@ -331,7 +335,11 @@ impl App {
         }
         let Some(t) = self.deck_target(t!("停止", "stop")) else { return };
         let (state, attached) = self.current().map_or((State::Idle, false), |s| (s.state, s.attached));
-        if state.gone() || state == State::Dead {
+        let dead_closable = state == State::Dead
+            && self
+                .current()
+                .is_some_and(|s| !s.pane.is_empty() && s.backend.is_some_and(|k| crate::host::adapter(k).stop_closes_dead_pane()));
+        if (state.gone() || state == State::Dead) && !dead_closable {
             self.flash(t!("已停止 · ⏎ 启动", "already stopped · ⏎ starts it"));
         } else {
             self.confirm = Some(Confirm::Stop { t, attached });
@@ -1260,6 +1268,11 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, t!("关闭", "close"))
         }
         Confirm::Remove(r) => {
+            let single_block = if r.id.is_empty() {
+                crate::host::adapter_for_key(&r.name).closes_single_block()
+            } else {
+                all.iter().find(|s| s.name == r.name).and_then(|s| s.backend).is_some_and(|k| crate::host::adapter(k).closes_single_block())
+            };
             let mut notes = if r.id.is_empty() {
                 vec![crate::host::adapter_for_key(&r.name).remove_unregistered_note().to_string()]
             } else {
@@ -1269,7 +1282,11 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
                 notes.push(t!("保留 worktree 目录", "the worktree directory stays").to_string());
             }
             if r.others > 0 {
-                notes.push(tr!("另有 {} 个窗口 / 窗格，请先检查", "Check {} other windows / panes first", r.others));
+                notes.push(if single_block {
+                    tr!("保留同一标签页的其他 {} 个窗格", "Keep the other {} panes in this tab", r.others)
+                } else {
+                    tr!("另有 {} 个窗口 / 窗格，请先检查", "Check {} other windows / panes first", r.others)
+                });
             }
             if r.attached {
                 notes.push(t!("⇄ 在别处打开，将被断开", "⇄ open elsewhere; it will be disconnected").to_string());
@@ -1277,12 +1294,13 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             if r.kids > 0 {
                 notes.push(tr!("{} 个子会话不会删除", "{} child sessions won't be deleted with it", r.kids));
             }
-            let head = if r.id.is_empty() {
-                t!("删除会话？", "Delete the session?")
-            } else {
-                t!("从主列表删除会话？", "Move session to History?")
+            let (head, action) = match (r.id.is_empty(), single_block) {
+                (true, true) => (t!("关闭此窗格？", "Close this pane?"), t!("关闭", "close")),
+                (true, false) => (t!("删除会话？", "Delete the session?"), t!("删除", "remove")),
+                (false, true) => (t!("将会话移入历史？", "Move session to History?"), t!("移入历史", "move to History")),
+                (false, false) => (t!("从主列表删除会话？", "Move session to History?"), t!("删除", "remove")),
             };
-            (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, t!("删除", "remove"))
+            (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, action)
         }
         Confirm::Group(g) => {
             let mut notes = vec![];
@@ -2025,6 +2043,25 @@ mod tests {
         to_scope(&mut app, Scope::Week); // stopped: no longer among the open ones
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.respawn.take(), app.start.take()), (Some(("外".to_string(), p)), None));
+    }
+
+    #[test]
+    fn rex_delete_and_stop_close_the_selected_plain_block() {
+        for key in ['d', 'D'] {
+            let mut s = mk("shell", "-", State::Idle, 5);
+            s.name = "block:selected".into();
+            s.pane.clone_from(&s.name);
+            s.tmux = "window:1".into();
+            s.deck_id.clear();
+            s.profile.clear();
+            s.backend = Some(aca_core::backend::Kind::Rex);
+            let mut app = App::new(String::new(), vec![s]);
+            press(&mut app, KeyCode::Char(key));
+            assert!(matches!(&app.confirm, Some(Confirm::Remove(r)) if r.name == "block:selected"));
+            shows(&reader_rows(&mut app, 105, 28), &["关闭此窗格？", "只关闭此 Rex 窗格", "y 关闭"]);
+            press(&mut app, KeyCode::Char('y'));
+            assert!(matches!(app.take_job(), Some(Job::Remove { t, pane: None }) if t.name == "block:selected" && t.id.is_empty()));
+        }
     }
 
     #[test]

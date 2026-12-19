@@ -1,8 +1,10 @@
 //! Rex host surface, backend adapter, and jump-key bridge.
 //!
-//! Ready to host future resident Rex TUI lifecycle and return-origin support without modifying generic TUI modules.
+//! Only the dedicated overview is resident. Ordinary invocations keep their CLI semantics.
 
+mod home;
 pub mod keys;
+pub use home::command;
 
 use std::collections::HashSet;
 
@@ -35,8 +37,44 @@ impl HostSurface for RexHost {
         Kind::Rex
     }
 
+    fn filter_sessions(&self, sessions: &mut Vec<aca_core::store::Session>) {
+        if !super::is_resident() {
+            return;
+        }
+        let server = backend::rex::resident::endpoint();
+        let tmux = backend::in_tmux();
+        sessions.retain(|s| {
+            !tmux.contains(&s.id)
+                && aca_core::runtime::try_load(&s.id).is_ok_and(|run| {
+                    run.backend.is_none_or(|b| {
+                        !b.runner_pid.or(b.agent_pid).is_some_and(backend::rex::alive)
+                            || backend::rex::resident::local_runner(&b, server.as_deref())
+                    })
+                })
+        });
+    }
+
+    fn control_endpoint(&self) -> Option<super::control::EndpointKey> {
+        Some(home::endpoint())
+    }
+
+    fn enter_home(&self, temporary: bool) -> super::HomeGuard {
+        home::enter(temporary)
+    }
+
+    fn opened_by_key(&self) -> bool {
+        super::is_resident()
+    }
+
     fn open_session(&self, req: &OpenRequest<'_>) -> OpenOutcome {
-        super::plain::open_non_resident(req)
+        if !super::is_resident() {
+            return super::plain::open_non_resident(req);
+        }
+        let mut effects = super::OpenEffects::default();
+        if let Err(e) = home::open(req, &mut effects) {
+            effects.flash = Some(e);
+        }
+        OpenOutcome::Stayed { effects, refresh: true }
     }
 
     fn direct_open(&self, session: &Session) -> DirectOpen {
@@ -45,6 +83,30 @@ impl HostSurface for RexHost {
 }
 
 impl BackendAdapter for RexAdapter {
+    fn pane_env_vars(&self) -> &'static [&'static str] {
+        &["REX_BLOCK", "ACA_REX_RESIDENT"]
+    }
+
+    fn lazy_screen_capture(&self) -> bool {
+        true
+    }
+
+    fn preserve_origin_view(&self) -> bool {
+        true
+    }
+
+    fn owns_pane(&self, pane: &str) -> bool {
+        pane.starts_with("block:")
+    }
+
+    fn owns_key(&self, key: &str) -> bool {
+        key.starts_with("window:")
+    }
+
+    fn parse_unregistered_key<'a>(&self, key: &'a str) -> Option<&'a str> {
+        self.owns_pane(key).then_some(key)
+    }
+
     fn kind(&self) -> Kind {
         Kind::Rex
     }
@@ -58,7 +120,7 @@ impl BackendAdapter for RexAdapter {
     }
 
     fn unregistered_group_label(&self) -> &'static str {
-        t!("其他 Rex 标签页", "Other Rex tabs")
+        t!("其他 Rex 窗格", "Other Rex blocks")
     }
 
     fn hop_unsupported_msg(&self) -> &'static str {
@@ -70,29 +132,43 @@ impl BackendAdapter for RexAdapter {
     }
 
     fn unregistered_row_identity(&self, pane: &Pane, own_title: &str) -> (String, String) {
-        (pane.session.clone(), if own_title.is_empty() { pane.session.clone() } else { own_title.to_string() })
+        // Window labels may be empty, duplicated or renamed between selection and confirmation.
+        let title = [own_title, &pane.session, &pane.cmd].into_iter().find(|s| !s.trim().is_empty()).unwrap_or("Shell");
+        (pane.pane.clone(), title.to_owned())
     }
 
     fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
         let world = backend::rex::read_world(true)?;
         let mut panes = backend::rex::panes_in(&world, &backend::rex::marks(), &backend::rex::alive);
+        if super::is_resident()
+            && let Ok(home) = std::env::var("REX_BLOCK")
+        {
+            panes.retain(|p| p.pane != home);
+        }
         filter_hidden_panes(&mut panes, hidden);
         let attached =
             panes.iter().filter(|p| world.clients.iter().any(|c| c.session_ids.contains(&p.space))).map(|p| p.sid.clone()).collect();
         Ok((panes, attached))
     }
 
+    fn closes_single_block(&self) -> bool {
+        true
+    }
+
+    fn stop_closes_dead_pane(&self) -> bool {
+        true
+    }
+
     fn remove_unregistered_note(&self) -> &'static str {
-        t!("Rex 标签页:将直接关闭,无法撤销", "a Rex tab: closed for good, no undo")
+        t!("只关闭此 Rex 窗格，无法撤销", "Close only this Rex block. This cannot be undone.")
     }
 
     fn close_pane(&self, pane: &str) -> Result<(), String> {
-        backend::of(Kind::Rex).kill_pane(pane).map_err(|e| crate::create::first_line(e.as_bytes()))
+        backend::rex::manage::close_block(pane).map_err(|e| crate::create::first_line(e.as_bytes()))
     }
 
     fn close_unregistered(&self, key: &str) -> Result<(), String> {
-        let b = backend::of(Kind::Rex);
-        b.kill_session(&b.session_named(key)).map_err(|e| crate::create::first_line(e.as_bytes()))
+        self.close_pane(key)
     }
 
     fn adopt_target(&self, s: &Session) -> String {
@@ -150,16 +226,29 @@ impl BackendAdapter for RexAdapter {
         if !c.is_ascii_uppercase() {
             return serde_json::Value::Null;
         }
-        let groups = if store.is_owner() {
-            keys::relabel(&world).unwrap_or_else(|_| keys::groups(&world))
-        } else {
-            keys::groups(&world)
-        };
+        let groups = if store.is_owner() { keys::relabel(&world).unwrap_or_else(|_| keys::groups(&world)) } else { keys::groups(&world) };
         match keys::group_of(&world, &groups, c) {
             Some((group, held)) if store.can_see_group(&group).unwrap_or(false) => {
                 serde_json::json!({ "key": c.to_string(), "group": group, "session": held, "window": "" })
             }
             _ => serde_json::Value::Null,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unregistered_rows_keep_their_block_id_even_with_duplicate_titles() {
+        for block in ["block:first", "block:second"] {
+            let p = Pane { sid: "window:1".into(), pane: block.into(), session: "same".into(), ..Pane::default() };
+            let (key, title) = RexAdapter.unregistered_row_identity(&p, "");
+            assert_eq!(title, "same");
+            assert_eq!(key, block);
+            assert_eq!(crate::host::adapter_for_key(&key).kind(), Kind::Rex);
+            assert_eq!(crate::host::unregistered_pane_from_key(&key), Some(block));
         }
     }
 }

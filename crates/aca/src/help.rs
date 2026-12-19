@@ -132,12 +132,55 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
                 ),
             },
             Cmd {
+                names: &["rex"],
+                short: Tr::new("rex <子命令>", "rex <COMMAND>"),
+                brief: Tr::new("创建 Rex 分组和终端窗格", "create Rex sessions and terminal blocks"),
+                usage: &[
+                    Tr::new("rex session new <名字> [--cwd 目录] [--json] [-- 命令…]", "rex session new <NAME> [--cwd DIR] [--json] [-- COMMAND…]"),
+                    Tr::new("rex block new --session <SESSION> [--cwd 目录] [--json] [-- 命令…]", "rex block new --session <SESSION> [--cwd DIR] [--json] [-- COMMAND…]"),
+                    Tr::new("rex block new --beside <窗格> [--below] [--cwd 目录] [--json] [-- 命令…]", "rex block new --beside <BLOCK> [--below] [--cwd DIR] [--json] [-- COMMAND…]"),
+                    Tr::new("rex tui --from <窗格> [--client 客户端]", "rex tui --from <BLOCK> [--client CLIENT]"),
+                ],
+                more: Tr::new(
+                    "需要运行中的 Rex 服务。普通终端不会登记为 ACA 对话。省略命令时打开 shell。
+
+  session     管理 Rex 分组
+  block       在新标签页或分屏中打开终端
+  new         创建分组或窗格，打印完整 ID。新分组自带第一个终端
+  --session   指定 Rex 分组 ID，在该组内开新标签页
+  --beside    指定窗格 ID，在其右侧分屏
+  --below     改为在指定窗格下方分屏
+  --cwd 目录  设置工作目录，默认使用当前目录
+  --json      返回 session_id、window_id 和 block_id
+  tui         打开或返回常驻总览
+  --from      发起操作的窗格 ID
+  --client    发起操作的 Rex 客户端 ID
+
+要创建 ACA 管理的 Agent，请用 aca new codex . --backend rex -g app。",
+                    "Requires a running Rex server. Plain terminals are unregistered. Omit the command for a shell.
+
+  session     work with Rex sessions
+  block       open a terminal in a tab or split
+  new         print the new session or block ID. A new session includes its first terminal
+  --session   add a tab in the given Rex session ID
+  --beside    split to the right of the given block ID
+  --below     split below the given block instead
+  --cwd DIR   start in DIR, defaulting to the current directory
+  --json      return session_id, window_id and block_id
+  tui         open or return to the resident overview
+  --from      originating block ID
+  --client    requesting Rex client ID
+
+For an ACA-managed agent, use aca new codex . --backend rex -g app.",
+                ),
+            },
+            Cmd {
                 names: &["new"],
                 short: Tr::new("new <工具[:账号]> [目录]", "new <TOOL[:ACCOUNT]> [DIR]"),
                 brief: Tr::new("新建会话并启动(tmux 会话名即标题)", "create a session and start it (tmux session name = title)"),
                 usage: &[Tr::new(
-                    "new <工具[:账号]> [目录] [-t 标题] [-g 分组] [-w 分支] [--parent id] [--notify 哪些] [--hold] [--say 话] [--task 单号] [--watch] [--no-watch] [-- 给 agent 的参数…]",
-                    "new <TOOL[:ACCOUNT]> [DIR] [-t TITLE] [-g GROUP] [-w BRANCH] [--parent id] [--notify WHICH] [--hold] [--say TEXT] [--task N] [--watch] [--no-watch] [-- AGENT-ARGS…]",
+                    "new <工具[:账号]> [目录] [--backend rex|tern|tmux] [-t 标题] [-g 分组] [-w 分支] [--parent id] [--notify 哪些] [--hold] [--say 话] [--task 单号] [--watch] [--no-watch] [-- 给 agent 的参数…]",
+                    "new <TOOL[:ACCOUNT]> [DIR] [--backend rex|tern|tmux] [-t TITLE] [-g GROUP] [-w BRANCH] [--parent id] [--notify WHICH] [--hold] [--say TEXT] [--task N] [--watch] [--no-watch] [-- AGENT-ARGS…]",
                 )],
                 more: Tr::new(
                     "\
@@ -146,6 +189,10 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
   工具[:账号]    可用的名字:aca names。账号是 config.toml 里登记的名字,也可以直接写配置目录(claude:~/.claude-x);
                  不写账号时用这个工具的默认账号,没有默认账号就什么都不加(使用工具自己的配置目录和登录)
   目录           默认为当前目录
+  --backend rex|tern|tmux   仅指定本次启动使用的后端。例子见 aca help rex
+  rex            在 Rex 分组中创建标签页和终端窗格
+  tern           在 Tern 中创建标签页
+  tmux           在 tmux 中创建会话
   -t 标题        默认为目录名,之后跟随 agent 自己起的标题;指定了就锁定,不再跟随
   -g 分组        可以带层级(work/app),不存在时自动创建。写 . 表示按目录定(见 aca help group)。
                  不写时:在某个会话里新建的进入它所在的组,否则不分组
@@ -176,6 +223,10 @@ Prints the new session's id (the only line on standard output).
                   (claude:~/.claude-x); none given: the tool's default account; no default: nothing is added
                   (it uses its own config directory and login)
   DIR             default: the current directory
+  --backend rex|tern|tmux   use this backend for this launch only. See aca help rex
+  rex             open a tab with a terminal block in Rex
+  tern            open a tab in Tern
+  tmux            start a tmux session
   -t TITLE        default: the directory name, then it follows the title the agent gives itself; given: locked
   -g GROUP        can be nested (work/app), created if missing. . = decided by directory (see aca help group).
                   Default: run inside a session, the same group as that session; otherwise no group
@@ -2315,8 +2366,8 @@ pub fn overview() -> String {
     let pad = GROUPS.iter().flat_map(|g| g.1.iter()).map(|c| width(&c.short)).max().unwrap_or(0) + 3;
     let row = |left: &str, right: &str| format!("  {left}{}{right}\n", " ".repeat(pad.saturating_sub(width(left))));
     let mut out = tr!(
-        "aca — 在一个屏幕上管理所有 agent 会话(Claude Code / Codex …)。基于 tmux,tmux 会话名即标题\n",
-        "aca — every agent session (Claude Code / Codex …) on one screen, on tmux; session name = title\n"
+        "aca — 在一个屏幕上管理所有 agent 会话，支持 tmux、Tern 和 Rex\n",
+        "aca — manage agent sessions on one screen with tmux, Tern or Rex\n"
     );
     out += &row(
         "aca",
@@ -2336,8 +2387,8 @@ pub fn overview() -> String {
         }
     }
     out += &tr!(
-        "\n<id> 可写前缀或标题。ls、show、new、adopt、group ls、note ls 和 history 查询可加 --json。\n",
-        "\n<id> accepts a prefix or title. Use --json with ls, show, new, adopt, group ls, note ls or history.\n"
+        "<id> 可写前缀或标题。ls、show、new、rex、adopt、group ls、note ls 和 history 查询可加 --json。\n",
+        "<id> takes a prefix or title. --json for ls, show, new, rex, adopt, group ls, note ls and history.\n"
     );
     out += &tr!(
         "输出到终端时排版并着色(配色跟随界面主题,设置了 NO_COLOR 时不着色);输出到管道时是不带颜色的原文。\n",

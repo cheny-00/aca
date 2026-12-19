@@ -4,7 +4,7 @@
 //! (`data.rs`, `ops.rs`, `create.rs`, `jump.rs`, `lib.rs`, `ui/*`) stays backend-agnostic:
 //!
 //! - [`HostSurface`]: the outer terminal environment hosting `aca-tui` itself (Tern resident tab, tmux popup/pane,
-//!   plain terminal, or a future Rex host). Owns resident-home lifecycle, return-origin handoff, session opening,
+//!   plain terminal, or Rex overview). Owns resident-home lifecycle, return-origin handoff, session opening,
 //!   and which backends are managed together.
 //! - [`BackendAdapter`]: each managed session backend shown in the list (`tmux`, `tern`, `rex`). Owns pane
 //!   collection/filtering, unregistered row metadata & mutations, filter shortcuts, and jump/origin semantics.
@@ -163,6 +163,8 @@ pub enum DirectOpen {
 pub trait HostSurface: Sync {
     /// Backends whose live panes should be collected and managed together in this host.
     fn managed_backends(&self) -> &'static [Kind];
+    /// Suppress registered rows we cannot safely distinguish from stopped sessions.
+    fn filter_sessions(&self, _sessions: &mut Vec<aca_core::store::Session>) {}
     /// Default backend used when creating a new session in the TUI.
     fn default_new_backend(&self) -> Kind;
     /// Locate this surface's control socket without registering a home.
@@ -172,6 +174,10 @@ pub trait HostSurface: Sync {
     /// Temporary and restricted views must never register a resident home.
     fn enter_home(&self, _temporary: bool) -> HomeGuard {
         HomeGuard::non_resident()
+    }
+    /// A resident opened by a local key should accept input on the first frame.
+    fn opened_by_key(&self) -> bool {
+        false
     }
     /// Consume a pending return-origin written by the host when jumping back to `aca-tui`.
     fn take_return_origin(&self) -> Option<ReturnOrigin> {
@@ -259,6 +265,14 @@ pub trait BackendAdapter: Sync {
     fn park_unregistered_blocked(&self) -> Option<&'static str> {
         None
     }
+    /// Stop and delete close only the selected terminal block, preserving its siblings.
+    fn closes_single_block(&self) -> bool {
+        false
+    }
+    /// Whether `D` (stop) is allowed on a `Dead` row that still has an open pane/block (e.g. closing an exited Tern tab).
+    fn stop_closes_dead_pane(&self) -> bool {
+        false
+    }
     /// Warning note in the delete confirmation dialog for an unregistered row on this backend.
     fn remove_unregistered_note(&self) -> &'static str;
     /// Close a specific pane on this backend.
@@ -279,6 +293,10 @@ pub trait BackendAdapter: Sync {
     // --- Return Origin, Jump, & Background Housekeeping ---
     /// Match a return-origin target string to an index in `sessions`.
     fn resolve_origin(&self, sessions: &[Session], target: &str) -> Option<usize>;
+    /// Return inside the current filtered view without navigating to another group.
+    fn preserve_origin_view(&self) -> bool {
+        false
+    }
     /// Whether `aca attach --json` / `aca next --json` immediately counts focus as seen.
     fn focus_marks_seen(&self) -> bool {
         false

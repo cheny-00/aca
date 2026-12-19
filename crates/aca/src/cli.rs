@@ -70,8 +70,8 @@ impl Args {
     /// An argument with a value (take out both it and its value)
     fn opt(&mut self, name: &str) -> Res<Option<String>> {
         let prefix = format!("{name}=");
-        // Packed name=value arguments are private to plugins/router/router.sh.
-        let packed = router_tool();
+        // Only --backend and the router plugin accept packed name=value arguments.
+        let packed = name == "--backend" || router_tool();
         let Some(i) = self.0.iter().position(|a| a == name || packed && a.starts_with(&prefix)) else { return Ok(None) };
         if let Some(v) = self.0[i].strip_prefix(&prefix).map(String::from) {
             self.0.remove(i);
@@ -2352,6 +2352,56 @@ fn unknown(name: &str) -> String {
     }
 }
 
+/// Raw Rex terminals have no ACA agent registration. Keep the command after
+/// "--" intact, including any flags that happen to have the same name as ours.
+fn rex_cmd(mut a: Args) -> Res<i32> {
+    use backend::{Open, Place, Program, Want};
+
+    if a.0.is_empty() || help::asked(&a.0) {
+        page(&help::of("rex").unwrap_or_default());
+        return Ok(0);
+    }
+    if a.0[0] == "tui" {
+        return aca_tui::host::rex::command(&a.0);
+    }
+    let object = a.next(SUB)?;
+    if !matches!(object.as_str(), "block" | "session") || a.maybe().as_deref() != Some("new") {
+        return Err(help::usage("rex").unwrap_or_default());
+    }
+    let argv = a.0.iter().position(|arg| arg == "--").map(|i| a.0.split_off(i).split_off(1));
+    let json = a.flag("--json");
+    let dir = a.opt("--cwd")?.unwrap_or_else(|| ".".into());
+    let dir = std::fs::canonicalize(paths::expand(&dir)).map_err(|e| format!("{dir}: {e}"))?;
+    if !dir.is_dir() {
+        return Err(tr!("需要目录 {}", "expected a directory {}", dir.display()));
+    }
+    let new_session = object == "session";
+    let name = if new_session { Some(a.next(Tr::new("名称", "name"))?) } else { None };
+    let session = a.opt("--session")?;
+    let beside = a.opt("--beside")?;
+    let below = a.flag("--below");
+    let place = match (name.as_deref(), session.as_deref(), beside.as_deref()) {
+        (Some(name), None, None) if !below => Place::Session { name },
+        (None, Some(session), None) if !below => Place::Window { session, name: None },
+        (None, None, Some(beside)) => Place::Split { beside, side: !below, share: None, zoom: false },
+        _ => return Err(help::usage("rex").unwrap_or_default()),
+    };
+    if let Some(arg) = a.maybe() {
+        return Err(tr!("无法识别的参数 {arg}", "unrecognized argument {arg}"));
+    }
+    if !Store::open_scoped()?.is_owner() {
+        return Err(t!("只有所有者可以直接创建 Rex 终端", "only the owner can create raw Rex terminals").into());
+    }
+    let run = argv.as_deref().map_or(Program::Shell, Program::Argv);
+    let spot = backend::rex::open_terminal(&Open { place, dir: &dir.to_string_lossy(), env: &[], run, want: Want::Pane, own: None })?;
+    if json {
+        println!("{}", json!({"session_id":spot.session, "window_id":spot.window, "block_id":spot.block}));
+    } else {
+        println!("{}", if new_session { spot.session } else { spot.block });
+    }
+    Ok(0)
+}
+
 fn run(mut a: Args) -> Res<i32> {
     // Nothing given: the UI
     let Some(cmd) = a.maybe() else { return ui(vec![]) };
@@ -2389,6 +2439,7 @@ fn run(mut a: Args) -> Res<i32> {
             let id = a.next(ID)?;
             return Ok(aca_core::tern_run::run(&id, &a.0));
         }
+        "rex" => return rex_cmd(a),
         // What aca's Tern plugin asks for (see aca_tui::ternui): the jump page, going there, the new-session menu, pins.
         // It means the Tern backend: typed in a shell, where nothing says which backend, that is the one it gets
         "tern" => {
@@ -2593,6 +2644,13 @@ fn run(mut a: Args) -> Res<i32> {
     let json_out = a.flag("--json");
     match cmd.as_str() {
         "new" => {
+            let target = a
+                .opt("--backend")?
+                .map(|raw| backend::Kind::parse(&raw).ok_or_else(|| tr!("无法识别的后端 {raw}", "unknown backend {raw}")))
+                .transpose()?;
+            if target.is_some() && a.opt("--backend")?.is_some() {
+                return Err(t!("只能指定一个后端", "specify only one backend").into());
+            }
             let say = a.opt("--say")?;
             let notify = a.opt("--notify")?.unwrap_or_default();
             if let Some(odd) =
@@ -2633,7 +2691,7 @@ fn run(mut a: Args) -> Res<i32> {
                 args: pass,
                 by_you: false,
                 router: false,
-                backend: None,
+                backend: target,
             };
             let wt = !n.worktree.is_empty();
             let (s, unsaid) = match say.filter(|t| !t.trim().is_empty()) {
