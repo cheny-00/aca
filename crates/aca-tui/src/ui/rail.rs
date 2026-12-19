@@ -341,7 +341,7 @@ pub(super) fn mark_spans(marks: &[usize; 4]) -> Vec<Span<'static>> {
         if n == 0 {
             continue;
         }
-        let (ic, sty) = list::list_icon(TALLY_MARKS[k]);
+        let (ic, sty) = icon(TALLY_MARKS[k]);
         if !v.is_empty() {
             v.push(Span::raw(" "));
         }
@@ -825,6 +825,20 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, 40)).unwrap();
         t.draw(|f| draw(f, app)).unwrap();
         t.backend().buffer().clone()
+    }
+
+    #[test]
+    fn running_marks_stay_green_and_bold_in_the_list_top_bar_and_rail() {
+        let mut app = fixture();
+        for width in [120, 150] {
+            let buf = frame(&mut app, width);
+            let marks: Vec<_> = buf.content().iter().filter(|c| c.symbol() == "●").collect();
+            assert!(marks.len() >= 2, "expected a running row and its count at width {width}");
+            for mark in marks {
+                assert_eq!(mark.fg, theme::pal().green, "width {width}");
+                assert!(mark.modifier.contains(Modifier::BOLD), "width {width}");
+            }
+        }
     }
 
     /// The top row over the list's column in a frame this wide: its text, and the part of it that is underlined (the lit cell)

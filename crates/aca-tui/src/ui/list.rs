@@ -112,13 +112,7 @@ pub fn session_icon(s: &Session) -> (&'static str, Style) {
     if reaped(s) {
         return (aca_core::status::IDLE_STOPPED, Style::new().fg(theme::pal().muted));
     }
-    list_icon(s.state)
-}
-
-/// Busy and idle are routine. Reserve strong emphasis for states that need attention.
-pub(super) fn list_icon(state: State) -> (&'static str, Style) {
-    let (glyph, style) = icon(state);
-    (glyph, if state == State::Running { dim() } else { style })
+    icon(s.state)
 }
 
 /// A group's router is marked @ wherever it stands for the group — its own row, the group's header, the group's row on the

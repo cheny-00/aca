@@ -143,7 +143,7 @@ pub(super) fn top_bar(app: &App, w: usize) -> Line<'static> {
         ] {
             let (n, on, (ic, sty)) = match st {
                 Some(State::Stopped) => (count(&|s| Pick::Off.covers(s.state)), pick == Some(Pick::Off), icon(State::Stopped)),
-                Some(st) => (count(&|s| s.state == st), pick.is_some_and(|p| p.covers(st)), list::list_icon(st)),
+                Some(st) => (count(&|s| s.state == st), pick.is_some_and(|p| p.covers(st)), icon(st)),
                 None => (count(&reaped), pick == Some(Pick::Reaped), (aca_core::status::IDLE_STOPPED, Style::new().fg(theme::pal().muted))),
             };
             if !on && (n == 0 || !matches!(st, Some(State::Ask | State::Running | State::Unread | State::Error))) {
@@ -152,10 +152,9 @@ pub(super) fn top_bar(app: &App, w: usize) -> Line<'static> {
             if !v.is_empty() {
                 v.push(Span::raw(if long { "    " } else { "  " }));
             }
-            let number = if st == Some(State::Running) && !on { dim() } else { Style::new().add_modifier(Modifier::BOLD) };
             let mut cell = vec![
                 Span::styled(ic, sty),
-                Span::styled(if long { format!(" {n}") } else { n.to_string() }, number),
+                Span::styled(if long { format!(" {n}") } else { n.to_string() }, Style::new().add_modifier(Modifier::BOLD)),
             ];
             if long {
                 cell.push(Span::styled(format!(" {name}"), if on { Style::new() } else { dim() }));
