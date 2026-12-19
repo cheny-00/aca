@@ -842,6 +842,16 @@ pub struct Created {
     pub unsaid: Option<(String, String)>,
 }
 
+/// Revalidate a reference against the scoped registry immediately before creating its destination.
+pub(crate) fn from_reference(req: &NewReq, id: &str) -> Result<Created, String> {
+    let store = Store::open_scoped()?;
+    let source = store.get(id)?;
+    if !store.can_see_session_live(id)? || source.id != id || source.archived != 0 || source.dir != req.dir || source.group != req.group {
+        return Err(t!("原会话已变化，请重新选择", "Source session changed. Select it again.").into());
+    }
+    create(req)
+}
+
 /// Register + start
 pub fn create(req: &NewReq) -> Result<Created, String> {
     let cfg = aca_core::config::load();

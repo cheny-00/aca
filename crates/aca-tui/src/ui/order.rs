@@ -554,7 +554,7 @@ mod tests {
             [vec![name.to_string(), r.n.to_string()], marks].concat().join(" ")
         };
         let list = reader_rows(&mut app, 80, 24);
-        assert!(list.iter().any(|r| r.contains("▾ work  3")) && list[0].contains("未停止 5"), "{list:#?}");
+        assert!(list.iter().any(|r| r.contains("▾ work  3")) && !list[0].contains("未停止") && !list[0].contains("w 最近"), "{list:#?}");
         assert_eq!(row(&app, "work"), "work 3 ●1 ✕1");
         assert_eq!(row(&app, "全部"), "全部 5 ◆1 ●1 ◐1 ✕1");
         assert_eq!(row(&app, "lab"), "lab 0");
@@ -579,8 +579,8 @@ mod tests {
         let shown = |app: &mut App| reader_rows(app, 80, 24);
         // No rail of its own at this width
         assert!(!shown(&mut app).iter().any(|r| r.contains("历史")));
-        // h at the list's outermost level: the rail, over the left, the cursor on the row of where the list is
-        keys(&mut app, "h");
+        // Fold the first branch, then leave the outermost level for the rail.
+        keys(&mut app, "hh");
         let rows = shown(&mut app);
         assert!(app.on_rail() && rows[0].starts_with("▌   全部") && rows.iter().any(|r| r.contains("历史")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains(&caps("⏎ 进入"))), "{rows:#?}");

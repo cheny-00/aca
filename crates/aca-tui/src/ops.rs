@@ -78,6 +78,8 @@ pub enum Job {
     /// `^Z`: undo a stop (start it again)
     Revive { t: Target },
     Start { id: String, title: String },
+    /// Start a stopped main-list session directly from the History page.
+    StartMain { id: String, title: String },
     PutBack { id: String, title: String },
     /// Retained for the deferred History permanent-removal flow (P3 session-erase).
     #[allow(dead_code)]
@@ -205,6 +207,7 @@ impl Job {
             | Job::FromHistory { .. }
             | Job::GroupRestore(_)
             | Job::Start { .. }
+            | Job::StartMain { .. }
             | Job::PutBack { .. }
             | Job::DropHistory { .. }
             | Job::GroupMounts { .. }
@@ -246,7 +249,7 @@ impl Job {
             Job::Hop { t, to } => tr!("正在将「{}」切到 {}…", "moving “{}” to {}…", short(&t.title), to.as_str()),
             Job::Adopt { t, .. } => tr!("正在接管「{}」…", "adopting “{}”…", short(&t.title)),
             Job::Revive { t, .. } => tr!("正在撤销「{}」…", "undoing “{}”…", short(&t.title)),
-            Job::Start { title, .. } => tr!("正在启动「{title}」…", "starting “{title}”…"),
+            Job::Start { title, .. } | Job::StartMain { title, .. } => tr!("正在启动「{title}」…", "starting “{title}”…"),
             Job::PutBack { title, .. } => tr!("正在恢复「{title}」…", "restoring “{title}”…"),
             Job::DropHistory { title, .. } => tr!("正在移除「{title}」的历史登记…", "removing “{title}” from History…"),
             Job::Group(a) => a.doing(),
@@ -537,6 +540,15 @@ pub fn run(job: &Job) -> Outcome {
             Outcome::Failed(t!("会话已不在历史中", "session is no longer in History").into())
         }
         Job::Start { id, .. } => match session::start_on(&store, &cfg, id, crate::create::start_backend_for(id)) {
+            Ok(msg) => Outcome::Done(msg.into()),
+            Err(e) => Outcome::Failed(e),
+        },
+        Job::StartMain { id, .. }
+            if !store.get(id).is_ok_and(|s| s.id == *id && s.history == 0 && s.archived == 0) =>
+        {
+            Outcome::Failed(t!("会话状态已变化", "session state changed").into())
+        }
+        Job::StartMain { id, .. } => match session::start_on(&store, &cfg, id, crate::create::start_backend_for(id)) {
             Ok(msg) => Outcome::Done(msg.into()),
             Err(e) => Outcome::Failed(e),
         },

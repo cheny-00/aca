@@ -1045,7 +1045,7 @@ mod tests {
         assert!(app.all.iter().find(|s| s.name == "甲").unwrap().screen_stale);
 
         // Moving onto the dead stale session (visible under 7-day scope) waits for capture before falling back to turn_lines
-        press(&mut app, KeyCode::Char('w'));
+        crate::ui::tests::ctrl(&mut app, 'w');
         select(&mut app, "乙");
         assert!(!shows_turn(app.all.iter().find(|s| s.name == "乙").unwrap()));
         // While rapidly sliding, on-demand capture holds off

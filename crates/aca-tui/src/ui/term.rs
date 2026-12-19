@@ -171,7 +171,7 @@ impl App {
             self.backend_filter = None;
         }
         self.show_sessions();
-        self.rebuild();
+        self.reveal(idx);
         if !self.view.contains(&idx) {
             self.status = None;
             self.filter.clear();

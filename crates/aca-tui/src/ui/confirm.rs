@@ -1914,11 +1914,11 @@ mod tests {
         assert!(t.contains("▪cx "), "{t}");
         // The count in the section header counts sessions only
         assert!(has_head(&rows, "work", 3), "{rows:#?}");
-        // A session whose own program has exited but with a window running: still among the open ones, the whole family with it
+        // A running window stays visible after its parent exits. The stopped parent stays out.
         let mut v = app.all.clone();
         v.iter_mut().find(|s| s.title == "错").unwrap().state = State::Dead;
         app.set_sessions(v);
-        assert!(order(&app).contains(&"构建".to_string()) && order(&app).contains(&"错".to_string()));
+        assert!(order(&app).contains(&"构建".to_string()) && !order(&app).contains(&"错".to_string()));
         // Enter: go into its session, switching to that pane first
         select(&mut app, "zsh");
         press(&mut app, KeyCode::Enter);
@@ -1968,7 +1968,9 @@ mod tests {
         let mut fresh = with_windows().all;
         fresh.iter_mut().find(|s| s.title == "zsh").unwrap().state = State::Dead;
         app.job_done(&job, Outcome::Done("已停「#2「zsh」」 · ⏎ 再启动".into()), fresh.clone());
-        // Stopped: D says so, ⏎ starts it again in place (attaching once the run loop is up)
+        assert!(!order(&app).contains(&"zsh".into()));
+        // Explicitly reveal a stopped pane to restart it in place.
+        press(&mut app, KeyCode::Char('0'));
         select(&mut app, "zsh");
         press(&mut app, KeyCode::Char('D'));
         assert_eq!(said(&app), "已停止 · ⏎ 启动");
@@ -1996,6 +1998,8 @@ mod tests {
         let h = v.iter_mut().find(|s| s.title == "闲").unwrap();
         (h.state, h.pane) = (State::Dead, "%0".into());
         let mut app = App::new(String::new(), v);
+        assert!(!order(&app).contains(&"闲".into()));
+        press(&mut app, KeyCode::Char('0'));
         select(&mut app, "闲");
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.start.take(), app.attach.take(), app.respawn.take()), (Some(target("闲")), None, None));
@@ -2124,8 +2128,11 @@ mod tests {
         select(&mut app, "曾孙");
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.current().unwrap().title, "孙");
+        press(&mut app, KeyCode::Char('h')); // fold 孙 first
+        assert!(!order(&app).contains(&"曾孙".to_owned()));
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.current().unwrap().title, "子跑");
+        keys(&mut app, "+");
         // Removing the middle one: the confirmation counts the ones it spawned (once it's gone they're top level; deeper ones
         // stay below them)
         select(&mut app, "子跑");
@@ -2869,7 +2876,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         typ(&mut app, "再提交");
         let before = [
-            " 全部分组   未停止 5   近 7 天 5                  ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
+            " 全部分组                                         ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
             " ▾ fun  2                                        ○ 闲                                       Claude",
             "  ◆ 问                                 11天      空闲 · 10 秒前   /p/work",
             "  ◐ 未读                               11天      ─────────────────────────────────────────────────",
@@ -2897,7 +2904,7 @@ mod tests {
         assert_eq!(reader_rows(&mut app, 100, 24), before);
         app.preview = Preview::Off;
         let before = [
-            " 全部分组   未停止 5   近 7 天 5                  ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
+            " 全部分组                                         ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
             " ▾ fun  2",
             "  1 ◆ 问                                                                                       11天",
             "  2 ◐ 未读                                                                                     11天",

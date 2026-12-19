@@ -538,10 +538,10 @@ pub(super) fn idle_note(v: &[aca_core::session::Idled], scope: Scope) -> String 
     if v.len() > 3 {
         names.push(tr!("等 {} 个", "and {} more", v.len() - 3));
     }
-    let week = v.iter().all(|s| s.idle < WEEK);
+    let recent = v.iter().all(|s| s.idle < RECENT_WINDOW);
     let next = match scope {
-        Scope::Week if week => t!("⏎ 启动", "⏎ resumes"),
-        Scope::Open if week => t!("w 近 7 天", "w 7 days"),
+        Scope::Week if recent => t!("⏎ 启动", "⏎ resumes"),
+        Scope::Open if recent => t!("b 历史", "b History"),
         _ => t!("F 查看", "F shows them"),
     };
     tr!(
@@ -814,6 +814,11 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         thread::spawn(crate::host::refresh_configs);
         thread::spawn(aca_core::plugin::timer::refresh_locales);
     }
+    if app.reads.live() {
+        app.open_visits();
+    }
+    app.tree.auto = true;
+    app.rebuild();
     if let Some(p) = &view_file {
         let legacy = (view_key.is_some() && !p.exists()).then(|| p.with_file_name("view"));
         let view = View::load(legacy.as_ref().unwrap_or(p));
@@ -1290,11 +1295,20 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             if let Some(req) = app.create.take() {
                 app.flash(t!("正在新建…", "creating…"));
                 frame(&mut terminal, &mut app, &controls.activity)?;
-                match create::create(&req) {
+                let draft = app.recall.draft.take();
+                let result = match &draft {
+                    Some((id, _)) => create::from_reference(&req, id),
+                    None => create::create(&req),
+                };
+                match result {
                     Ok(made) => {
                         app.adopt(&made.id);
                         app.created(&req, &made);
-                        app.attach = Some(made.id); // go on to the attach below
+                        if let Some((_, text)) = draft {
+                            app.save_reference(&made.id, &text);
+                        } else {
+                            app.attach = Some(made.id);
+                        }
                     }
                     Err(e) => app.flash(&tr!("新建失败:{e}", "creating failed: {e}")),
                 }
@@ -1561,6 +1575,11 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         .with_handoff(crate::handoff::source)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true)
         .with_plugin_menu(aca_core::plugin::menu);
+    app.tree.auto = true;
+    if store.is_owner() {
+        app.visits = Reads::open(aca_records::paths::state_file("visits")).detached();
+    }
+    app.rebuild();
     app.observe_history(history::Stamp::read(&store).ok());
     let mut t = Terminal::new(TestBackend::new(w, h))?;
     // The top of the preview is read in the background in the interface; here on the spot, before each frame
@@ -1860,7 +1879,7 @@ mod tests {
     #[test]
     fn navigation_only_targets_loaded_rows_and_respects_busy_ui() {
         let mut rows = sessions();
-        rows.push(mk("old", "archive", State::Stopped, WEEK + 1));
+        rows.push(mk("old", "archive", State::Stopped, RECENT_WINDOW + 1));
         rows.push(crate::data::blank_row("empty", 5));
         let mut app = App::new("work".into(), rows);
         let origin = ReturnOrigin { kind: aca_core::backend::current_kind(), target: String::new() };
