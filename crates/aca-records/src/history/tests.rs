@@ -478,3 +478,73 @@ fn loaded_search_ranks_fields_recency_and_id_and_requires_every_term() {
     assert_eq!(hits[0].matched_fields, ["title", "note"]);
     assert!(search_loaded(&rows, "登录", Some(0)).is_empty());
 }
+
+#[test]
+fn stopped_and_history_scope_includes_stopped_main_and_reads_transcript() {
+    if isolated() {
+        return;
+    }
+    let st = Store::memory();
+    let cfg = Config::default();
+
+    let archived = register(&st, "archived", "claude", "team");
+    let stopped = register(&st, "stopped", "claude", "team");
+    let running = register(&st, "running", "claude", "team");
+    st.set_history(&stopped.id, 0).unwrap();
+    st.set_history(&running.id, 0).unwrap();
+
+    // Write valid Claude transcripts for both stopped and running main-list sessions.
+    for s in [&archived, &stopped, &running] {
+        let path = log(s);
+        let body = format!(
+            "{}\n{}",
+            json!({"type":"user","sessionId":s.conv,"cwd":s.dir,"message":{"content":format!("hi {}", s.id)}}),
+            json!({"type":"assistant","message":{"content":format!("bye {}", s.id)}})
+        );
+        write(&path, &body);
+        point_at(s, &path);
+    }
+
+    // Mark `stopped` as stopped (stopped_at >= started) and `running` as running with live PID.
+    runtime::try_update(&stopped.id, |r| {
+        r.started = 100;
+        r.stopped_at = 200;
+        r.status = "ended".into();
+    })
+    .unwrap();
+    runtime::try_update(&running.id, |r| {
+        r.started = 100;
+        r.stopped_at = 0;
+        r.status = "idle".into();
+        r.backend = Some(aca_core::runtime::BackendState {
+            kind: "tern".into(),
+            pane: "1".into(),
+            runner_pid: Some(std::process::id()),
+            agent_pid: None,
+            server: None,
+        });
+    })
+    .unwrap();
+
+    let notes = HashMap::new();
+    let only_hist: Vec<String> =
+        list(&st, &cfg, Scope::History, None, None, &notes).unwrap().into_iter().map(|e| e.card.id).collect();
+    assert_eq!(only_hist, ["archived"]);
+
+    let mut both: Vec<String> =
+        list(&st, &cfg, Scope::StoppedAndHistory, None, None, &notes).unwrap().into_iter().map(|e| e.card.id).collect();
+    both.sort();
+    assert_eq!(both, ["archived", "stopped"]);
+
+    let (peeked, _) = peek_list(&st, &cfg, Scope::StoppedAndHistory, &notes).unwrap();
+    let mut peek_ids: Vec<String> = peeked.into_iter().map(|e| e.card.id).collect();
+    peek_ids.sort();
+    assert_eq!(peek_ids, ["archived", "stopped"]);
+
+    // `record()` remains archived-only; `record_entry()` also serves stopped main-list sessions but rejects running ones.
+    assert!(record(&st, &cfg, &stopped.id).is_err());
+    let (agent, path) = record_entry(&st, &cfg, &stopped.id).expect("stopped main session should load transcript");
+    assert_eq!(agent, Agent::Claude);
+    assert_eq!(path, fs::canonicalize(log(&stopped)).unwrap());
+    assert!(record_entry(&st, &cfg, &running.id).is_err());
+}

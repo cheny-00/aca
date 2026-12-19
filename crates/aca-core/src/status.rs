@@ -138,6 +138,24 @@ pub fn follow_titles(cfg: &Config, sessions: &[Session], panes: &[Pane]) -> bool
     renamed
 }
 
+/// Lightweight check for whether a visible main-list registration (`s.history == 0`) is currently stopped
+/// based on its runtime state (without shelling out to backend list commands).
+pub fn is_stopped_main(s: &Session) -> bool {
+    if s.history != 0 || s.archived != 0 {
+        return false;
+    }
+    let Ok(r) = runtime::try_load(&s.id) else { return false };
+    let backend_alive = r
+        .backend
+        .as_ref()
+        .is_some_and(|b| b.runner_pid.or(b.agent_pid).is_some_and(crate::proc::alive));
+    if backend_alive {
+        return false;
+    }
+    let confirmed_stop = r.stopped_at > 0 && r.stopped_at >= r.started.max(r.restored);
+    confirmed_stop || matches!(r.status.as_str(), "ended" | "exited")
+}
+
 /// The runtime state the list reads: the one aca's hooks write ([`runtime::load`]). An adopted process not restarted yet
 /// doesn't carry aca's hooks, so that one is empty; those agent-deck started still carry its hooks and keep reporting, so
 /// borrow the last thing they recorded: "running" and "unread" don't have to wait for a restart

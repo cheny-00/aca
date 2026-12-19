@@ -57,6 +57,13 @@ pub struct Card {
     pub updated_at: u64,
 }
 
+impl Card {
+    /// Whether this card has been archived into History (`false` = stopped entry still in the main list).
+    pub fn in_history(&self) -> bool {
+        self.history_at > 0
+    }
+}
+
 fn dir() -> Res<PathBuf> {
     let root = paths::state_dir().join("history");
     if root.is_symlink() {
