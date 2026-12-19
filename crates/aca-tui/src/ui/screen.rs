@@ -410,7 +410,9 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         let msg = app.msg.as_ref().filter(|(_, t)| t.elapsed() < app.msg_ttl).map(|(m, _)| m.clone()).or_else(|| app.doing());
         let copy_hint = app.pending.is_some().then(|| pending_bar(app, foot_w));
         history::draw(f, &mut app.history, msg, copy_hint);
-        if app.recall.dialog.is_some() {
+        if let Some(p) = app.prompt.as_ref() {
+            draw_prompt(f, p);
+        } else if app.recall.dialog.is_some() {
             modal(f, 66, theme::pal().accent, |w| app.action_lines(w));
         } else if let Some(p) = app.history.page.as_ref().filter(|p| p.finder.groups.is_some()) {
             modal(f, 66, theme::pal().accent, |w| p.group_lines(w, full.height.into()));
@@ -929,9 +931,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         }
         _ if app.filtering => {
             let mut keys = vec![("⏎", t!("确定", "ok"), 0), ("↑↓", t!("选择", "select"), 0)];
-            if app.insert_to.is_none() {
-                keys.push(("Tab", t!("全局筛选", "all filters"), 1));
-            }
+            keys.push(("Tab", t!("全局筛选", "all filters"), 1));
             keys.push(("Esc", t!("清除", "clear"), 0));
             menu_bar(&[keys], w)
         }
@@ -968,7 +968,19 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
                 _ if app.head.is_some() => t!("进入", "go in"),
                 _ => into.as_deref().unwrap_or(t!("插入", "insert")),
             };
-            menu_bar(&[vec![("⏎", enter, 0), ("Esc", t!("取消", "cancel"), 0)], vec![("/", t!("搜索", "search"), 3)]], w)
+            menu_bar(
+                &[
+                    vec![("⏎", enter, 0), ("Esc", t!("取消", "cancel"), 0)],
+                    vec![
+                        ("/", t!("搜索", "search"), 1),
+                        ("w", t!("最近", "recent"), 1),
+                        ("B", t!("历史", "history"), 1),
+                        ("F", t!("分组", "group"), 2),
+                        ("Tab", t!("全局搜索", "global search"), 2),
+                    ],
+                ],
+                w,
+            )
         }
         _ => list_bar(app, w),
     };

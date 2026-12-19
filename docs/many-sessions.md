@@ -116,7 +116,7 @@ In global results, Recent or History, press `F` and type path fragments such as 
 and `0` to reset. `W` locates the group and `Esc` returns to the results.
 
 Press `;` for actions. `R` starts or restarts, `X` switches account, and `H` creates a session with another harness
-in the same group and directory. Restart and account changes interrupt the current turn. A new session keeps a
+in the same group and directory. Press `e` to add a next step. Restart and account changes interrupt the current turn. A new session keeps a
 reference to the original in its draft. Use `c` then `/` to find an existing session and Enter to append the reference
 to its draft. Both drafts wait for you to send them.
 

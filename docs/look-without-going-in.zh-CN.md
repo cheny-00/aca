@@ -85,10 +85,24 @@ yazi 是可选的,需要自己安装。
 ```sh
 aca show 3f2a          # 状态、目录、对话 id 和它最后的回复
 aca output 3f2a        # 只要它最后的回复
-aca output 3f2a --turns 3   # 最近 3 轮双方说的话,第一行是它现在的状态、目录和分支
-aca output 3f2a --file      # 整段对话的文字版写成文件(和 H 交接时给新会话的是同一份)
+aca history search 登录 --all --brief --json  # 找主列表和历史里的候选会话
+aca ref 3f2a                # 输出可粘贴的单行引用，--short 只给标记
+aca output 3f2a --recent    # 最近 5 轮，折叠旧摘要。读不到记录时显示最后回复
+aca output 3f2a --first 2   # 最初 2 轮
+aca output 3f2a --turns 3   # 最近 3 轮
+aca output 3f2a --search 登录  # 关键词命中的轮次和摘录，最多 20 轮
+aca output 3f2a --turns 3..5  # 第 3 到 5 轮，从 1 起，含两端
+aca output 3f2a --files     # 会话记录里提到的文件改动
+aca output 3f2a --file      # 显式导出整段对话的文字版
 aca show 3f2a --json   # 同样的内容,给脚本用
 ```
+
+在会话里按 tmux 前缀键再按 `b`，可以从列表选会话，不用记 ID。用 `w` 看最近访问，`B` 看历史，
+`Tab` 扩大搜索范围，`F` 按分组筛选。回车只粘贴引用，方便再补一句要求。
+
+接收方可用 `aca.core` 的 `read_ref` 时，插入形如 `[aca:3f2a 登录失败]` 的标记。其他情况会带上
+`aca output` 读取提示。也可以直接描述要找的会话，让 agent 用 `find_sessions` 看候选项，确认后再读。
+详细轮次需要 Claude、Codex 或 Antigravity 的对话记录。`--recent` 回退到最后回复时会标明内容可能截断。
 
 ## 更多
 

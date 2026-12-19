@@ -90,10 +90,26 @@ the same row brings it back; `exit` closes it.
 ```sh
 aca show 3f2a          # state, directory, conversation id and its last reply
 aca output 3f2a        # only its last reply
-aca output 3f2a --turns 3   # what both sides said in the last 3 turns, after a line on its state, directory, branch
-aca output 3f2a --file      # the whole conversation as text, written to a file (the one H hands a new session)
+aca history search login --all --brief --json  # candidates from the main list and history
+aca ref 3f2a                # one line to paste, or --short for the marker alone
+aca output 3f2a --recent    # last 5 turns, older summaries folded, last reply if unavailable
+aca output 3f2a --first 2   # first 2 turns
+aca output 3f2a --turns 3   # last 3 turns
+aca output 3f2a --search login  # short excerpts for up to 20 matching turns
+aca output 3f2a --turns 3..5  # turns 3 through 5, numbered from 1
+aca output 3f2a --files     # file edits recorded during the conversation
+aca output 3f2a --file      # explicitly export the conversation as a text file
 aca show 3f2a --json   # the same, for scripts
 ```
+
+Inside a session, press the tmux prefix followed by `b` to choose a session without typing an ID.
+Use `w` for recent visits, `B` for history, `Tab` for global search and `F` for groups. Enter pastes
+the reference into the original input box. You can then add instructions before sending.
+
+A session with `aca.core`'s `read_ref` tool gets a marker like `[aca:3f2a Login failure]`. Other
+recipients also get an `aca output` hint. You can describe the session and ask an agent to use
+`find_sessions` to identify candidates before reading one. Detailed turns require a Claude, Codex
+or Antigravity transcript. When `--recent` falls back to the last reply it marks it as possibly clipped.
 
 ## More
 

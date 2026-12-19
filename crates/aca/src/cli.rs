@@ -42,6 +42,8 @@ const SCREEN_LINES: usize = 40;
 
 struct Args(Vec<String>);
 
+mod output;
+
 fn router_tool() -> bool {
     std::env::var("ACA_PLUGIN_ID").as_deref() == Ok("aca.router") && std::env::var("ACA_INVOKED_BY").as_deref() == Ok("agent")
 }
@@ -947,6 +949,7 @@ fn history_field(field: &str) -> &str {
 fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool, json_out: bool) -> Res<String> {
     let (mut group, mut limit) = (None, None);
     let (mut scope, mut full) = (Scope::History, false);
+    let mut brief = false;
     let mut words = vec![];
     while let Some(arg) = a.maybe() {
         match arg.as_str() {
@@ -968,6 +971,7 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
             }
             "--all" if search => scope = Scope::MainAndHistory,
             "--full" if search => full = true,
+            "--brief" if search => brief = true,
             _ if search && !arg.starts_with('-') => words.push(arg),
             _ => return Err(tr!("无法识别的参数 {arg}", "unrecognized argument {arg}")),
         }
@@ -976,7 +980,7 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
     if search && text.trim().is_empty() {
         return Err(t!("请提供搜索关键词", "provide a search keyword").into());
     }
-    let notes = if store.is_owner() {
+    let notes = if !brief && store.is_owner() {
         aca_records::paths::state_file("notes")
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -991,7 +995,14 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
     if search {
         let q = Query { text: &text, scope, group, full, limit: limit.or(Some(20)) };
         for hit in history::search(store, cfg, &q, &notes)? {
-            if json_out {
+            if brief {
+                let c = &hit.card;
+                if json_out {
+                    rows.push(json!({"id": c.id, "title": c.title, "group": c.group, "tool": c.tool, "active_at": c.active_at}));
+                } else {
+                    lines.push(history_line(c, now));
+                }
+            } else if json_out {
                 let mut row = history_json(&hit.card, &hit.tasks, &hit.note);
                 row["score"] = json!(hit.score);
                 row["matched_fields"] = json!(hit.matched_fields);
@@ -2587,6 +2598,9 @@ fn run(mut a: Args) -> Res<i32> {
         ));
     }
     let store = Store::open_scoped()?;
+    if cmd == "output" {
+        return output::run(&store, &cfg, a);
+    }
     // What follows `--` goes to the agent as is, not taken as aca's own arguments
     let passed = a.0.iter().position(|x| x == "--").map(|i| a.0.split_off(i).split_off(1));
     let pass = passed.clone().unwrap_or_default();
@@ -2987,41 +3001,6 @@ fn run(mut a: Args) -> Res<i32> {
         }
         "interrupt" => println!("{}", answer::interrupt(&store, &cfg, &a.id()?)?),
         "compact" => return compact_cmd(&store, &cfg, a, json_out),
-        "output" => {
-            // Flags first: with no id left, id() falls back to the session this window is in
-            let turns = a.opt("--turns")?;
-            let fold = a.flag("--fold-summaries");
-            let summary = a.opt("--summary")?;
-            // Internal output for plugins/router/router.sh.
-            let tail = a.opt("--tail")?.map(|n| n.parse::<usize>().map_err(|e| e.to_string())).transpose()?;
-            let file = a.flag("--file");
-            if summary.is_some() && (turns.is_some() || file || fold || tail.is_some()) {
-                return Err(t!("--summary 应单独使用", "use --summary on its own").into());
-            }
-            if fold && (turns.is_none() || file || tail.is_some()) {
-                return Err(t!("--fold-summaries 需配合 --turns 使用", "use --fold-summaries with --turns").into());
-            }
-            let s = store.get(&a.id()?)?;
-            if let Some(key) = summary {
-                println!("{}", aca_records::dialog::summary(&cfg, &s, &key)?);
-            } else if file {
-                println!("{}", aca_records::dialog::text_file(&cfg, &s)?);
-            } else if let Some(n) = turns {
-                let n = n
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| tr!("--turns 要一个正整数", "--turns needs a positive whole number"))?;
-                print!("{}", aca_records::dialog::turns_view(&cfg, &s, n, fold)?);
-            } else {
-                let last = runtime::load(&s.id).last;
-                if let Some(n) = tail {
-                    print!("{}", last.chars().skip(last.chars().count().saturating_sub(n)).collect::<String>());
-                } else if !print::reply(&last) {
-                    print!("{last}");
-                }
-            }
-        }
         "screen" => {
             let n = match a.opt("-n")? {
                 Some(v) => {
@@ -3039,10 +3018,11 @@ fn run(mut a: Args) -> Res<i32> {
             lines[lines.len().saturating_sub(n)..].iter().for_each(|l| println!("{l}"));
         }
         "seen" => session::seen(&store, &a.next(ID)?)?,
-        // The two lines the interface's `c` → `b` pastes for this session (Rex's 「引用会话」 (quote a session) pastes them)
+        // The same one-line reference as the UI, optionally without the CLI fallback.
         "ref" => {
+            let short = a.flag("--short");
             let s = store.get(&a.next(ID)?)?;
-            match aca_tui::reference_of(&s.id) {
+            match aca_tui::reference_for_target(&s.id, short) {
                 Some(text) => println!("{text}"),
                 None => {
                     return Err(tr!("{} 不是登记的 agent 会话,没有引用", "{} isn't a registered agent session: no reference", s.id));
@@ -3341,6 +3321,7 @@ mod tests {
             assert_eq!(ids(&st, "--json"), ["past", "hidden"]);
             assert_eq!(ids(&st, "search topic --all --json"), ["past", "hidden", "caller"]);
             assert_eq!(ids(&st, "search topic --group private --json"), ["hidden"]);
+            assert!(history_rows(&st, "search draft --brief --json").is_empty());
             let hits = history_rows(&st, "search draft --json");
             assert_eq!(hits[0]["note"], "owner draft");
             assert_eq!(hits[0]["matched_fields"], json!(["note"]));
@@ -3352,6 +3333,7 @@ mod tests {
             assert_eq!(rows[0]["note"], "");
             assert!(!rows[0]["resumable"].as_bool().unwrap());
             assert_eq!(ids(&restricted, "search topic --all --full --json"), ["past", "caller"]);
+            assert_eq!(ids(&restricted, "search topic --all --brief --json"), ["past", "caller"]);
             for words in ["--group private --json", "search hidden --full --json", "search draft --all --json"] {
                 assert!(history_rows(&restricted, words).is_empty(), "{words}");
             }

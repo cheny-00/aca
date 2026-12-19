@@ -801,7 +801,6 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         .with_settings(crate::config::ime_auto, config_bad, crate::config::set, crate::accounts::all)
         .with_mcp(crate::mcp::load)
         .with_groups(crate::groups::load)
-        .with_handoff(crate::handoff::source)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true);
     // The remote tasks server is set in the settings page; P is the plugins page (mounts and remote tasks are plugins now, in the list's ?)
     app = app.with_plugins(|| Box::new(crate::plugins::Page::new(crate::plugins::load))).with_plugin_menu(aca_core::plugin::menu);
@@ -1572,7 +1571,6 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         .with_tools(|| Ok(crate::tools::load()))
         .with_mcp(crate::mcp::load)
         .with_groups(crate::groups::load)
-        .with_handoff(crate::handoff::source)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true)
         .with_plugin_menu(aca_core::plugin::menu);
     app.tree.auto = true;

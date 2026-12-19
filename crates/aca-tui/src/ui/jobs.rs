@@ -181,7 +181,7 @@ impl App {
             .iter()
             .find(|s| s.sub.is_none() && job.target().is_some_and(|t| s.deck_id == t.id && s.profile == t.profile))
             .is_none_or(|s| s.locked);
-        let out = match out {
+        let mut out = match out {
             Outcome::Historied { msg, moved } => {
                 if !moved.is_empty() {
                     self.remember(Undo::ToHistory { entries: moved });
@@ -234,9 +234,8 @@ impl App {
             self.visit(key);
             self.note_filled(key);
         }
-        // Hand off: the note went with the handoff note to the new session
-        if let (Job::Handoff { note: Some(key), .. }, Outcome::Made { .. } | Outcome::Handed { .. }) = (job, &out) {
-            self.note_filled(key);
+        if let Job::Handoff { from, .. } = job {
+            from.finish(&mut self.notes, &mut out);
         }
         if matches!(out, Outcome::Done(_))
             && let Job::Start { id, .. } | Job::StartMain { id, .. } | Job::PutBack { id, .. } | Job::DropHistory { id, .. } = job
@@ -287,11 +286,7 @@ impl App {
                     self.flash(&ops::many_msg(jobs, &outs));
                 }
             }
-            Outcome::Made { msg, id } => self.made(&id, &msg),
-            Outcome::Handed { msg, id, note } => {
-                self.save_note(&id, &note);
-                self.made(&id, &msg);
-            }
+            Outcome::Made { msg, id } | Outcome::Handed { msg, id, .. } => self.made(&id, &msg),
         }
     }
 

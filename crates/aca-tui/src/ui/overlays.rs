@@ -130,7 +130,7 @@ impl App {
                     self.history.reload(false, false);
                 }
             }
-            KeyCode::Char('?') => self.open_sheet(&history::keys()),
+            KeyCode::Char('?') => self.open_sheet(&history::keys(self.insert_to.is_some())),
             _ => self.history_action(k.code),
         }
     }
@@ -189,6 +189,12 @@ impl App {
     }
 
     pub(super) fn history_action(&mut self, code: KeyCode) {
+        if self.insert_to.is_some() {
+            if code == KeyCode::Enter {
+                self.insert_history_reference();
+            }
+            return;
+        }
         if code == KeyCode::Char('r') {
             let targets = self.history.targets();
             if targets.is_empty() {

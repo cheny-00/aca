@@ -35,6 +35,46 @@ fn ready() -> App {
 }
 
 #[test]
+fn reference_picker_uses_history_and_recent_without_launching_or_editing_sessions() {
+    let mut app = fixture();
+    app.visits.mark_read("id-跑", 5, &|_| true).unwrap();
+    app.insert_to = Some("%7".into());
+    keys(&mut app, "b");
+    assert!(app.history.page.is_none(), "a repeated prefix shortcut must be harmless");
+    keys(&mut app, "B");
+    app.history.loaded(vec![entry("prior", "work", epoch())], "");
+    assert!(app.history.page.as_ref().unwrap().referencing);
+    keys(&mut app, "H;RXcvVdW");
+    assert!(app.job.is_none() && app.attach.is_none() && app.clip.is_none() && app.recall.dialog.is_none());
+    assert!(!app.history.page.as_ref().unwrap().picking());
+    keys(&mut app, "w⏎");
+    assert_eq!(app.put.take().unwrap().0, "[aca:id-跑 跑] (aca output 'id-跑' --recent)");
+    keys(&mut app, "b⏎");
+    assert_eq!(app.put.take().unwrap().0, "[aca:prior fix prior] (aca output 'prior' --recent)");
+    assert!(app.job.is_none() && app.attach.is_none());
+    assert_eq!(app.insert_to.as_deref(), Some("%7"));
+}
+
+#[test]
+fn reference_picker_carries_search_to_other_groups_and_returns_to_the_recipient() {
+    let mut app = fixture();
+    let target = app.current().unwrap().name.clone();
+    app.insert_back = Some((target.clone(), "target".into()));
+    app.insert_to = Some("%7".into());
+    keys(&mut app, "/prior⇥");
+    app.history.loaded(vec![entry("prior", "project/api", epoch()), entry("other", "project/b", epoch())], "prior");
+    let page = app.history.page.as_ref().unwrap();
+    assert_eq!(page.finder.mode, Source::Search);
+    assert_eq!(page.query, "prior");
+    keys(&mut app, "Fproject api⏎⏎");
+    assert_eq!(app.put.take().unwrap().0, "[aca:prior fix prior] (aca output 'prior' --recent)");
+    assert!(app.job.is_none() && app.attach.is_none());
+    app.end_insert();
+    assert_eq!(app.current().unwrap().name, target);
+    assert!(app.history.page.is_none() && app.filter.is_empty() && app.insert_to.is_none());
+}
+
+#[test]
 fn recent_follows_visits_to_open_sessions_across_groups() {
     let mut v = sessions();
     v.push(mk("stopped", "lab/api", State::Stopped, 100));
@@ -147,10 +187,11 @@ fn start_rehome_and_new_harness_bind_only_to_the_history_id() {
     keys(&mut app, "X⏎");
     assert!(matches!(&app.job, Some(Job::Rehome{t,to,..}) if t.id=="prior" && to=="codex:pro"));
     let mut app = ready();
-    keys(&mut app, "H⏎");
+    keys(&mut app, "He先看测试⏎⏎");
     let new = app.create.as_ref().unwrap();
     assert_eq!((new.spec().as_str(), new.dir.as_str(), new.group.as_str()), ("claude:work", "/src", "work"));
-    assert!(app.recall.draft.as_ref().unwrap().1.contains("aca output prior"));
+    let draft = &app.recall.draft.as_ref().unwrap().1;
+    assert!(draft.contains("[aca:prior fix prior]") && draft.ends_with("先看测试"));
     assert!(app.job.is_none() && app.attach.is_none());
 }
 
@@ -160,7 +201,7 @@ fn reference_appends_to_a_matching_live_draft_and_never_sends() {
     app.notes.set("id-闲", "keep").unwrap();
     keys(&mut app, "c/work 闲⏎");
     let draft = app.notes.get("id-闲").unwrap();
-    assert!(draft.starts_with("keep\n") && draft.contains("aca output prior"), "{draft}");
+    assert!(draft.starts_with("keep\n") && draft.contains("[aca:prior fix prior]"), "{draft}");
     assert!(app.job.is_none() && app.attach.is_none() && app.put.is_none());
     keys(&mut app, "cb");
     assert!(matches!(app.clip, Some(Clip::Ref { .. })));

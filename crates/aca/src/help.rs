@@ -66,7 +66,7 @@ pub const GROUPS: &[(Tr, &[Cmd])] = &[
   --client 客户端    在 tmux 弹窗里使用:回车把这个客户端切换过去,打开时高亮它当前所在的会话
   --follow           弹窗只占屏幕一侧时使用(配合 --client):高亮移到哪,这个客户端就切换到哪,弹窗不关闭;
                      ⏎ 留在这里,Esc 返回打开时所在的会话,Ctrl+\\ 关闭。绑定按键的写法:aca help keys
-  --ref              在 tmux 里弹出列表,⏎ 把选中会话的引用(c b 复制的两行)插到窗格的输入框里(粘贴,不回车),
+  --ref              在 tmux 里弹出列表。w 最近，B 历史，Tab 全局搜索，F 筛选分组。⏎ 插入引用，不发送。
                      Esc 取消。列表在右侧打开,窗口不足 120 列时全屏。在 aca 的会话里按前缀键再按 b 就是它:
                      aca 把这个键绑定在 tmux 上(和 Ctrl+Q 一样),记在 config.toml 的 [keys] ref,换键:aca tmux key ref <键>
   --pane 窗格        --ref 插到哪个窗格(按键时由 tmux 填入);不写时:运行命令的这个
@@ -90,7 +90,7 @@ Press ? inside for the keys; every key in detail: aca help keys
   --follow           when the popup covers one side of the screen (with --client): the client follows the highlight
                      and the popup stays open; ⏎ stays there, Esc goes back where you started, Ctrl+\\ closes it.
                      How to bind it: aca help keys
-  --ref              inside tmux, pops up the list; ⏎ puts the picked session's reference (the two lines c b copies)
+  --ref              tmux picker. Use w for recent, B for history, Tab for global search, F for groups. ⏎ pastes
                      into the pane's input box (pasted, no Enter), Esc cancels. It opens on the right, full screen on a
                      window under 120 columns. The prefix key then b inside aca's sessions does this: aca binds the key in
                      tmux (the way Ctrl+Q is), kept as [keys] ref in config.toml; another key: aca tmux key ref <key>
@@ -536,8 +536,8 @@ those are listed as waiting; look at aca output <id> before deciding.
                         "restart <id> [--fresh] [--as TOOL[:ACCOUNT]] [--wait SECS]",
                     ),
                     Tr::new(
-                        "handoff <id> [--to 工具[:账号]] [--also 话] [--wait 秒] [--json]",
-                        "handoff <id> [--to TOOL[:ACCOUNT]] [--also TEXT] [--wait SECS] [--json]",
+                        "handoff <id> <--to 工具[:账号]> [--also 话] [--wait 秒] [--json]",
+                        "handoff <id> <--to TOOL[:ACCOUNT]> [--also TEXT] [--wait SECS] [--json]",
                     ),
                     Tr::new(
                         "context [--to id] [--turns 轮数] [--diff id] [--budget 值] [--write] [--token 值] [--json]",
@@ -556,10 +556,9 @@ those are listed as waiting; look at aca output <id> before deciding.
   --wait 秒        (Rex 后端)整条命令最多用这么久:等 agent 停下、等它在原标签页里重新启动都算在内,到时没好就报错
                    (agent 还没停下时什么都不改);不写时各自最多等 20 秒和 15 秒。Rex 的命令面板用它赶在 30 秒内做完
 
-handoff:界面里 H 做的事。在原会话的目录和分组里新开一个会话(可以是别的工具),等它就绪(最多一分钟)后把交接说明
-发进去:原会话在哪、对话记录和文字版在哪,让它读完接着做。
+handoff 与主列表的 H 一样，在同目录同分组新开一个 agent 会话。就绪后发送原会话的引用，接手方按需读取。
   --to 工具[:账号]  新会话用的工具和账号(必须写)
-  --also 话         附在交接说明最后的「另外交代」(界面里给原会话记的便签也一起带上)
+  --also 话         指定下一步，单独列在原便签之后。在主列表的 H 菜单里按 e 填写
   --wait 秒         整条命令最多用这么久(含新建),不写时新建后最多等一分钟;Rex 的命令面板用它赶在 30 秒内做完
   --json            输出 JSON(供脚本读取):id、sent、msg
 到时没发出去(比如新账号第一次进这个目录,在问要不要信任),交接说明留在新会话的便签里,界面里按 s 发出;退出码仍是 0,
@@ -589,11 +588,10 @@ context:只在 localhost 组合已登记会话的明确轮次与工作区 Diff,�
                        hadn't stopped yet); without it: up to 20 and 15 seconds. Rex's palette uses it to be done
                        within its 30 seconds
 
-handoff: what H does in the UI. Opens a new session (any tool) in the original's directory and group, waits for it
-to be ready (at most a minute) and sends it a handoff note: where the original is, where its conversation record
-and text version are, so it reads them and carries on.
+handoff works like H in the main list. It starts an agent in the same directory and group, then sends a live
+reference when ready. The new agent can read the original conversation on demand.
   --to TOOL[:ACCOUNT]  the new session's tool and account (required)
-  --also TEXT          added at the end of the note as \"Also\" (the UI's note for the original comes along too)
+  --also TEXT          next step, separate from the original draft. In the main list, use e in the H menu
   --wait SECS          the whole command takes at most this long, making the session included (default: up to a
                        minute once it's made); Rex's palette uses it to be done within its 30 seconds
   --json               print as JSON (for scripts): id, sent, msg
@@ -918,29 +916,39 @@ Success only means Enter was pressed. Use aca msg to store a message first.",
                 ),
                 usage: &[
                     Tr::same("output [id]"),
+                    Tr::same("output [id] [--recent]"),
                     Tr::new("output [id] [--turns 轮数] [--fold-summaries]", "output [id] [--turns N] [--fold-summaries]"),
+                    Tr::new("output [id] [--first 轮数] [--fold-summaries]", "output [id] [--first N] [--fold-summaries]"),
+                    Tr::new("output [id] [--search 关键词]", "output [id] [--search TEXT]"),
+                    Tr::same("output [id] [--files]"),
                     Tr::new("output [id] [--summary 键]", "output [id] [--summary KEY]"),
                     Tr::same("output [id] [--file]"),
                     Tr::new("screen <id> [-n 行数]", "screen <id> [-n LINES]"),
                 ],
                 more: Tr::new(
                     "  id             不写时:在某个会话的 tmux 里另开的窗口中运行,就是那个会话
-  --turns 轮数   最近这么多轮双方说的话,从对话记录里取(工具调用、命令输出、思考过程都省了)
-  --fold-summaries  与 --turns 搭配,把每段旧压缩摘要换成单独展开该段的命令
+  --recent       最近 5 轮，折叠旧摘要。读不到记录时显示最后回复（可能截断）
+  --first N      最初 N 轮双方的发言，省略工具调用、命令输出和思考过程
+  --turns N      最近 N 轮。用 --turns A..B 读取第 A 到 B 轮，从 1 起，含两端
+  --search 关键词  按字面查找，忽略大小写，列出最近 20 个命中轮次和摘录
+  --files        只看该会话记录的文件改动列表
+  --fold-summaries  与 --turns 或 --first 搭配，把旧压缩摘要换成单独展开该段的命令
   --summary 键   按折叠行里的键输出那一段摘要原文
-  --file         整段对话的文字版写成文件,打印路径和行数(就是 H 交接时给新会话读的那份)
+  --file         将整段对话导出成文字版，打印路径和行数
   screen         它窗格里现在的屏幕,纯文字(不带颜色和光标控制),给脚本和插件读;id 必须写。
                  会话未在运行时退出码为 1,说明写在 stderr
   -n 行数        screen 只打印最后这么多行(默认 40);末尾的空行不算
 
 --turns 和 --file 的第一行是它现在的状态、工具和账号、目录、分支。只认 Claude、Codex 和 Antigravity 的对话记录。",
                     "  id          default: typed in a window you opened inside a session's tmux, that session
-  --turns N   what both sides said in the last N turns, from the conversation record (tool calls, command
-              output and thinking left out)
-  --fold-summaries  with --turns, replace each earlier compaction summary with a command to open it
+  --recent    last 5 turns with older summaries folded. Falls back to the last reply (possibly clipped)
+  --first N   first N turns of dialog, omitting tool calls, command output and thinking
+  --turns N   last N turns. Use --turns A..B for a 1-based inclusive range
+  --search TEXT  literal case-insensitive search with excerpts for the latest 20 matching turns
+  --files     show only the file changes recorded by the session
+  --fold-summaries  with --turns or --first, replace each compaction summary with a command to open it
   --summary KEY  print the original body of the summary named in a folded line
-  --file      the whole conversation as text, written to a file; prints its path and line count (the
-              same one H hands a new session)
+  --file      export the conversation as text and print the path and line count
   screen      what's on its pane now, as plain text (no colors or cursor control), for scripts and plugins;
               the id is required. Exits 1, saying why on stderr, when the session isn't running
   -n LINES    screen prints only the last this many lines (default 40); empty lines at the end don't count
@@ -953,13 +961,13 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
                 // One row with ref: the overview has to fit a screen
                 names: &["seen", "ref"],
                 short: Tr::same("seen | ref <id>"),
-                brief: Tr::new("标为已读(◐ 未读 → ○)/ 引用它的两行", "mark as seen (◐ unread → ○) / two lines quoting it"),
-                usage: &[Tr::same("seen <id>"), Tr::same("ref <id>")],
+                brief: Tr::new("标为已读(◐ 未读 → ○)/ 复制会话引用", "mark as seen (◐ unread → ○) / print a reference"),
+                usage: &[Tr::same("seen <id>"), Tr::same("ref <id> [--short]")],
                 more: Tr::new(
-                    "ref:界面里 c → b 贴的那两行(是哪个会话,怎么看它、怎么给它传话),贴给别的会话就能找到它。
-不是 aca 登记的 agent 会话时报错。",
-                    "ref: the two lines c → b pastes in the UI (which session it is, how to look at it and pass it word):
-paste them to another session and it can find this one. An error for one that isn't a registered agent session.",
+                    "ref 输出一行 [aca:ID 标题] 和 aca output 的读取提示，可贴给别的会话。只支持登记的 agent 会话。
+  --short   仅输出引用标记，适用于提供 aca.core 的 read_ref 工具的接收方。",
+                    "ref prints [aca:ID title] and an aca output hint on one line for a registered agent session.
+  --short   print only the marker for a recipient with the aca.core read_ref tool.",
                 ),
             },
             Cmd {
@@ -972,8 +980,8 @@ paste them to another session and it can find this one. An error for one that is
                         "history [ls] [-g|--group GROUP-NAME] [-n|--limit N] [--json]",
                     ),
                     Tr::new(
-                        "history search <关键词>… [-g|--group 分组名] [--all] [--full] [-n|--limit 条数] [--json]",
-                        "history search <KEYWORD>… [-g|--group GROUP-NAME] [--all] [--full] [-n|--limit N] [--json]",
+                        "history search <关键词>… [-g|--group 分组名] [--all] [--full] [--brief] [-n|--limit 条数] [--json]",
+                        "history search <KEYWORD>… [-g|--group GROUP-NAME] [--all] [--full] [--brief] [-n|--limit N] [--json]",
                     ),
                     Tr::same("history add <id>…"),
                     Tr::same("history restore <id>…"),
@@ -989,6 +997,7 @@ paste them to another session and it can find this one. An error for one that is
   --limit 条数     同 -n
   --all            同时搜索主列表和历史,不含旧归档
   --full           逐轮搜索对话正文,显示命中轮次
+  --brief          跳过便签，省略摘录。JSON 只含 id、标题、分组、工具和活动时间
   --json           输出单行 JSON 数组,搜索结果还包括匹配字段、摘录和得分",
                     "  ls                  list history by latest activity or closure (default)
   search              match every keyword across card fields. Only the owner can search local notes
@@ -1000,6 +1009,7 @@ paste them to another session and it can find this one. An error for one that is
   --limit N           same as -n
   --all               search both the main list and history, excluding legacy archives
   --full              scan conversation text one turn at a time and show the matching turn
+  --brief             skip notes and excerpts. JSON includes only id, title, group, tool and activity time
   --json              print a one-line JSON array. Search includes matching fields, snippets and scores",
                 ),
             },
@@ -2373,7 +2383,7 @@ pub fn asked(args: &[String]) -> bool {
     let own = args.iter().position(|a| a == "--").map_or(args, |i| &args[..i]);
     own.iter()
         .enumerate()
-        .any(|(i, a)| matches!(a.as_str(), "-h" | "--help") && !(i > 0 && matches!(own[i - 1].as_str(), "-m" | "-t" | "--say")))
+        .any(|(i, a)| matches!(a.as_str(), "-h" | "--help") && !(i > 0 && matches!(own[i - 1].as_str(), "-m" | "-t" | "--say" | "--search" | "--also")))
 }
 
 #[cfg(test)]
@@ -2440,7 +2450,8 @@ mod tests {
         let output = of("output").unwrap();
         assert!(
             output.contains("最长 4000 字)")
-                && output.contains("就是那个会话\n  --turns 轮数")
+                && output.contains("就是那个会话\n  --recent")
+                && output.contains("--turns A..B") && output.contains("--search 关键词")
                 && output.ends_with("只认 Claude、Codex 和 Antigravity 的对话记录。"),
             "{output}"
         );
@@ -2494,6 +2505,7 @@ mod tests {
     fn help_is_asked_for_before_the_double_dash_and_not_as_a_message() {
         assert!(asked(&words(&["--help"])) && asked(&words(&["claude", "-h"])) && asked(&words(&["x", "--help", "--", "y"])));
         assert!(!asked(&words(&["claude", "--", "--help"])) && !asked(&words(&["ab12", "-m", "--help"])) && !asked(&words(&[])));
+        assert!(!asked(&words(&["output", "abc", "--search", "--help"])));
         assert!(!asked(&words(&["claude", "--say", "-h"])) && asked(&words(&["-m", "x", "-h"])));
     }
 }

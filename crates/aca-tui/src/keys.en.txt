@@ -116,9 +116,8 @@ Opening, or just looking
   y         open yazi in the directory it's really working in (a stopped session uses the directory it recorded);
             q inside quits back to aca; in a tmux popup it runs in a split next to that pane, zoomed, and switches
             there; q closes that split
-  c         copy; the next key says what (the bottom bar lists them): c the last reply · b a reference to the
-            session: two lines saying which session it is, the dir it works in, and the commands to read it (aca
-            output) and message it (aca msg), for pasting to another agent · i aca id (for commands like aca move <id>)
+  c         copy. Press c for the last reply, b for a one-line [aca:ID title] reference and aca output hint,
+            or i for the aca id used by commands like aca move <id>
             · s session id (Claude / Codex's own, for claude --resume) · p path · a all (the dir it really works in,
             the conversation id and the config dir, for pasting outside aca). Missing ones say why; Esc cancels. On a
             phone it goes via OSC 52 into the phone's clipboard
@@ -131,8 +130,9 @@ Opening, or just looking
             preview confirmation to paste only the verified handoff note into the pinned target (no auto-Enter); N opens
             explicit preview confirmation to create one new session with explicit tool/account (t) and group (g); Esc
             cancels with zero file writes, zero launches, and zero input; press ? inside the basket for all keys
-  prefix b  insert a reference (the same key as inside a session): pick a session, its reference goes into the
-            highlighted session's input box, no Enter; then back on that row. Esc cancels
+  prefix b  insert a reference. w recent, B history, Tab global search, F groups. Enter pastes into the original
+            session without sending. Esc cancels. A recipient with read_ref gets only the [aca:ID title] marker.
+            Other recipients also get an aca output hint.
 
   The directory it's really working in: the current directory Claude / Codex track themselves (following cd and
   worktrees); if that's not a repository, the repository its recently changed files are in; when it differs from
@@ -174,13 +174,10 @@ Creating, taking over
             original; name it in the popup first (prefilled “<title> (fork)”, Enter takes it unlocked so Claude can
             still rename it; a changed name is locked, ^U clears it); it starts right away and the highlight follows.
             Only for registered Claude / Codex sessions, and only once there's a conversation
-  H         hand off: open another session to carry on its work. Pick the new session's tool / account first (the n
-            menu, without shell); it's created in its directory and group, and the handoff note is sent over: its
-            conversation record, an extracted text version (what both sides said, subagent reports, the files it
-            changed, in ~/.local/state/aca/ui/handoff/), the directory, the conversation id, and its draft; the new
-            session reads it all and carries on, asking you first only if the original ended with a question its draft
-            doesn't answer. The original is left alone; while it's still running the popup says both would change this
-            directory at once. If it can't be sent it stays in the new session's draft (s replies with it)
+  H         hand off. Pick the tool and account, ^B changes backend, e sets an optional next step. Enter starts
+            an agent in the same directory and group and sends the reference, original draft and next step.
+            The new agent reads the original session as needed. Both can edit the same files while running.
+            If delivery fails, the new session keeps a draft. Press s to send it.
   X         carry on under another account (for when one ran out of quota mid-task): no new session — it restarts in
             place on another account of the same kind. A Claude router starts a new shift. Other sessions resume
             with their record copied to the new account. The row, tmux session, title and draft stay. The box shows the
@@ -240,7 +237,7 @@ On sessions
             Backspace clears the group, 0 resets all filters. W locates the group and Esc returns.
             Enter starts and opens. r restores to the main list. Z opens the record. v / V selects or removes a range.
             Press ; for actions. R starts or restarts, X changes account, H creates a new session in the same directory
-            and group with a reference in its draft. ←→ changes harness, ↑↓ changes account. Enter confirms and stays here.
+            and group with a draft only. e adds a next step. ←→ changes harness, ↑↓ changes account. Enter confirms.
             Restart and account changes interrupt a running turn. c then / finds a recipient. Enter appends the reference
             to its draft without sending. c b copies a reference, c c the last reply, c i the ID.
   ^Z        undo the last step (up to 10, cleared on exit). d moves to History (what was open starts again) / D stop
@@ -473,7 +470,7 @@ As a switcher (a tmux popup)
   Ctrl+Alt+N  pressed inside a session (no list): goes to the next one to look at, ◆ before ◐; again for the one
             after (aca help next). aca binds it, the way Ctrl+Q is; another key: aca tmux key next <key>
   prefix b  tmux's prefix key (Ctrl+B by default), then b, inside a session: pops up the list on the right; ⏎ puts
-            the picked session's reference (the two lines c b copies) into the input box, no Enter (aca ui --ref). aca
+            the picked session's reference into the input box, no Enter (aca ui --ref). aca
             binds it too; another key: aca tmux key ref <key> (prefix b means b after the prefix key)
   --client  Enter switches only the client that pressed the key (phone and desktop each their own), and it opens with
             that client's current session highlighted

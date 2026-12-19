@@ -911,6 +911,12 @@ fn output_folded_summaries_reopen_only_the_original_passage() {
     let later = format!("{original}\n{}", r#"{"type":"user","message":{"content":"next turn"}}"#);
     write(&log, &later);
     assert!(!sb.aca(&["output", &id, "--turns", "1", "--fold-summaries"]).contains("--summary "));
+    for selector in [&["--first", "1", "--fold-summaries"], &["--turns", "1..1", "--fold-summaries"]] {
+        let part = sb.aca(&["output", &id, selector[0], selector[1], selector[2]]);
+        assert!(part.contains(keys[0]) && part.contains(keys[1]) && !part.contains("next turn"), "{part}");
+    }
+    let recent = sb.aca(&["output", &id, "--recent"]);
+    assert!(recent.contains(keys[0]) && !recent.contains("first body") && recent.contains("next turn"), "{recent}");
     assert_eq!(sb.aca(&["output", &id, "--summary", keys[0]]), "older\nfirst body");
     write(&log, &later.replace("first body", "rewritten body"));
     assert!(!sb.run(&["output", &id, "--summary", keys[0]]).status.success());
@@ -972,6 +978,20 @@ fn output_turns_and_file_read_the_conversation_the_hook_pointed_at() {
     let all = sb.aca(&["output", &id, "--turns", "5"]);
     assert!(all.lines().nth(1) == Some("全部 2 轮") && all.contains("登录页 500 了") && all.contains("是 session 过期"), "{all}");
 
+    assert_eq!(sb.aca(&["output", &id, "--recent"]), all);
+    let first = sb.aca(&["output", &id, "--first", "1"]);
+    assert!(first.contains("登录页 500") && !first.contains("迁移跑完了"), "{first}");
+    let second = sb.aca(&["output", &id, "--turns", "2..2"]);
+    assert!(second.contains("迁移跑完了") && !second.contains("登录页 500"), "{second}");
+    let hit = sb.aca(&["output", &id, "--search", "SESSION 过期"]);
+    assert!(hit.contains("第 1 轮") && hit.contains("是 session 过期") && !hit.contains("迁移跑完了"), "{hit}");
+    assert!(sb.aca(&["output", &id, "--search", "--file"]).contains("没有匹配"));
+    assert!(!sb.home.join("state/ui/handoff").exists());
+    for range in ["2..1", "1..3", "0..1", "..", "1..", "1..2..3"] {
+        assert!(!sb.run(&["output", &id, "--turns", range]).status.success(), "{range}");
+    }
+    assert!(!sb.run(&["output", &id, "--first", "1", "--files"]).status.success());
+
     let file = sb.aca(&["output", &id, "--file"]);
     let at = file.lines().nth(1).and_then(|l| l.strip_prefix("文字版:")).and_then(|l| l.split('(').next()).unwrap();
     assert!(at.ends_with("/handoff/c9.md"), "{file}");
@@ -1017,7 +1037,9 @@ fn agy_references_offer_turns_and_file_read_from_its_full_record() {
     assert!(child.wait().unwrap().success());
 
     let out = sb.aca(&["ref", &id]);
-    assert!(out.contains(&format!("看它:aca output {id} --turns 5(整段:--file)")), "{out}");
+    assert_eq!(out, format!("[aca:{id} 修登录] (aca output '{id}' --recent)"));
+    let paths = sb.aca(&["output", &id, "--files"]);
+    assert!(paths.contains("/r/login.rs") && !paths.contains("登录页 500") && !paths.contains(&long), "{paths}");
     let one = sb.aca(&["output", &id, "--turns", "1"]);
     let mut it = one.lines();
     assert!(it.next().unwrap().starts_with(&format!("{id}「修登录」· Antigravity")), "{one}");
@@ -2986,7 +3008,7 @@ fn the_core_plugin_lets_an_agent_dispatch_a_worker_message_it_and_only_manage_it
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tools.len(), 7, "{tools:?}");
+    assert_eq!(tools.len(), 9, "{tools:?}");
     assert!(tools.contains(&"aca-core__dispatch".to_string()) && tools.contains(&"aca-core__interrupt".to_string()));
     let mut call = |id: u64, name: &str, args: Value| -> (bool, String) {
         let r = ask(id, "tools/call", serde_json::json!({ "name": name, "arguments": args }));
@@ -2999,6 +3021,37 @@ fn the_core_plugin_lets_an_agent_dispatch_a_worker_message_it_and_only_manage_it
     let (_, shown) = call(4, "aca-core__sessions", serde_json::json!({ "id": w }));
     let v: Value = serde_json::from_str(&shown).unwrap();
     assert_eq!((v["parent"].as_str(), v["title"].as_str()), (Some(lead.as_str()), Some("读登录")));
+    // Discovery only returns identifiers and basic metadata. Reading requires a separate, scoped call.
+    sb.finish_turn(&w, &sb.pane(&w), "只给接手方", "测试已跑完");
+    let (err, found) = call(9, "aca-core__find_sessions", serde_json::json!({"query": "读登录"}));
+    assert!(!err, "{found}");
+    let rows: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(rows[0]["id"], w);
+    assert_eq!(rows[0].as_object().unwrap().len(), 5);
+    assert!(!found.contains("测试已跑完") && !found.contains("只给接手方"));
+    let (err, reply) = call(10, "aca-core__read_ref", serde_json::json!({"id": w}));
+    assert!(!err && reply.contains("测试已跑完") && reply.contains("仅有最后回复"), "{reply}");
+    let (err, reply) = call(11, "aca-core__read_ref", serde_json::json!({"id": w, "last": true}));
+    assert!(!err && reply == "测试已跑完", "{reply}");
+    let (err, _) = call(12, "aca-core__read_ref", serde_json::json!({"id": w, "first": 1, "files": true}));
+    assert!(err);
+    // A verified conversation can be read by turn without starting the session or exporting a file.
+    let record = sb.home.join("user-home/.claude/projects/test/ref-conv.jsonl");
+    let lines = [
+        serde_json::json!({"type":"user","sessionId":"ref-conv","cwd": sb.proj(),"message":{"content":"最初需求"}}),
+        serde_json::json!({"type":"assistant","message":{"content":"第一条回复"}}),
+        serde_json::json!({"type":"user","message":{"content":"继续修复"}}),
+        serde_json::json!({"type":"assistant","message":{"content":"登录页修好了"}}),
+    ];
+    write(&record, &lines.map(|line| line.to_string()).join("\n"));
+    let start = serde_json::json!({"hook_event_name":"SessionStart","session_id":"ref-conv","transcript_path":record});
+    sb.hook(&w, &sb.pane(&w), &start.to_string());
+    let (err, hit) = call(13, "aca-core__read_ref", serde_json::json!({"id": w, "search":"登录页"}));
+    assert!(!err && hit.contains("第 2 轮") && !hit.contains("最初需求"), "{hit}");
+    let (err, first) = call(14, "aca-core__read_ref", serde_json::json!({"id": w, "turns":"1..1"}));
+    assert!(!err && first.contains("最初需求") && !first.contains("登录页修好了"), "{first}");
+    let (err, hit) = call(15, "aca-core__read_ref", serde_json::json!({"id": w, "search":"--file"}));
+    assert!(!err && hit.contains("没有匹配") && !sb.home.join("state/ui/handoff").exists(), "{hit}");
     // Pass a message: it went into its inbox
     let (err, said) = call(5, "aca-core__message", serde_json::json!({ "to": w, "text": "顺便看一下注册页" }));
     assert!(!err, "{said}");
@@ -5126,8 +5179,7 @@ fn the_ref_key_pops_up_the_list_and_puts_the_picked_reference_where_you_were_typ
     out(&["send-keys", "Enter"]);
     out(&["send-keys", "Enter"]);
     let typed = || sb.tmux(&["capture-pane", "-p", "-t", &here_pane]);
-    assert!(sb.until(|| typed().contains(&format!("给它传话:aca msg {there} \"…\""))), "引用没插进来:\n{}", typed());
-    assert!(typed().contains(&format!("aca 会话 {there}「对面」(Claude,")), "{}", typed());
+    assert!(sb.until(|| typed().contains(&format!("[aca:{there} 对面] (aca output '{there}' --recent)"))), "引用没插进来:\n{}", typed());
     assert!(sb.until(|| !seen().contains(&caps("⏎ 插入"))), "列表没关:\n{}", seen());
     out(&["kill-server"]);
 
@@ -5151,6 +5203,8 @@ fn the_ref_key_pops_up_the_list_and_puts_the_picked_reference_where_you_were_typ
 #[test]
 fn the_ref_key_in_the_list_puts_the_picked_reference_into_the_highlighted_session() {
     let Some(sb) = Sandbox::new("ref-list") else { return };
+    // The receiving session has the native read_ref tool, so the inserted marker needs no CLI hint.
+    sb.aca(&["plugin", "install", "aca.core"]);
     let new = |t: &str| {
         let id = sb.aca(&["new", "fake", &sb.proj(), "-t", t]);
         let pane = sb.pane(&id);
@@ -5188,8 +5242,9 @@ fn the_ref_key_in_the_list_puts_the_picked_reference_into_the_highlighted_sessio
     assert!(sb.until(|| ui().contains("插入到「写这里」")), "{}", ui());
     keys(&["/", "被引用", "Enter", "Enter"]);
     let typed = || sb.tmux(&["capture-pane", "-p", "-t", &into]);
-    assert!(sb.until(|| typed().contains(&format!("aca 会话 {there}「被引用」"))), "引用没插进来:\n{}", typed());
+    assert!(sb.until(|| typed().contains(&format!("[aca:{there} 被引用]"))), "引用没插进来:\n{}", typed());
     assert!(sb.until(|| ui().contains("已插入「被引用」的引用")), "{}", ui());
+    assert!(!typed().contains("aca output"), "{}", typed());
 }
 
 /// Entering a session from the UI passes first through the one just left (so ^` gets back to it once inside): tmux records the
@@ -8388,19 +8443,53 @@ fn panes_start_in_their_own_directory_after_the_one_the_tmux_server_was_started_
     assert_eq!(here, std::fs::canonicalize(&dir).unwrap().to_string_lossy(), "{}", sb.tmux(&["display-message", "-p", "-t", &pane, "#{pane_start_path}"]));
 }
 
-/// `aca ref`: the two lines the interface's c → b pastes (who it is and where; how to read it and message it), for Rex's
-/// 「引用会话」 (quote a session) action; a key that finds no session is an error
 #[test]
-fn ref_prints_the_two_lines_quoting_a_session() {
-    let Some(sb) = Sandbox::new("ref") else { return };
+fn handoff_from_history_to_another_harness_sends_one_live_reference_and_keeps_the_source_stopped() {
+    let Some(sb) = Sandbox::new("ref-success") else { return };
+    sb.aca(&["plugin", "install", "aca.core"]);
+    let cfg = sb.home.join("config/config.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    write(&cfg, &format!("{base}\n[tools.fcx]\nkind='codex'\ncmd=['/bin/sh',{:?}]\n", sb.home.join("agent.sh")));
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-g", "auth", "-t", "修登录"]);
+    sb.aca(&["history", "add", &id]);
+    assert_eq!(sb.aca(&["ref", &id, "--short"]), format!("[aca:{id} 修登录]"));
+    let h = sb.json(&["handoff", &id, "--to", "fcx", "--also", "验证超时", "--wait", "12", "--json"]);
+    assert_eq!(h["sent"], true, "{h}");
+    let child = h["id"].as_str().unwrap();
+    let show = sb.json(&["show", child, "--json"]);
+    assert_eq!(show["group"], "auth");
+    assert_eq!(show["dir"], sb.json(&["show", &id, "--json"])["dir"]);
+    let pane = sb.pane(child);
+    let text = sb.tmux(&["capture-pane", "-p", "-t", &pane]);
+    assert!(text.contains("验证超时") && text.contains("read_ref") && !text.contains("aca output") && !text.contains(".jsonl"), "{text}");
+    assert_eq!(text.matches(&format!("[aca:{id} 修登录]")).count(), 1, "{text}");
+    assert_eq!(sb.json(&["history", "ls", "--json"])[0]["id"], id);
+    assert!(!sb.home.join("state/ui/handoff").exists());
+}
+
+#[test]
+fn handoff_without_a_record_saves_a_reference_and_the_goal_on_timeout() {
+    let Some(sb) = Sandbox::new("ref-handoff") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "修登录"]);
+    let notes = sb.home.join("state/ui/notes");
+    write(&notes, &serde_json::json!({id.clone(): "保留旧接口"}).to_string());
+    let h = sb.json(&["handoff", &id, "--to", "fake", "--also", "补并发测试", "--wait", "0", "--json"]);
+    assert_eq!(h["sent"], false, "{h}");
+    let child = h["id"].as_str().unwrap();
+    assert_ne!(child, id);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&notes).unwrap()).unwrap();
+    let text = saved[child].as_str().unwrap();
+    assert!(text.contains(&format!("[aca:{id} 修登录]")) && text.contains("保留旧接口") && text.ends_with("补并发测试"), "{text}");
+    assert!(saved.get(&id).is_none() && !sb.home.join("state/ui/handoff").exists());
+}
+
+#[test]
+fn ref_prints_a_single_reference_with_an_optional_cli_hint() {
+    let Some(sb) = Sandbox::new("ref-line") else { return };
     let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "修登录"]);
     let out = sb.aca(&["ref", &id]);
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 2, "{out}");
-    assert!(lines[0].starts_with(&format!("aca 会话 {id}「修登录」(")), "{out}");
-    assert!(lines[0].ends_with(&format!("{})", sb.proj().rsplit('/').next().unwrap())), "{out}");
-    assert!(lines[1].starts_with(&format!("看它:aca output {id} --turns 5(整段:--file)")), "{out}");
-    assert!(lines[1].contains(&format!("给它传话:aca msg {id} \"…\"")), "{out}");
+    assert_eq!(out, format!("[aca:{id} 修登录] (aca output '{id}' --recent)"));
+    assert_eq!(sb.aca(&["ref", &id, "--short"]), format!("[aca:{id} 修登录]"));
     // By title too, as every command takes a session
     assert_eq!(sb.aca(&["ref", "修登录"]), out);
     let o = sb.run(&["ref", "nope-nope"]);

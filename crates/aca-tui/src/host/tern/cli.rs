@@ -34,7 +34,7 @@
 //! What the interface does to the session in a block (`--from PANE`), or to the one `--id ID` names (the row picked on
 //! the jump page), for the jump page's capital letters:
 //!
-//! - `aca tern ref --from PANE`: its reference, the two lines `c` → `b` copies ([`crate::reference_of`]).
+//! - `aca tern ref --from PANE`: its reference, the line `c` → `b` copies ([`crate::reference_of`]).
 //! - `aca tern cite <id> --into PANE`: what the reference key does: the reference of session `<id>` pasted into that block,
 //!   no Enter.
 //! - `aca tern handoff --from PANE [--to TOOL[:ACCOUNT]]`: `H`. Without `--to`, what it can be handed to (the `n` menu
@@ -1207,7 +1207,8 @@ fn cite(args: &[String]) -> Res<Value> {
     let id = args.first().filter(|a| !a.starts_with('-')).ok_or_else(|| tr!("需要会话 id", "needs a session id"))?;
     let into = opt(args, "--into").ok_or_else(|| tr!("需要 --into 格子", "needs --into BLOCK"))?;
     let s = Store::open_scoped()?.get(id)?;
-    let text = crate::reference_of(&s.id)
+    let short = aca_core::backend::get().pane(&into).is_ok_and(|pane| pane.agent && crate::data::can_read_ref(&pane.id));
+    let text = crate::reference_for_target(&s.id, short)
         .ok_or_else(|| tr!("{} 不是登记的 agent 会话,没有引用", "{} isn't a registered agent session: no reference", s.id))?;
     crate::data::paste_into(&into, &text).map_err(String::from)?;
     Ok(json!({ "id": s.id, "title": s.title }))
@@ -1222,8 +1223,8 @@ fn family(w: &World, id: &str) -> Res<String> {
 fn handoff(args: &[String]) -> Res<Value> {
     let w = load()?;
     let r = here_row(&w, args)?;
-    if !matches!(family(&w, &r.id)?.as_str(), "claude" | "codex") {
-        return Err(t!("只能交接 Claude / Codex 会话", "only Claude / Codex sessions can be handed off").into());
+    if family(&w, &r.id)? == "shell" {
+        return Err(t!("只能交接已登记的 agent 会话", "choose a registered agent session").into());
     }
     let Some(to) = opt(args, "--to") else {
         return Ok(json!({ "id": r.id, "title": r.title, "busy": busy(&w, &r), "items": choices(&menu_rows()) }));
@@ -1232,6 +1233,9 @@ fn handoff(args: &[String]) -> Res<Value> {
     // block it was asked from: the backend reads that from `$TERN_PANE`, which the plugin's processes don't have
     let mut c = std::process::Command::new(aca_core::agent::self_exe());
     c.args(["handoff", r.id.as_str(), "--to", to.as_str(), "--json"]);
+    if let Some(goal) = opt(args, "--also") {
+        c.args(["--also", &goal]);
+    }
     if let Some(from) = opt(args, "--from") {
         c.env("TERN_PANE", from);
     }

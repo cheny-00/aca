@@ -164,6 +164,16 @@ fn offered() -> Vec<Offered> {
     offered_for(&super::agent_context(), registry())
 }
 
+/// Check one enabled tool for a specific destination without launching a plugin.
+pub fn offers(session: &str, plugin: &str, action: &str) -> bool {
+    let Ok(entries) = super::read_registry_ro() else { return false };
+    let Some(entry) = entries.into_iter().find(|e| e.id == plugin) else { return false };
+    let Ok(st) = crate::store::Store::open_scoped() else { return false };
+    let Ok(s) = st.get(session) else { return false };
+    let Ok(role) = st.router_role(session) else { return false };
+    s.id == session && offered_to(Some(&s), role, vec![entry]).iter().any(|o| o.action.id == action)
+}
+
 pub(crate) fn router_tools(session: &crate::store::Session, role: crate::store::RouterRole) -> Vec<String> {
     offered_to(Some(session), Some(role), registry())
         .into_iter()

@@ -21,7 +21,7 @@ pub enum Clip {
     },
     /// B on an unregistered or shell session (and `C`'s all): path / branch / session id / home
     Info { title: String, text: String },
-    /// B on a registered agent session: the two-line reference another agent acts on (see `data::reference`)
+    /// B on a registered agent session: the single-line reference another agent acts on (see `data::reference`)
     Ref { title: String, text: String },
     /// A piece of text handed back by a popup (`Fx::copy`): an address or such; the bottom bar says it as is
     Text(String),
@@ -641,8 +641,8 @@ mod tests {
         select(&mut app, "跑");
         keys(&mut app, "cb");
         let Some(Clip::Ref { text, .. }) = app.clip.take() else { panic!("expected a session reference") };
-        assert_eq!(text.lines().count(), 2);
-        assert!(text.contains("aca output 'id-跑' --turns 5 --fold-summaries"), "{text}");
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("aca output 'id-跑' --recent"), "{text}");
         app.insert_to = Some("%7".into());
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.put.take().unwrap().0, text);
@@ -737,7 +737,7 @@ mod tests {
                 assert_eq!(title, "跑");
                 assert_eq!(
                     text,
-                    "aca 会话 id-跑「跑」(Claude,/p/work)\n看它:aca output id-跑 --turns 5(整段:--file)　给它传话:aca msg id-跑 \"…\""
+                    "[aca:id-跑 跑] (aca output 'id-跑' --recent)"
                 );
             }
             other => panic!("{other:?}"),
@@ -794,11 +794,11 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.put.take().map(|p| p.0).as_deref(),
-            Some("aca 会话 id-跑「跑」(Claude,/p/work)\n看它:aca output id-跑 --turns 5(整段:--file)　给它传话:aca msg id-跑 \"…\"")
+            Some("[aca:id-跑 跑] (aca output 'id-跑' --recent)")
         );
         assert!(app.attach.is_none() && app.start.is_none() && !app.quit);
         // The b that opened it, repeating into the list as it appears, and other keys that act on sessions: nothing
-        for c in ['b', 'B', 'd', 'n', 'e', 'c'] {
+        for c in ['b', 'd', 'n', 'e', 'c'] {
             press(&mut app, KeyCode::Char(c));
         }
         assert!(!app.modal_open() && app.put.is_none() && app.clip.is_none(), "{:?}", app.clip);
