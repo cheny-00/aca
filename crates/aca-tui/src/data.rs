@@ -76,7 +76,7 @@ pub struct Session {
     pub replied: String,
     pub idle_for: u64,
     /// When there was last activity (epoch seconds): for a registered agent that isn't running it's what the hook reported
-    /// (see `Run::hook_at`), otherwise when the window last printed something
+    /// (see `Run::hook_at`), otherwise the last window output or, when unavailable, the last recorded activity.
     pub active_at: u64,
     /// In the Running state, how many seconds it has been running (read off the screen, 0 = unknown)
     pub ran: u64,
@@ -120,7 +120,7 @@ pub struct Session {
     /// The session is in a worktree. Removing the session keeps that directory.
     /// (no worktrees are made now, always false)
     pub worktree: bool,
-    /// Fixed position in the list: (group's rank, sort_order within the group, creation time), all from the registry.
+    /// Registry order: (group's rank, sort_order within the group, creation time). Also breaks ties in activity.
     /// Plain tmux sessions' group ranks usize::MAX, sinking to the bottom
     pub slot: (usize, i64, i64),
     /// tmux pane id (%12): preview, full-screen reading, pasting notes, which pane you land in on entering. Stopped sessions have none
@@ -840,9 +840,9 @@ fn kind_at(kinds: &[backend::Kind], i: usize) -> backend::Kind {
 
 /// When there was last output (used both to compare with read marks and to compute idle time): the window's activity time;
 /// the session's is when someone last touched it, which doesn't follow output
-fn output_at(p: &Pane, now: u64) -> u64 {
+fn output_at(p: &Pane, fallback: u64) -> u64 {
     match (p.seen.output, p.seen.touched) {
-        (0, 0) => now,
+        (0, 0) => fallback,
         (0, a) => a,
         (w, _) => w,
     }
@@ -1214,9 +1214,9 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
         let running = agent_in(&kids, p).filter(|_| !p.dead);
         let (scr, scr_q, scr_ran) = if cap { seen_state(running.map(|r| r.0), &plain) } else { (None, String::new(), 0) };
         let spinning = p.title.chars().next().is_some_and(|c| SPINNER.contains(c));
-        let act = output_at(p, now);
         let reg = by_id.get(p.id.as_str()).copied().filter(|s| claimed.insert(s.id.as_str()));
         let Some(s) = reg else {
+            let act = output_at(p, now);
             // Plain tmux session or unregistered Tern tab: whatever the screen says; if claude / codex was started inside by hand,
             // the vendor and account come from that process
             let state = match scr {
@@ -1307,7 +1307,8 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
         // one unused for days would turn into minutes ago on a redraw
         let act = match r.hook_at() {
             at if at > 0 && !shell && matches!(state, State::Idle | State::Unread | State::Ask | State::Error) => at,
-            _ => act,
+            // Tern doesn't supply pane timestamps. A refresh alone shouldn't make every such session recent.
+            _ => output_at(p, r.ts.max(r.restored).max(s.created)),
         };
         let (agent, who) = match running.filter(|_| shell) {
             Some((tool, pid)) => identify(tool, home_of(pid, kind_of(tool)), &cfg),
@@ -1769,25 +1770,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn order_ignores_state_activity_and_title() {
-        let mk = |name: &str, title: &str, st: State, idle: u64, slot: (usize, i64, i64)| Session {
+    fn recent_first_within_each_group_and_registry_order_for_ties() {
+        let mk = |name: &str, title: &str, st: State, active_at: u64, slot: (usize, i64, i64)| Session {
             name: name.into(),
             title: title.into(),
             state: st,
-            idle_for: idle,
+            active_at,
             slot,
             ..mk_session()
         };
         let mut v = vec![
             mk("d", "甲", State::Ask, 99999, (usize::MAX, 0, 0)), // plain tmux session, last even when waiting for you
-            mk("c", "乙", State::Dead, 0, (1, 0, 0)),
-            mk("b", "丙", State::Running, 5, (0, 2, 0)),
-            mk("a", "丁", State::Idle, 9000, (0, 1, 7)),
-            mk("e", "戊", State::Idle, 1, (0, 1, 3)), // same sort_order goes by creation time
+            mk("c", "乙", State::Dead, 100, (1, 0, 0)),
+            mk("b", "丙", State::Idle, 50, (0, 2, 0)),
+            mk("a", "丁", State::Running, 10, (0, 1, 7)),
+            mk("e", "戊", State::Idle, 10, (0, 1, 3)), // same sort_order goes by creation time
         ];
         sort_sessions(&mut v);
         let order: Vec<&str> = v.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(order, ["e", "a", "b", "c", "d"]);
+        assert_eq!(order, ["b", "e", "a", "c", "d"]);
     }
 
     fn reg(id: &str, tool: &str, group: &str, order: i64, created: u64) -> store::Session {
@@ -2312,7 +2313,7 @@ account = \"alt\"
         let inp = Inputs { now: 1000, cfg, sessions, groups: vec![], panes: vec![], pane_kinds: vec![], screens: vec![], captured: vec![], attached: HashSet::new(), kids: Kids::new() };
         let out = build(inp, &run, &|_, _| None);
         let got: Vec<(&str, State, u64)> = out.iter().map(|s| (s.name.as_str(), s.state, s.active_at)).collect();
-        assert_eq!(got, [("aa11", State::Stopped, 300), ("bb22", State::Stopped, 990)]);
+        assert_eq!(got, [("bb22", State::Stopped, 990), ("aa11", State::Stopped, 300)]);
     }
 
     #[test]
@@ -2347,10 +2348,10 @@ account = \"alt\"
         assert_eq!(
             got,
             [
-                ("aa11", State::Idle, 100, 900),
-                ("bb22", State::Ask, 60, 940),
                 ("cc33", State::Idle, 5, 995),
-                ("dd44", State::Running, 5, 995)
+                ("dd44", State::Running, 5, 995),
+                ("bb22", State::Ask, 60, 940),
+                ("aa11", State::Idle, 100, 900)
             ]
         );
     }
@@ -2384,14 +2385,21 @@ account = \"alt\"
             panes,
             pane_kinds,
             screens: vec![vec![], vec![], vec![], vec![]],
-            captured: vec![],
+            captured: vec![false, true, true, true], // Tern's running pane wasn't previewed this tick
             attached: HashSet::new(),
             kids: Kids::new(),
         };
-        let out = build(inp, &|_| Run::default(), &|_, _| None);
+        let run = |id: &str| match id {
+            "t1" => Run { status: "running".into(), turn: 100, ts: 120, ..Default::default() },
+            _ => Run::default(),
+        };
+        let out = build(inp, &run, &|_, _| None);
         let by = |name: &str| out.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("missing {name} in {:?}", out.iter().map(|s| &s.name).collect::<Vec<_>>()));
 
         let t1 = by("t1");
+        // No pane timestamps: use the runtime or creation time, never this refresh's timestamp.
+        assert_eq!((t1.active_at, by("m1").active_at), (120, 20));
+        assert_eq!(out[..3].iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["t1", "s1", "m1"]);
         assert_eq!((t1.host.as_str(), t1.backend), ("local", Some(aca_core::backend::Kind::Tern)));
         let m1 = by("m1");
         assert_eq!((m1.host.as_str(), m1.backend), ("local", Some(aca_core::backend::Kind::Tmux)));

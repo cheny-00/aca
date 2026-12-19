@@ -1,6 +1,7 @@
 //! Shared navigation primitives: attention ranking, session/pin ordering, jump hints,
 //! and the read-only list snapshot used by `aca ui -l --json`.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use aca_core::status::{Row, State as CoreState};
@@ -69,14 +70,26 @@ pub fn by_attention(rows: &mut [Row], reads: &Reads) {
     rows.sort_by_key(|r| (attention(r, reads), std::cmp::Reverse(r.active)));
 }
 
-/// Orders sessions for the TUI list: group rank, router first within a group, manual order, then creation time;
-/// sub-panes follow their session, and child sessions follow their parent's sub-panes recursively.
-/// Only the interface's list sorts this way; `aca ls` keeps the registry's order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionOrder {
+    #[default]
+    Recent,
+    Manual,
+}
+
+/// The default list order. `aca ls` keeps the registry's order.
 pub fn sort_sessions(v: &mut [Session]) {
-    // (group's rank, not the router, order within the group, creation time)
-    let place = |s: &Session| (s.slot.0, !s.router, s.slot.1, s.slot.2);
-    let slots: HashMap<String, (usize, bool, i64, i64)> =
-        v.iter().filter(|s| s.sub.is_none()).map(|s| (s.name.clone(), place(s))).collect();
+    sort_sessions_by(v, SessionOrder::default());
+}
+
+/// Within each group the router leads, then siblings go by latest activity, breaking ties in registry order.
+/// Compare whole paths so a session's windows and descendants move with it.
+pub fn sort_sessions_by(v: &mut [Session], order: SessionOrder) {
+    let place = |s: &Session| {
+        let recent = (order == SessionOrder::Recent).then_some(Reverse(s.active_at));
+        (s.slot.0, !s.router, recent, s.slot.1, s.slot.2)
+    };
+    let slots: HashMap<_, _> = v.iter().filter(|s| s.sub.is_none()).map(|s| (s.name.clone(), place(s))).collect();
     let hangs = hangs(v);
     v.sort_by_cached_key(|s| {
         // Walk from the flush-left one down to this family level by level; if a parent isn't in the list, start here.
@@ -87,7 +100,7 @@ pub fn sort_sessions(v: &mut [Session]) {
         path.push((1, own, s.family().to_string(), (0, 0, 0)));
         // Windows and subagents come before this family's child sessions (first element smaller than the session step's).
         if let Some(x) = &s.sub {
-            path.push((0, (0, false, 0, 0), String::new(), (if s.subagent.is_some() { 1 } else { 2 }, x.win, x.pane)));
+            path.push((0, own, String::new(), (if s.subagent.is_some() { 1 } else { 2 }, x.win, x.pane)));
         }
         path
     });

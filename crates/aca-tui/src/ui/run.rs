@@ -814,9 +814,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         thread::spawn(crate::host::refresh_configs);
         thread::spawn(aca_core::plugin::timer::refresh_locales);
     }
-    if let (true, Some(p)) = (restore, &view_file) {
+    if let Some(p) = &view_file {
         let legacy = (view_key.is_some() && !p.exists()).then(|| p.with_file_name("view"));
-        app = app.restore(View::load(legacy.as_ref().unwrap_or(p)));
+        let view = View::load(legacy.as_ref().unwrap_or(p));
+        app = app.restore(if restore { view } else { View { session_order: view.session_order, ..Default::default() } });
     }
     if let Some((session, pane)) = crate::data::client_at() {
         app.highlight_here(&session, &pane);
@@ -963,7 +964,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.observe_history(v.history.take());
                 pending = Some(v);
             }
-            if let Some(v) = pending.take_if(|_| !app.just_moved()) {
+            // Keep jump letters and the two ends of an in-progress range on the same rows while activity changes.
+            if let Some(v) = pending.take_if(|_| !app.just_moved() && app.jump.is_none() && app.anchor.is_none()) {
                 app.healthy = v.healthy;
                 app.set_sessions(v.sessions);
                 if let Some(origin) = controls.pending_origin.take()

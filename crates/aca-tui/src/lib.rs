@@ -139,8 +139,11 @@ fn loaded(kw: &str, readonly: bool) -> anyhow::Result<ui::App> {
         // The scratch group's sessions come first here as in the interface. Only found, never made: printing writes nothing
         .with_group_hints(data::group_hints)
         .with_scratch(config::scratch_dir, |_| Err(String::new()));
-    // The interactive list restores its last cursor and scope only when opened without a filter.
-    Ok(if readonly && kw.is_empty() { app.restore(view) } else { app.in_space(view.space) })
+    // Plain output and filtered lists share the workspace and ordering, without restoring the cursor or scope.
+    if !readonly || !kw.is_empty() {
+        view = state::View { space: view.space, session_order: view.session_order, ..Default::default() };
+    }
+    Ok(app.restore(view))
 }
 
 fn print_list(kw: &str) -> anyhow::Result<()> {
@@ -649,7 +652,7 @@ mod tests {
             reads.mark_unread("c", &|_| true).unwrap();
             let mut spaces = spaces::Spaces::open(None);
             spaces.set("d", Some('2'));
-            ui::App::new(kw.to_string(), sessions()).with_pins(pins).with_marks(reads, spaces).in_space(space)
+            ui::App::new(kw.to_string(), sessions()).with_pins(pins).with_marks(reads, spaces).restore(state::View { space, ..Default::default() })
         };
 
         // Workspace 1 (default Scope::Open): pinned `a`, open `b` and `c` (marked unread), excludes space 2 (`d`),

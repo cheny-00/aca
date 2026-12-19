@@ -80,6 +80,7 @@ pub const ACTS: &[Act] = &[
     act(1, "y", "yazi", "yazi", S),
     act(2, "/", "搜索", "search", &[]),
     act(2, "w", "列出哪些", "which to list", &[]),
+    act(2, "O", "最近活动 / 手动排序", "recent / manual order", &[]),
     act(2, "0", "所有会话", "every session", &[]),
     act(2, "F", "按状态筛选", "one state", &[]),
     act(2, "W", "进本组 / 回全部", "its group / all groups", SG),

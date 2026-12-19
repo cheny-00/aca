@@ -349,6 +349,7 @@ impl App {
                 self.filtering = true
             }
             KeyCode::Char('w') => self.cycle_scope(),
+            KeyCode::Char('O') => self.toggle_session_order(),
             // Inside a group: its next page (its notes, then its tasks). All groups has one page
             KeyCode::Tab if self.group.is_some() && self.insert_to.is_none() => self.flip_page(),
             KeyCode::Char('a') => self.hop(),

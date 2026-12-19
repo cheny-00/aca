@@ -43,7 +43,7 @@ use crate::ansi::{self, Styled};
 use crate::book::Book;
 use crate::tickets::Tickets;
 use crate::create::{self, DirPick, DirRow, Draft, NewReq, Picked, Removal, Src};
-use crate::data::{DEEP, Fork, Session, State, Sub, Up, hangs, sort_sessions};
+use crate::data::{DEEP, Fork, Session, State, Sub, Up, hangs};
 use crate::diff::{self, Glance, Mode};
 use crate::follow::{Follow, Place};
 use crate::groups;
@@ -53,6 +53,7 @@ use crate::kit::{
     keys_line, keys_line_help, modal_title, scratch_len, spread, wrap_width,
 };
 use crate::mcp;
+use crate::nav::SessionOrder;
 use crate::notes::{self, Notes, group_key, is_group_key};
 use crate::ops::{Job, Outcome, Target, TaskAct};
 use crate::overlay::{Flow, Fx, Overlay, Setting};
@@ -381,6 +382,8 @@ pub struct App {
     selected: Option<String>,
     /// Which sessions are listed (`w`)
     scope: Scope,
+    /// Order of siblings in the list (`O`)
+    session_order: SessionOrder,
     /// The one state picked in `F`: while set, every session in that state is listed, whatever the scope; cleared, the scope is
     /// back as it was
     status: Option<Pick>,
@@ -699,6 +702,7 @@ impl App {
             drawn: vec![],
             selected: None,
             scope: Scope::Open,
+            session_order: SessionOrder::default(),
             status: None,
             group: None,
             plugin_alerts: vec![],
@@ -977,13 +981,6 @@ impl App {
         self
     }
 
-    /// Show only this workspace (`aca -l` uses the one it was last on)
-    pub fn in_space(mut self, c: char) -> Self {
-        self.space = c;
-        self.rebuild();
-        self
-    }
-
     /// `aca keyword` / `-n`: ones with this word in the title, group or tmux name; like /, only searches this workspace
     pub fn matching(&self, kw: &str) -> Vec<&Session> {
         let k = kw.to_lowercase();
@@ -1104,7 +1101,7 @@ impl App {
             KeyCode::Tab => true,
             KeyCode::Char('z' | 'l' | 'r' | 's' | 'n') if ctrl => true,
             KeyCode::Char(_) if ctrl => false,
-            KeyCode::Char(c) => c.is_ascii_digit() || " kjJKgGi/awFhlqSvVW?$P".contains(c),
+            KeyCode::Char(c) => c.is_ascii_digit() || " kjJKgGi/awOFhlqSvVW?$P".contains(c),
             _ => false,
         };
         if !pass {
@@ -1218,6 +1215,7 @@ impl App {
         View {
             group: self.group.clone(),
             scope: self.scope,
+            session_order: self.session_order,
             preview: self.preview,
             preview_narrow: self.preview_narrow,
             selected: self.selected.clone(),
@@ -1229,6 +1227,7 @@ impl App {
     /// opens on all groups, whichever group was being viewed
     pub fn restore(mut self, v: View) -> Self {
         self.scope = v.scope;
+        self.session_order = v.session_order;
         self.preview = v.preview;
         self.preview_narrow = v.preview_narrow;
         self.selected = v.selected;
@@ -2150,11 +2149,11 @@ mod tests {
         v
     }
 
-    /// Order within a group is the order here
+    /// Both activity and manual order put each group's sessions in the order here.
     pub(super) fn sessions() -> Vec<Session> {
         let v = vec![
-            mk("问", "fun", State::Ask, 999_999),
-            mk("未读", "fun", State::Unread, 500_000),
+            mk("问", "fun", State::Ask, 11 * 86_400),
+            mk("未读", "fun", State::Unread, 999_999),
             mk("跑", "work", State::Running, 5),
             mk("闲", "work", State::Idle, 10),
             mk("错", "work", State::Error, 90_000),
@@ -2203,6 +2202,7 @@ mod tests {
         let v = View {
             group: Some("work".into()),
             scope: Scope::Week,
+            session_order: SessionOrder::Manual,
             preview: Preview::Off,
             preview_narrow: Preview::Focus,
             selected: Some("错".into()),
@@ -2785,7 +2785,7 @@ mod tests {
 
     #[test]
     fn pressing_on_at_the_edge_still_says_so_when_the_write_starts_after() {
-        let mut app = fixture();
+        let mut app = fixture().restore(View { session_order: SessionOrder::Manual, ..View::default() });
         to_scope(&mut app, Scope::Week);
         select(&mut app, "闲");
         shift(&mut app, KeyCode::Up);
@@ -2796,7 +2796,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_drops_the_queue_and_the_list_goes_back() {
-        let mut app = fixture();
+        let mut app = fixture().restore(View { session_order: SessionOrder::Manual, ..View::default() });
         to_scope(&mut app, Scope::Week);
         select(&mut app, "错");
         shift(&mut app, KeyCode::Up);
@@ -2819,7 +2819,7 @@ mod tests {
             k.slot.1 = 10 + i as i64;
             v.push(k);
         }
-        let mut app = App::new(String::new(), v);
+        let mut app = App::new(String::new(), v).restore(View { session_order: SessionOrder::Manual, ..View::default() });
         to_scope(&mut app, Scope::Week);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "zsh", "子一", "子二", "错"]);
         select(&mut app, "子二");
@@ -2920,7 +2920,7 @@ mod tests {
         let mut v = app.all.clone();
         v.iter_mut().find(|s| s.title == "闲").unwrap().state = State::Stopped;
         app.set_sessions(v);
-        assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "错"]);
+        assert_eq!(order(&app), ["问", "未读", "跑", "错", "闲", "子跑", "zsh"]);
         assert!(row_of(&reader_rows(&mut app, 46, 30), "子跑").contains("└ ● 子跑"));
         // Searching a child: the parent comes along; searching the parent: the children don't
         let v: Vec<Session> = app.all.clone();
@@ -3015,7 +3015,7 @@ mod tests {
 
     #[test]
     fn shift_arrows_move_a_sub_session_with_everything_under_it() {
-        let mut app = with_grandchildren();
+        let mut app = with_grandchildren().restore(View { session_order: SessionOrder::Manual, ..View::default() });
         to_scope(&mut app, Scope::Week);
         // 子跑 down: skips its own levels below, swaps with its sibling (子旧), the whole family moves together
         select(&mut app, "子跑");
@@ -3390,8 +3390,10 @@ mod tests {
 
     #[test]
     fn nothing_open_says_so_and_w_goes_on_to_seven_days() {
-        // After a reboot nothing is open; 「问」 stopped longest ago, over a week
+        // After a reboot nothing is open. 「问」 stopped over a week ago, 「未读」 six days ago.
         let mut v = sessions();
+        let unread = v.iter_mut().find(|s| s.title == "未读").unwrap();
+        (unread.idle_for, unread.active_at) = (6 * 86_400, 1_000_000 - 6 * 86_400);
         v.iter_mut().for_each(|s| s.state = State::Stopped);
         let mut app = App::new(String::new(), v);
         assert_eq!((titles(&app).len(), app.hidden), (0, 5));
@@ -3662,7 +3664,7 @@ mod tests {
         assert!(lit.len() == 1 && lit[0].contains("aca 新"), "{lit:?}");
         // ↑ ↓ move as usual (past the next group's header to its row); ⏎ ends typing and the highlight stays put
         keys(&mut app, "↓↓⏎");
-        assert_eq!((app.current().unwrap().title.as_str(), app.head.as_deref()), ("aca 老", None));
+        assert_eq!((app.current().unwrap().title.as_str(), app.head.as_deref()), ("aca 闲", None));
         // Another word lands again; only stopped ones match: the most recent of them
         keys(&mut app, "/");
         typ(&mut app, " 停1");
@@ -3855,18 +3857,21 @@ mod tests {
     }
 
     #[test]
-    fn rows_stay_put_when_states_and_activity_change() {
+    fn activity_reorders_sessions_on_refresh_and_keeps_the_highlight() {
         let mut app = fixture();
         to_scope(&mut app, Scope::Week);
+        select(&mut app, "跑");
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错"]);
         let mut v = sessions();
         v[0].state = State::Idle; // 问 answered
         v[3].state = State::Ask; // 闲 starts asking
         v[3].idle_for = 0;
+        v[3].active_at = 1_000_000;
         v[2].state = State::Exited; // 跑 exited
         v[4].title = "错(改了标题)".into();
         app.set_sessions(v);
-        assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错(改了标题)"]);
+        assert_eq!(order(&app), ["问", "未读", "闲", "跑", "错(改了标题)"]);
+        assert_eq!(app.current().unwrap().title, "跑");
     }
 
     #[test]
@@ -5111,7 +5116,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(app.job.is_none());
         // Created in another workspace: the group is recorded there
-        let mut app = fixture().with_group_hints(hints).in_space('2');
+        let mut app = fixture().with_group_hints(hints).restore(View { space: '2', ..Default::default() });
         ctrl(&mut app, 'n');
         typ(&mut app, "lab");
         press(&mut app, KeyCode::Enter);

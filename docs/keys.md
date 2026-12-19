@@ -19,6 +19,7 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `a` | From inside a group: to all groups, with those letters showing. `a` again goes back to where you were |
 | `` ` `` | The cursor onto the rail (on a narrow screen it is laid over the left), with each group's letter showing: press one to put the cursor on that group's row, with its router's exchange beside it. Then `Enter` goes in, `o` into its router, `s` says something to it. `` ` `` again goes back |
 | `/` | Filter the list |
+| `O` | Switch between most recently active first (default) and manual order within groups. In manual order, use `Shift+↑` / `Shift+↓` to move sessions. The choice is saved. |
 | `z` | Read its output full screen, without going in |
 | `x` | What it changed: the git diff of the directory it is working in |
 | `Z` | The conversation record, turn by turn: what it ran, what it changed, what each turn cost |

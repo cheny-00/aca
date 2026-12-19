@@ -1004,12 +1004,14 @@ mod tests {
     #[test]
     fn rows_drawn_under_the_desk_still_move_and_go_as_top_level_sessions_and_the_desk_stays_first() {
         let mut app = loose(Some(State::Running));
+        keys(&mut app, "O");
         // ⇧↓ on one of them swaps it with the next that hangs under nothing, as before
         select(&mut app, "查电压");
         shift(&mut app, KeyCode::Down);
         assert!(matches!(app.take_job(), Some(Job::Order { t, by, after: true }) if t.title == "查电压" && by == "id-订机票"));
         // The first of them has nothing to swap with above: the desk isn't one of them
         let mut app = loose(Some(State::Running));
+        keys(&mut app, "O");
         select(&mut app, "查电压");
         shift(&mut app, KeyCode::Up);
         assert!(app.take_job().is_none() && app.reorders.is_empty());

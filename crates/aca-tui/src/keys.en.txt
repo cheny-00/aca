@@ -226,7 +226,8 @@ On sessions
             The new group goes under the session's group and works in a directory of that name under that group's
             (made if missing; none when that group has no directory); this is written above the list before you press
             Enter, and Tab changes the directory first. A name with a / in it is the whole path from the top (/name = at the top)
-  ⇧↑ ⇧↓     move up / down within the group; on a group it moves the group
+  O         switch between most recently active first (default) and manual order within groups. The choice is saved
+  ⇧↑ ⇧↓     move a session up / down in manual order. On a group, move the whole group in either mode
   d         move a registered session to History. Only y confirms. The registration and conversation are kept.
             ^Z undoes the move. b opens History. Windows inside close with it (the confirmation says how many).
             Ordinary tmux sessions / panes
@@ -493,9 +494,9 @@ As a switcher (a tmux popup)
 
 Reading the list
   Order     by group, each under a line with its name and how many sessions it has (on the desktop the number is at the
-            right, under the times; on a narrow screen ▾ group  count); group order and order within a group come from the registry (⇧↑ ⇧↓
-            move them); ungrouped sessions come after the last group, ordinary tmux sessions (not created by aca) at
-            the bottom; changes in state or activity don't move anything.
+            right, under the times, on a narrow screen ▾ group  count). Groups follow registry order. Each group's router
+            leads, then sessions at the same level appear most recently active first. Manual order breaks ties.
+            Press O to switch to manual order. Ungrouped sessions follow the last group, with ordinary tmux sessions at the bottom.
             One row per session (numbered on the desktop; directory and branch are in the preview header), with an
             extra row under one that needs you showing what it asks.
             Windows opened / panes split inside a session hang under it (├ #2 / └ #2.1, tmux's numbering), each with
