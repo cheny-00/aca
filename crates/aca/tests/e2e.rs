@@ -3008,7 +3008,8 @@ fn the_core_plugin_lets_an_agent_dispatch_a_worker_message_it_and_only_manage_it
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tools.len(), 9, "{tools:?}");
+    assert_eq!(tools.len(), 7, "{tools:?}");
+    assert!(!tools.iter().any(|t| t.ends_with("__read_ref") || t.ends_with("__find_sessions")));
     assert!(tools.contains(&"aca-core__dispatch".to_string()) && tools.contains(&"aca-core__interrupt".to_string()));
     let mut call = |id: u64, name: &str, args: Value| -> (bool, String) {
         let r = ask(id, "tools/call", serde_json::json!({ "name": name, "arguments": args }));
@@ -3021,37 +3022,6 @@ fn the_core_plugin_lets_an_agent_dispatch_a_worker_message_it_and_only_manage_it
     let (_, shown) = call(4, "aca-core__sessions", serde_json::json!({ "id": w }));
     let v: Value = serde_json::from_str(&shown).unwrap();
     assert_eq!((v["parent"].as_str(), v["title"].as_str()), (Some(lead.as_str()), Some("读登录")));
-    // Discovery only returns identifiers and basic metadata. Reading requires a separate, scoped call.
-    sb.finish_turn(&w, &sb.pane(&w), "只给接手方", "测试已跑完");
-    let (err, found) = call(9, "aca-core__find_sessions", serde_json::json!({"query": "读登录"}));
-    assert!(!err, "{found}");
-    let rows: Value = serde_json::from_str(&found).unwrap();
-    assert_eq!(rows[0]["id"], w);
-    assert_eq!(rows[0].as_object().unwrap().len(), 5);
-    assert!(!found.contains("测试已跑完") && !found.contains("只给接手方"));
-    let (err, reply) = call(10, "aca-core__read_ref", serde_json::json!({"id": w}));
-    assert!(!err && reply.contains("测试已跑完") && reply.contains("仅有最后回复"), "{reply}");
-    let (err, reply) = call(11, "aca-core__read_ref", serde_json::json!({"id": w, "last": true}));
-    assert!(!err && reply == "测试已跑完", "{reply}");
-    let (err, _) = call(12, "aca-core__read_ref", serde_json::json!({"id": w, "first": 1, "files": true}));
-    assert!(err);
-    // A verified conversation can be read by turn without starting the session or exporting a file.
-    let record = sb.home.join("user-home/.claude/projects/test/ref-conv.jsonl");
-    let lines = [
-        serde_json::json!({"type":"user","sessionId":"ref-conv","cwd": sb.proj(),"message":{"content":"最初需求"}}),
-        serde_json::json!({"type":"assistant","message":{"content":"第一条回复"}}),
-        serde_json::json!({"type":"user","message":{"content":"继续修复"}}),
-        serde_json::json!({"type":"assistant","message":{"content":"登录页修好了"}}),
-    ];
-    write(&record, &lines.map(|line| line.to_string()).join("\n"));
-    let start = serde_json::json!({"hook_event_name":"SessionStart","session_id":"ref-conv","transcript_path":record});
-    sb.hook(&w, &sb.pane(&w), &start.to_string());
-    let (err, hit) = call(13, "aca-core__read_ref", serde_json::json!({"id": w, "search":"登录页"}));
-    assert!(!err && hit.contains("第 2 轮") && !hit.contains("最初需求"), "{hit}");
-    let (err, first) = call(14, "aca-core__read_ref", serde_json::json!({"id": w, "turns":"1..1"}));
-    assert!(!err && first.contains("最初需求") && !first.contains("登录页修好了"), "{first}");
-    let (err, hit) = call(15, "aca-core__read_ref", serde_json::json!({"id": w, "search":"--file"}));
-    assert!(!err && hit.contains("没有匹配") && !sb.home.join("state/ui/handoff").exists(), "{hit}");
     // Pass a message: it went into its inbox
     let (err, said) = call(5, "aca-core__message", serde_json::json!({ "to": w, "text": "顺便看一下注册页" }));
     assert!(!err, "{said}");
@@ -3069,6 +3039,93 @@ fn the_core_plugin_lets_an_agent_dispatch_a_worker_message_it_and_only_manage_it
     assert!(inbox.contains("[定时 ") && inbox.contains("回来看看 CI"), "{inbox}");
     drop(stdin);
     let _ = child.wait();
+}
+
+#[test]
+fn standalone_refs_mcp_uses_scoped_cli_without_the_core_plugin() {
+    use serde_json::json;
+    let Some(sb) = Sandbox::new("refs-stdio") else { return };
+    let lead = sb.aca(&["new", "fake", &sb.proj(), "--hold", "-g", "public"]);
+    let w = sb.aca(&["new", "fake", &sb.proj(), "-g", "work", "-t", "读登录"]);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/aca-refs");
+    let server = |id: &str, lang: &str| {
+        GwConn::start(
+            sb.command("python3")
+                .arg("-I")
+                .arg(dir.join("server.py"))
+                .env("ACA_BIN", env!("CARGO_BIN_EXE_aca"))
+                .env("ACA_HOME", &sb.home)
+                .env("ACA_TMUX_SOCKET", &sb.socket)
+                .env("ACA_LANG", lang)
+                .env("ACA_SESSION_ID", id),
+        )
+    };
+    let mut client = server(&lead, "zh");
+    assert_eq!(client.tools(), ["find_sessions", "read_ref"]);
+    let list = client.ask(3, "tools/list", json!({}));
+    assert!(list["result"]["tools"][0]["description"].as_str().unwrap().contains("关键词"));
+    let mut call = |id: u64, name: &str, args: Value| {
+        let r = client.ask(id, "tools/call", json!({"name": name, "arguments": args}));
+        let result = &r["result"];
+        (result["isError"].as_bool().unwrap(), result["content"][0]["text"].as_str().unwrap().trim().to_owned())
+    };
+    // Discovery only returns identifiers and basic metadata. Reading requires a separate, scoped call.
+    sb.finish_turn(&w, &sb.pane(&w), "只给接手方", "测试已跑完");
+    let (err, found) = call(9, "find_sessions", json!({"query": "读登录"}));
+    assert!(!err, "{found}");
+    let rows: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(rows[0]["id"], w);
+    assert_eq!(rows[0].as_object().unwrap().len(), 5);
+    assert!(!found.contains("测试已跑完") && !found.contains("只给接手方"));
+    let (err, reply) = call(10, "read_ref", json!({"id": w}));
+    assert!(!err && reply.contains("测试已跑完") && reply.contains("仅有最后回复"), "{reply}");
+    let (err, reply) = call(11, "read_ref", json!({"id": w, "last": true}));
+    assert!(!err && reply == "测试已跑完", "{reply}");
+    let (err, detail) = call(12, "read_ref", json!({"id": w, "first": 1, "files": true}));
+    assert!(err && detail.contains("读取方式"), "{detail}");
+    // A verified conversation can be read by turn without starting the session or exporting a file.
+    let record = sb.home.join("user-home/.claude/projects/test/ref-conv.jsonl");
+    let lines = [
+        json!({"type":"user","sessionId":"ref-conv","cwd": sb.proj(),"message":{"content":"最初需求"}}),
+        json!({"type":"assistant","message":{"content":"第一条回复"}}),
+        json!({"type":"user","message":{"content":"继续修复"}}),
+        json!({"type":"assistant","message":{"content":"登录页修好了"}}),
+    ];
+    write(&record, &lines.map(|line| line.to_string()).join("\n"));
+    let start = json!({"hook_event_name":"SessionStart","session_id":"ref-conv","transcript_path":record});
+    sb.hook(&w, &sb.pane(&w), &start.to_string());
+    let (err, hit) = call(13, "read_ref", json!({"id": w, "search":"登录页"}));
+    assert!(!err && hit.contains("第 2 轮") && !hit.contains("最初需求"), "{hit}");
+    let (err, first) = call(14, "read_ref", json!({"id": w, "turns":"1..1"}));
+    assert!(!err && first.contains("最初需求") && !first.contains("登录页修好了"), "{first}");
+    let (err, hit) = call(15, "read_ref", json!({"id": w, "search":"--file"}));
+    assert!(!err && hit.contains("没有匹配") && !sb.home.join("state/ui/handoff").exists(), "{hit}");
+    assert!(call(16, "read_ref", json!({"id": w, "first": true})).0);
+    assert!(call(17, "read_ref", json!({"id": w, "file": true})).0);
+    assert!(call(18, "find_sessions", json!({"query": "--full"})).0);
+    assert_eq!(call(19, "find_sessions", json!({"query":"读登录", "group":"public"})), (false, "[]".into()));
+    sb.aca(&["group", "visibility", "work", "private"]);
+    assert_eq!(call(20, "find_sessions", json!({"query":"读登录"})), (false, "[]".into()));
+    assert!(call(21, "read_ref", json!({"id": w})).0);
+    client.close();
+
+    let mut unscoped = server("", "en");
+    let request = json!({"name":"read_ref", "arguments":{"id":w}, "_meta":{"dev.aca/session":w}});
+    let denied = unscoped.ask(2, "tools/call", request);
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("Set the caller"));
+    unscoped.close();
+
+    // The optional launcher supplies language and caller identity without installing aca.core.
+    sb.aca(&["plugin", "link", dir.to_str().unwrap()]);
+    let mut linked = GwConn::start(sb.cmd().args(["plugin", "mcp", "aca.refs"]).env("ACA_SESSION_ID", &w).env("ACA_LANG", "en"));
+    let list = linked.ask(2, "tools/list", json!({}));
+    assert!(list["result"]["tools"][0]["description"].as_str().unwrap().starts_with("Find visible"));
+    let r = linked.ask(3, "tools/call", json!({"name":"read_ref", "arguments":{"id":w,"first":1}}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("turns 1..1 of 2") && text.contains("最初需求"), "{text}");
+    linked.close();
 }
 
 #[test]
@@ -5137,9 +5194,7 @@ fn typed_in_a_terminal_outside_tmux_aca_next_goes_in() {
 }
 
 /// The key aca binds for putting a session's reference where you type (`[keys] ref`, the prefix key then b by default, `aca ui --ref`),
-/// really pressed inside a session, pops the list up on that client; ⏎ on a session pastes its reference (the two lines `B`
-/// copies) into the pane the key was pressed in, without Enter, and the list closes. The key changes and goes away like the
-/// next key
+/// opens a picker on that client. Enter pastes the same line as c → b without submitting and closes the picker.
 #[test]
 fn the_ref_key_pops_up_the_list_and_puts_the_picked_reference_where_you_were_typing() {
     let Some(sb) = Sandbox::new("ref") else { return };
@@ -5203,7 +5258,7 @@ fn the_ref_key_pops_up_the_list_and_puts_the_picked_reference_where_you_were_typ
 #[test]
 fn the_ref_key_in_the_list_puts_the_picked_reference_into_the_highlighted_session() {
     let Some(sb) = Sandbox::new("ref-list") else { return };
-    // The receiving session has the native read_ref tool, so the inserted marker needs no CLI hint.
+    // The default reference stays portable regardless of plugin configuration.
     sb.aca(&["plugin", "install", "aca.core"]);
     let new = |t: &str| {
         let id = sb.aca(&["new", "fake", &sb.proj(), "-t", t]);
@@ -5244,7 +5299,7 @@ fn the_ref_key_in_the_list_puts_the_picked_reference_into_the_highlighted_sessio
     let typed = || sb.tmux(&["capture-pane", "-p", "-t", &into]);
     assert!(sb.until(|| typed().contains(&format!("[aca:{there} 被引用]"))), "引用没插进来:\n{}", typed());
     assert!(sb.until(|| ui().contains("已插入「被引用」的引用")), "{}", ui());
-    assert!(!typed().contains("aca output"), "{}", typed());
+    assert!(typed().contains(&format!("aca output '{there}' --recent")), "{}", typed());
 }
 
 /// Entering a session from the UI passes first through the one just left (so ^` gets back to it once inside): tmux records the
@@ -8461,7 +8516,8 @@ fn handoff_from_history_to_another_harness_sends_one_live_reference_and_keeps_th
     assert_eq!(show["dir"], sb.json(&["show", &id, "--json"])["dir"]);
     let pane = sb.pane(child);
     let text = sb.tmux(&["capture-pane", "-p", "-t", &pane]);
-    assert!(text.contains("验证超时") && text.contains("read_ref") && !text.contains("aca output") && !text.contains(".jsonl"), "{text}");
+    assert!(text.contains("验证超时") && text.contains(&format!("aca output '{id}' --recent")), "{text}");
+    assert!(!text.contains("read_ref") && !text.contains(".jsonl"), "{text}");
     assert_eq!(text.matches(&format!("[aca:{id} 修登录]")).count(), 1, "{text}");
     assert_eq!(sb.json(&["history", "ls", "--json"])[0]["id"], id);
     assert!(!sb.home.join("state/ui/handoff").exists());

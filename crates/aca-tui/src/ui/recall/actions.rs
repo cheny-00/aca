@@ -253,8 +253,7 @@ impl App {
                     return self.flash(t!("无法引用此会话", "No reference available"));
                 }
                 let source = crate::handoff::Source { id: id.clone(), title, goal: d.goal.clone(), note: None };
-                // A saved draft may be used after the destination changes its tools.
-                self.recall.draft = Some((id, source.prompt(false)));
+                self.recall.draft = Some((id, source.prompt()));
                 self.create = Some(NewReq {
                     dir: c.dir.clone(),
                     group: c.group.clone(),

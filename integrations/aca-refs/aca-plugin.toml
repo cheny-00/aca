@@ -1,0 +1,10 @@
+id = "aca.refs"
+name = "ACA References"
+version = "0.1.0"
+api = 1
+description = "通过 aca 命令行查找会话、读取会话引用。需要 Python 3。"
+description_en = "Find and read session references through the aca CLI. Requires Python 3."
+
+[agent.mcp]
+command = ["python3", "-I", "server.py"]
+via = "direct"

@@ -11,27 +11,6 @@ case "$1" in
     fi
     exec "$a" ls --json --no-screen
     ;;
-  find_sessions)
-    case "$ACA_ARG_QUERY" in ''|-*) echo 'aca.core: supply search words' >&2; exit 2 ;; esac
-    set -- history search --all --brief --json -n 12 "$ACA_ARG_QUERY"
-    if [ -n "$ACA_ARG_GROUP" ]; then set -- "$@" --group "$ACA_ARG_GROUP"; fi
-    exec "$a" "$@"
-    ;;
-  read_ref)
-    case "$ACA_ARG_ID" in ''|-*) echo 'aca.core: supply an ACA id' >&2; exit 2 ;; esac
-    set --
-    if [ -n "$ACA_ARG_TURNS" ]; then set -- "$@" --turns "$ACA_ARG_TURNS" --fold-summaries; fi
-    if [ -n "$ACA_ARG_FIRST" ]; then set -- "$@" --first "$ACA_ARG_FIRST" --fold-summaries; fi
-    if [ -n "$ACA_ARG_SEARCH" ]; then set -- "$@" --search "$ACA_ARG_SEARCH"; fi
-    if [ "$ACA_ARG_FILES" = true ]; then set -- "$@" --files; fi
-    if [ -n "$ACA_ARG_SUMMARY" ]; then set -- "$@" --summary "$ACA_ARG_SUMMARY"; fi
-    if [ "$ACA_ARG_LAST" = true ]; then
-      if [ "$#" -gt 0 ]; then echo 'aca.core: choose one read mode' >&2; exit 2; fi
-    elif [ "$#" -eq 0 ]; then
-      set -- --recent
-    fi
-    exec "$a" output "$ACA_ARG_ID" "$@"
-    ;;
   dispatch)
     set -- new "$ACA_ARG_TOOL" "${ACA_ARG_DIR:-${ACA_SESSION_DIR:-.}}" --say "$ACA_ARG_TASK"
     [ -n "$ACA_ARG_BRANCH" ] && set -- "$@" -w "$ACA_ARG_BRANCH"

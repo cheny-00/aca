@@ -100,9 +100,21 @@ aca show 3f2a --json   # 同样的内容,给脚本用
 在会话里按 tmux 前缀键再按 `b`，可以从列表选会话，不用记 ID。用 `w` 看最近访问，`B` 看历史，
 `Tab` 扩大搜索范围，`F` 按分组筛选。回车只粘贴引用，方便再补一句要求。
 
-接收方可用 `aca.core` 的 `read_ref` 时，插入形如 `[aca:3f2a 登录失败]` 的标记。其他情况会带上
-`aca output` 读取提示。也可以直接描述要找的会话，让 agent 用 `find_sessions` 看候选项，确认后再读。
+默认插入 `[aca:3f2a 登录失败] (aca output '3f2a' --recent)`。接手方可以直接执行括号中的命令。
+只需要标记时用 `aca ref 3f2a --short`。引用始终指向原会话，之后的进展也能读到。
 详细轮次需要 Claude、Codex 或 Antigravity 的对话记录。`--recent` 回退到最后回复时会标明内容可能截断。
+
+### 可选的会话引用 MCP
+
+想让 agent 自己找会话，在仓库根目录执行 `aca plugin link ./integrations/aca-refs`，然后新建或重启会话。
+[aca-refs](../integrations/aca-refs) 用 Python 3 标准库启动，直接调用上面的 CLI，无需安装 `aca.core`。
+例如，告诉 agent「找上次排查登录失败的会话，看看最后验证了什么」。它可以用 `find_sessions` 找候选，
+再用 `read_ref` 读取选定的 ID。用 `aca plugin unlink aca.refs` 取消挂载。
+
+其他 MCP 客户端可以直接运行 `python3 -I /绝对路径/aca-refs/server.py`，每个调用会话启动一个 stdio 进程。
+由客户端传入调用方的 `ACA_SESSION_ID`，不要填被引用的 ID。缺少身份时，服务拒绝读取。
+默认从 PATH 查找 `aca`，也可指定 `ACA_BIN`。用 `ACA_LANG=zh` 或 `en` 选择工具说明和提示语言。
+直接启动时只需脚本和同目录的两份 JSON 语言文件。
 
 ## 更多
 

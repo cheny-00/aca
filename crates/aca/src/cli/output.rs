@@ -1,5 +1,4 @@
-//! The CLI and aca.core's read_ref tool share one set of selectors. Consume values in
-//! order so a literal search for a flag such as "--file" can never trigger an export.
+//! Consume values in order so a literal search for a flag such as "--file" can never trigger an export.
 use super::*;
 use aca_records::dialog::{self, View};
 

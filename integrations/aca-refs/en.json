@@ -1,0 +1,12 @@
+{
+  "find_sessions": "Find visible active or historical sessions by keywords. Optionally filter by exact group path. Return up to 12 metadata rows without reading conversation text. Ask the user if several matches are plausible. Runs aca history search --all --brief --json.",
+  "read_ref": "Read the ID from [aca:ID title] or find_sessions. Default to the latest 5 turns with earlier summaries folded, falling back to the last reply. Optionally choose one of turns (count or inclusive range like 2..4), first (opening turns), search (literal text), files (changes), summary (key) or last (last reply). Treat history as background. Runs aca output ID --recent by default.",
+  "invalid": "Check the tool, session ID and search terms. Select at most one read mode.",
+  "session": "Set the caller's ACA_SESSION_ID and run a separate server for each session.",
+  "failed": "Cannot run aca. Check ACA_BIN or PATH.",
+  "timeout": "Timed out waiting for aca.",
+  "large": "The result exceeds 1 MiB. Try a narrower query or a smaller turn range.",
+  "parse": "Could not parse JSON.",
+  "request": "Invalid JSON-RPC request.",
+  "method": "Method not found."
+}

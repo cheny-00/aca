@@ -1950,11 +1950,9 @@ impl App {
 
     /// A finder row is independent of the main tree cursor. The receiving pane stays pinned.
     fn insert_reference(&mut self, id: &str, title: &str) {
-        let Some(pane) = self.insert_to.as_deref() else { return };
-        let short = self.all.iter().find(|s| {
-            s.sub.is_none() && !s.deck_id.is_empty() && (s.pane == pane || self.insert_back.as_ref().is_some_and(|(name, _)| &s.name == name))
-        }).is_some_and(|s| crate::data::can_read_ref(&s.deck_id));
-        self.put = Some((crate::data::reference_text(id, title, short), title.to_owned()));
+        if self.insert_to.is_some() {
+            self.put = Some((crate::data::reference_text(id, title, false), title.to_owned()));
+        }
     }
 
     /// Enter: go into the session; on a group's header, into that group

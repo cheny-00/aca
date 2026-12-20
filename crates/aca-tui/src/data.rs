@@ -670,7 +670,7 @@ pub fn reference(s: &Session) -> Option<String> {
     Some(reference_text(&s.deck_id, &s.title, false))
 }
 
-/// A copy can land in any harness. Only drop the CLI hint when the recipient has a reader.
+/// A copy can land in any harness. Only an explicit --short omits the CLI hint.
 pub(crate) fn reference_text(id: &str, title: &str, short: bool) -> String {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title = title.replace(['[', ']'], " ").chars().filter(|c| !c.is_control()).take(60).collect::<String>();
@@ -682,28 +682,6 @@ pub(crate) fn reference_text(id: &str, title: &str, short: bool) -> String {
         text.push_str(&format!(" (aca output {} --recent)", aca_core::agent::sh_quote(id)));
     }
     text
-}
-
-/// Triggered only on an explicit insert. Unknown/old launches keep the portable fallback.
-pub(crate) fn can_read_ref(id: &str) -> bool {
-    use aca_core::{gateway, mount, plugin, runtime};
-    let Ok(Some(record)) = runtime::load_mount_record(id) else { return false };
-    let Some(committed) = record.committed.filter(|_| record.pending.is_none()) else { return false };
-    let receipt = committed.receipt;
-    if receipt.state != runtime::MountState::Committed
-        || committed.run_gen == 0
-        || !runtime::try_load(id).is_ok_and(|r| r.run_gen == committed.run_gen)
-    {
-        return false;
-    }
-    if receipt.has_relay {
-        if !gateway::seen_by(id).iter().any(|(server, off)| server.tools && !off) {
-            return false;
-        }
-    } else if !receipt.direct_mcps.iter().any(|m| m == mount::RELAY_SERVER) {
-        return false;
-    }
-    plugin::tools::offers(id, "aca.core", "read_ref")
 }
 
 /// What `B` copies (and `C` picks from), worked out when pressed: `info` with `Path:` turned into the directory it's really
@@ -2183,7 +2161,7 @@ account = \"alt\"
     }
 
     #[test]
-    fn references_are_single_line_and_only_known_readers_can_skip_the_cli_hint() {
+    fn references_are_single_line_and_short_omits_only_the_cli_hint() {
         assert_eq!(reference_text("abc", "修登录", true), "[aca:abc 修登录]");
         assert_eq!(reference_text("abc", "修\n登录", false), "[aca:abc 修 登录] (aca output 'abc' --recent)");
         assert_eq!(reference_text("abc", "", true), "[aca:abc]");

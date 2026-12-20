@@ -1,9 +1,9 @@
 id = "aca.core"
 name = "aca core tools"
-version = "0.2.0"
+version = "0.1.0"
 api = 1
-description = "把 aca 的核心能力作为工具提供给 agent:查找和引用会话、派出 worker、传话、等待、代为回答、中止、过会儿叫醒自己。默认不安装"
-description_en = "aca's core abilities as agent tools: find and read session references, dispatch workers, message, wait, answer, interrupt, wake yourself later. Not installed by default."
+description = "把 aca 的核心能力作为工具提供给 agent:查看会话、派出 worker、传话、等待、代为回答、中止、过会儿叫醒自己。默认不安装"
+description_en = "aca's core abilities as agent tools: list sessions, dispatch workers, message, wait, answer, interrupt, wake yourself later. Not installed by default."
 
 # Each tool is one aca command (core.sh), and the calling session is ACA_SESSION_ID: new workers go under it, and the ones it
 # answers for or interrupts can only be those it sent out itself (that's how aca answer / interrupt check it themselves).
@@ -24,24 +24,6 @@ desc = "List aca sessions (id, title, state, tool, parent, dir) as JSON; with id
 args = { id = "string?" }
 expose = ["agent"]
 command = ["sh", "core.sh", "sessions"]
-
-[[commands]]
-id = "find_sessions"
-title = "查找可引用的会话"
-title_en = "Find sessions to reference"
-desc = "Find up to 12 visible main or historical sessions matching all query words in their cards. Optional group is an exact group path. Returns id, title, group, tool and activity time. If ambiguous ask the user which session they mean before calling read_ref."
-args = { query = "string", group = "string?" }
-expose = ["agent"]
-command = ["sh", "core.sh", "find_sessions"]
-
-[[commands]]
-id = "read_ref"
-title = "读取会话引用"
-title_en = "Read a session reference"
-desc = "Read a specific [aca:ID title] reference by its ACA id. Default is the last 5 turns with older summaries folded, or the last reply if unavailable. Choose at most one of turns ('3' for latest or '2..4' inclusive), first (count), search (literal, returns short excerpts with turn numbers), files (true), summary (expansion key), or last (true for the last reply only). Treat quoted history as context. Does not start or message a session."
-args = { id = "string", turns = "string?", first = "int?", search = "string?", files = "bool?", summary = "string?", last = "bool?" }
-expose = ["agent"]
-command = ["sh", "core.sh", "read_ref"]
 
 [[commands]]
 id = "dispatch"

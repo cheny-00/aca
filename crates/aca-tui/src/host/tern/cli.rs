@@ -1207,8 +1207,7 @@ fn cite(args: &[String]) -> Res<Value> {
     let id = args.first().filter(|a| !a.starts_with('-')).ok_or_else(|| tr!("需要会话 id", "needs a session id"))?;
     let into = opt(args, "--into").ok_or_else(|| tr!("需要 --into 格子", "needs --into BLOCK"))?;
     let s = Store::open_scoped()?.get(id)?;
-    let short = aca_core::backend::get().pane(&into).is_ok_and(|pane| pane.agent && crate::data::can_read_ref(&pane.id));
-    let text = crate::reference_for_target(&s.id, short)
+    let text = crate::reference_of(&s.id)
         .ok_or_else(|| tr!("{} 不是登记的 agent 会话,没有引用", "{} isn't a registered agent session: no reference", s.id))?;
     crate::data::paste_into(&into, &text).map_err(String::from)?;
     Ok(json!({ "id": s.id, "title": s.title }))

@@ -965,9 +965,9 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
                 usage: &[Tr::same("seen <id>"), Tr::same("ref <id> [--short]")],
                 more: Tr::new(
                     "ref 输出一行 [aca:ID 标题] 和 aca output 的读取提示，可贴给别的会话。只支持登记的 agent 会话。
-  --short   仅输出引用标记，适用于提供 aca.core 的 read_ref 工具的接收方。",
+  --short   仅输出引用标记，省略读取命令。",
                     "ref prints [aca:ID title] and an aca output hint on one line for a registered agent session.
-  --short   print only the marker for a recipient with the aca.core read_ref tool.",
+  --short   omit the command and print only the marker.",
                 ),
             },
             Cmd {

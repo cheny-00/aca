@@ -106,10 +106,24 @@ Inside a session, press the tmux prefix followed by `b` to choose a session with
 Use `w` for recent visits, `B` for history, `Tab` for global search and `F` for groups. Enter pastes
 the reference into the original input box. You can then add instructions before sending.
 
-A session with `aca.core`'s `read_ref` tool gets a marker like `[aca:3f2a Login failure]`. Other
-recipients also get an `aca output` hint. You can describe the session and ask an agent to use
-`find_sessions` to identify candidates before reading one. Detailed turns require a Claude, Codex
-or Antigravity transcript. When `--recent` falls back to the last reply it marks it as possibly clipped.
+The inserted line looks like `[aca:3f2a Login failure] (aca output '3f2a' --recent)`. The recipient
+can run the command in parentheses. Use `aca ref 3f2a --short` for just the marker. A reference
+follows the original session, including later turns. Detailed turns require a Claude, Codex or
+Antigravity transcript. When `--recent` falls back to the last reply it marks it as possibly clipped.
+
+### Optional session reference MCP
+
+Run `aca plugin link ./integrations/aca-refs` from the repository root, then start or restart a session.
+[aca-refs](../integrations/aca-refs) uses the Python 3 standard library and the CLI above. It works
+without `aca.core`. Try asking your agent to find the earlier login investigation and check what was
+verified. It can use `find_sessions` to identify candidates and `read_ref` to read the selected ID.
+Run `aca plugin unlink aca.refs` to remove the mount.
+
+Other MCP clients can launch `python3 -I /absolute/path/to/aca-refs/server.py` as a separate stdio
+process for each caller. Pass the calling session's `ACA_SESSION_ID`. The target ID belongs in the
+tool arguments. Calls without a caller identity are refused. Set `ACA_BIN` if `aca` is outside PATH
+and `ACA_LANG` to `zh` or `en` for tool descriptions and messages. Standalone clients only need the
+script and the two JSON language files alongside it.
 
 ## More
 
