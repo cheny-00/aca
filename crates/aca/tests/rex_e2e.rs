@@ -82,6 +82,10 @@ impl Lab {
         Some(lab)
     }
 
+    fn tmux_socket(&self) -> &str {
+        self.home.file_name().unwrap().to_str().unwrap()
+    }
+
     fn socket(&self) -> PathBuf {
         self.home.join("rex.sock")
     }
@@ -110,6 +114,7 @@ impl Lab {
         let mut c = Command::new(env!("CARGO_BIN_EXE_aca"));
         scrub(&mut c)
             .env("TMUX_TMPDIR", &self.home)
+            .env("ACA_TMUX_SOCKET", self.tmux_socket())
             .env("ACA_HOME", &self.home)
             .env("REX_SERVER", self.socket())
             .envs(env.iter().copied())
@@ -154,6 +159,8 @@ impl Drop for Lab {
         }
         let _ = self.server.kill();
         let _ = self.server.wait();
+        // The mixed routing test can leave a private tmux server if it fails.
+        let _ = scrub(&mut Command::new("tmux")).env("TMUX_TMPDIR", &self.home).args(["-L", self.tmux_socket(), "kill-server"]).output();
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
@@ -765,4 +772,325 @@ fn d_in_the_resident_overview_closes_the_agent_then_the_remaining_plain_block() 
     wait_for("agent history transition to finish", || lab.aca_with(&[], &["history", "restore", &id]).status.success());
     delete(&sibling);
     assert!(lab.ids().iter().any(|id| id == pane));
+}
+
+impl Lab {
+    fn from(&self, kind: &str, args: &[&str]) -> String {
+        let out = self.aca_with(&[("ACA_BACKEND", kind)], args);
+        assert!(out.status.success(), "aca {args:?} from {kind}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn read_agent(&self, prefix: &str, id: &str) -> String {
+        std::fs::read_to_string(self.home.join(format!("{prefix}-{id}"))).unwrap_or_default()
+    }
+}
+
+#[test]
+fn routing_follows_each_session_from_other_backends() {
+    let Some(lab) = Lab::new("route") else { return };
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+echo "fake agent up $ACA_SESSION_ID"
+echo '❯ '
+echo "$$" >> '{0}/starts-'"$ACA_SESSION_ID"
+exec cat >> '{0}/typed-'"$ACA_SESSION_ID"
+"#,
+        lab.home.display()
+    );
+    std::fs::write(lab.home.join("agent.sh"), script).unwrap();
+
+    let new: Value = serde_json::from_str(&lab.from("tmux", &["new", "fake", dir, "--backend", "rex", "--json"])).unwrap();
+    let id = new["id"].as_str().unwrap();
+    let block = block_of(&lab, id);
+    assert_eq!(new["pane"], block, "{new}");
+    let other = lab.from("tmux", &["new", "fake", dir, "-t", "other"]);
+    wait_for("both agents", || [id, &other].iter().all(|s| !lab.read_agent("starts", s).is_empty()));
+    for host in ["tmux", "rex", "tern"] {
+        let rows: Vec<Value> = serde_json::from_str(&lab.from(host, &["ls", "--json", "--no-screen"])).unwrap();
+        let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(row(id)["backend"], "rex");
+        assert_eq!(row(id)["pane"], block);
+        assert_eq!(row(&other)["backend"], "tmux");
+        assert!(row(&other)["pane"].as_str().unwrap().starts_with('%'));
+    }
+    let missing = lab.home.join("missing.sock");
+    let offline = [("ACA_BACKEND", "tmux"), ("REX_SERVER", missing.to_str().unwrap())];
+    let rows = lab.aca_with(&offline, &["ls", "--json"]);
+    let rows: Vec<Value> = serde_json::from_slice(&rows.stdout).unwrap();
+    let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(row(id)["state"], "unknown");
+    assert_eq!(row(&other)["backend"], "tmux");
+    assert!(row(&other)["pane"].as_str().unwrap().starts_with('%'));
+
+    assert!(lab.from("tmux", &["screen", id]).contains(&format!("fake agent up {id}")));
+    let shown: Value = serde_json::from_str(&lab.from("tmux", &["show", id, "--json"])).unwrap();
+    assert_eq!(shown["pane"], block);
+    lab.from("tmux", &["send", id, "-m", "to-rex"]);
+    lab.from("rex", &["send", &other, "-m", "to-tmux"]);
+    wait_for("both sends", || lab.read_agent("typed", id).contains("to-rex") && lab.read_agent("typed", &other).contains("to-tmux"));
+    assert!(!lab.read_agent("typed", id).contains("to-tmux"));
+    assert!(!lab.read_agent("typed", &other).contains("to-rex"));
+    lab.from("tmux", &["restart", id]);
+    wait_for("restart on Rex", || lab.read_agent("starts", id).lines().count() == 2);
+    assert_eq!(block_of(&lab, id), block);
+    assert_eq!(lab.read_agent("starts", &other).lines().count(), 1);
+    lab.from("rex", &["stop", &other]);
+    lab.from("rex", &["rm", &other]);
+    lab.from("tmux", &["history", "add", id]);
+    wait_for("retiring only the Rex block", || !lab.ids().contains(&block));
+}
+
+#[test]
+fn routing_refuses_unreachable_and_conflicting_rex_owners() {
+    let Some(lab) = Lab::new("lost") else { return };
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    let id = lab.aca(&["new", "fake", dir]);
+    let peer = lab.aca(&["new", "fake", dir]);
+    let before = lab.ids();
+    let missing = lab.home.join("missing.sock");
+    let offline = [("ACA_BACKEND", "tmux"), ("REX_SERVER", missing.to_str().unwrap())];
+    let rows = lab.aca_with(&offline, &["ls", "--json"]);
+    assert!(rows.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&rows.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["state"], "unknown", "{row}");
+        assert!(row["pane"].as_str().unwrap_or_default().is_empty(), "{row}");
+    }
+    for args in [
+        &["show", &id][..],
+        &["send", &id, "-m", "unsafe"],
+        &["stop", &id],
+        &["start", &id],
+        &["restart", &id],
+        &["history", "add", &id],
+        &["rm", &id],
+    ] {
+        assert!(!lab.aca_with(&offline, args).status.success(), "{args:?}");
+    }
+    let original = lab.run_state(&id);
+    let file = lab.home.join("state/run").join(format!("{id}.json"));
+    let mut alias = original.clone();
+    alias["backend"]["server"] = Value::String(format!("unix://{}", lab.socket().display()));
+    std::fs::write(&file, alias.to_string()).unwrap();
+    let shown: Value = serde_json::from_str(&lab.from("tmux", &["show", &id, "--json"])).unwrap();
+    assert_eq!(shown["pane"], original["backend"]["pane"]);
+    for key in ["pane", "runner_pid", "server"] {
+        let mut bad = original.clone();
+        bad["backend"][key] = match key {
+            "server" => Value::String(missing.display().to_string()),
+            _ => lab.run_state(&peer)["backend"][key].clone(),
+        };
+        std::fs::write(&file, bad.to_string()).unwrap();
+        let tmux = [("ACA_BACKEND", "tmux")];
+        let screen = lab.aca_with(&tmux, &["screen", &id]);
+        let send = lab.aca_with(&tmux, &["send", &id, "-m", "unsafe"]);
+        std::fs::write(&file, original.to_string()).unwrap();
+        assert!(!screen.status.success() && !send.status.success(), "{key}");
+    }
+    assert_eq!(lab.ids(), before);
+    assert!(alive(original["backend"]["runner_pid"].as_u64().unwrap()));
+    lab.from("tmux", &["stop", &id]);
+    assert!(lab.ids().contains(&block_of(&lab, &peer)));
+    lab.aca(&["rm", &id, &peer]);
+}
+
+#[test]
+fn routing_answers_the_rex_prompt_seen_from_tmux() {
+    let Some(lab) = Lab::new("gate") else { return };
+    let config = lab.home.join("config/config.toml");
+    let cfg = std::fs::read_to_string(&config).unwrap().replace("claude", "codex");
+    std::fs::write(config, cfg).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+echo 'Folder access
+  /p/api
+  Trust this folder? Codex can read, edit, and run files here.
+› 1. Trust and continue
+  2. Quit
+  enter continue · esc quit'
+exec cat > '{}/typed-'"$ACA_SESSION_ID"
+"#,
+        lab.home.display()
+    );
+    std::fs::write(lab.home.join("agent.sh"), script).unwrap();
+    let id = lab.aca(&["new", "fake", lab.home.join("proj").to_str().unwrap()]);
+    wait_for("the gate", || lab.from("tmux", &["screen", &id]).contains("esc quit"));
+    assert!(lab.from("tmux", &["answer", &id]).contains("2 Quit"));
+    assert!(!lab.aca_with(&[("ACA_BACKEND", "tmux")], &["answer", &id, "3"]).status.success());
+    lab.from("tmux", &["answer", &id, "2"]);
+    wait_for("Down and Enter", || lab.read_agent("typed", &id) == "\x1b[B\n");
+    lab.aca(&["rm", &id]);
+}
+
+#[test]
+fn mixed_ui_lists_real_owners_and_isolates_a_lost_server() {
+    let Some(lab) = Lab::new("mix") else { return };
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+    let rex = lab.aca(&["new", "fake", dir, "-t", "native"]);
+    let tmux = lab.from("tmux", &["new", "fake", dir, "-t", "legacy"]);
+    let block = block_of(&lab, &rex);
+    let raw = lab.aca(&["rex", "block", "new", "--beside", &block, "--", "/bin/sleep", "60"]);
+    let uri = format!("unix://{}", lab.socket().display());
+    let same = lab.aca_with(&[("ACA_BACKEND", "tmux"), ("REX_SERVER", &uri)], &["show", &rex, "--json"]);
+    assert!(same.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&same.stdout).unwrap()["pane"], block);
+    let rows = |kind: &str, socket: &std::path::Path| {
+        let out = lab.aca_with(&[("ACA_BACKEND", kind), ("REX_SERVER", socket.to_str().unwrap())], &["ui", "-l", "--json"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let page: Value = serde_json::from_slice(&out.stdout).unwrap();
+        page["rows"].as_array().unwrap().clone()
+    };
+    for host in ["rex", "tmux"] {
+        let list = rows(host, &lab.socket());
+        for (id, backend) in [(&rex, "rex"), (&tmux, "tmux")] {
+            assert_eq!(list.iter().filter(|r| r["id"] == *id && r["backend"] == backend).count(), 1, "{list:?}");
+        }
+        if host == "tmux" {
+            assert!(!list.iter().any(|r| r["id"].as_str().unwrap_or_default().contains(&raw)));
+        }
+    }
+    let lost = rows("tmux", &lab.home.join("lost.sock"));
+    assert!(lost.iter().any(|r| r["id"] == rex && r["state"] == "unknown"), "{lost:?}");
+    assert!(lost.iter().any(|r| r["id"] == tmux && r["backend"] == "tmux"), "{lost:?}");
+    assert!(lab.ids().contains(&raw));
+    lab.aca(&["rm", &rex, &tmux]);
+}
+
+#[test]
+fn an_empty_running_tmux_server_does_not_hide_native_rows() {
+    let Some(lab) = Lab::new("empty") else { return };
+    let server = |args: &[&str]| {
+        let out = scrub(&mut Command::new("tmux"))
+            .env("TMUX_TMPDIR", &lab.home)
+            .args(["-L", lab.tmux_socket(), "-f", "/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    server(&["start-server", ";", "set-option", "-s", "exit-empty", "off"]);
+    assert!(server(&["list-sessions", "-F", "#{session_id}"]).is_empty());
+    let rex = lab.aca(&["new", "fake", lab.home.join("proj").to_str().unwrap()]);
+    let page: Value = serde_json::from_str(&lab.aca(&["ui", "-l", "--json"])).unwrap();
+    assert!(page["rows"].as_array().unwrap().iter().any(|r| r["id"] == rex && r["backend"] == "rex"), "{page}");
+    lab.aca(&["rm", &rex]);
+}
+
+#[test]
+fn mixed_ui_handover_resumes_one_agent_and_preserves_sibling_blocks() {
+    let Some(lab) = Lab::new("hop") else { return };
+    let proj = lab.home.join("proj");
+    let agent = format!(
+        r#"#!/bin/sh
+conv=conv-$ACA_SESSION_ID
+: >> '{0}/'$conv.jsonl
+echo "{{\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",\"session_id\":\"$conv\",\"transcript_path\":\"{0}/$conv.jsonl\"}}" | "$ACA_BIN" hook claude
+echo "start $*" >> '{0}/starts-'"$ACA_SESSION_ID"
+echo "fake agent up"
+echo '❯ '
+exec cat
+"#,
+        lab.home.display()
+    );
+    std::fs::write(lab.home.join("agent.sh"), agent).unwrap();
+    let id = lab.aca(&["new", "fake", proj.to_str().unwrap()]);
+    let block = block_of(&lab, &id);
+    let sibling = lab.aca(&["rex", "block", "new", "--beside", &block, "--", "/bin/sleep", "90"]);
+    let started = |n| lab.read_agent("starts", &id).lines().count() == n;
+    wait_for("first start", || started(1));
+    let take = ["start", "--take", &id];
+    let home: Value = serde_json::from_str(&lab.aca(&["rex", "tui", "--from", &block])).unwrap();
+    let overview = home["pane"].as_str().unwrap();
+    lab.aca(&["ui", "ctl", "refresh", "--json"]);
+    assert!(lab.rex(&["send-key", "-b", overview, "shift+b", "y"]).status.success());
+    wait_for("tmux resume via the resident Rex overview", || started(2));
+    assert!(!lab.ids().contains(&block));
+    assert!(lab.ids().contains(&sibling));
+    let row = || serde_json::from_str::<Value>(&lab.aca(&["show", &id, "--json"])).unwrap();
+    let original = row()["pane"].clone();
+    assert!(original.as_str().unwrap().starts_with('%'));
+    let missing = lab.home.join("missing.sock");
+    assert!(!lab.aca_with(&[("ACA_BACKEND", "rex"), ("REX_SERVER", missing.to_str().unwrap())], &take).status.success());
+    assert_eq!(row()["pane"], original);
+    assert!(started(2));
+    lab.from("rex", &take);
+    wait_for("Rex resume", || started(3));
+    assert!(row()["pane"].as_str().unwrap().starts_with("block:"));
+    for cmd in lab.read_agent("starts", &id).lines().skip(1) {
+        assert!(cmd.contains(&format!("--resume conv-{id}")), "{cmd}");
+    }
+    lab.from("rex", &take);
+    assert!(started(3) && lab.ids().contains(&sibling));
+    lab.aca(&["rm", &id]);
+}
+
+#[test]
+fn mixed_ui_adopts_and_releases_an_agent_without_taking_its_shell() {
+    let Some(lab) = Lab::new("adopt") else { return };
+    let proj = lab.home.join("proj");
+    let source = lab.home.join("fake.c");
+    let binary = lab.home.join("claude");
+    std::fs::write(&source, "#include <unistd.h>\nint main(void){sleep(180);return 0;}\n").unwrap();
+    assert!(Command::new("cc").arg("-o").arg(&binary).arg(&source).status().unwrap().success());
+    let script = format!("'{}'; echo shell > '{}/returned'; exec cat", binary.display(), lab.home.display());
+    let opened: Value = serde_json::from_str(&lab.aca(&[
+        "rex",
+        "session",
+        "new",
+        "manual",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+    ]))
+    .unwrap();
+    let block = opened["block_id"].as_str().unwrap();
+    let sibling = lab.aca(&["rex", "block", "new", "--beside", block, "--", "/bin/sleep", "60"]);
+    assert!(!lab.aca_with(&[], &["adopt", &sibling, "-n"]).status.success());
+    let adopted_pid = |id: &str| {
+        let mark = lab.run_state(id)["backend"].clone();
+        assert_eq!(mark["pane"], block);
+        assert!(mark["runner_pid"].is_null());
+        let shown: Value = serde_json::from_str(&lab.from("tmux", &["show", id, "--json"])).unwrap();
+        assert_eq!(shown["pane"], block);
+        mark["agent_pid"].as_u64().unwrap()
+    };
+    let adopted: Value = serde_json::from_str(&lab.aca(&["adopt", block, "--as", "fake", "--json"])).unwrap();
+    let id = adopted[0]["id"].as_str().unwrap();
+    let pid = adopted_pid(id);
+    assert!(!lab.aca_with(&[], &["adopt", block]).status.success());
+    lab.from("tmux", &["release", id]);
+    assert!(alive(pid));
+
+    // The overview can discover and adopt the same agent without a tool override.
+    let home: Value = serde_json::from_str(&lab.aca(&["rex", "tui", "--from", block])).unwrap();
+    let overview = home["pane"].as_str().unwrap();
+    lab.aca(&["ui", "ctl", "refresh", "--json"]);
+    assert!(lab.rex(&["send-key", "-b", overview, "shift+a", "y"]).status.success());
+    let registered = || {
+        let rows: Value = serde_json::from_str(&lab.aca(&["ls", "--json"])).unwrap();
+        rows.as_array()?.iter().find(|r| r["pane"] == block)?["id"].as_str().map(str::to_owned)
+    };
+    wait_for("adoption via the resident overview", || registered().is_some());
+    let id = registered().unwrap();
+    assert_eq!(pid, adopted_pid(&id));
+    lab.from("tmux", &["stop", &id]);
+    wait_for("handing control back to the host", || lab.home.join("returned").exists());
+    assert!(!alive(pid));
+    // The default "open" scope hides stopped rows. A search includes them.
+    let page: Value = serde_json::from_str(&lab.aca(&["ui", "-l", "--json", &id])).unwrap();
+    assert!(page["rows"].as_array().unwrap().iter().any(|r| r["id"] == id && r["state"] == "stopped"), "{page}");
+    lab.aca(&["rm", &id]);
+    let ids = lab.ids();
+    assert!(ids.contains(&block.to_owned()) && ids.contains(&sibling));
 }

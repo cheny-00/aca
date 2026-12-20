@@ -205,7 +205,7 @@ impl Pick {
             Pick::Run => st == State::Running,
             Pick::Wait => matches!(st, State::Ask | State::Unread),
             Pick::Idle => st == State::Idle,
-            Pick::Err => st == State::Error,
+            Pick::Err => matches!(st, State::Error | State::Unavailable),
             Pick::Off => matches!(st, State::Exited | State::Dead) || st.gone(),
             Pick::Reaped => false,
         }
@@ -422,7 +422,7 @@ pub struct App {
     space_menu: Option<usize>,
     /// `F`'s small one-state list: highlighted row (0 = all)
     only_menu: Option<usize>,
-    /// Backend filter picked in `F` (`t` = Tern only, `m` = tmux only); cleared on Esc
+    /// Backend filter picked in `F` (`r` Rex, `t` Tern, `m` tmux); cleared on Esc
     pub(super) backend_filter: Option<aca_core::backend::Kind>,
     /// `m` on the tasks page: whom the ticket under the cursor can go to (see tasks_page.rs)
     give_menu: Option<tasks_page::GiveMenu>,
@@ -1468,19 +1468,19 @@ impl App {
         self.rebuild();
     }
 
-    /// True when backend filter rows (`t` Tern / `m` tmux) should appear in `F`
+    /// True when backend filter rows (`r` Rex / `t` Tern / `m` tmux) should appear in `F`
     pub(super) fn has_backend_choices(&self) -> bool {
-        self.backend_filter.is_some() || self.all.iter().any(|s| s.backend.is_some())
+        self.backend_filter.is_some() || self.all.iter().any(|s| s.backend.or(s.last_backend).is_some())
     }
 
     /// How many sessions in this workspace are live on backend `k`
     pub(super) fn backend_pick_count(&self, k: aca_core::backend::Kind) -> usize {
-        self.all.iter().filter(|s| counted(s) && s.space == self.space && s.backend == Some(k)).count()
+        self.all.iter().filter(|s| counted(s) && s.space == self.space && s.backend.or(s.last_backend) == Some(k)).count()
     }
 
     /// How many sessions in the current group/view are live on backend `k`
     pub(super) fn backend_count(&self, k: aca_core::backend::Kind) -> usize {
-        self.in_view().filter(|s| counted(s) && s.backend == Some(k)).count()
+        self.in_view().filter(|s| counted(s) && s.backend.or(s.last_backend) == Some(k)).count()
     }
 
     /// Sessions of the current workspace and group (empty groups only when sectioned, they're just a heading)
@@ -1526,7 +1526,7 @@ impl App {
         // listed only if its name matches; with a state or backend filter picked, empty groups aren't listed (with all picked they are)
         let scope = self.scope;
         let bf = self.backend_filter;
-        let on_backend = |s: &Session| bf.is_none_or(|k| !s.blank && s.backend == Some(k));
+        let on_backend = |s: &Session| bf.is_none_or(|k| !s.blank && s.backend.or(s.last_backend) == Some(k));
         let view = match self.status {
             _ if !kw.is_empty() => families(&|s| matches_word(s, &kw)),
             Some(Pick::Every) if bf.is_none() => base.clone(),
@@ -1948,6 +1948,9 @@ impl App {
     /// Go into item all[i] (Enter, clicked notification)
     fn go(&mut self, i: usize) {
         let s = &self.all[i];
+        if s.state == State::Unavailable {
+            return self.flash(t!("无法确认会话位置，请检查后端连接", "cannot verify the session location, check the backend"));
+        }
         // A registered session's row: if the agent exited (the pane and its screen are still there) or it's gone from tmux entirely, start
         // it again continuing the old conversation (`session::start`)
         // `starts` is also what the bottom bar's 「⏎ 启动」 ("⏎ start") goes by

@@ -33,110 +33,44 @@ fn exclusive(id: &str, panes: &[Pane]) -> Res<Option<Pane>> {
     Ok(Some(p.clone()))
 }
 
-// tmux has its own marks. Native backends can only own a session through its runtime record.
+/// History may have to retire a dead tmux placeholder as well as a native
+/// block. Preserve its stricter exclusivity and adopted-shell rules.
 fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
-    let mut found = vec![];
-    if let Some(p) = exclusive(id, &backend::tmux::try_panes()?)? {
-        found.push((Kind::Tmux, p));
-    }
+    let view = location::View::default();
     let current = backend::current_kind();
-    let mark = run.backend.as_ref();
-    let recorded = mark.map(|m| Kind::parse(&m.kind).ok_or_else(|| location_conflict(id))).transpose()?;
-    if let (Some(m), Some(kind)) = (mark, recorded)
-        && (m.pane.trim().is_empty()
-            || m.kind != kind.as_str()
-            || m.server.as_deref().is_some_and(|s| s.trim().is_empty())
-            || kind != Kind::Rex && (kind != Kind::Tmux || m.server.is_some()) && backend::of(kind).server() != m.server)
-    {
-        return Err(location_conflict(id));
+    let slot = view.resolve(id, location::preferred(run, current), run)?;
+    let mut resources = vec![];
+    if let Some(p) = exclusive(id, view.tmux()?)? {
+        resources.push((Kind::Tmux, p));
     }
-
-    if current == Kind::Tern || recorded == Some(Kind::Tern) {
-        let world = backend::tern::try_world()?;
-        if let Some(m) = mark.filter(|_| recorded == Some(Kind::Tern)) {
-            let marks = backend::tern::marks();
-            check_mark(id, m, &marks)?;
-            let list = backend::tern::panes_in(&world, &marks, &backend::tern::alive);
-            if let Some(mut p) = exclusive(id, &list)? {
-                let block = tern_blocks(&world).find(|b| b.id.to_string() == p.pane).ok_or_else(|| location_conflict(id))?;
-                let pid = verify_tern_block(id, block, m)?;
-                // A shell that hosted an adopted agent is the user's, even after that agent exits.
-                if block.exited.is_none() && (pid.is_none() || m.agent_pid.is_some() && backend::tern::block_pids(&p.pane)?.0 != pid) {
+    if let Some(m) = &run.backend {
+        let kind = Kind::parse(&m.kind).ok_or_else(|| location_conflict(id))?;
+        if kind == Kind::Tmux {
+            if m.server.is_some() && m.server != backend::of(kind).server() {
+                return Err(location_conflict(id));
+            }
+        } else if let (_, Some(p)) = slot.on(kind) {
+            if kind == Kind::Tern {
+                let (panes, block) = view.tern_resource(id, &p.pane)?;
+                exclusive(id, panes)?;
+                if block.exited.is_none() && (p.dead || m.agent_pid.is_some() && backend::tern::block_pids(&p.pane)?.0 != Some(p.pid)) {
                     return Err(tr!(
                         "{id} 的 Tern 宿主仍在运行,请先关闭该格子",
                         "the Tern host for {id} is still running, close its block first"
                     ));
                 }
-                p.dead = pid.is_none();
-                p.pid = pid.unwrap_or(0);
-                p.seen.attached = u32::from(backend::tern::in_front(&world, &p.pane));
-                found.push((Kind::Tern, p));
             }
+            resources.push((kind, p));
         }
-    }
-    if let Some(m) = mark.filter(|_| recorded == Some(Kind::Rex))
-        && let Some(p) = rex_pane(id, m)?
-    {
-        found.push((Kind::Rex, p));
-    }
-
-    // A runner outside this window, an ambiguous PID or a second live owner blocks both collection and removal.
-    if let Some(m) = mark {
-        let owns = |kind: Kind, p: &Pane| m.kind == kind.as_str() && m.pane == p.pane;
-        if found.iter().any(|(kind, p)| !p.dead && !owns(*kind, p))
-            || [m.runner_pid, m.agent_pid]
-                .into_iter()
-                .flatten()
-                .any(|pid| backend::rex::alive(pid) && !found.iter().any(|(kind, p)| owns(*kind, p) && !p.dead && p.pid == pid))
-        {
+        if [m.runner_pid, m.agent_pid].into_iter().flatten().any(|pid| {
+            pid <= i32::MAX as u32
+                && proc::alive(pid)
+                && !resources.iter().any(|(k, p)| *k == kind && m.pane == p.pane && !p.dead && p.pid == pid)
+        }) {
             return Err(location_conflict(id));
         }
     }
-    Ok(found)
-}
-
-/// Rex owns one block, even when its window is shared. Validate both the
-/// runtime claim and the actual terminal child before signaling any PID.
-pub(super) fn rex_pane(id: &str, m: &runtime::BackendState) -> Res<Option<Pane>> {
-    use backend::rex;
-    if m.pane.is_empty() || !rex::manage::on_server(m)? || m.agent_pid.is_some() {
-        return Err(location_conflict(id));
-    }
-    let world = rex::read_world(true)?;
-    let marks = rex::marks();
-    check_mark(id, m, &marks)?;
-    let mut matches = rex::panes_in(&world, &marks, &rex::alive).into_iter().filter(|p| p.pane == m.pane);
-    let Some(mut p) = matches.next() else {
-        return if m.runner_pid.is_some_and(rex::alive) { Err(location_conflict(id)) } else { Ok(None) };
-    };
-    if matches.next().is_some() || p.id != id || p.sid.is_empty() {
-        return Err(location_conflict(id));
-    }
-    let procs = rex::manage::process(&world, &p.pane).ok_or_else(|| location_conflict(id))?;
-    if p.dead {
-        if !rex::manage::idle(procs) {
-            return Err(tr!("{id} 的 Rex 窗格仍有其他程序运行", "another program is running in the Rex block for {id}"));
-        }
-    } else {
-        let runner = proc::image(p.pid).is_some_and(|im| im.argv.windows(2).any(|a| a[0] == "rex-run" && a[1] == id));
-        let in_block = procs.child.as_ref().is_some_and(|root| root.pid == p.pid)
-            || procs.foreground.as_ref().is_some_and(|fg| fg.pid == p.pid)
-            || procs.child.as_ref().is_some_and(|root| pid_under(&proc::fg_kids(), root.pid, p.pid));
-        if !runner || !in_block {
-            return Err(location_conflict(id));
-        }
-    }
-    // Never let automatic history collection close an interactive login shell.
-    p.seen.attached = u32::from(p.dead && procs.child.is_some() || world.clients.iter().any(|c| c.session_ids.contains(&p.space)));
-    Ok(Some(p))
-}
-
-fn check_mark(id: &str, mark: &runtime::BackendState, marks: &[(String, runtime::BackendState)]) -> Res<()> {
-    let mut claims = marks.iter().filter(|(_, m)| m.pane == mark.pane);
-    if claims.next().is_none_or(|(owner, m)| owner != id || m != mark) || claims.next().is_some() {
-        return Err(location_conflict(id));
-    }
-    Ok(())
+    Ok(resources)
 }
 
 /// Recheck a legacy placeholder under the lifecycle lock before starting its clock.

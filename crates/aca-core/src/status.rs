@@ -1,9 +1,9 @@
-//! The list: merges the registry, the panes actually in tmux, the state hooks write, what the agent reports itself (OSC 7501,
-//! see [`crate::relay`]) and what's on the screen into one row per session.
+//! Merge registrations, verified panes, hook state, agent reports (OSC 7501,
+//! see [`crate::relay`]) and screen observations into one row per session.
 //!
-//! One refresh = one `tmux list-panes -a` + one database read + one small file per session + (when reading screens) one
-//! tmux command that captures the screens of all running sessions together (`Backend::capture_many`). Without screens
-//! (`--no-screen`) only the first three remain: a few milliseconds.
+//! Host views work from their own pane inventory. CLI listings share a single
+//! location view per refresh and batch screen capture by owning backend.
+//! `--no-screen` skips capture but still checks ownership.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, Mutex};
@@ -11,18 +11,20 @@ use std::sync::{LazyLock, Mutex};
 use serde::Serialize;
 
 use crate::agent::{self, Agent, Handle};
+use crate::backend::{self, Kind, Pane, Shot};
 use crate::config::Config;
 use crate::import;
 use crate::paths::{self, Res};
 use crate::runtime::{self, Program, Run};
 use crate::screen::{self, Seen};
 use crate::store::{Session, Store};
-use crate::backend::{self, Pane, Shot};
 use crate::{event, hook, relay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
+    /// A local listing could not establish ownership. Never eligible for restart or cleanup.
+    Unknown,
     /// Running
     Running,
     /// Needs you (a choice prompt / confirmation prompt)
@@ -40,6 +42,7 @@ pub enum State {
 /// What a state is called
 pub fn state_name(s: State) -> &'static str {
     match s {
+        State::Unknown => crate::t!("位置未知", "unknown"),
         State::Running => crate::t!("运行中", "running"),
         State::Ask => crate::t!("等待回应", "needs you"),
         State::Unread => crate::t!("未读", "unread"),
@@ -52,6 +55,7 @@ pub fn state_name(s: State) -> &'static str {
 impl State {
     pub fn glyph(self) -> &'static str {
         match self {
+            State::Unknown => "?",
             State::Running => "●",
             State::Ask => "◆",
             State::Unread => "◐",
@@ -386,35 +390,9 @@ pub fn collect_placed(store: &Store, cfg: &Config, read_screen: bool) -> Res<(Ve
     if follow_titles(cfg, &sessions, &panes) {
         panes = backend::get().panes();
     }
-    let now = paths::now();
-    let picked: Vec<Option<&Pane>> = sessions.iter().map(|s| backend::agent_pane(&panes, &s.id)).collect();
-    let agents: Vec<Option<Handle>> = sessions.iter().map(|s| if read_screen { agent_of(cfg, s) } else { None }).collect();
-    // Capture the panes whose screens are needed with one tmux command: one tmux process per pane would mean dozens of
-    // processes per refresh with dozens of sessions
-    let want: Vec<Option<&Pane>> = agents.iter().zip(&picked).map(|(a, p)| a.as_ref().and_then(|_| p.filter(|p| !p.dead))).collect();
-    let ids: Vec<&str> = want.iter().flatten().map(|p| p.pane.as_str()).collect();
-    let mut screens = backend::get().capture_many(&ids, Shot::default()).into_iter();
-    let seen: Vec<Option<Seen>> = sessions
-        .iter()
-        .zip(&agents)
-        .zip(&want)
-        .map(|((s, a), w)| {
-            let agent: &dyn Agent = a.as_deref()?;
-            w.and_then(|_| screens.next()).map(|out| look(&s.id, agent, &backend::plain_lines(&out)))
-        })
-        .collect();
-    let rank: HashMap<String, i64> = store.groups()?.into_iter().map(|g| (g.path, g.order)).collect();
-    let mut rows: Vec<Row> = sessions
-        .iter()
-        .zip(&picked)
-        .zip(&seen)
-        .zip(&agents)
-        .map(|(((s, p), sn), a)| row(s, *p, &reconcile(cfg, s, *p, a.as_deref(), sn.as_ref()), sn.as_ref(), now))
-        .collect();
-    rows.sort_by(|a, b| {
-        let key = |r: &Row| (rank.get(&r.group).copied().unwrap_or(i64::MAX), r.group.clone(), r.order, r.created);
-        key(a).cmp(&key(b))
-    });
+    let current = backend::current_kind();
+    let targets = sessions.iter().map(|s| Some((current, backend::agent_pane(&panes, &s.id)))).collect::<Vec<_>>();
+    let rows = render_rows(store, cfg, &sessions, &targets, read_screen)?;
     if !store.is_owner() {
         let visible: std::collections::HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         let raw = store.raw_session_ids(true)?;
@@ -426,6 +404,97 @@ pub fn collect_placed(store: &Store, cfg: &Config, read_screen: bool) -> Res<(Ve
         panes.retain(|p| !hidden_sids.contains(&p.sid) && (p.id.is_empty() || !raw.contains(&p.id) || visible.contains(p.id.as_str())));
     }
     Ok((rows, panes))
+}
+
+/// Verified locations for CLI listings. A host-specific UI keeps its own pane
+/// inventory: a different backend's panes must never become jump or restore targets.
+#[derive(Default)]
+pub struct Locations(HashMap<String, (Kind, Option<Pane>)>);
+
+impl Locations {
+    pub fn get(&self, id: &str) -> Option<(Kind, Option<&Pane>)> {
+        self.0.get(id).map(|(kind, p)| (*kind, p.as_ref()))
+    }
+
+    pub fn panes_on(&self, kind: Kind) -> Vec<Pane> {
+        self.0.values().filter(|(k, _)| *k == kind).filter_map(|(_, p)| p.clone()).collect()
+    }
+}
+
+pub fn collect_local(store: &Store, cfg: &Config, read_screen: bool) -> Res<(Vec<Row>, Locations)> {
+    let sessions = store.sessions(false)?;
+    let current = backend::current_kind();
+    let collect = || {
+        let view = crate::session::location::View::default();
+        let mut places = Locations::default();
+        for s in &sessions {
+            if let Ok(run) = runtime::try_load(&s.id) {
+                let preferred = crate::session::location::preferred(&run, current);
+                if let Ok(slot) = view.resolve(&s.id, preferred, &run) {
+                    places.0.insert(s.id.clone(), slot.on(preferred));
+                }
+            }
+        }
+        places
+    };
+    let mut places = collect();
+    if follow_titles(cfg, &sessions, &places.panes_on(current)) {
+        places = collect();
+    }
+    let targets = sessions.iter().map(|s| places.get(&s.id)).collect::<Vec<_>>();
+    let rows = render_rows(store, cfg, &sessions, &targets, read_screen)?;
+    Ok((rows, places))
+}
+
+/// Capture at most one batch per backend, keeping rows in registry order.
+fn render_rows(
+    store: &Store,
+    cfg: &Config,
+    sessions: &[Session],
+    targets: &[Option<(Kind, Option<&Pane>)>],
+    read_screen: bool,
+) -> Res<Vec<Row>> {
+    let now = paths::now();
+    let agents: Vec<Option<Handle>> = sessions.iter().map(|s| if read_screen { agent_of(cfg, s) } else { None }).collect();
+    let mut batches: HashMap<Kind, Vec<(usize, &str)>> = HashMap::new();
+    for (i, target) in targets.iter().enumerate() {
+        if let Some((kind, Some(p))) = target
+            && !p.dead
+            && agents[i].is_some()
+        {
+            batches.entry(*kind).or_default().push((i, &p.pane));
+        }
+    }
+    let mut seen: Vec<Option<Seen>> = (0..sessions.len()).map(|_| None).collect();
+    for (kind, batch) in batches {
+        let ids: Vec<_> = batch.iter().map(|(_, pane)| *pane).collect();
+        let screens = backend::of(kind).capture_many(&ids, Shot::default());
+        for ((i, _), screen) in batch.into_iter().zip(screens) {
+            seen[i] = agents[i].as_deref().map(|a| look(&sessions[i].id, a, &backend::plain_lines(&screen)));
+        }
+    }
+    let rank: HashMap<String, i64> = store.groups()?.into_iter().map(|g| (g.path, g.order)).collect();
+    let mut rows: Vec<Row> = sessions
+        .iter()
+        .zip(targets)
+        .zip(&seen)
+        .zip(&agents)
+        .map(|(((s, target), sn), a)| {
+            let Some((_, p)) = target else {
+                // An unavailable server is not evidence of exit. Don't backfill a stopped turn.
+                let mut r = snapshot(s, None, None);
+                r.state = State::Unknown;
+                r.idle_stopped = 0;
+                return r;
+            };
+            row(s, *p, &reconcile(cfg, s, *p, a.as_deref(), sn.as_ref()), sn.as_ref(), now)
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let key = |r: &Row| (rank.get(&r.group).copied().unwrap_or(i64::MAX), r.group.clone(), r.order, r.created);
+        key(a).cmp(&key(b))
+    });
+    Ok(rows)
 }
 
 /// The rows of the sessions with a live pane among `panes`, another backend's (tmux's, [`backend::tmux_agents`], seen from
@@ -448,6 +517,18 @@ pub fn peek(store: &Store) -> Res<Vec<Row>> {
 pub fn one(cfg: &Config, s: &Session, read_screen: bool) -> Row {
     let (pane, r, seen) = observe(cfg, s, read_screen);
     row(s, pane.as_ref(), &r, seen.as_ref(), paths::now())
+}
+
+/// Single-target callers surface lookup failures instead of inventing a stopped state.
+pub fn one_local(cfg: &Config, s: &Session, read_screen: bool) -> Res<Row> {
+    let (pane, r, seen) = observe_local(cfg, s, read_screen)?;
+    Ok(row(s, pane.as_ref(), &r, seen.as_ref(), paths::now()))
+}
+
+pub(crate) fn observe_local(cfg: &Config, s: &Session, read_screen: bool) -> Res<(Option<Pane>, Run, Option<Seen>)> {
+    let (kind, pane) = crate::session::location::owned(&s.id)?;
+    let (r, seen) = observe_in(cfg, s, backend::of(kind), pane.as_ref(), read_screen);
+    Ok((pane, r, seen))
 }
 
 /// Judge readiness from the frame the sender compared, even if a gate closes during the check.

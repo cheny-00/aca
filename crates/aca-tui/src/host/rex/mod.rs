@@ -3,6 +3,8 @@
 //! Only the dedicated overview is resident. Ordinary invocations keep their CLI semantics.
 
 mod home;
+mod viewer;
+pub(super) use home::open_external;
 pub mod keys;
 pub use home::command;
 
@@ -37,21 +39,8 @@ impl HostSurface for RexHost {
         Kind::Rex
     }
 
-    fn filter_sessions(&self, sessions: &mut Vec<aca_core::store::Session>) {
-        if !super::is_resident() {
-            return;
-        }
-        let server = backend::rex::resident::endpoint();
-        let tmux = backend::in_tmux();
-        sessions.retain(|s| {
-            !tmux.contains(&s.id)
-                && aca_core::runtime::try_load(&s.id).is_ok_and(|run| {
-                    run.backend.is_none_or(|b| {
-                        !b.runner_pid.or(b.agent_pid).is_some_and(backend::rex::alive)
-                            || backend::rex::resident::local_runner(&b, server.as_deref())
-                    })
-                })
-        });
+    fn displays(&self, kind: Kind) -> bool {
+        kind == Kind::Rex || (kind == Kind::Tmux && super::is_resident())
     }
 
     fn control_endpoint(&self) -> Option<super::control::EndpointKey> {
@@ -71,13 +60,20 @@ impl HostSurface for RexHost {
             return super::plain::open_non_resident(req);
         }
         let mut effects = super::OpenEffects::default();
-        if let Err(e) = home::open(req, &mut effects) {
+        let result = match (req.target_backend, req.reg_id) {
+            (Some(Kind::Tmux), Some(id)) => viewer::open_tmux(req, id, &mut effects),
+            _ => home::open(req, &mut effects),
+        };
+        if let Err(e) = result {
             effects.flash = Some(e);
         }
         OpenOutcome::Stayed { effects, refresh: true }
     }
 
     fn direct_open(&self, session: &Session) -> DirectOpen {
+        if session.backend == Some(Kind::Tmux) {
+            return DirectOpen::Fallback;
+        }
         super::plain::direct_attach(session)
     }
 }
@@ -123,18 +119,14 @@ impl BackendAdapter for RexAdapter {
         t!("其他 Rex 窗格", "Other Rex blocks")
     }
 
-    fn hop_unsupported_msg(&self) -> &'static str {
-        t!("Rex 会话不支持切换后端", "Rex sessions can't switch backends")
-    }
-
-    fn next_create_backend(&self) -> Kind {
-        Kind::Tern
-    }
-
     fn unregistered_row_identity(&self, pane: &Pane, own_title: &str) -> (String, String) {
         // Window labels may be empty, duplicated or renamed between selection and confirmation.
         let title = [own_title, &pane.session, &pane.cmd].into_iter().find(|s| !s.trim().is_empty()).unwrap_or("Shell");
         (pane.pane.clone(), title.to_owned())
+    }
+
+    fn inventory_server(&self) -> Result<Option<String>, String> {
+        backend::rex::manage::endpoint()
     }
 
     fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
@@ -144,6 +136,9 @@ impl BackendAdapter for RexAdapter {
             && let Ok(home) = std::env::var("REX_BLOCK")
         {
             panes.retain(|p| p.pane != home);
+        }
+        if let Some(viewer) = viewer::recorded() {
+            panes.retain(|p| !p.id.is_empty() || p.pane != viewer);
         }
         filter_hidden_panes(&mut panes, hidden);
         let attached =
@@ -172,11 +167,21 @@ impl BackendAdapter for RexAdapter {
     }
 
     fn adopt_target(&self, s: &Session) -> String {
-        if s.sub.is_some() { s.pane.clone() } else { s.tmux.clone() }
+        s.pane.clone()
+    }
+
+    fn adopt_plan(
+        &self,
+        store: &aca_core::store::Store,
+        cfg: &aca_core::config::Config,
+        target: &str,
+    ) -> Option<Result<aca_core::adopt::Plan, String>> {
+        let block = self.parse_unregistered_key(target)?;
+        Some(aca_core::adopt::plan_on(store, cfg, Kind::Rex, block, &Default::default()))
     }
 
     fn adopt_rename_note(&self, title: &str) -> String {
-        tr!("Rex 标签页名改为「{title}」", "Rex tab renamed to “{title}”")
+        tr!("ACA 中显示为「{title}」，保留原窗格", "shown as “{title}” in ACA, keeping the original block")
     }
 
     fn fill_target(&self, target_sid: &str, focus_pane: Option<&str>, row_pane: Option<&str>, _reg_id: Option<&str>) -> Option<String> {

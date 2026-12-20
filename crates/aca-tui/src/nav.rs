@@ -39,7 +39,7 @@ impl Attention {
     pub fn of_core(state: CoreState) -> Self {
         match state {
             CoreState::Ask => Attention::Ask,
-            CoreState::Error => Attention::Error,
+            CoreState::Error | CoreState::Unknown => Attention::Error,
             CoreState::Unread => Attention::Unread,
             CoreState::Running => Attention::Running,
             CoreState::Idle => Attention::Idle,
@@ -51,7 +51,7 @@ impl Attention {
     pub(crate) fn of_ui(state: UiState) -> Self {
         match state {
             UiState::Ask => Attention::Ask,
-            UiState::Error => Attention::Error,
+            UiState::Error | UiState::Unavailable => Attention::Error,
             UiState::Unread => Attention::Unread,
             UiState::Running => Attention::Running,
             UiState::Idle => Attention::Idle,
@@ -256,9 +256,9 @@ pub(crate) fn list_snapshot(view: &[&Session], sectioned: bool, selected: Option
                 title: s.title.clone(),
                 key,
                 pin: s.pinned,
-                state: Attention::of_ui(s.state).name(),
+                state: if s.state == UiState::Unavailable { "unknown" } else { Attention::of_ui(s.state).name() },
                 host: if s.host.is_empty() { "local".into() } else { s.host.clone() },
-                backend: s.backend.map_or("stopped", |k| k.as_str()),
+                backend: if s.state == UiState::Unavailable { "unknown" } else { s.backend.map_or("stopped", |k| k.as_str()) },
             }
         })
         .collect();

@@ -1288,6 +1288,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     resume(&mut terminal, &mut app, &mut controls)?;
                 }
             }
+            let mut launched = None;
             if let Some(req) = app.create.take() {
                 app.flash(t!("正在新建…", "creating…"));
                 frame(&mut terminal, &mut app, &controls.activity)?;
@@ -1295,6 +1296,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     Ok(made) => {
                         app.adopt(&made.id);
                         app.created(&req, &made);
+                        launched = Some(made.id.clone());
                         app.attach = Some(made.id); // go on to the attach below
                     }
                     Err(e) => app.flash(&tr!("新建失败:{e}", "creating failed: {e}")),
@@ -1318,7 +1320,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                         (def != aca_core::backend::current_kind()).then_some(def)
                     });
                 match create::start_on(&t.id, start_backend) {
-                    Ok(()) => app.attach = Some(t.name),
+                    Ok(()) => {
+                        launched = Some(t.id);
+                        app.attach = Some(t.name);
+                    }
                     Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
                 }
                 while input_ready()? {
@@ -1431,12 +1436,15 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(name) = app.attach.take() {
                 // name is the session's key; target is its backend session handle (session titles can change)
-                let target = app.tmux_of(&name);
                 let focus = app.focus.take();
                 let fill = app.fill.take();
-                let reg_id = app.registered_id(&name);
-                let target_backend = app.backend_of(&name);
-                let row_pane = app.pane_of_key(&name);
+                // A just-started session can have a new pane. Only an existing
+                // row should pin the old handles while navigation verifies it.
+                let (reg_id, target, target_backend, row_pane, focus) = if let Some(id) = launched {
+                    (Some(id), String::new(), None, None, None)
+                } else {
+                    (app.registered_id(&name), app.tmux_of(&name), app.backend_of(&name), app.pane_of_key(&name), focus)
+                };
                 let req = crate::host::OpenRequest {
                     name: &name,
                     target: &target,
@@ -1446,7 +1454,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     row_pane: row_pane.as_deref(),
                     fill: fill.as_ref().map(|(k, t)| (k.as_str(), t.as_str())),
                 };
-                match host.open_session(&req) {
+                match crate::host::navigation::open(host, &req) {
                     crate::host::OpenOutcome::Stayed { effects, refresh } => {
                         apply_open_effects(&mut app, &name, effects);
                         if refresh {

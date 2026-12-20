@@ -77,7 +77,7 @@ fn state(s: State) -> (Style, &'static str) {
     let strong = |c| Style::new().fg(c).add_modifier(Modifier::BOLD);
     let style = match s {
         State::Running => strong(p.green),
-        State::Ask | State::Error => strong(p.red),
+        State::Ask | State::Error | State::Unknown => strong(p.red),
         State::Unread => strong(p.amber),
         State::Idle | State::Exited | State::Stopped => Style::new().fg(p.muted),
     };

@@ -493,7 +493,9 @@ fn tern_brings_a_running_session_back_and_leaves_a_stopped_one() {
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(lab.lines(&format!("starts-{keeps}")).len(), 2);
     assert_eq!(lab.lines(&format!("starts-{stops}")).len(), 1);
-    assert!(matches!(lab.row(&stops)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(&stops));
+    let stopped = lab.row(&stops);
+    assert!(matches!(stopped["state"].as_str(), Some("stopped" | "exited")), "{stopped}");
+    assert!(!lab.aca_with(&[], &["send", &stops, "-m", "do not type into a restored shell"]).status.success());
 }
 
 #[test]
@@ -508,7 +510,7 @@ fn a_session_running_under_one_backend_isnt_started_under_the_other() {
     let tmux = [("ACA_BACKEND", "tmux")];
     let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
 
-    // Running in Tern: tmux's side of aca sees it stopped, and doesn't start a second agent on it
+    // Running in Tern: a caller in tmux sees its owner and doesn't start a second agent on it
     let in_tern = lab.aca(&["new", "fake", dir, "-t", "in tern"]);
     wait_for("the agent to be up", || lab.lines(&format!("starts-{in_tern}")).len() == 1);
     let o = lab.aca_with(&tmux, &["start", &in_tern]);
@@ -584,10 +586,21 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
         assert!(o.status.success(), "{}", said(&o));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
-    let in_tmux = |id: &str| {
+    let listed_from_tmux = |id: &str| {
         let o = lab.aca_with(&tmux, &["ls", "--json"]);
         let rows: Value = serde_json::from_slice(&o.stdout).unwrap();
-        rows.as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["state"].as_str().unwrap_or_default().to_string()).unwrap()
+        rows.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone()
+    };
+    let in_tmux = |id: &str| {
+        let row = listed_from_tmux(id);
+        assert_eq!(row["backend"], "tmux", "{row}");
+        row["state"].as_str().unwrap().to_string()
+    };
+    let moved_to_tern = |id: &str| {
+        let row = listed_from_tmux(id);
+        assert_eq!(row["backend"], "tern", "{row}");
+        assert_eq!(row["pane"], lab.at(id).0, "{row}");
+        assert!(!matches!(row["state"].as_str(), Some("stopped" | "exited" | "unknown")), "{row}");
     };
     let page = || -> Value { serde_json::from_str(&lab.aca(&["tern", "jump"])).expect("aca tern jump prints JSON") };
     let at = |v: &Value, id: &str| v["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["at"].clone()).unwrap();
@@ -618,7 +631,7 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
         "{:?}",
         lab.lines(&format!("starts-{idle}"))
     );
-    assert_eq!(in_tmux(&idle), "stopped");
+    moved_to_tern(&idle);
     let o = lab.aca_with(&tmux, &["start", &idle]);
     assert!(!o.status.success() && said(&o).contains("already runs in tern"), "{}", said(&o));
 
@@ -737,7 +750,7 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
     assert_eq!(busy_pids_after.len(), 2, "{busy_pids_after:?}");
     assert_ne!(busy_pids_after[1], busy_agent_pid.to_string(), "{busy_pids_after:?}");
     wait_for("the original tmux agent to exit", || !alive(busy_agent_pid));
-    assert_eq!(in_tmux(&busy), "stopped");
+    moved_to_tern(&busy);
     let o = lab.aca_with(&tmux, &["start", &busy]);
     assert!(!o.status.success() && said(&o).contains("already runs in tern"), "{}", said(&o));
     assert_eq!(page()["away"].as_u64(), Some(0));

@@ -341,7 +341,9 @@ pub fn marks() -> Vec<(String, BackendState)> {
         else {
             continue;
         };
-        if b.kind == KIND && !b.pane.is_empty() {
+        // An adopted process may have returned control to the user's shell.
+        // Once it exits that shell is an ordinary terminal again.
+        if b.kind == KIND && !b.pane.is_empty() && !manage::adoption_ended(&b) {
             out.push((id, b));
         }
     }
@@ -368,7 +370,7 @@ pub fn panes_in(world: &World, marks: &[(String, BackendState)], alive: &dyn Fn(
                 let fg = procs.foreground.clone().or_else(|| procs.child.clone()).unwrap_or_default();
                 let (id, pid, dead) = match marks.iter().find(|(_, m)| m.pane == b.block_id) {
                     Some((id, m)) => {
-                        let live = m.runner_pid.filter(|&p| alive(p));
+                        let live = m.runner_pid.or(m.agent_pid).filter(|&p| alive(p));
                         (id.clone(), live.unwrap_or(0), live.is_none())
                     }
                     None => (String::new(), procs.child.as_ref().map_or(0, |c| c.pid), procs.child.is_none()),
@@ -480,14 +482,15 @@ fn wait_up(id: &str, block: &str, run: &Spawn) -> Res<()> {
     runtime::update(id, |r| {
         let b = r.backend.get_or_insert_with(Default::default);
         b.kind = KIND.into();
-        // The runner may have written its own already
+        // A resume may be requested from a different terminal. Preserve the
+        // runner's endpoint for this block, and drop stale ones on a new block.
         if b.pane != block {
             b.pane = block.to_string();
+            b.agent_pid = None;
             b.runner_pid = None;
-        }
-        // The server the tab is on, for the runner to put back if Rex brings the tab back without it
-        if let Some(s) = server() {
-            b.server = Some(s);
+            b.server = server();
+        } else if b.server.is_none() {
+            b.server = server();
         }
     });
     super::again::wait_for_agent(id, run, UP_WITHIN, || {
@@ -549,7 +552,7 @@ fn runner_env() -> Vec<String> {
 /// it (Rex reserves `REX_*` names); whether a tab Rex brings back after a restart still has it isn't checked
 fn runner_env_of(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out = vec![format!("ACA_BACKEND={KIND}")];
-    for k in ["ACA_HOME", "ACA_LANG", "REX_SERVER", "ACA_LOGIN_BROWSER_APP"] {
+    for k in ["ACA_HOME", "ACA_LANG", "REX_SERVER", "ACA_LOGIN_BROWSER_APP", "ACA_TMUX_SOCKET", "TMUX_TMPDIR", "TERN_DAEMON_SOCKET"] {
         if let Some(v) = var(k).filter(|v| !v.is_empty()) {
             out.push(format!("{k}={v}"));
         }
@@ -808,6 +811,14 @@ impl Backend for Rex {
         self.create_in(new, held.as_ref().map(|(s, _)| s.as_str())).map(drop)
     }
 
+    fn mark(&self, window: &str, pane: &str, id: &str, agent: u32) -> Res<()> {
+        manage::adopt(window, pane, id, agent)
+    }
+
+    fn unmark(&self, _window: &str, pane: &str, _how: super::Unmark) -> Res<()> {
+        manage::detach(pane)
+    }
+
     fn kill_pane(&self, pane: &str) -> Res<()> {
         call(&["block", "close", pane]).map(drop)
     }
@@ -1060,6 +1071,10 @@ mod tests {
         }
         let all = [("ACA_HOME", "/h"), ("ACA_LANG", "en"), ("REX_SERVER", "unix:///lab/rex.sock"), ("REX_BLOCK", "block:b1")];
         assert_eq!(runner_env_of(vars(&all)), ["ACA_BACKEND=rex", "ACA_HOME=/h", "ACA_LANG=en", "REX_SERVER=unix:///lab/rex.sock"]);
+        assert_eq!(
+            runner_env_of(vars(&[("ACA_TMUX_SOCKET", "lab"), ("TMUX_TMPDIR", "/tmp/lab"), ("TERN_DAEMON_SOCKET", "/tmp/t.sock")])),
+            ["ACA_BACKEND=rex", "ACA_TMUX_SOCKET=lab", "TMUX_TMPDIR=/tmp/lab", "TERN_DAEMON_SOCKET=/tmp/t.sock"]
+        );
         // Unset or empty: left out (the default server's terminals have Rex's own)
         assert_eq!(runner_env_of(vars(&[("REX_SERVER", ""), ("ACA_HOME", "/h")])), ["ACA_BACKEND=rex", "ACA_HOME=/h"]);
         assert_eq!(runner_env_of(vars(&[])), ["ACA_BACKEND=rex"]);

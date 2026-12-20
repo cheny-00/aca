@@ -320,10 +320,9 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
     let keys = agent
         .interrupt_keys()
         .ok_or(t!("尚不支持中止该工具:请在它的界面中操作", "this tool can't be interrupted yet; do it in its own screen"))?;
-    let (kind, pane) = session::locate_live(&s.id)?
-        .filter(|(_, p)| p.agent && !p.dead && !p.pane.is_empty())
-        .ok_or(t!("会话未运行", "the session isn't running"))?;
-    match status::one_in(cfg, &s, backend::of(kind), Some(&pane), true).state {
+    let loc = session::location::live(&s.id)?.ok_or(t!("会话未运行", "the session isn't running"))?;
+    let owner = backend::of(loc.kind);
+    match status::one_in(cfg, &s, owner, Some(&loc.pane), true).state {
         State::Running => {}
         State::Ask => {
             return Err(t!(
@@ -338,7 +337,8 @@ pub fn interrupt(store: &Store, cfg: &Config, key: &str) -> Res<String> {
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        backend::of(kind).keys(&pane.pane, &[*k])?;
+        loc.recheck()?;
+        owner.keys(&loc.pane.pane, &[*k])?;
     }
     if !agent.reports_interrupt() {
         // agy's idle redraw can beat this write. Only the first one to close the turn reports it.

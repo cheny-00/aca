@@ -142,6 +142,7 @@ Opening, or just looking
   the registered directory, the top of the diff page says so.
 
 Creating, taking over
+  ^B        cycle through Rex, Tern and tmux in the new session dialog. The current host is the default.
   N         new with current settings: reuse the selected session's tool, account and directory; change the path if needed (Tab
             completes, with several candidates Tab again cycles, Shift-Tab goes back, / or → takes it; ^W deletes a
             level, ^U clears), ↓ or ^F fuzzy-finds a directory with fzf
@@ -193,10 +194,10 @@ Creating, taking over
             running or needs you the box says switching interrupts the turn. The new account's cache is cold:
             the first turn writes the whole context again. A session stopped by quota or login shows the error and
             "X switch account" under its row. Same as aca restart <id> --as ACCOUNT
-  B         switch backend: migrate a registered session between Tern and tmux (asks first; y restarts and resumes on the target backend)
+  B         move a registered session. Tab selects Rex, Tern or tmux. Confirm with y. Live sessions must be idle and resumable.
   I         group visibility (on a group heading / rail row, owner-only): toggle between share and private (private groups show 🔒)
-  A         adopt: register an ordinary tmux session or Tern tab (not started by aca: by hand, by agent-deck) as aca's, without
-            stopping it. A confirmation shows which agent, which account, which conversation it recognized and what the
+  A         adopt an agent running in a plain tmux session, Tern tab or Rex block.
+            A confirmation shows which agent, which account, which conversation it recognized and what the
             session will be renamed to; only y adopts. Same as aca adopt (what it recognizes and what to watch out for
             afterwards: aca help adopt). Once adopted it can be renamed, moved, restarted, forked
 
@@ -351,7 +352,8 @@ Seeing only part
   0         every session, whatever its state and however long ago it stopped: the top bar gets a third cell,
             "Every 120". 0 again or Esc goes back to what w was on, w goes on to the other one. A 0 typed right
             after another digit is that number's next digit (1 then 0 = number 10)
-  F         only one state: a small list, one row per state — 0 every / ● running / ◆◐ needs you, unread / ○ idle /
+  F         press r, t or m for Rex, Tern or tmux. Esc clears the filter.
+            only one state: a small list, one row per state — 0 every / ● running / ◆◐ needs you, unread / ○ idle /
             ✕ error (still open) / ■ stopped (☾ and closed ✕ count too) / ☾ auto-stopped (stopped by aca for idling),
             with how many of each; ↑↓ ⏎ or the key at the start of a row shows only that state. Picked, every
             session in that state is listed whatever w is on, and the top bar says "only ■ stopped 88"; 0 every

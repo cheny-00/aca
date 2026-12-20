@@ -97,30 +97,50 @@ pub fn pause(seat: &Seat, pane: &str) -> Res<bool> {
     }
     let t = Instant::now();
     loop {
-        if held(seat, &id).is_some_and(|h| h.paused) {
-            return Ok(true);
-        }
         // Gone along with its agent: nothing waits there, starting it is starting it afresh
         if !(seat.alive)(runner) {
             drop_hold(seat, &id);
             return Ok(true);
         }
         if t.elapsed() > GONE_WITHIN || crate::backend::out_of_time() {
-            drop_hold(seat, &id);
+            cancel_pause(seat, &id, pane, runner)?;
             return Err(tr!(
                 "{id} 的 agent 在 {} 秒内没有停下",
                 "the agent of {id} didn't stop within {} seconds",
                 t.elapsed().as_secs()
             ));
         }
+        if waiting(seat, &id, pane) == Some(runner) {
+            return Ok(true);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Serialize timeout and acknowledgement with the same run-file lock. A late
+/// acknowledgement must never recreate a cancelled hold. If the runner already
+/// acknowledged, it resumes the original session as soon as the hold disappears.
+pub(super) fn cancel_pause(seat: &Seat, id: &str, pane: &str, runner: u32) -> Res<()> {
+    runtime::try_update(id, |r| {
+        let Some(h) = held(seat, id).filter(|h| h.runner == runner) else { return };
+        if h.paused
+            && let Some(b) = &mut r.backend
+            && b.kind == seat.kind
+            && b.pane == pane
+            && b.runner_pid.is_none()
+            && b.agent_pid.is_none()
+        {
+            b.runner_pid = Some(runner);
+        }
+        drop_hold(seat, id);
+    })
+    .map(drop)
 }
 
 /// The runner paused in block `pane` for session `id` (its pid), if one is waiting there
 pub fn waiting(seat: &Seat, id: &str, pane: &str) -> Option<u32> {
     let h = held(seat, id).filter(|h| h.paused && h.until > paths::now() && (seat.alive)(h.runner))?;
-    let here = runtime::load(id).backend.is_some_and(|b| b.pane == pane);
+    let here = runtime::try_load(id).ok()?.backend.is_some_and(|b| b.kind == seat.kind && b.pane == pane && b.runner_pid.is_none());
     here.then_some(h.runner)
 }
 
@@ -158,16 +178,20 @@ pub(super) fn wait_for_agent(id: &str, run: &Spawn, limit: Duration, ready: impl
 /// file for it); if so, waits for the next command. true = go on (a command was left, or the hold was taken away: the next
 /// one is worked out as registered); false = nothing came in time, end as stopped
 pub fn wait_here(seat: &Seat, id: &str, block: &str, me: u32) -> bool {
-    // No hold file for this runner: a plain restart in place, go on (one for another runner is left alone)
-    let Some(h) = held(seat, id).filter(|h| h.runner == me) else { return true };
-    let _ = write(seat, id, &Hold { paused: true, ..h.clone() });
-    // The server it's on stays recorded while it waits (only the runner is let go of)
-    let server = runtime::load(id).backend.and_then(|b| b.server);
-    runtime::update(id, |r| {
-        if let Some(b) = r.backend.as_mut().filter(|b| b.runner_pid == Some(me)) {
-            b.runner_pid = None;
-        }
+    // A plain restart has no hold. Read and acknowledge a pause under the
+    // same lock as cancellation, then release it before waiting for a command.
+    let ack = runtime::try_update_with(id, |r| {
+        let Some(h) = held(seat, id).filter(|h| h.runner == me) else { return Ok(None) };
+        let Some(b) = r.backend.as_mut().filter(|b| b.kind == seat.kind && b.pane == block && b.runner_pid == Some(me)) else {
+            return Ok(None);
+        };
+        write(seat, id, &Hold { paused: true, ..h.clone() })?;
+        b.runner_pid = None;
+        Ok(Some(h))
     });
+    let Ok((before, _, hold)) = ack else { return false };
+    let Some(h) = hold else { return true };
+    let server = before.backend.and_then(|b| b.server);
     let go_on = loop {
         if (seat.left)(id) || held(seat, id).is_none() {
             break true;

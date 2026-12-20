@@ -71,6 +71,23 @@ mod tests {
     use crate::paths;
     use crate::runtime::{self, BackendState};
 
+    #[test]
+    fn a_cancelled_pause_cannot_strand_or_unbind_the_runner() {
+        paths::keep_in(std::env::temp_dir().join(format!("aca-core-unit-{}", std::process::id())));
+        let (id, block, me) = ("t-rex-cancel", "block:cancel", std::process::id());
+        for paused in [false, true] {
+            runtime::update(id, |r| {
+                r.backend =
+                    Some(BackendState { kind: KIND.into(), pane: block.into(), runner_pid: (!paused).then_some(me), ..Default::default() });
+            });
+            write(id, &Hold { until: paths::now() + 60, paused, runner: me }).unwrap();
+            again::cancel_pause(&SEAT, id, block, me).unwrap();
+            assert!(wait_here(id, block, me));
+            assert!(held(id).is_none());
+            assert_eq!(runtime::load(id).backend.unwrap().runner_pid, Some(me));
+        }
+    }
+
     /// Switching accounts in place, the runner's side and the starter's: the runner paused by its hold file lets go of the
     /// pane, the restart finds it waiting there and leaves it the new command (the new account's environment), which the
     /// runner takes along with the pane

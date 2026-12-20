@@ -29,15 +29,16 @@ pub(super) enum Confirm {
         why: String,
         next: Option<String>,
     },
-    /// A: adopt this plain tmux session or Tern tab. plan: what was recognized and how it will be registered (that's what's shown, and what y
+    /// A: adopt the agent running in this terminal. plan: what was recognized and how it will be registered (that's what's shown, and what y
     /// carries out)
     Adopt {
         t: Target,
         plan: Box<aca_core::adopt::Plan>,
     },
-    /// B: hop a registered session to another backend (Tern ↔ tmux)
+    /// B: choose another backend and confirm the move.
     Hop {
         t: Target,
+        from: aca_core::session::HopSource,
         to: aca_core::backend::Kind,
         why: String,
     },
@@ -377,16 +378,16 @@ impl App {
     pub(super) fn ask_hop(&mut self) {
         let Some(t) = self.deck_target(t!("切换后端", "switch backend")) else { return };
         let Some(s) = self.current() else { return };
-        let to = match crate::host::hop_target(s.backend.or(s.last_backend)) {
-            Ok(to) => to,
-            Err(msg) => return self.flash(msg),
-        };
-        let why = match s.state {
-            State::Running => t!("正在运行,将重启并在新后端继续对话", "running; restarts and resumes on the new backend"),
-            State::Ask => t!("正在等待回应,将重启并在新后端继续对话", "waiting for your choice; restarts and resumes on the new backend"),
-            _ => t!("将在新后端重新启动并继续原对话", "restarts on the new backend and resumes the conversation"),
-        };
-        self.confirm = Some(Confirm::Hop { t, to, why: why.into() });
+        if s.state == State::Unavailable {
+            return self.flash(t!("无法确认会话位置，暂不能迁移", "cannot verify the session location"));
+        }
+        let host = crate::data::default_new_backend();
+        let from = s.backend.or(s.last_backend).unwrap_or(host);
+        let to = crate::host::hop_target(from, host);
+        let why = t!("Tab 选择后端，空闲时才能迁移", "Tab selects the destination. Only idle sessions can move.");
+        let live_pane = (s.backend.is_some() && s.state != State::Dead).then(|| s.pane.clone());
+        let from = aca_core::session::HopSource { kind: from, live_pane };
+        self.confirm = Some(Confirm::Hop { t, from, to, why: why.into() });
     }
 
     /// I on a group row: toggle group visibility between `share` and `private` (owner-only).
@@ -1385,12 +1386,12 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             vec![],
             t!("接管", "adopt"),
         ),
-        Confirm::Hop { t, to, why } => (
+        Confirm::Hop { t, from, to, why } => (
             t.name.as_str(),
             t.title.as_str(),
             theme::pal().accent,
             t!("切换后端？", "Switch backend?"),
-            tr!("目标后端：{}", "Target backend: {}", to.as_str()),
+            format!("{} → {}", from.kind.as_str(), to.as_str()),
             vec![why.clone()],
             t!("切换", "switch"),
         ),
@@ -3323,6 +3324,7 @@ mod tests {
         let mut s1 = mk("甲", "work", State::Idle, 10);
         s1.host = "local".into();
         s1.backend = Some(aca_core::backend::Kind::Tern);
+        s1.pane = "42".into();
         let mut s2 = mk("乙", "work", State::Idle, 20);
         s2.host = "local".into();
         s2.backend = Some(aca_core::backend::Kind::Tmux);
@@ -3343,13 +3345,20 @@ mod tests {
         assert_eq!(app.backend_filter, None);
         assert_eq!(titles(&app).len(), 2);
 
-        // B opens Confirm::Hop for the opposite backend and y produces Job::Hop.
+        // B preserves the default. Tab cycles through alternatives without moving anything.
         select(&mut app, "甲");
         press(&mut app, KeyCode::Char('B'));
         assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Tmux, .. })));
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Rex, .. })));
+        assert!(app.job.is_none());
         press(&mut app, KeyCode::Char('y'));
         let job = app.take_job().unwrap();
-        assert!(matches!(job, Job::Hop { to: aca_core::backend::Kind::Tmux, .. }), "{job:?}");
+        assert!(
+            matches!(&job, Job::Hop { from, to: aca_core::backend::Kind::Rex, .. }
+            if from.kind == aca_core::backend::Kind::Tern && from.live_pane.as_deref() == Some("42")),
+            "{job:?}"
+        );
         app.job_done(&job, Outcome::Done("ok".into()), app.all.clone());
 
         // I on a group row toggles group visibility (`share` -> `private`).
@@ -3361,12 +3370,16 @@ mod tests {
             "{job:?}"
         );
 
-        // ^B in the new-session modal toggles Draft::backend between Tern and Tmux.
+        // ^B in the new-session modal visits all three backends.
         let sample = mk("甲", "work", State::Idle, 10);
         let mut d = crate::create::Draft::in_group(&sample, "work", "/tmp", Default::default);
         let before = d.effective_backend();
         d.toggle_backend();
         assert_ne!(d.effective_backend(), before);
+        let second = d.effective_backend();
+        d.toggle_backend();
+        assert_ne!(d.effective_backend(), before);
+        assert_ne!(d.effective_backend(), second);
         d.toggle_backend();
         assert_eq!(d.effective_backend(), before);
 

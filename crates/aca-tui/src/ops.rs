@@ -72,7 +72,7 @@ pub enum Job {
     /// to is "tool:account", label is the name shown in the menu
     Rehome { t: Target, to: String, label: String },
     /// B: migrate a registered session between backends (Tern ↔ tmux, resuming its conversation on the target backend)
-    Hop { t: Target, to: aca_core::backend::Kind },
+    Hop { t: Target, from: session::HopSource, to: aca_core::backend::Kind },
     /// A: adopt an ordinary tmux session (not started by aca), registering it as shown in the confirmation (see `aca_core::adopt`)
     Adopt { t: Target, plan: Box<aca_core::adopt::Plan> },
     /// `^Z`: undo a stop (start it again)
@@ -243,7 +243,7 @@ impl Job {
             Job::GroupOrder { group, .. } => tr!("正在移动分组 {}…", "moving group {}…", short(group)),
             Job::Handoff { t, .. } => tr!("正在交接「{}」…", "handing off “{}”…", short(&t.title)),
             Job::Rehome { t, label, .. } => tr!("正在将「{}」切换到 {label}…", "moving “{}” to {label}…", short(&t.title)),
-            Job::Hop { t, to } => tr!("正在将「{}」切到 {}…", "moving “{}” to {}…", short(&t.title), to.as_str()),
+            Job::Hop { t, to, .. } => tr!("正在将「{}」切到 {}…", "moving “{}” to {}…", short(&t.title), to.as_str()),
             Job::Adopt { t, .. } => tr!("正在接管「{}」…", "adopting “{}”…", short(&t.title)),
             Job::Revive { t, .. } => tr!("正在撤销「{}」…", "undoing “{}”…", short(&t.title)),
             Job::Start { title, .. } => tr!("正在启动「{title}」…", "starting “{title}”…"),
@@ -510,7 +510,7 @@ pub fn run(job: &Job) -> Outcome {
             }
             Err(e) => Outcome::Failed(tr!("换账号失败:{e}", "switching accounts failed: {e}")),
         },
-        Job::Hop { t, to } => match session::hop(&store, &cfg, &t.id, *to) {
+        Job::Hop { t, from, to } => match session::hop_checked(&store, &cfg, &t.id, Some(from), *to) {
             Ok(_) => Outcome::Done(tr!("已将「{}」切到 {}", "moved “{}” to {}", short(&t.title), to.as_str())),
             Err(e) => Outcome::Failed(tr!("切换后端失败:{e}", "switching backend failed: {e}")),
         },

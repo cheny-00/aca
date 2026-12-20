@@ -262,8 +262,8 @@ Examples:
                 names: &["adopt"],
                 short: Tr::new("adopt [会话 | 格子…]", "adopt [SESSION | BLOCK…]"),
                 brief: Tr::new(
-                    "接管不是 aca 开的 tmux 会话 / Tern 格子(不用停);不带参数即列出",
-                    "adopt tmux sessions / Tern blocks aca didn't start; bare: list",
+                    "接管 tmux、Tern 或 Rex 中手动启动的 agent，不带参数列出候选项",
+                    "list or adopt agents running in tmux, Tern or Rex",
                 ),
                 usage: &[
                     Tr::same("adopt"),
@@ -293,6 +293,9 @@ Examples:
 agent-deck 启动的,标题、分组、id 按它那边的登记(只读取它的数据库)。
 接管后、重启前它没有带上 aca 的 hook:状态只能靠读屏幕,没有「未读」。重启一次(aca restart <id>,对话继续)后就完整了。
 agent-deck 启动的例外:它自己的 hook 仍在上报,「未读」借用它的记录,不用等重启。
+
+在 Rex 里，选中手动启动了 agent 的窗格并按 A，或运行 ACA_BACKEND=rex aca adopt block:<完整 ID>。
+ACA 只接管能识别的 agent。aca release <id> 让它继续独立运行。停止该 agent 后，原 shell 和旁边的分屏会保留。
 
 Tern 后端(ACA_BACKEND=tern)下接管的是格子:在 shell 格子里手敲的 agent,或 Tern 直接开着 agent 的格子。写格子 id
 (tern inspect 里的 block id)或标签页名;没起名的标签页按第一个格子的 id 列出。Tern 不给格子打标记,接管记在 aca 自己的
@@ -327,6 +330,10 @@ and id as registered there (its database is only read).
 After adopting and before a restart it carries no aca hooks: state comes from the screen alone, and there is no
 \"finished, unread\". Restart once (aca restart <id>, the conversation continues) and it's complete.
 agent-deck's are the exception: its own hooks still report, and \"finished, unread\" comes from its records, no restart.
+
+In Rex, select the block and press A or run ACA_BACKEND=rex aca adopt block:<full ID>.
+ACA requires a recognized agent. Use aca release <id> to leave it running independently. Stopping the adopted agent
+keeps its original shell and neighboring splits open.
 
 Under the Tern backend (ACA_BACKEND=tern) it adopts blocks: an agent typed into a shell block, or a block Tern opened with
 the agent. Name the block id (as tern inspect gives it) or the tab's name; a tab with no name is listed by its first

@@ -48,6 +48,17 @@ aca new claude --task 9 --no-watch       # 改交给新会话,取消盯单
 aca new codex . --backend rex -g app
 ```
 
+在 tmux、Tern 或 Rex 中执行 `aca ls --json`，每个会话的 `backend` 和 `pane` 都指向它所在的后端和窗格。可以从任一后端按会话 ID 执行 `show`、`screen`、`send`、`answer`、`restart`、`stop` 和 `history add`。例如，在 tmux 中运行 `aca restart <id>`，正在 Rex 里运行的会话会在原窗格中重启。
+
+Rex 服务失联或窗格归属冲突时，列表显示 `state: "unknown"`，ACA 暂停对该会话的操作。检查 Rex 服务和 `REX_SERVER` 后重试。对仍在其他后端运行的会话执行 `aca start <id>` 会提示它当前所在的位置。
+
+在 `aca ui` 里，同一个工作区的已登记会话共用一份列表。普通终端仍遵循当前总览的可见范围。按 `F` 后用 `r`、`t`、`m` 筛选 Rex、Tern、tmux，按 `Esc` 清除筛选。
+
+- **进入**　按 `Enter` 跳到会话所在的后端。在 Rex 常驻总览里进入 tmux 时，ACA 会新建或复用专用的 Rex 查看窗格，按 `Ctrl+Q` 返回总览。从其他终端跳到 Rex 时，请只连接一个 Rex.app 客户端，并开启 Remote Control。
+- **新建**　按 `n` 或 `N` 打开新建框，按 `Ctrl+B` 在三个后端之间切换。默认使用当前总览所在的后端。
+- **迁移**　选中已登记会话，按 `B`，用 `Tab` 选择目标，再按 `y` 确认。运行中的会话需要空闲且有可恢复的对话。ACA 在目标后端恢复对话，保留原会话 ID。命令行可用 `ACA_BACKEND=rex aca start --take <id>` 迁入 Rex。
+- **接管**　在 Rex 总览里选中手动启动了受支持 agent 的普通窗格，按 `A` 核对识别结果，按 `y` 登记。用 `aca release <id>` 解除接管，agent 会继续运行。停止接管的 agent 会保留启动它的 shell。
+
 Rex 直接启动 ACA 的运行进程，无需等待 shell 提示符或粘贴命令。回到 ACA 总览，选中一行后按 `d`、`y` 确认。
 
 | 选中项 | `d` 删除 | `D` 停止 |

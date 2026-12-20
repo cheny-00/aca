@@ -488,7 +488,7 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
             return Ok(());
         }
         if let [one] = hits.as_slice() {
-            match host::current().direct_open(one) {
+            match host::navigation::direct(host::current(), one) {
                 host::DirectOpen::Handled => return Ok(()),
                 host::DirectOpen::Returned => filter.clear(), // back from detach, show the full list
                 host::DirectOpen::Fallback => {}

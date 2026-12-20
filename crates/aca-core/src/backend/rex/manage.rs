@@ -1,13 +1,18 @@
 //! Only a full block ID can authorize closing a terminal. A window can hold unrelated splits.
 use super::{Processes, alive, group, lua, marks, read_world, resident};
-use crate::{paths::Res, tr};
+use crate::{
+    paths::Res,
+    proc,
+    runtime::{self, BackendState},
+    t, tr,
+};
 use serde_json::json;
 
 /// A caller outside Rex may use the default socket while the resident UI
 /// records the same socket as an explicit unix:// URI.
-pub(crate) fn on_server(m: &crate::runtime::BackendState) -> Res<bool> {
+pub fn endpoint() -> Res<Option<String>> {
     let mut endpoint = resident::endpoint();
-    if m.server.is_some() && endpoint.is_none() {
+    if endpoint.is_none() {
         let out = lua(
             r#"
 for _, l in ipairs(each((rex.call("server.status") or {}).listeners)) do
@@ -18,7 +23,7 @@ end
         )?;
         endpoint = serde_json::from_str::<String>(&out).ok().map(|s| resident::normalize(&s));
     }
-    Ok(resident::local_runner(m, endpoint.as_deref()))
+    Ok(endpoint)
 }
 
 fn close(session: &str, block: &str) -> Res<()> {
@@ -60,15 +65,81 @@ pub(crate) fn idle(procs: &Processes) -> bool {
     }
 }
 
+/// Both the list and action-time checks accept equivalent spellings of the
+/// current socket. A runner and an adopted process cannot own the same block.
+pub fn normalize_mark(mark: &mut BackendState, server: Option<&str>) -> bool {
+    if !resident::local_runner(mark, server) || mark.agent_pid.is_some() && mark.runner_pid.is_some() {
+        return false;
+    }
+    mark.server = server.map(str::to_owned);
+    true
+}
+
+/// Rex does not own the shell that launched an adopted process.
+pub fn adoption_ended(mark: &BackendState) -> bool {
+    mark.kind == super::KIND && mark.runner_pid.is_none() && mark.agent_pid.is_some_and(|pid| !alive(pid))
+}
+
+pub(crate) fn adopted_in(procs: &Processes, agent: u32) -> bool {
+    if agent <= 1 || !alive(agent) {
+        return false;
+    }
+    let Some(root) = &procs.child else { return false };
+    let kids = proc::fg_kids();
+    proc::agent_at(&kids, root.pid).is_some_and(|(_, pid)| pid == agent)
+        && (root.pid == agent
+            || procs
+                .foreground
+                .as_ref()
+                .is_some_and(|fg| fg.pid == agent || proc::agent_at(&kids, fg.pid).is_some_and(|(_, pid)| pid == agent)))
+}
+
+pub(super) fn adopt(window: &str, block: &str, id: &str, agent: u32) -> Res<()> {
+    let world = read_world(false)?;
+    if resident::exact(&world, block)?.window != window
+        || marks().iter().any(|(_, b)| b.pane == block)
+        || !process(&world, block).is_some_and(|p| adopted_in(p, agent))
+    {
+        return Err(t!("Rex 窗格或进程已变化，无法接管", "the Rex block or agent has changed").into());
+    }
+    let mark = BackendState { kind: super::KIND.into(), pane: block.into(), runner_pid: None, agent_pid: Some(agent), server: endpoint()? };
+    runtime::try_update(id, |r| r.backend = Some(mark)).map(drop)
+}
+
+pub(super) fn detach(block: &str) -> Res<()> {
+    let owners = marks();
+    let mut claims = owners.iter().filter(|(_, b)| b.pane == block);
+    let Some((id, mark)) = claims.next() else { return Ok(()) };
+    if claims.next().is_some()
+        || mark.runner_pid.is_some()
+        || mark.agent_pid.is_none()
+        || !resident::local_runner(mark, endpoint()?.as_deref())
+    {
+        return Err(t!("只能移出手动接管的 Rex 会话", "only adopted Rex sessions can be released").into());
+    }
+    runtime::try_update_with(id, |r| {
+        if r.backend.as_ref() != Some(mark) {
+            return Err(t!("接管记录已变化", "adoption record changed").into());
+        }
+        r.backend = None;
+        Ok(())
+    })
+    .map(drop)
+}
+
 pub(super) fn release(id: &str, window: &str, block: &str) -> Res<()> {
+    if runtime::try_load(id)?.backend.as_ref().is_some_and(|b| b.kind == super::KIND && b.pane == block && adoption_ended(b)) {
+        // The adopted process is gone. Never reclaim its host shell.
+        return Ok(());
+    }
     let world = read_world(false)?;
     let Some((session, actual)) = group::holder(&world, block) else { return Ok(()) };
+    let endpoint = endpoint()?;
     let owners = marks();
     let mut claims = owners.iter().filter(|(_, m)| m.pane == block);
-    let valid = claims
-        .next()
-        .is_some_and(|(owner, m)| owner == id && on_server(m).unwrap_or(false) && !m.runner_pid.or(m.agent_pid).is_some_and(alive))
-        && claims.next().is_none();
+    let valid = claims.next().is_some_and(|(owner, m)| {
+        owner == id && super::resident::local_runner(m, endpoint.as_deref()) && !m.runner_pid.or(m.agent_pid).is_some_and(alive)
+    }) && claims.next().is_none();
     if !valid || actual != window || !process(&world, block).is_some_and(idle) {
         return Err(tr!("无法确认 {id} 的 Rex 窗格已停止", "cannot verify that the Rex block for {id} has stopped"));
     }

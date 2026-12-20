@@ -31,6 +31,7 @@ use regex::Regex;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
+    Unavailable,
     Ask,
     Running,
     Unread,
@@ -322,10 +323,15 @@ pub struct Entry(Option<Box<dyn Visit>>);
 /// Only for a terminal outside tmux (`Here::Outside`, which is how its callers choose it): inside, the same `go` would switch
 /// the client there and then
 pub fn prepare(name: &str) -> Entry {
+    prepare_on(backend::current_kind(), name)
+}
+
+pub(crate) fn prepare_on(kind: backend::Kind, name: &str) -> Entry {
+    let b = backend::of(kind);
     thread::scope(|s| {
-        s.spawn(|| backend::get().ensure_keys(&aca_core::plugin::hotkey_binds));
+        s.spawn(|| b.ensure_keys(&aca_core::plugin::hotkey_binds));
         let to = Target { session: name, pane: None };
-        match backend::get().go(&to, &Viewer { trail: true, ..Viewer::default() }) {
+        match b.go(&to, &Viewer { trail: true, ..Viewer::default() }) {
             Ok(Going::Foreground(v)) => Entry(Some(v)),
             _ => Entry(None),
         }
@@ -737,7 +743,7 @@ fn state_of(st: status::State) -> State {
         status::State::Ask => State::Ask,
         status::State::Unread => State::Unread,
         status::State::Idle => State::Idle,
-        status::State::Error => State::Error,
+        status::State::Error | status::State::Unknown => State::Error,
         status::State::Exited => State::Dead,
         status::State::Stopped => State::Stopped,
     }
@@ -962,8 +968,7 @@ fn was_captured(captured: &[bool], i: usize) -> bool {
 fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview: Option<&(backend::Kind, String)>) -> Snapshot {
     let now = paths::now();
     let cfg = aca_core::config::load();
-    let Ok(mut sessions) = store.sessions(false) else { return Snapshot::default() };
-    crate::host::current().filter_sessions(&mut sessions);
+    let Ok(sessions) = store.sessions(false) else { return Snapshot::default() };
     let groups = store.groups().unwrap_or_default();
     let routers = store.routers().unwrap_or_default();
     let hidden_filter: Option<crate::host::HiddenFilter<'_>> = (!store.is_owner()).then(|| {
@@ -971,8 +976,9 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
         let raw = store.raw_session_ids(true).unwrap_or_default();
         crate::host::HiddenFilter { visible, raw }
     });
-    let managed = crate::host::current().managed_backends();
-    let (per_backend, kids) = thread::scope(|s| {
+    let inventory = crate::host::inventory::Inventory::new(&sessions);
+    let managed = inventory.backends();
+    let (mut per_backend, kids) = thread::scope(|s| {
         let kids_handle = s.spawn(proc::fg_kids);
         let handles: Vec<_> = managed
             .iter()
@@ -986,7 +992,8 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
         (per, kids_handle.join().unwrap_or_default())
     });
     let by_id: HashMap<&str, &store::Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
-    let healthy = per_backend.len() == managed.len();
+    let unavailable = inventory.reconcile(&mut per_backend);
+    let healthy = per_backend.len() == managed.len() && unavailable.is_empty();
     let screens_per_backend: Vec<(Vec<Vec<String>>, Vec<bool>)> = thread::scope(|s| {
         let cap_handles: Vec<_> = per_backend
             .iter()
@@ -1062,6 +1069,10 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
     let homes = homes_of(&panes, &kids);
     let home_of = |pid: u32, a: Agent| homes.get(&(pid, a)).cloned().flatten();
     let mut out = build(Inputs { now, cfg, sessions, groups, panes, pane_kinds, screens, captured, attached, kids }, &status::load, &home_of);
+    for row in out.iter_mut().filter(|row| unavailable.contains(&row.deck_id)) {
+        row.state = State::Unavailable;
+        row.screen_stale = true;
+    }
     // Mark rows whose group is effectively private (directly or via a private ancestor)
     if let Ok(policy) = store.visibility_policy() {
         for s in &mut out {
@@ -1077,7 +1088,7 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
     // are read only for what's newly written. Scheduled messages in the inbox are there even while it's stopped (if it isn't up
     // when one is due, it's delivered once it is)
     if schedules {
-        let open = |s: &Session| !matches!(s.state, State::Dead | State::Stopped | State::Crashed | State::Exited);
+        let open = |s: &Session| !matches!(s.state, State::Unavailable | State::Dead | State::Stopped | State::Crashed | State::Exited);
         for s in out.iter_mut().filter(|s| s.sub.is_none() && !s.deck_id.is_empty()) {
             let mut due = if open(s) { aca_core::schedule::due(&status::load(&s.deck_id), now) } else { vec![] };
             due.extend(aca_core::inbox::scheduled_as_due(&s.deck_id));

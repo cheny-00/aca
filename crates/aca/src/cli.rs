@@ -2707,20 +2707,25 @@ fn run(mut a: Args) -> Res<i32> {
                 eprintln!("{}", tr!("已创建,但开场消息未发送:{e}", "created, but the first message wasn't sent: {e}"));
             }
             if json_out {
-                println!("{}", serde_json::to_string(&status::one(&cfg, &s, false)).unwrap());
+                println!("{}", serde_json::to_string(&status::one_local(&cfg, &s, false)?).unwrap());
             } else {
                 println!("{}", s.id);
             }
         }
         "ls" => {
-            let (mut rows, panes) = status::collect_placed(&store, &cfg, !a.flag("--no-screen"))?;
+            let (mut rows, places) = status::collect_local(&store, &cfg, !a.flag("--no-screen"))?;
             let reads = aca_tui::jump::reads();
             if a.flag("--attention") {
                 aca_tui::jump::by_attention(&mut rows, &reads);
             }
             // Every session is in hand here: note which are running, for `aca restore` after a restart
-            if store.is_owner() {
-                aca_core::boot::note(&rows);
+            if store.is_owner() && rows.iter().all(|r| r.state != status::State::Unknown) {
+                let local = rows
+                    .iter()
+                    .filter(|r| places.get(&r.id).is_some_and(|(k, _)| k == backend::current_kind()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                aca_core::boot::note(&local);
             }
             let group = a.opt("-g")?;
             if let Some(group) = &group {
@@ -2741,8 +2746,8 @@ fn run(mut a: Args) -> Res<i32> {
                 }
             }
             if json_out {
-                let mut listed = aca_tui::jump::list(&rows, &panes, &reads);
-                aca_tui::jump::with_keys(&mut listed, &panes);
+                let mut listed = aca_tui::jump::list(&rows, &places, &reads);
+                aca_tui::jump::with_keys(&mut listed, &places.panes_on(backend::current_kind()));
                 println!("{}", serde_json::to_string(&listed).unwrap());
             } else if !print::rows(&cfg, &store, &rows) {
                 print_rows(&rows);
@@ -2752,7 +2757,7 @@ fn run(mut a: Args) -> Res<i32> {
             // Internal output for plugins/router/router.sh.
             let summary = a.flag("--summary");
             let s = store.get(&a.id()?)?;
-            let (mut row, r) = (status::one(&cfg, &s, true), runtime::load(&s.id));
+            let (mut row, r) = (status::one_local(&cfg, &s, true)?, runtime::load(&s.id));
             status::with_context(&cfg, std::slice::from_mut(&mut row));
             if summary {
                 let context = row.context.map(|c| format!("  {}", c.said())).unwrap_or_default();
@@ -3033,9 +3038,9 @@ fn run(mut a: Args) -> Res<i32> {
                 Some(reply) => println!("{}", answer::answer(&store, &cfg, &key, &reply)?),
                 None => {
                     let s = store.get(&key)?;
-                    match status::one(&cfg, &s, true).state {
+                    match status::one_local(&cfg, &s, true)?.state {
                         status::State::Ask => {
-                            let screen = backend::find(&s.id).map(|p| backend::capture(&p.pane)).unwrap_or_default();
+                            let screen = session::locate_live(&s.id)?.map(|(k, p)| backend::capture_in(k, &p.pane)).unwrap_or_default();
                             println!("{}", answer::show(&s, &runtime::load(&s.id), &screen))
                         }
                         _ => println!("{}", tr!("{} 当前未在等待确认", "{} isn't waiting for a confirmation", s.id)),
@@ -3089,11 +3094,11 @@ fn run(mut a: Args) -> Res<i32> {
             };
             let s = store.get(&a.next(ID)?)?;
             // Stopped or exited, the pane is kept (dead) with tmux's own note on it: that's not the session's screen
-            let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else {
+            let Some((kind, p)) = session::locate_live(&s.id)? else {
                 eprintln!("{}", tr!("{} 未在运行:没有可显示的屏幕", "{} isn't running: there's no screen to show", s.id));
                 return Ok(1);
             };
-            let lines = backend::capture(&p.pane);
+            let lines = backend::capture_in(kind, &p.pane);
             lines[lines.len().saturating_sub(n)..].iter().for_each(|l| println!("{l}"));
         }
         "seen" => session::seen(&store, &a.next(ID)?)?,

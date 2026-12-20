@@ -117,6 +117,7 @@ impl World {
 /// What `kind` calls what's adopted, and its panes: for messages
 pub fn host_of(kind: backend::Kind) -> (&'static str, &'static str) {
     match kind {
+        backend::Kind::Rex => (t!("Rex 标签页", "Rex tab"), t!("窗格", "block")),
         backend::Kind::Tern => (t!("Tern 标签页", "Tern tab"), t!("格子", "block")),
         _ => (t!("tmux 会话", "tmux session"), t!("窗格", "pane")),
     }
@@ -139,7 +140,7 @@ fn locate_on<'a>(kind: backend::Kind, panes: &'a [Pane], target: &str) -> Res<(&
     if let Some(p) = panes.iter().find(|p| p.pane == target && !target.is_empty()) {
         return Ok((&p.sid, Some(p)));
     }
-    if target.starts_with('%') {
+    if target.starts_with('%') || kind == backend::Kind::Rex && target.starts_with("block:") {
         return Err(tr!("没有{part} {target}", "no {part} {target}"));
     }
     let exact = panes.iter().find(|p| p.sid == target || (!p.session.is_empty() && p.session == target));
@@ -325,6 +326,9 @@ fn plan_in(store: &Store, cfg: &Config, kind: backend::Kind, w: &World, target: 
         return Err(tr!("{} {} 中的程序已退出,无法接管", "the program in {} {} has exited; nothing to adopt", host_of(kind).1, pane.pane));
     }
     let running = found(pane);
+    if kind == backend::Kind::Rex && running.is_none() {
+        return Err(t!("未在该 Rex 窗格中识别到可接管的 agent", "no recognizable agent in this Rex block").into());
+    }
     let mut notes = vec![];
     let (tool, given) = match opts.spec.split_once(':') {
         Some((t, a)) => (t.to_string(), Some(a)),

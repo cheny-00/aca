@@ -31,7 +31,7 @@ pub(super) fn endpoint() -> EndpointKey {
     EndpointKey::new(Kind::Rex, resident::endpoint().as_deref(), None)
 }
 
-fn file(key: &EndpointKey, name: &str) -> PathBuf {
+pub(super) fn file(key: &EndpointKey, name: &str) -> PathBuf {
     key.state_root.join("rex-tui").join(format!("{}-{name}.json", key.hash()))
 }
 
@@ -57,7 +57,7 @@ pub(super) fn enter(temporary: bool) -> HomeGuard {
     HomeGuard::non_resident()
 }
 
-fn read(key: &EndpointKey, name: &str) -> Option<Value> {
+pub(super) fn read(key: &EndpointKey, name: &str) -> Option<Value> {
     serde_json::from_slice(&fs::read(file(key, name)).ok()?).ok()
 }
 
@@ -151,6 +151,12 @@ pub(super) fn open(req: &OpenRequest<'_>, effects: &mut OpenEffects) -> Res<()> 
         let name = k.as_str();
         return Err(tr!("请在 {name} 中进入这个会话", "open this session in {name}"));
     }
+    let (client, home) = source()?;
+    display(req, effects, &client, &home)
+}
+
+/// The Lua caller identifies the only app that may be switched from this home.
+pub(super) fn source() -> Res<(String, String)> {
     let key = endpoint();
     let home = std::env::var("REX_BLOCK").unwrap_or_default();
     let viewer = read(&key, "viewer").unwrap_or_default();
@@ -159,9 +165,27 @@ pub(super) fn open(req: &OpenRequest<'_>, effects: &mut OpenEffects) -> Res<()> 
     if client.is_empty() || viewer["instance"] != marker["instance"] || viewer["pane"] != home || marker["pane"] != home {
         return Err(t!("请在 Rex 按 Ctrl+Q 关联当前窗口", "press Ctrl+Q in Rex to identify this window").into());
     }
+    Ok((client.to_owned(), home))
+}
+
+/// A caller in another terminal has no Rex client id. Never broadcast a switch.
+pub(crate) fn open_external(req: &OpenRequest<'_>, effects: &mut OpenEffects) -> Res<()> {
     let world = rex::read_world(true)?;
-    let here = resident::exact(&world, &home)?;
-    resident::exclusive(&world, client, &here.session)?;
+    let mut apps = world.clients.iter().filter(|a| a.connection_state == "connected");
+    let app = apps.next().ok_or(t!("请先连接 Rex.app", "connect Rex.app first"))?;
+    if apps.next().is_some() {
+        return Err(t!("多个 Rex 客户端在线，请从目标窗口的总览进入", "multiple Rex clients connected, use the intended overview").into());
+    }
+    display(req, effects, &app.client_id, "")
+}
+
+fn display(req: &OpenRequest<'_>, effects: &mut OpenEffects, client: &str, home: &str) -> Res<()> {
+    let world = rex::read_world(true)?;
+    if !home.is_empty() {
+        let here = resident::exact(&world, home)?;
+        resident::exclusive(&world, client, &here.session)?;
+    }
+    let server = rex::manage::endpoint()?;
     let state = req.reg_id.map(runtime::try_load).transpose()?;
     let live = state.as_ref().and_then(|r| r.backend.as_ref());
     let block = req
@@ -175,7 +199,7 @@ pub(super) fn open(req: &OpenRequest<'_>, effects: &mut OpenEffects) -> Res<()> 
     let mut viewport = Viewport::new(client);
     let pending = if let (Some(id), Some(run)) = (req.reg_id, &state) {
         let b = live
-            .filter(|b| resident::local_runner(b, key.server.as_deref()) && b.runner_pid.or(b.agent_pid).is_some_and(rex::alive))
+            .filter(|b| resident::local_runner(b, server.as_deref()) && b.runner_pid.or(b.agent_pid).is_some_and(rex::alive))
             .ok_or_else(|| tr!("会话运行位置已变化，请刷新", "session location changed, refresh the list"))?;
         let agent = resident::exact(&world, &b.pane)?;
         // T opens a separate shell tab in this Rex session. It must never
@@ -185,12 +209,12 @@ pub(super) fn open(req: &OpenRequest<'_>, effects: &mut OpenEffects) -> Res<()> 
             return Err(t!("目标窗格已变化，请刷新", "target block changed, refresh the list").into());
         }
         let session = SessionRef::parse(id).ok_or_else(|| tr!("无效会话", "invalid session"))?;
-        let loc = Location { session, kind: Kind::Rex, server: key.server.as_deref(), pane: block };
+        let loc = Location { session, kind: Kind::Rex, server: server.as_deref(), pane: block };
         (block == b.pane).then(|| marks::request_from(&mut viewport, loc, run).map(|receipt| (receipt, loc))).transpose()?
     } else {
         None
     };
-    if !resident::show(client, &home, &to)? {
+    if !resident::show(client, home, &to)? {
         effects.flash = Some(t!("无法确认显示状态，保留未读", "display unconfirmed, left unread").into());
         return Ok(());
     }

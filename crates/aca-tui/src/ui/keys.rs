@@ -72,6 +72,12 @@ impl App {
         if matches!(self.confirm, Some(Confirm::Answer { .. })) {
             return self.on_answer_key(k);
         }
+        if k.code == KeyCode::Tab
+            && let Some(Confirm::Hop { from, to, .. }) = &mut self.confirm
+        {
+            *to = crate::host::next_destination(from.kind, *to);
+            return;
+        }
         // Confirm: only y counts, any other key (Enter included) cancels
         if let Some(c) = self.confirm.take() {
             let yes = k.code == KeyCode::Char('y');
@@ -124,7 +130,7 @@ impl App {
                 Confirm::Answer { .. } => {}
                 Confirm::Adopt { t, plan } if yes => self.job = Some(Job::Adopt { t, plan }),
                 Confirm::Adopt { .. } => said = no(t!("未接管", "not adopted")),
-                Confirm::Hop { t, to, .. } if yes => self.job = Some(Job::Hop { t, to }),
+                Confirm::Hop { t, from, to, .. } if yes => self.job = Some(Job::Hop { t, from, to }),
                 Confirm::Hop { .. } => said = no(t!("未切换", "not switched")),
                 Confirm::Note { id, name } if yes => self.note_gone(&id, &name),
                 Confirm::Note { .. } => said = no(t!("未删除", "not deleted")),

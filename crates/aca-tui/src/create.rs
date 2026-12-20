@@ -83,7 +83,7 @@ pub struct Draft {
     pub default_model: Option<ModelChoice>,
     pub model_override: Option<ModelChoice>,
     model_agent: String,
-    /// Target backend for the new session (`^B` toggles between Tern and Tmux); None = default for this environment
+    /// Target backend for the new session (`^B` cycles through the available adapters); None = default for this environment
     pub backend: Option<aca_core::backend::Kind>,
 }
 
@@ -150,7 +150,7 @@ impl Draft {
         }
     }
 
-    /// The backend this draft will launch on (`^B` toggles between Tern and Tmux).
+    /// The backend this draft will launch on (`^B` cycles through the available adapters).
     pub fn effective_backend(&self) -> aca_core::backend::Kind {
         self.backend.unwrap_or_else(crate::data::default_new_backend)
     }
