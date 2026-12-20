@@ -23,7 +23,7 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `a` | From inside a group: to all groups, with those letters showing. `a` again goes back to where you were |
 | `` ` `` | The cursor onto the rail (on a narrow screen it is laid over the left), with each group's letter showing: press one to put the cursor on that group's row, with its router's exchange beside it. Then `Enter` goes in, `o` into its router, `s` says something to it. `` ` `` again goes back |
 | `/` | Filter the list |
-| `O` | Switch between most recently active first (default) and manual order within groups. In manual order, use `Shift+↑` / `Shift+↓` to move sessions. The choice is saved. |
+| `O` | Switch between manual order (default) and most recently active first. Use `Shift+↑` / `Shift+↓` in manual order. The choice is saved |
 | `z` | Read its output full screen, without going in |
 | `x` | What it changed: the git diff of the directory it is working in |
 | `Z` | The conversation record, turn by turn: what it ran, what it changed, what each turn cost |
@@ -33,8 +33,9 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `H` | Hand off: a new session, with any tool or account, picks up where this one is |
 | `X` | Switch accounts when this one runs out of quota. A Claude router starts a new shift on the new account |
 | `r` / `R` / `D` | Rename / restart / stop |
-| `d` | Delete; on a group, the group with its sessions. Deleted things stay in the trash for a day; `Ctrl+Z` undoes |
-| `b` | Trash: what you deleted in the last day (sessions, groups, notes), `⏎` brings it back; `v` selects several to bring back or delete together |
+| `d` | Confirm moving to History. On a group this affects the group. `Ctrl+Z` undoes it |
+| `w` / `b` | [Recent and History](many-sessions.md). `F` searches groups, `W` locates one, `;` opens launch and reference actions |
+| `h` / `l` | Fold or expand groups and parent sessions. `-` folds dispatched sessions and `+` expands all |
 | `m` / `p` | Move to another group / pin to the top |
 | `v` `V` | Select several (as in yazi): `v` then move to stretch a range (`Esc` ends it), `V` stretches one that unselects, `Space` selects one; then `d` `D` `R` `m` `u` `p` `Q` act on all of them, `Ctrl+Z` undoes the batch in one step |
 | `h` | Onto the rail down the left, to pick a group to show, or all of them (under 130 columns it is laid over the left) |

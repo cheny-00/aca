@@ -164,6 +164,10 @@ impl App {
         }
         if self.filtering {
             match k.code {
+                KeyCode::Tab if self.insert_to.is_none() => {
+                    self.filtering = false;
+                    return self.search_finder(None);
+                }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => self.filter.push(c),
                 KeyCode::Backspace => {
                     self.filter.pop();
@@ -209,6 +213,15 @@ impl App {
         }
         if let Some(p) = self.pending.take() {
             return self.on_pending_key(p, k);
+        }
+        if !self.filter.is_empty()
+            && self.insert_to.is_none()
+            && !self.on_rail()
+            && !self.off_list()
+            && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let KeyCode::Char(c @ (';' | 'R' | 'X' | 'H' | 'W' | 'F' | 'c')) = k.code
+        {
+            return self.search_finder(Some(c));
         }
         if self.history.hit().is_some() && !self.on_rail() && !self.off_list() {
             if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
@@ -263,7 +276,7 @@ impl App {
         // Ctrl+letter means only what's listed below (^Z ^S ^G ^L ^N ^R ^E); any other does nothing rather than act as the bare
         // letter: tmux's prefix key Ctrl+B pressed here, where no tmux is in between (the interface opened straight in the terminal,
         // or in a tmux popup), would open History
-        if ctrl && matches!(k.code, KeyCode::Char(c) if !"zsglnre".contains(c)) {
+        if ctrl && matches!(k.code, KeyCode::Char(c) if !"zsglnrew".contains(c)) {
             return;
         }
         // Picking for `aca ui --ref`: only the keys for finding a session and taking it. The key that opened it, held a moment, repeats
@@ -308,6 +321,8 @@ impl App {
             KeyCode::Char('`') => self.pick_row(),
             KeyCode::Char('T') => self.window_here(),
             KeyCode::Char('y') => self.open_yazi(),
+            KeyCode::Esc if self.recall.back.is_some() => self.return_finder(),
+            KeyCode::Esc if self.tree.peek.is_some() => self.end_peek(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
                 self.rebuild();
@@ -345,7 +360,11 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.move_by(10_000),
             KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => self.enter_with_note(),
             KeyCode::Enter => self.enter(),
-            KeyCode::Char('i') => self.jump_waiting(),
+            KeyCode::Char('i') => {
+                if !self.peek_waiting() {
+                    self.jump_waiting()
+                }
+            }
             // What's typed lands the highlight on a match: the cursor is in the list from here on
             KeyCode::Char('/') => {
                 self.rail = None;
@@ -354,7 +373,10 @@ impl App {
                 }
                 self.filtering = true
             }
-            KeyCode::Char('w') => self.cycle_scope(),
+            KeyCode::Char('w') if ctrl || self.insert_to.is_some() => self.cycle_scope(),
+            KeyCode::Char('w') => self.open_recent(),
+            KeyCode::Char('-') => self.fold_all(true),
+            KeyCode::Char('+') => self.fold_all(false),
             KeyCode::Char('O') => self.toggle_session_order(),
             // Inside a group: its next page (its notes, then its tasks). All groups has one page
             KeyCode::Tab if self.group.is_some() && self.insert_to.is_none() => self.flip_page(),
@@ -467,7 +489,7 @@ impl App {
             return;
         }
         if let Some(page) = &mut self.history.page {
-            if page.filter_menu.is_some() {
+            if page.filter_menu.is_some() || page.finder.groups.is_some() || self.recall.dialog.is_some() {
                 return;
             }
             let pos = ratatui::layout::Position::new(m.column, m.row);
@@ -477,7 +499,12 @@ impl App {
                 MouseEventKind::ScrollUp => page.step(-1),
                 MouseEventKind::ScrollDown => page.step(1),
                 MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left) => {
-                    page.click_at(m.column, m.row);
+                    if let Some((_, code)) = page.finder.chips.iter().find(|(area, _)| area.contains(pos)) {
+                        let key = KeyEvent::new(*code, KeyModifiers::NONE);
+                        self.on_history_key(key);
+                    } else {
+                        page.click_at(m.column, m.row);
+                    }
                 }
                 _ => {}
             }

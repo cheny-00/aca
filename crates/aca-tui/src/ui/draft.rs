@@ -114,7 +114,8 @@ impl App {
     /// then is IME suggestions or a paste, not Moshi typing on your behalf
     pub fn typing(&self) -> bool {
         self.filtering
-            || self.history.page.as_ref().is_some_and(|p| p.typing)
+            || self.history.page.as_ref().is_some_and(|p| p.typing || p.finder.groups.is_some())
+            || self.recall.typing()
             || self.new_draft.is_some()
             || self.prompt.is_some()
             || self.term_on.is_some()

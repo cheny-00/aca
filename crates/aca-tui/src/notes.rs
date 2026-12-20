@@ -125,6 +125,17 @@ impl Notes {
         self.map.iter().filter_map(|(k, t)| Some((group_of(k)?.to_string(), t.clone()))).collect()
     }
 
+    /// Append a reference without replacing a draft edited on another client.
+    pub(crate) fn append(&mut self, key: &str, text: &str) -> std::io::Result<()> {
+        self.reload();
+        let draft = self.map.entry(key.to_owned()).or_default();
+        if !draft.is_empty() && !draft.ends_with('\n') {
+            draft.push('\n');
+        }
+        draft.push_str(text);
+        self.save()
+    }
+
     /// Save a note; nothing but whitespace = delete it
     pub fn set(&mut self, key: &str, text: &str) -> std::io::Result<()> {
         self.reload();

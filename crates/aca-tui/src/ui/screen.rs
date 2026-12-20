@@ -15,10 +15,11 @@ fn chip_text(app: &App) -> String {
     format!(" {} ", clip(&label, 14).trim_end())
 }
 
-/// What the list lists, as the cells of the top row: the two scopes with their counts, the current one lit; while `0` lists
-/// every session a third cell 「所有 N」 (every N) is the lit one. A state picked in F stands in for them all (it lists that
-/// state whatever the scope), and so does a search. `all` false keeps only the lit cell (narrow)
-fn scope_cells(app: &App, all: bool) -> Vec<Span<'static>> {
+/// The usual open list needs no label. Show the active search or filters only.
+fn scope_cells(app: &App) -> Vec<Span<'static>> {
+    if app.off_list() {
+        return vec![];
+    }
     let on = theme::accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
     if !app.filter.is_empty() || app.filtering {
         let cursor = if app.filtering { "▏" } else { "" };
@@ -27,30 +28,22 @@ fn scope_cells(app: &App, all: bool) -> Vec<Span<'static>> {
             Span::styled(format!("{}{cursor}", app.filter), Style::new().add_modifier(Modifier::BOLD)),
         ];
     }
-    let every = app.status == Some(Pick::Every);
-    if let Some(p) = app.status.filter(|_| !every) {
-        let (icons, name) = pick_look(p);
-        let mut v = vec![Span::styled(t!("仅 ", "only "), on)];
-        v.extend(icons.into_iter().map(|(ic, st)| Span::styled(ic, st)));
-        v.push(Span::styled(format!(" {name} {}", app.status_count(p)), on));
-        if let Some(bf) = app.backend_filter {
-            v.push(Span::raw("   "));
-            v.push(Span::styled(tr!("仅 {}", "only {}", bf.as_str()), on));
+    let mut v = match app.status {
+        Some(Pick::Every) => crate::kit::tab(t!("所有", "Every"), app.status_count(Pick::Every), true),
+        Some(p) => {
+            let (icons, name) = pick_look(p);
+            let mut v = vec![Span::styled(t!("仅 ", "only "), on)];
+            v.extend(icons.into_iter().map(|(ic, st)| Span::styled(ic, st)));
+            v.push(Span::styled(format!(" {name} {}", app.status_count(p)), on));
+            if let Some(bf) = app.backend_filter {
+                v.push(Span::raw("   "));
+                v.push(Span::styled(tr!("仅 {}", "only {}", bf.as_str()), on));
+            }
+            return v;
         }
-        return v;
-    }
-    let mut cells: Vec<(&str, usize, bool)> =
-        Scope::ALL.iter().map(|&s| (s.name(), app.scope_count(s), !every && s == app.scope)).collect();
-    if every {
-        cells.push((t!("所有", "Every"), app.status_count(Pick::Every), true));
-    }
-    let mut v = vec![];
-    for (name, n, lit) in cells.into_iter().filter(|c| all || c.2) {
-        if !v.is_empty() {
-            v.push(Span::raw("   "));
-        }
-        v.extend(crate::kit::tab(name, n, lit));
-    }
+        None if app.scope != Scope::Open => crate::kit::tab(app.scope.name(), app.scope_count(app.scope), true),
+        None => vec![],
+    };
     if let Some(bf) = app.backend_filter {
         if !v.is_empty() {
             v.push(Span::raw("   "));
@@ -85,11 +78,8 @@ fn plugin_cell(app: &App, long: bool) -> Vec<Span<'static>> {
     v
 }
 
-/// The top row beside a rail, over the middle column: what the list lists (`scope_cells`) and the number being typed, then a
-/// faint rule to the column's right edge, broken plugins at its end. No tag for the group and no count per state: the rail
-/// says both. The workspace's name leads the row when more than one is in use. Inside a group the left names its pages
-/// (`page_cells`), so what's listed is written at the right end, and only on the sessions page; a search is typed at the
-/// left there too. When narrow, shorten the plugins' cell first, then keep only the lit cell
+/// With the rail visible, leave the default header as a rule. Group pages stay on
+/// the left, active filters move to the right, and searches are always on the left.
 pub(super) fn mid_bar(app: &App, w: usize) -> Line<'static> {
     // One cell in: the cells start under the list's two-digit numbers
     let lead = match app.lone_space() {
@@ -99,23 +89,23 @@ pub(super) fn mid_bar(app: &App, w: usize) -> Line<'static> {
     let searching = !app.filter.is_empty() || app.filtering;
     let at_end = app.group.is_some() && !searching;
     let wid = |v: &[Span]| v.iter().map(|s| s.content.width()).sum::<usize>();
-    // Inside a group the left names its pages; which sessions are listed is said only on the sessions page
-    let pages = [lead.clone(), page_cells(app), typed_number(app, 2)].concat();
-    let mut best = None;
-    for (all, long) in [(true, true), (true, false), (false, false)] {
-        let cells = if app.off_list() { vec![] } else { scope_cells(app, all) };
-        let plugins = plugin_cell(app, long);
-        let (left, right) = match at_end {
-            true if plugins.is_empty() || cells.is_empty() => (pages.clone(), [cells, plugins].concat()),
-            true => (pages.clone(), [cells, vec![Span::raw("   ")], plugins].concat()),
-            false => ([lead.clone(), cells, typed_number(app, 2)].concat(), plugins),
-        };
-        if wid(&left) + 2 + wid(&right) < w || (!all && !long) {
-            best = Some((left, right));
-            break;
+    let cells = scope_cells(app);
+    let (mut left, mut right) = if at_end {
+        ([lead.clone(), page_cells(app), typed_number(app, 2)].concat(), cells)
+    } else {
+        let digits = typed_number(app, if cells.is_empty() { 0 } else { 2 });
+        ([lead.clone(), cells, digits].concat(), vec![])
+    };
+    let mut plugins = plugin_cell(app, true);
+    if !plugins.is_empty() {
+        if !right.is_empty() {
+            right.push(Span::raw("   "));
         }
+        if wid(&left) + 2 + wid(&right) + wid(&plugins) >= w {
+            plugins = plugin_cell(app, false);
+        }
+        right.extend(plugins);
     }
-    let (mut left, right) = best.unwrap_or_default();
     // Nothing written at the left: the rule starts under the list's numbers. What's at the right ends a cell short of the
     // edge, where the rows' times end when the titles fill the column
     let before = usize::from(wid(&left) > wid(&lead));
@@ -130,8 +120,8 @@ pub(super) fn mid_bar(app: &App, w: usize) -> Line<'static> {
     Line::from(left)
 }
 
-/// Top bar: left is what you're looking at (accent-colored tag + the two scopes with their counts, the picked state, or the search
-/// term), right is the count per state. When narrow, shorten the counts first (◆1), then keep only the current scope
+/// Without a rail, keep the workspace or group and its active filters on the left.
+/// State counts on the right shorten first when space is tight.
 pub(super) fn top_bar(app: &App, w: usize) -> Line<'static> {
     let chip = vec![Span::styled(chip_text(app), theme::chip()), Span::raw("  ")];
     let extra = typed_number(app, 2);
@@ -194,13 +184,13 @@ pub(super) fn top_bar(app: &App, w: usize) -> Line<'static> {
     // lit scope doesn't fit beside them, the sessions page gives up the pages' names (which sessions are listed matters
     // more there); the notes page keeps them: they say which page this is
     let named = page_cells(app);
+    let cells = scope_cells(app);
     let mut best = None;
-    for (all, long, paged) in [(true, true, true), (true, false, true), (false, false, true), (false, false, false)] {
-        let last = !paged || (named.is_empty() && !all && !long);
+    for (long, paged) in [(true, true), (false, true), (false, false)] {
+        let last = !paged || (named.is_empty() && !long);
         let pages = if paged || app.off_list() { named.clone() } else { vec![] };
-        let cells = if app.off_list() { vec![] } else { scope_cells(app, all) };
         let gap = if pages.is_empty() || cells.is_empty() { vec![] } else { vec![Span::raw("   ")] };
-        let left: Vec<Span> = [chip.clone(), pages, gap, cells, extra.clone()].concat();
+        let left: Vec<Span> = [chip.clone(), pages, gap, cells.clone(), extra.clone()].concat();
         let right = if app.off_list() { plugin_cell(app, long) } else { counts(long) };
         if wid(&left) + 2 + wid(&right) <= w || last {
             best = Some((left, right));
@@ -371,7 +361,7 @@ fn list_items(app: &App, width: usize, desk: bool, jump: Option<(&str, &[Jump])>
     let view: Vec<&Session> = app.view.iter().map(|&i| &app.all[i]).collect();
     // The groups' own letters go on the rail; with none on screen, on their headers
     let keys = if jump.is_some() && !app.rail_on_screen() { app.group_keys() } else { vec![] };
-    let mut rows = list_rows_keyed(&view, app.sectioned(), width, jump, &keys, &app.group_routers(), app.who_width(), desk);
+    let mut rows = list_rows_keyed(&view, app.sectioned(), width, jump, &keys, &app.group_routers(), app.who_width(), desk, &app.tree);
     let mut ticked = vec![false; rows.len()];
     if app.picking() {
         let chosen = app.chosen();
@@ -420,7 +410,11 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         let msg = app.msg.as_ref().filter(|(_, t)| t.elapsed() < app.msg_ttl).map(|(m, _)| m.clone()).or_else(|| app.doing());
         let copy_hint = app.pending.is_some().then(|| pending_bar(app, foot_w));
         history::draw(f, &mut app.history, msg, copy_hint);
-        if let Some(menu) = app.history.page.as_ref().and_then(|p| p.filter_menu.clone()) {
+        if app.recall.dialog.is_some() {
+            modal(f, 66, theme::pal().accent, |w| app.action_lines(w));
+        } else if let Some(p) = app.history.page.as_ref().filter(|p| p.finder.groups.is_some()) {
+            modal(f, 66, theme::pal().accent, |w| p.group_lines(w, full.height.into()));
+        } else if let Some(menu) = app.history.page.as_ref().and_then(|p| p.filter_menu.clone()) {
             modal(f, 56, theme::pal().accent, |w| history::filter_modal(&app.history, &menu, w));
         } else if let Some(o) = app.overlays.last() {
             modal(f, o.width(), theme::pal().accent, |w| o.lines(w));
@@ -559,14 +553,10 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
             t!(" 这一组没有会话", " nothing in this group").into()
         } else if app.hidden == 0 {
             t!(" 没有会话", " no sessions").into()
-        } else if app.scope == Scope::Open && app.scope_count(Scope::Week) > 0 {
-            t!(" 暂无未停止的会话 · w 近 7 天", " nothing open · w 7 days").into()
+        } else if app.scope == Scope::Open {
+            t!(" 暂无未停止的会话 · b 历史", " nothing open · b History").into()
         } else {
-            // Ones stopped over a week ago are only in F's ■
-            match app.scope {
-                Scope::Open => t!(" 暂无未停止的会话 · F 查看已停止的", " nothing open · F shows stopped ones").into(),
-                Scope::Week => t!(" 近 7 天暂无会话 · F 查看已停止的", " nothing in 7 days · F shows stopped ones").into(),
-            }
+            t!(" 近 5 天暂无会话 · b 历史", " nothing in 5 days · b History").into()
         };
         f.render_widget(Paragraph::new(msg).style(dim()), list_area);
         app.on_screen = Some((app.view_mark(), vec![]));
@@ -925,7 +915,8 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
                     ("⏎", t!("恢复启动", "start"), 0),
                     ("r", t!("放回", "restore"), 1),
                     ("Z", t!("只读", "read"), 2),
-                    ("c", t!("复制", "copy"), 2),
+                    (";", t!("操作", "actions"), 1),
+                    ("c", t!("引用", "quote"), 2),
                 ],
                 vec![("b", t!("历史", "History"), 3), ("Esc", t!("清除", "clear"), 0)],
             ],
@@ -937,7 +928,12 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
             Line::styled(t!("正在搜索历史…", "Searching History…"), dim()).centered()
         }
         _ if app.filtering => {
-            menu_bar(&[vec![("⏎", t!("确定", "ok"), 0), ("↑↓", t!("选择", "select"), 0), ("Esc", t!("清除", "clear"), 0)]], w)
+            let mut keys = vec![("⏎", t!("确定", "ok"), 0), ("↑↓", t!("选择", "select"), 0)];
+            if app.insert_to.is_none() {
+                keys.push(("Tab", t!("全局筛选", "all filters"), 1));
+            }
+            keys.push(("Esc", t!("清除", "clear"), 0));
+            menu_bar(&[keys], w)
         }
         // The groups' letters for `: a letter puts the cursor on that group's row; the row's own keys work from where it is
         _ if app.letters.is_some() => {

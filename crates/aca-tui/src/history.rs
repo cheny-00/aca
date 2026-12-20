@@ -20,9 +20,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-use crate::kit::{agent_style, button, clip, clip_left, dim, esc_hint, keys_line, modal_title, spread, swatch, tab, wrap_width};
+use crate::kit::{agent_style, button, clip, clip_left, dim, esc_hint, keys_line, modal_title, spread, swatch, wrap_width};
 use crate::notes::Notes;
 use crate::{ansi, data, theme};
+
+mod finder;
+mod rows;
+pub(crate) use finder::{Catalog, Finder, Kind, Mode};
+use rows::draw_rows;
 
 const REFRESH_WORKERS: usize = 4;
 const LOCAL_HOST: &str = "local";
@@ -39,6 +44,7 @@ pub(crate) struct Stamp {
     policy: GroupPolicy,
     is_owner: bool,
     sessions: Vec<Session>,
+    ids: HashSet<String>,
     tasks: Vec<(i64, String, String)>,
     notes: Option<SystemTime>,
 }
@@ -50,15 +56,15 @@ impl Stamp {
             return Err(t!("调用者身份已变化", "caller identity changed").into());
         }
         let is_owner = store.is_owner();
-        let sessions = store.history_sessions()?;
-        let ids: HashSet<_> = sessions.iter().map(|s| &s.id).collect();
+        let sessions = history::scoped_sessions(store, Scope::StoppedAndHistory)?;
+        let ids: HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();
         let tasks = if ids.is_empty() {
             vec![]
         } else {
             store.tasks()?.into_iter().filter(|t| ids.contains(&t.session)).map(|t| (t.n, t.session, t.title)).collect()
         };
         let notes = if is_owner { Notes::default_path().and_then(|p| p.metadata().ok()?.modified().ok()) } else { None };
-        Ok(Self { actor, policy: store.visibility_policy()?, is_owner, sessions, tasks, notes })
+        Ok(Self { actor, policy: store.visibility_policy()?, is_owner, sessions, ids, tasks, notes })
     }
 
     pub fn same_scope(&self, other: &Self) -> bool {
@@ -68,7 +74,7 @@ impl Stamp {
 
 pub fn load(store: &Store) -> Res<Vec<Entry>> {
     let notes = if store.is_owner() { Notes::open(Notes::default_path()).into_map() } else { Default::default() };
-    history::list(store, &aca_core::config::load(), Scope::History, None, None, &notes)
+    history::list(store, &aca_core::config::load(), Scope::StoppedAndHistory, None, None, &notes)
 }
 
 pub enum Record {
@@ -78,7 +84,7 @@ pub enum Record {
 
 fn record(store: &Store, id: &str) -> Res<Record> {
     let cfg = aca_core::config::load();
-    let (agent, path) = history::record(store, &cfg, id)?;
+    let (agent, path) = history::record_entry(store, &cfg, id)?;
     if agent == Agent::Agy {
         let dialog = aca_records::dialog::dialog(&path, agent)?;
         let text =
@@ -153,7 +159,7 @@ impl Request {
         let cfg = aca_core::config::load();
         let notes: HashMap<String, String> =
             if before.is_owner { Notes::open(Notes::default_path()).into_map() } else { HashMap::new() };
-        let (entries, stale) = history::peek_list(&store, &cfg, Scope::History, &notes)?;
+        let (entries, stale) = history::peek_list(&store, &cfg, Scope::StoppedAndHistory, &notes)?;
         if active_gen.load(Ordering::Relaxed) != self.generation {
             return Ok(());
         }
@@ -286,8 +292,8 @@ fn compact_age(ts: u64, now: u64) -> String {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortBy {
-    #[default]
     History,
+    #[default]
     Active,
     Created,
 }
@@ -303,7 +309,7 @@ impl SortBy {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::History => t!("归档", "archived"),
+            Self::History => t!("收起", "stored"),
             Self::Active => t!("活动", "active"),
             Self::Created => t!("创建", "created"),
         }
@@ -311,7 +317,7 @@ impl SortBy {
 
     pub fn long_label(self) -> &'static str {
         match self {
-            Self::History => t!("归档时间", "archived time"),
+            Self::History => t!("收起时间", "storage time"),
             Self::Active => t!("最后运行", "last active"),
             Self::Created => t!("创建时间", "created time"),
         }
@@ -518,8 +524,24 @@ pub struct History {
 }
 
 impl History {
-    pub fn count(&self) -> usize {
-        self.stamp.as_ref().map_or(self.entries.len(), |s| s.sessions.len())
+    /// Apply the same live/stopped transitions as the finder without building cards for the rail.
+    pub fn count<'a>(&self, local: impl Iterator<Item = &'a data::Session>) -> usize {
+        let fallback;
+        let ids = if let Some(stamp) = &self.stamp {
+            &stamp.ids
+        } else {
+            fallback = self.entries.iter().map(|e| e.card.id.clone()).collect();
+            &fallback
+        };
+        let mut n = ids.len();
+        for s in local.filter(|s| !s.blank && s.sub.is_none() && !s.deck_id.is_empty()) {
+            match (ids.contains(&s.deck_id), s.state.is_open()) {
+                (true, true) => n = n.saturating_sub(1),
+                (false, false) => n += 1,
+                _ => {}
+            }
+        }
+        n
     }
 
     pub fn agent_of(&self, tool: &str) -> Agent {
@@ -534,7 +556,7 @@ impl History {
             (Some(old), Some(new)) => !old.same_scope(new),
             _ => true,
         };
-        let active = searching || self.page.is_some();
+        let active = searching || self.page.as_ref().is_some_and(|p| p.finder.mode != Mode::Recent);
         self.stamp = stamp;
         self.synced = false;
         self.selected = None;
@@ -547,6 +569,9 @@ impl History {
                 page.drop_picks();
                 page.filter_menu = None;
                 page.rows.clear();
+                page.finder.catalog = Catalog::default();
+                page.finder.options.clear();
+                page.finder.groups = None;
             }
             self.reload(active, false);
             return true;
@@ -602,8 +627,16 @@ impl History {
         {
             page.at = pos;
         }
-        let priority = page.rows.get(page.at).map(|e| e.card.id.clone());
         self.page = Some(page);
+        self.ensure_cards();
+    }
+
+    pub fn ensure_cards(&mut self) {
+        // Once the worker takes the pending request, it still owns this generation.
+        if self.loading {
+            return;
+        }
+        let priority = self.current().map(|e| e.card.id.clone());
         if self.synced && self.stamp.is_some() {
             self.loading = false;
             self.error = None;
@@ -705,6 +738,7 @@ impl History {
         self.indexing.remove(id);
         if let Some(st) = &mut self.stamp {
             st.sessions.retain(|s| s.id != id);
+            st.ids.remove(id);
         }
         if let Some(page) = &mut self.page {
             page.remove_id(id);
@@ -735,6 +769,7 @@ impl History {
 
 #[derive(Default)]
 pub struct Page {
+    pub(crate) finder: Finder,
     pub typing: bool,
     pub filter_menu: Option<FilterMenu>,
     pub filter: Filter,
@@ -750,46 +785,12 @@ pub struct Page {
     pub at: usize,
     pub scroll: u16,
     pub list_area: Rect,
-    pub list_start: usize,
+
     pub preview_area: Rect,
     pub preview_max: usize,
 }
 
 impl Page {
-    pub fn rebuild(&mut self, entries: &[Entry], keep_cursor: bool) {
-        let cur_id = keep_cursor.then(|| self.rows.get(self.at).map(|e| e.card.id.clone())).flatten();
-        let mut items: Vec<(Entry, u32)> = if self.query.trim().is_empty() {
-            entries.iter().filter(|e| self.filter.matches(&e.card)).cloned().map(|e| (e, 0)).collect()
-        } else {
-            search_entries(entries, &self.query).into_iter().filter(|(e, _)| self.filter.matches(&e.card)).collect()
-        };
-        let relevance = !self.query.trim().is_empty() && !self.sort_pinned;
-        let by = self.sort_by;
-        let dir = self.sort_dir;
-        items.sort_by(|(a, sa), (b, sb)| {
-            let primary = if relevance { sb.cmp(sa) } else { std::cmp::Ordering::Equal };
-            let ka = by.timestamp(&a.card);
-            let kb = by.timestamp(&b.card);
-            let time = match dir {
-                SortDir::Desc => kb.cmp(&ka),
-                SortDir::Asc => ka.cmp(&kb),
-            };
-            let tie = b.card.history_at.max(b.card.active_at).cmp(&a.card.history_at.max(a.card.active_at));
-            primary.then(time).then(tie).then_with(|| a.card.id.cmp(&b.card.id))
-        });
-        self.rows = items.into_iter().map(|(e, _)| e).collect();
-        let all_ids: HashSet<&str> = entries.iter().map(|e| e.card.id.as_str()).collect();
-        self.retain_ids(&all_ids);
-        if let Some(id) = cur_id
-            && let Some(pos) = self.rows.iter().position(|e| e.card.id == id)
-        {
-            self.at = pos;
-        } else {
-            self.at = self.at.min(self.rows.len().saturating_sub(1));
-            self.scroll = 0;
-        }
-    }
-
     pub fn step(&mut self, d: isize) {
         if self.filter_menu.is_none() {
             let prev = self.at;
@@ -808,7 +809,7 @@ impl Page {
     pub fn click_at(&mut self, col: u16, row: u16) -> bool {
         let pos = ratatui::layout::Position::new(col, row);
         if self.list_area.contains(pos) {
-            let idx = self.list_start + (row - self.list_area.y) as usize;
+            let Some(&Some(idx)) = self.finder.lines.get((row - self.list_area.y) as usize) else { return false };
             if idx < self.rows.len() {
                 if self.at != idx {
                     self.at = idx;
@@ -820,22 +821,14 @@ impl Page {
         false
     }
 
-    pub fn cycle_tool(&mut self, entries: &[Entry], forward: bool) {
-        let opts = facet_options(entries, &self.filter, &self.query, Facet::Tool);
-        if opts.is_empty() {
+    pub fn cycle_sort(&mut self, entries: &[Entry]) {
+        if self.finder.mode == Mode::Recent {
             return;
         }
-        let mut ring: Vec<Option<String>> = vec![None];
-        ring.extend(opts.into_iter().map(|(v, _)| Some(v)));
-        let cur = ring.iter().position(|v| v == &self.filter.tool).unwrap_or(0);
-        let next = if forward { (cur + 1) % ring.len() } else { (cur + ring.len() - 1) % ring.len() };
-        self.filter.tool = ring[next].clone();
-        self.at = 0;
-        self.rebuild(entries, true);
-    }
-
-    pub fn cycle_sort(&mut self, entries: &[Entry]) {
         self.sort_by = self.sort_by.next();
+        if self.sort_by == SortBy::History && (self.finder.mode != Mode::History || self.finder.kind != Kind::Stored) {
+            self.sort_by = SortBy::Active;
+        }
         self.sort_dir = SortDir::Desc;
         self.sort_pinned = true;
         self.rebuild(entries, true);
@@ -927,6 +920,10 @@ impl Page {
 
     /// Consume filter modal, search typing, and cursor navigation before action keys.
     pub fn navigate(&mut self, entries: &[Entry], key: KeyEvent) -> bool {
+        if self.finder.groups.is_some() {
+            self.group_key(entries, key);
+            return true;
+        }
         if self.filter_menu.is_some() {
             self.navigate_filter(entries, key);
             return true;
@@ -970,17 +967,18 @@ impl Page {
             }
             return true;
         }
+        if self.shortcuts(entries, key.code) {
+            return true;
+        }
         match key.code {
             KeyCode::Char('/') => self.typing = true,
-            KeyCode::Tab => self.cycle_tool(entries, true),
-            KeyCode::BackTab => self.cycle_tool(entries, false),
-            KeyCode::Char('F') => {
+            KeyCode::Char('f') => {
                 let facet = Facet::Tool;
-                let opts = facet_options(entries, &self.filter, &self.query, facet);
+                let opts = self.facet(entries, facet);
                 let at = self.filter.get(facet).and_then(|v| opts.iter().position(|(x, _)| x == v).map(|i| i + 1)).unwrap_or(0);
                 self.filter_menu = Some(FilterMenu { facet, at });
             }
-            KeyCode::Char('s') => self.cycle_sort(entries),
+            KeyCode::Char('s' | 'O') => self.cycle_sort(entries),
             KeyCode::Char('S') => self.flip_sort(entries),
             KeyCode::Char(c @ ('v' | 'V')) => self.start_pick(c == 'V'),
             KeyCode::Char(' ') if self.picking() => self.tick(),
@@ -999,15 +997,17 @@ impl Page {
             KeyCode::Up | KeyCode::Char('k') => self.step(-1),
             KeyCode::Home | KeyCode::Char('g') => self.step(isize::MIN),
             KeyCode::End | KeyCode::Char('G') => self.step(isize::MAX),
-            KeyCode::PageUp => self.scroll_preview(-8),
-            KeyCode::PageDown => self.scroll_preview(8),
+            KeyCode::PageUp => self.scroll_preview(-(self.preview_area.height.max(8) as isize)),
+            KeyCode::PageDown => self.scroll_preview(self.preview_area.height.max(8) as isize),
             _ => return false,
         }
         true
     }
 
-    fn navigate_filter(&mut self, entries: &[Entry], key: KeyEvent) {
+    fn navigate_filter(&mut self, source: &[Entry], key: KeyEvent) {
         let Some(mut menu) = self.filter_menu.clone() else { return };
+        let candidates = self.candidates(source).1;
+        let entries = candidates.as_slice();
         let switch = |facet: Facet, filter: &Filter, query: &str| {
             let opts = facet_options(entries, filter, query, facet);
             let at = filter.get(facet).and_then(|v| opts.iter().position(|(x, _)| x == v).map(|i| i + 1)).unwrap_or(0);
@@ -1030,19 +1030,19 @@ impl Page {
             KeyCode::Up | KeyCode::Char('k') => menu.at = (menu.at + len - 1) % len,
             KeyCode::Char('c' | 'x') => {
                 self.filter.clear();
-                self.rebuild(entries, true);
+                self.rebuild(source, true);
                 menu = switch(menu.facet, &self.filter, &self.query);
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
-                let next = if menu.at == 0 {
+                let next = if menu.at == 0 || opts.is_empty() {
                     None
                 } else {
-                    let chosen = opts[menu.at - 1].0.clone();
+                    let chosen = opts[menu.at.min(opts.len()).saturating_sub(1)].0.clone();
                     if self.filter.get(menu.facet) == Some(chosen.as_str()) { None } else { Some(chosen) }
                 };
                 self.filter.set(menu.facet, next);
                 self.at = 0;
-                self.rebuild(entries, true);
+                self.rebuild(source, true);
                 if key.code == KeyCode::Enter {
                     self.filter_menu = None;
                     return;
@@ -1150,7 +1150,7 @@ fn columns(all: &[Entry], visible: &[Entry], width: usize, agents: &HashMap<Stri
         .unwrap_or(3)
         .min(if short_tool { 4 } else { 8 });
     let acct_w = if any_acct && width >= 36 {
-        visible.iter().map(|e| account_label(&e.card.account).width()).max().unwrap_or(1).clamp(2, if width >= 66 { 10 } else { 7 })
+        visible.iter().map(|e| account_label(&e.card.account).width() + 1).max().unwrap_or(1).clamp(2, if width >= 66 { 10 } else { 7 })
     } else {
         0
     };
@@ -1159,7 +1159,7 @@ fn columns(all: &[Entry], visible: &[Entry], width: usize, agents: &HashMap<Stri
     } else {
         0
     };
-    let group_w = if width >= 62 { (width / 5).clamp(6, 13) } else { 0 };
+    let group_w = if width >= 39 { (width / 5).clamp(6, 15) } else { 0 };
     let age_w = data::age_w().max(4);
     let show_flags = width >= 44;
     let show_fresh = width >= 40;
@@ -1172,7 +1172,7 @@ fn page_row(
     width: usize,
     col: &Columns,
     agent: Agent,
-    sort_by: SortBy,
+    page: &Page,
     now: u64,
     selected: bool,
     ticked: bool,
@@ -1212,12 +1212,20 @@ fn page_row(
     if col.acct_w > 0 {
         let acct = account_label(&c.account);
         let a_st = if c.account.is_empty() { theme::faint() } else { dim() };
-        spans.push(Span::styled(clip(acct, col.acct_w), a_st));
+        spans.push(Span::styled(clip(&format!("@{acct}"), col.acct_w), a_st));
         spans.push(Span::raw(" "));
         used += col.acct_w + 1;
     }
 
-    let fresh = if col.show_fresh && !c.resumable { t!(" 新开", " new") } else { "" };
+    let fresh = if !col.show_fresh {
+        ""
+    } else if page.finder.compact {
+        page.status_text(c)
+    } else if c.in_history() && !c.resumable {
+        t!(" 新开", " new")
+    } else {
+        ""
+    };
     let flag = if !col.show_flags {
         ""
     } else if !entry.note.is_empty() {
@@ -1239,7 +1247,8 @@ fn page_row(
     let pad = title_budget.saturating_sub(title_shown.width() + if fresh.width() + 4 <= title_budget { fresh.width() } else { 0 });
     spans.push(Span::styled(title_shown, title_st));
     if !fresh.is_empty() && fresh.width() + 4 <= title_budget {
-        spans.push(Span::styled(fresh, theme::warn()));
+        let tag_st = if !c.in_history() { theme::accent() } else { theme::warn() };
+        spans.push(Span::styled(fresh, tag_st));
     }
     spans.push(Span::raw(" ".repeat(pad)));
 
@@ -1259,7 +1268,7 @@ fn page_row(
         spans.push(Span::raw(" "));
         spans.push(Span::styled(clip(h, col.host_w), st));
     }
-    let when = compact_age(sort_by.timestamp(c), now);
+    let when = compact_age(page.time(c), now);
     spans.push(Span::raw(" "));
     spans.push(Span::styled(format!("{}{when}", " ".repeat(col.age_w.saturating_sub(when.width()))), dim()));
     Line::from(spans)
@@ -1275,7 +1284,7 @@ fn subheading(label: &str, w: usize) -> Line<'static> {
 
 /// Preview panel shared by the History page and main-list `/` penetrating search.
 pub fn preview(f: &mut Frame, area: Rect, entry: &Entry, scroll: u16) -> usize {
-    preview_with(f, area, entry, scroll, kind_of(&entry.card.tool), SortBy::History, false, true)
+    preview_with(f, area, entry, scroll, kind_of(&entry.card.tool), SortBy::Active, false, true, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1288,6 +1297,7 @@ fn preview_with(
     sort_by: SortBy,
     indexing: bool,
     side: bool,
+    page: Option<&Page>,
 ) -> usize {
     if area.width < 6 || area.height == 0 {
         return 0;
@@ -1305,7 +1315,14 @@ fn preview_with(
     let badge = words::agent_label(agent, if c.account.is_empty() { &c.tool } else { &c.account });
     let badge_span = Span::styled(clip(&badge, (w / 3).max(10)).trim_end().to_string(), agent_style(agent).add_modifier(Modifier::BOLD));
 
-    let fresh_tag = if c.resumable { "" } else { t!(" 新开", " fresh") };
+    let live = page.is_some_and(|p| p.is_live(c));
+    let fresh_tag = if !c.in_history() {
+        page.map_or(t!(" 已停", " stopped"), |p| p.status_text(c))
+    } else if !c.resumable {
+        t!(" 新开", " fresh")
+    } else {
+        ""
+    };
     let title_room = w.saturating_sub(2 + fresh_tag.width() + badge_span.content.width() + 2).max(6);
     let mut left_title = vec![
         Span::styled(dot, dot_st),
@@ -1313,7 +1330,8 @@ fn preview_with(
         Span::styled(clip(&c.title, title_room).trim_end().to_string(), Style::new().add_modifier(Modifier::BOLD)),
     ];
     if !fresh_tag.is_empty() {
-        left_title.push(Span::styled(fresh_tag, theme::warn()));
+        let tag_st = if !c.in_history() { theme::accent() } else { theme::warn() };
+        left_title.push(Span::styled(fresh_tag, tag_st));
     }
 
     let mut head_lines: Vec<Line<'static>> = if side {
@@ -1341,8 +1359,6 @@ fn preview_with(
         Span::styled(" · ", theme::faint()),
         Span::styled(tr!("主机 ", "host "), dim()),
         Span::styled(host.to_string(), if host == LOCAL_HOST { Style::new() } else { Style::new().fg(theme::pal().accent) }),
-        Span::styled(" · ", theme::faint()),
-        Span::styled(group_filter_label(&c.group), dim()),
     ];
     if !c.id.is_empty() && w >= 48 {
         let used: usize = meta.iter().map(|s| s.content.width()).sum();
@@ -1352,6 +1368,10 @@ fn preview_with(
         }
     }
     head_lines.push(Line::from(meta));
+    let path = page.map_or_else(|| group_filter_label(&c.group), |p| p.path(&c.id, &c.group));
+    for line in wrap_width(&path, w) {
+        head_lines.push(Line::styled(line, theme::accent()));
+    }
     head_lines.push(Line::styled("─".repeat(w), theme::rule()));
 
     let head_h = (head_lines.len() as u16).min(inner.height);
@@ -1362,7 +1382,7 @@ fn preview_with(
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if !c.resumable {
+    if !live && !c.resumable {
         for l in wrap_width(
             t!("无原对话可续，按 ⏎ 将按原目录新开", "No conversation to resume. Enter starts fresh in the original directory."),
             w,
@@ -1387,7 +1407,12 @@ fn preview_with(
         let active = kind == sort_by;
         let lbl_st = if active { theme::accent().add_modifier(Modifier::BOLD) } else { dim() };
         let val_st = if active { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
-        vec![Span::styled(format!("{}  ", kind.label()), lbl_st), Span::styled(format_clock(ts, now), val_st)]
+        let text = if kind == SortBy::History && ts == 0 {
+            t!("已停（主列表）", "stopped (main list)").to_string()
+        } else {
+            format_clock(ts, now)
+        };
+        vec![Span::styled(format!("{}  ", kind.label()), lbl_st), Span::styled(text, val_st)]
     };
     let turns = if indexing {
         tr!("{} 轮 · 同步中…", "{} turns · syncing…", c.turn_count)
@@ -1396,7 +1421,12 @@ fn preview_with(
     };
     let turn_cell = vec![Span::styled(format!("{}  ", t!("轮次", "Turn")), dim()), Span::raw(turns)];
 
-    if w >= 52 {
+    if let Some(p) = page.filter(|p| p.finder.mode == Mode::Recent) {
+        lines.push(Line::styled(tr!("访问  {}", "Visited  {}", format_clock(p.time(c), now)), theme::accent()));
+        lines.push(Line::from(ts_cell(SortBy::Active, c.active_at)));
+    } else if live {
+        lines.push(Line::from(ts_cell(SortBy::Active, c.active_at)));
+    } else if w >= 52 {
         let half = w / 2;
         let pair = |mut a: Vec<Span<'static>>, b: Vec<Span<'static>>| {
             let aw: usize = a.iter().map(|s| s.content.width()).sum();
@@ -1415,7 +1445,7 @@ fn preview_with(
 
     if !c.first_prompt.is_empty() {
         lines.push(Line::default());
-        lines.push(subheading(t!("首句意图", "First prompt"), w));
+        lines.push(subheading(if live { t!("最近请求", "Last request") } else { t!("首句意图", "First prompt") }, w));
         for l in wrap_width(&c.first_prompt.replace('\n', " "), w) {
             lines.push(Line::raw(l));
         }
@@ -1468,21 +1498,34 @@ fn preview_with(
 pub fn keys() -> Vec<crate::sheet::Key> {
     use crate::sheet::key;
     vec![
-        key("⏎", t!("恢复并启动", "resume & start")),
-        key("r", t!("放回主列表(支持多选)", "restore to list (batch)")),
-        key("Z", t!("只读查看对话/轨迹", "read-only trace")),
-        key("c", t!("复制(c回复 b引用 i/s/p/a)", "copy menu")),
-        key("/", t!("搜索(标题/文件/工具/账号/主机)", "search cards")),
-        key("Tab", t!("快速切换工具筛选", "cycle harness filter")),
-        key("F", t!("筛选(工具/账号/分组/主机)", "filter menu")),
-        key("s", t!("切换排序(归档/活动/创建)", "cycle sort field")),
+        key("⏎", t!("进入，已停止的会先启动", "open, starting first if stopped")),
+        key("w", t!("最近访问", "recent visits")),
+        key("b", t!("历史", "history")),
+        key("/", t!("多词搜索会话和卡片", "search all terms")),
+        key("F", t!("搜分组路径，Tab 切最近或名称", "find group by path, Tab changes order")),
+        key("1 / 2 / 3", t!("快速选分组", "quick group")),
+        key("W", t!("定位分组，Esc 返回结果", "locate group, Esc returns")),
+        key("h", t!("切换工具筛选", "cycle harness")),
+        key("a", t!("切换账号筛选", "cycle account")),
+        key("f", t!("工具、账号、分组、主机筛选", "all filters including host")),
+        key("0", t!("清空筛选和搜索", "reset filters and query")),
+        key("Tab", t!("历史范围 · 全部 / 已停 / 已收起", "all / stopped / stored")),
+        key("O", t!("活动 / 创建 / 收起时间（仅已收起）", "active / created / stored (stored only)")),
         key("S", t!("反转排序方向", "reverse sort order")),
-        key("v / V", t!("连选 / 取消连选(j/k 扩展)", "range select / unselect")),
+        key("L", t!("切换单行与摘要", "toggle card density")),
+        key("P", t!("切换预览布局", "cycle preview layout")),
+        key(";", t!("会话操作", "session actions")),
+        key("c", t!("引用到便签 · b 复制引用 · c 复制回复", "draft reference · b copy ref · c copy reply")),
+        key("R", t!("原配置启动或重启，留在列表", "start or restart here")),
+        key("X", t!("换账号启动", "switch account in place")),
+        key("H", t!("换工具新建，保留原会话", "new session with another harness")),
+        key("r", t!("放回主列表（支持多选）", "restore to list (batch)")),
+        key("Z", t!("只读查看对话或轨迹", "read-only trace")),
+        key("v / V", t!("连选 / 取消连选", "range select / unselect")),
         key(t!("空格", "Space"), t!("多选时勾选并下移", "tick and move down")),
-        key("L", t!("切换预览布局", "cycle preview layout")),
         key("^R", t!("强制刷新全部卡片", "refresh all cards")),
-        key("Pg↑↓", t!("滚动预览(^U/^D)", "scroll preview (^U/^D)")),
-        key("b / Esc", t!("返回主列表", "back to list")),
+        key("Pg↑↓", t!("滚动预览", "scroll preview")),
+        key("Esc", t!("清除或返回", "clear or return")),
     ]
 }
 
@@ -1521,8 +1564,8 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
         LayoutMode::Auto => if wide { LayoutMode::Right } else { LayoutMode::Below },
         other => other,
     };
-    let show_facet_bar = main.height >= 12 && (!h.entries.is_empty() || !page.filter.is_empty());
-    let head_h = if show_facet_bar { 2 } else { 1 };
+    let show_facet_bar = main.height >= 12;
+    let head_h = if show_facet_bar { 3 } else { 1 };
 
     let (left_head, list_area, prev_area, side_preview, bridge_to) = if mode == LayoutMode::Right && main.width >= 76 {
         let list_w = (main.width * 13 / 25).clamp(48, 78).min(main.width.saturating_sub(28));
@@ -1547,7 +1590,7 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
     // Header row 1: chip, count, selection/search, sync status, sort indicator.
     let hw = left_head.width as usize;
     let shown = page.rows.len();
-    let total = h.entries.len().max(h.count());
+    let total = page.finder.total;
     let pos = if shown == 0 { 0 } else { page.at + 1 };
     let count_text = if shown == total || total == 0 {
         format!("  {pos}/{shown}")
@@ -1555,7 +1598,7 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
         format!("  {pos}/{shown}/{total}")
     };
     let mut left_spans = vec![
-        Span::styled(format!(" {} ", t!("历史", "History")), theme::chip()),
+        Span::styled(format!(" {} ", page.finder.mode.label()), theme::chip()),
         Span::styled(count_text, dim()),
     ];
     let chosen = page.chosen();
@@ -1580,103 +1623,19 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
         ));
     }
     let mut right_spans = Vec::new();
-    if !h.indexing.is_empty() {
+    if page.finder.mode != Mode::Recent && !h.indexing.is_empty() {
         right_spans.push(Span::styled(tr!("同步 {}  ", "sync {}  ", h.indexing.len()), theme::faint()));
-    } else if h.loading {
+    } else if page.finder.mode != Mode::Recent && h.loading {
         right_spans.push(Span::styled(t!("读取中…  ", "loading…  "), dim()));
     }
-    let sort_tag = format!("{} {}", page.sort_dir.arrow(), page.sort_by.label());
+    let sort_label = if page.finder.mode == Mode::Recent { t!("访问", "visited") } else { page.sort_by.label() };
+    let sort_tag = format!("{} {}", page.sort_dir.arrow(), sort_label);
     let sort_st = if page.sort_pinned { theme::accent() } else { dim() };
     right_spans.push(Span::styled(sort_tag, sort_st));
     f.render_widget(Paragraph::new(spread(left_spans, right_spans, hw)), Rect { height: 1, ..left_head });
 
-    // Header row 2: harness facet tabs + active account/group/host chips.
-    if show_facet_bar {
-        let mut fspans = Vec::new();
-        let all_opts = facet_options(&h.entries, &page.filter, &page.query, Facet::Tool);
-        let all_count: usize = all_opts.iter().map(|(_, n)| *n).sum();
-        fspans.extend(tab(t!("全部", "All"), all_count, page.filter.tool.is_none()));
-        let mut fw: usize = fspans.iter().map(|s| s.content.width()).sum();
-        let mut active_chips = Vec::new();
-        if let Some(a) = &page.filter.account {
-            active_chips.push(tr!("账号:{}", "acct:{}", account_filter_label(a)));
-        }
-        if let Some(g) = &page.filter.group {
-            active_chips.push(tr!("分组:{}", "grp:{}", group_filter_label(g)));
-        }
-        if let Some(ho) = &page.filter.host {
-            active_chips.push(tr!("主机:{}", "host:{}", ho));
-        }
-        let chip_w: usize = active_chips.iter().map(|c| c.width() + 3).sum();
-        for (tool, n) in all_opts {
-            let a = h.agent_of(&tool);
-            let name = harness_name(a, &tool);
-            let lit = page.filter.tool.as_deref() == Some(tool.as_str());
-            let need = 2 + 2 + name.width() + 1 + n.to_string().len();
-            if fw + need + chip_w > hw {
-                break;
-            }
-            fspans.push(Span::raw("  "));
-            let (dot, dot_st) = swatch(a);
-            fspans.push(Span::styled(format!("{dot} "), dot_st));
-            fspans.extend(tab(&name, n, lit));
-            fw += need;
-        }
-        for chip in active_chips {
-            fspans.push(Span::raw(" "));
-            fspans.push(Span::styled(
-                format!(" {chip} "),
-                Style::new().fg(theme::pal().accent).bg(theme::pal().sel).add_modifier(Modifier::BOLD),
-            ));
-        }
-        f.render_widget(Paragraph::new(Line::from(fspans)), Rect { y: left_head.y + 1, height: 1, ..left_head });
-    }
-
-    // List body.
-    let height = list_area.height as usize;
-    let start = if height == 0 { 0 } else { page.at.saturating_sub(height / 2).min(shown.saturating_sub(height)) };
-    let now = paths::now();
-    if shown == 0 {
-        let msg = match &h.error {
-            Some(err) => err.as_str(),
-            None if h.loading => t!("正在读取历史卡片…", "Loading History cards…"),
-            None if page.query.is_empty() && page.filter.is_empty() => {
-                t!("暂无历史会话 · 在主列表按 d 移入历史", "History is empty. Press d in the main list to move a session here.")
-            }
-            None => t!("没有匹配的历史会话 · Esc 清除筛选", "No matches in History. Esc clears filters."),
-        };
-        let pad = Rect { x: list_area.x + 1, width: list_area.width.saturating_sub(2), ..list_area };
-        f.render_widget(Paragraph::new(msg).style(dim()), pad);
-    } else {
-        let visible = &page.rows[start..(start + height).min(shown)];
-        let col = columns(&h.entries, visible, list_area.width as usize, &h.agents);
-        for (i, entry) in visible.iter().enumerate() {
-            let idx = start + i;
-            let y = list_area.y + i as u16;
-            let selected = idx == page.at;
-            let ticked = chosen_set.contains(entry.card.id.as_str());
-            let line = page_row(
-                entry,
-                idx + 1,
-                list_area.width as usize,
-                &col,
-                h.agent_of(&entry.card.tool),
-                page.sort_by,
-                now,
-                selected,
-                ticked,
-                h.indexing.contains(&entry.card.id),
-            );
-            let row_rect = Rect { y, height: 1, ..list_area };
-            if ticked && !selected {
-                f.buffer_mut().set_style(row_rect, Style::new().bg(theme::pal().pick));
-            }
-            f.render_widget(Paragraph::new(line), row_rect);
-            if selected {
-                draw_cursor_bridge(f, y, list_area.x, bridge_to);
-            }
-        }
-    }
+    let chips = if show_facet_bar { page.draw_filters(f, left_head) } else { vec![] };
+    let lines = draw_rows(f, h, page, list_area, bridge_to, &chosen_set);
 
     // Preview panel.
     let mut preview_max = 0;
@@ -1690,7 +1649,7 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
                 pa
             };
             f.buffer_mut().set_style(pa, theme::raised());
-            preview_max = preview_with(f, inner_pa, entry, page.scroll, agent, page.sort_by, indexing, side_preview);
+            preview_max = preview_with(f, inner_pa, entry, page.scroll, agent, page.sort_by, indexing, side_preview, Some(page));
         } else {
             f.buffer_mut().set_style(pa, theme::raised());
         }
@@ -1703,7 +1662,11 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
     } else if let Some(msg) = message {
         Line::styled(msg, theme::warn()).centered()
     } else if page.typing {
-        keys_line(&[("⏎", t!("确定", "apply")), ("↑↓", t!("选择", "select")), ("^U", t!("清空", "clear"))], esc_hint(t!("清除", "clear")), fw)
+        keys_line(
+            &[("⏎", t!("确定", "apply")), ("↑↓", t!("选择", "select")), ("^U", t!("清空", "clear"))],
+            esc_hint(t!("清除", "clear")),
+            fw,
+        )
     } else if page.picking() {
         let n = chosen.len();
         let count = tr!("已选 {n}", "{n} selected");
@@ -1717,11 +1680,7 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
         if n > 0 {
             items.push(("r", t!("放回主列表", "restore")));
         }
-        items.extend([
-            ("v", t!("连选", "range")),
-            ("V", t!("取消连选", "unselect")),
-            (t!("空格", "Space"), t!("勾选", "tick")),
-        ]);
+        items.extend([("v", t!("连选", "range")), ("V", t!("取消连选", "unselect")), (t!("空格", "Space"), t!("勾选", "tick"))]);
         let esc = if page.anchor.is_some() { t!("固定选区", "fix range") } else { t!("清空", "clear") };
         let mut spans = vec![badge, Span::raw("  ")];
         spans.extend(keys_line(&items, esc_hint(esc), fw.saturating_sub(bw + 2)).spans);
@@ -1729,12 +1688,11 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
     } else {
         crate::kit::page_bar(
             &[
-                ("⏎", t!("恢复启动", "start"), true),
-                ("r", t!("放回", "restore"), false),
-                ("Z", t!("只读", "read"), false),
-                ("c", t!("复制", "copy"), false),
-                ("F", t!("筛选", "filter"), !page.filter.is_empty()),
-                ("s", t!("排序", "sort"), false),
+                ("⏎", t!("进入", "open"), true),
+                (";", t!("操作", "actions"), true),
+                ("W", t!("定位", "locate"), false),
+                ("F", t!("分组", "group"), !page.filter.is_empty()),
+                ("O", t!("排序", "sort"), false),
                 ("/", t!("搜索", "search"), false),
                 ("v", t!("多选", "select"), false),
             ],
@@ -1745,7 +1703,8 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
 
     if let Some(page) = &mut h.page {
         page.list_area = list_area;
-        page.list_start = start;
+        page.finder.lines = lines;
+        page.finder.chips = chips;
         page.preview_area = prev_area.unwrap_or_default();
         page.preview_max = preview_max;
         page.scroll = (page.scroll as usize).min(preview_max) as u16;
@@ -1777,7 +1736,7 @@ pub fn filter_modal(h: &History, menu: &FilterMenu, w: usize) -> Vec<Line<'stati
     out.push(Line::from(tabs));
     out.push(Line::styled("─".repeat(w), theme::rule()));
 
-    let opts = facet_options(&h.entries, &page.filter, &page.query, menu.facet);
+    let opts = page.facet(&h.entries, menu.facet);
     let total: usize = opts.iter().map(|(_, n)| *n).sum();
     let active_val = page.filter.get(menu.facet);
     let max_rows = 14usize;

@@ -65,7 +65,7 @@ use crate::theme;
 use crate::tools::Tool;
 use crate::history;
 use crate::undo::{self, Undo};
-use crate::view::{External, Preview, Scope, Split, TermReq, WEEK};
+use crate::view::{External, Preview, RECENT_WINDOW, Scope, Split, TermReq};
 
 /// Registered id -> (stopped_at, restored) from a healthy idle observation.
 type StopTimes = HashMap<String, (u64, u64)>;
@@ -95,6 +95,7 @@ mod overlays;
 mod pick;
 mod rail;
 mod reader;
+mod recall;
 mod router;
 mod run;
 mod screen;
@@ -104,6 +105,7 @@ mod tasks_page;
 mod term;
 mod tools;
 mod trace;
+mod tree;
 
 use bill::{BillView, draw_bill, read_bill};
 use confirm::{
@@ -206,7 +208,7 @@ impl Pick {
             Pick::Wait => matches!(st, State::Ask | State::Unread),
             Pick::Idle => st == State::Idle,
             Pick::Err => matches!(st, State::Error | State::Unavailable),
-            Pick::Off => matches!(st, State::Exited | State::Dead) || st.gone(),
+            Pick::Off => !st.is_open(),
             Pick::Reaped => false,
         }
     }
@@ -288,22 +290,34 @@ fn layouts(narrow: bool) -> [(Preview, &'static str); 3] {
 
 /// Open ones: everything except not running (■ in `F`)
 fn open(s: &Session) -> bool {
-    !Pick::Off.covers(s.state)
+    s.state.is_open()
 }
 
-/// Whether the scope lists this session on its own (its family and the sessions above it come along, see `rebuild`). Empty groups
-/// are only a heading, listed in every scope. One someone is attached to is listed too, even with its program gone: the popup
-/// opened from inside it highlights it
+/// Pins and focus only affect ordering and selection. Blank rows represent group headings.
 fn in_scope(scope: Scope, s: &Session) -> bool {
     match scope {
-        Scope::Open => s.blank || s.pinned || s.attached || open(s),
-        Scope::Week => in_scope(Scope::Open, s) || s.idle_for < WEEK,
+        Scope::Open => s.blank || open(s),
+        Scope::Week => in_scope(Scope::Open, s) || s.idle_for < RECENT_WINDOW,
     }
 }
 
-/// Search: the lowercased word is in its title, group or tmux name (its family and the sessions above it come along, see `rebuild`)
-fn matches_word(s: &Session, kw: &str) -> bool {
-    format!("{} {} {}", s.title, s.group, s.name).to_lowercase().contains(kw)
+/// Match all whitespace-separated terms against the row and its cached context.
+fn matches_word(s: &Session, kw: &str, notes: &Notes) -> bool {
+    let text = format!(
+        "{} {} {} {} {} {} {} {} {} {}",
+        s.title,
+        s.group,
+        s.name,
+        s.tool,
+        s.account,
+        s.recall.prompt,
+        s.replied,
+        s.ticket,
+        s.dir,
+        notes.get(&notes::key(s)).unwrap_or_default()
+    )
+    .to_lowercase();
+    kw.split_whitespace().all(|word| text.contains(word))
 }
 
 /// What the scope counts and `F` counts are counts of: rows of sessions and their windows, not subagents or empty groups
@@ -455,6 +469,8 @@ pub struct App {
     pub edit_note: Option<NoteEdit>,
     /// Read / unread (see reads.rs): records when a session was looked at from aca; no new output since then = not ◐, and `i` skips it
     reads: Reads,
+    visits: Reads,
+    recall: recall::Recall,
     /// Hint letters already typed in jump mode (entered with Space or a); None = not in jump mode
     jump: Option<String>,
     /// The groups' letters show for `` ` `` (see `Letters`); None = they don't
@@ -682,6 +698,7 @@ pub struct App {
     pub refresh: bool,
     /// What ^Z can undo, most recent last (see undo.rs)
     undo: Vec<Undo>,
+    tree: tree::Tree,
     history: history::History,
     /// The background job is a ^Z undo: (the job, the undone step, what to say on success; None = its own words). Step put back on failure
     reverting: Option<(Job, Undo, Option<String>)>,
@@ -740,6 +757,8 @@ impl App {
             shown: None,
             preview_follows: false,
             reads: Reads::default(),
+            visits: Reads::default(),
+            recall: Default::default(),
             jump: None,
             letters: None,
             on_screen: None,
@@ -853,6 +872,7 @@ impl App {
             groups_loader: Vec::new,
             refresh: false,
             undo: vec![],
+            tree: tree::Tree::default(),
             history: history::History::default(),
             reverting: None,
             healthy: false,
@@ -1038,11 +1058,13 @@ impl App {
         self.tickets.reload();
         self.spaces.reload();
         self.reads.reload();
+        self.visits.reload();
         for s in &mut self.all {
             s.state = read_state(s, &self.reads);
         }
         self.apply_pins();
         self.recheck_answer();
+        self.refresh_finder();
         // The group viewed has no sessions left (in this workspace) → back to all groups. With a rail an empty group stays: the
         // rail stops on those too, and only one that is gone altogether goes back
         let rail = self.rail_on_screen();
@@ -1080,7 +1102,7 @@ impl App {
         self.view
             .iter()
             .enumerate()
-            .filter(|&(_, &i)| self.all[i].subagent.is_none() && !self.all[i].blank)
+            .filter(|&(_, &i)| self.all[i].subagent.is_none() && !self.all[i].blank && !self.tree.heading(&self.all[i]))
             .nth(n.checked_sub(1)?)
             .map(|(p, _)| p)
     }
@@ -1214,7 +1236,7 @@ impl App {
     pub fn view_state(&self) -> View {
         View {
             group: self.group.clone(),
-            scope: self.scope,
+            scope: Scope::Open,
             session_order: self.session_order,
             preview: self.preview,
             preview_narrow: self.preview_narrow,
@@ -1223,10 +1245,10 @@ impl App {
         }
     }
 
-    /// Restore the last view: the scope, the layout, the workspace and the highlighted session (gone = the first one). It always
-    /// opens on all groups, whichever group was being viewed
+    /// Restore layout, workspace and selection, always starting on open sessions across all groups.
+    /// Older clients persisted the temporary expanded scope in the same view file.
     pub fn restore(mut self, v: View) -> Self {
-        self.scope = v.scope;
+        self.scope = Scope::Open;
         self.session_order = v.session_order;
         self.preview = v.preview;
         self.preview_narrow = v.preview_narrow;
@@ -1292,6 +1314,7 @@ impl App {
 
     /// Refreshes the in-memory read cache and row state after a foreground receipt confirms read state.
     pub(super) fn note_confirmed(&mut self, id: &str) {
+        self.visit(id);
         let Ok(run) = aca_core::runtime::try_load(id) else { return };
         self.reads.note_migrated(id, &run);
         if !run.has_unread()
@@ -1305,6 +1328,7 @@ impl App {
     pub fn mark_seen(&mut self, name: &str) {
         let Some(s) = self.all.iter().find(|s| s.sub.is_none() && (s.name == name || s.tmux == name)) else { return };
         let key = notes::key(s);
+        self.visit(&key);
         let _ = self.reads.mark_read(&key, epoch(), &self.keep_marks());
     }
 
@@ -1428,7 +1452,7 @@ impl App {
         }
     }
 
-    /// w: the other scope (open ones ↔ last 7 days). With a state picked in `F`, that's cleared first and the other scope is
+    /// Ctrl+w: the other scope (open ones ↔ last 5 days). With a state picked in `F`, that's cleared first and the other scope is
     /// from the one it set aside
     fn cycle_scope(&mut self) {
         self.status = None;
@@ -1445,11 +1469,12 @@ impl App {
         let best = (0..self.view.len())
             .filter(|&p| {
                 let s = &self.all[self.view[p]];
-                counted(s) && matches_word(s, &kw)
+                (counted(s) || s.blank) && matches_word(s, &kw, &self.notes)
             })
             .min_by_key(|&p| {
                 let s = &self.all[self.view[p]];
-                (!open(s), s.idle_for)
+                let direct = format!("{} {} {}", s.title, s.group, s.name).to_lowercase();
+                (!kw.split_whitespace().all(|word| direct.contains(word)), !open(s), s.idle_for)
             });
         if best.is_some() {
             self.select(best);
@@ -1511,11 +1536,10 @@ impl App {
             .filter(|&i| self.all[i].space == self.space && group.is_none_or(|g| &self.all[i].group == g))
             .filter(|&i| group.is_none() || !self.all[i].blank)
             .collect();
-        // A session and its windows come and go together: if one matches, the whole family stays (a window running while the
-        // session itself is idle must still show). A child session that stays keeps its parent too, up to the top level (otherwise
-        // you couldn't tell who sent it); not the reverse, or one move of a parent would dig up all its long-finished child sessions
-        let hangs = hangs(&self.all);
+        // Explicit searches and filters keep parent context. The default view only
+        // includes open rows, so a stopped parent cannot bring itself back through a child.
         let families = |pass: &dyn Fn(&Session) -> bool| -> Vec<usize> {
+            let hangs = hangs(&self.all);
             let mut keep: HashSet<&str> = base.iter().map(|&i| &self.all[i]).filter(|s| pass(s)).map(|s| s.family()).collect();
             let ups: Vec<&str> =
                 base.iter().map(|&i| &self.all[i]).filter(|s| keep.contains(s.family())).flat_map(|s| s.ancestors(&hangs)).collect();
@@ -1528,10 +1552,13 @@ impl App {
         let bf = self.backend_filter;
         let on_backend = |s: &Session| bf.is_none_or(|k| !s.blank && s.backend.or(s.last_backend) == Some(k));
         let view = match self.status {
-            _ if !kw.is_empty() => families(&|s| matches_word(s, &kw)),
+            _ if !kw.is_empty() => families(&|s| matches_word(s, &kw, &self.notes)),
             Some(Pick::Every) if bf.is_none() => base.clone(),
             Some(Pick::Every) => families(&on_backend),
             Some(p) => families(&|s| !s.blank && p.hit(s) && on_backend(s)),
+            None if scope == Scope::Open => {
+                base.iter().copied().filter(|&i| in_scope(scope, &self.all[i]) && on_backend(&self.all[i])).collect()
+            }
             None if bf.is_some() => families(&|s| in_scope(scope, s) && on_backend(s)),
             None => families(&|s| in_scope(scope, s)),
         };
@@ -1565,20 +1592,29 @@ impl App {
         self.view = view;
         // For `aca ui -l`'s count: sessions only (child panes and empty groups don't count)
         let heads = |v: &[usize]| v.iter().filter(|&&i| self.all[i].sub.is_none() && !self.all[i].blank).count();
-        self.hidden = if kw.is_empty() && self.status.is_none() && self.backend_filter.is_none() {
-            heads(&base) - heads(&self.view)
-        } else {
-            0
-        };
+        self.hidden =
+            if kw.is_empty() && self.status.is_none() && self.backend_filter.is_none() { heads(&base) - heads(&self.view) } else { 0 };
+        self.tree.project(
+            &self.all,
+            &mut self.view,
+            self.group.is_none(),
+            !kw.is_empty() || self.status.is_some() || self.backend_filter.is_some() || self.insert_to.is_some(),
+        );
         // After a refresh the highlight follows the session, not the old row number
         if self.filter.is_empty() || self.insert_to.is_some() {
             self.history.hits.clear();
             self.history.selected = None;
+        } else {
+            let shown: HashSet<_> = self.view.iter().map(|&i| self.all[i].deck_id.as_str()).collect();
+            let hit = self.history.hit().map(|h| h.card.id.clone());
+            self.history.hits.retain(|h| !shown.contains(h.card.id.as_str()));
+            self.history.selected = hit.and_then(|id| self.history.hits.iter().position(|h| h.card.id == id));
         }
         if self.history.hit().is_some() || (self.view.is_empty() && !self.history.hits.is_empty()) {
             return self.select(Some(self.view.len() + self.history.selected.unwrap_or(0)));
         }
-        let pos = self.selected.as_ref().and_then(|n| self.view.iter().position(|&i| &self.all[i].name == n));
+        let pos =
+            self.selected.as_ref().and_then(|n| self.view.iter().position(|&i| &self.all[i].name == n).or_else(|| self.folded_ancestor(n)));
         let idx = match pos {
             Some(p) => Some(p),
             None if self.view.is_empty() => None,
@@ -1695,7 +1731,7 @@ impl App {
         self.list.select(idx);
         self.selected = idx.map(|i| self.all[self.view[i]].name.clone());
         // An empty group's entry draws only the header: being on it means being on the header
-        let blank = idx.map(|p| &self.all[self.view[p]]).filter(|s| s.blank);
+        let blank = idx.map(|p| &self.all[self.view[p]]).filter(|s| s.blank || self.tree.heading(s));
         self.head = blank.map(|s| s.group.clone());
     }
 
@@ -1788,7 +1824,7 @@ impl App {
     /// Where the highlight can stop, top to bottom as on screen (see `jump_targets`)
     fn stops(&self) -> Vec<Jump> {
         let view: Vec<&Session> = self.view.iter().map(|&i| &self.all[i]).collect();
-        jump_targets(&view, self.sectioned())
+        jump_targets(&view, self.sectioned()).into_iter().filter(|j| !matches!(j, Jump::Row(p) if self.tree.heading(view[*p]))).collect()
     }
 
     /// What the list lists, in order, as one number: positions in the list mean the same rows while it's the same
@@ -2094,6 +2130,7 @@ mod tests {
             state,
             question: String::new(),
             asked: None,
+            recall: Default::default(),
             replied: String::new(),
             idle_for,
             active_at: 1_000_000 - idle_for,
@@ -2213,7 +2250,7 @@ mod tests {
         };
         // It opens on all groups whichever group was being viewed, on the session that was highlighted
         let app = fixture().restore(v.clone());
-        assert_eq!(app.view_state(), View { group: None, ..v.clone() });
+        assert_eq!(app.view_state(), View { group: None, scope: Scope::Open, ..v.clone() });
         assert_eq!((app.current().unwrap().title.as_str(), layout(&app)[0].as_str()), ("错", "[fun]"));
         // Session gone → highlight the first
         let gone = View { selected: Some("没了".into()), ..v };
@@ -2474,8 +2511,8 @@ mod tests {
         let many: Vec<_> = ["a", "b", "c", "d", "e"].map(one).into_iter().collect();
         assert_eq!(idle_note(&many, Scope::Week), "☾ 自动停止了 5 个:「a」「b」「c」等 2 个 · ⏎ 启动");
         // Where they've left the list, the key is the one that shows them
-        assert_eq!(idle_note(&[one("甲")], Scope::Open), "☾ 自动停止了 1 个:「甲」 · w 近 7 天");
-        let old = aca_core::session::Idled { idle: 8 * 86_400, ..one("老") }; // idle longer than the last 7 days reach
+        assert_eq!(idle_note(&[one("甲")], Scope::Open), "☾ 自动停止了 1 个:「甲」 · b 历史");
+        let old = aca_core::session::Idled { idle: 6 * 86_400, ..one("老") }; // idle longer than the last 5 days reach
         assert_eq!(idle_note(&[one("甲"), old.clone()], Scope::Open), "☾ 自动停止了 2 个:「甲」「老」 · F 查看");
         assert_eq!(idle_note(&[old], Scope::Week), "☾ 自动停止了 1 个:「老」 · F 查看");
     }
@@ -2917,14 +2954,14 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_child_keeps_its_parent_but_not_the_other_way_round() {
-        // Parent stopped three days ago, child running: among the open ones the parent stays too, the child hangs below it
+    fn an_open_child_of_a_stopped_parent_stands_alone_until_search() {
+        // Keep the live child and its window, without pulling in the stopped parent.
         let mut app = with_children(3 * 86400);
         let mut v = app.all.clone();
         v.iter_mut().find(|s| s.title == "闲").unwrap().state = State::Stopped;
         app.set_sessions(v);
-        assert_eq!(order(&app), ["问", "未读", "跑", "错", "闲", "子跑", "zsh"]);
-        assert!(row_of(&reader_rows(&mut app, 46, 30), "子跑").contains("└ ● 子跑"));
+        assert_eq!(order(&app), ["问", "未读", "跑", "错", "子跑", "zsh"]);
+        assert!(!row_of(&reader_rows(&mut app, 46, 30), "子跑").contains('└'));
         // Searching a child: the parent comes along; searching the parent: the children don't
         let v: Vec<Session> = app.all.clone();
         let mut app = App::new("子跑".into(), v.clone());
@@ -2955,11 +2992,14 @@ mod tests {
         let mut app = with_children(10);
         pin(&mut app, "闲");
         assert_eq!(order(&app)[..3], ["闲", "子跑", "zsh"]);
-        // Branches connect: 子跑 has 子旧 after it, so ├; 子跑's window is prefixed with its │
+        assert!(!order(&app).contains(&"子旧".into()));
+        // A wider scope also shows the stopped sibling, still attached to its pinned parent.
+        to_scope(&mut app, Scope::Week);
         let rr = reader_rows(&mut app, 46, 30);
         for want in ["├ ● 子跑", "│ └ ○ #2 zsh", "└ ■ 子旧"] {
             assert!(row_of(&rr, want).contains(want), "{rr:#?}");
         }
+        to_scope(&mut app, Scope::Open);
         // p on a child that went up along with its parent: unpins the parent
         select(&mut app, "子跑");
         press(&mut app, KeyCode::Char('p'));
@@ -3320,13 +3360,13 @@ mod tests {
         press(app, KeyCode::Char(key));
     }
 
-    /// Press `w` until the list shows this scope
+    /// Press `Ctrl+w` until the list shows this scope
     pub(super) fn to_scope(app: &mut App, scope: Scope) {
         for _ in 0..=Scope::ALL.len() {
             if app.scope == scope && app.status.is_none() {
                 return;
             }
-            press(app, KeyCode::Char('w'));
+            ctrl(app, 'w');
         }
         panic!("w never got to {scope:?}");
     }
@@ -3336,7 +3376,7 @@ mod tests {
     }
 
     #[test]
-    fn w_switches_between_open_and_seven_days_and_never_lists_everything() {
+    fn ctrl_w_switches_between_open_and_recent_days_and_never_lists_everything() {
         let mut v = sessions();
         v.push(mk("停", "work", State::Stopped, 10));
         v.push(mk("老停", "work", State::Stopped, 9 * 86_400)); // stopped nine days ago
@@ -3344,22 +3384,23 @@ mod tests {
         let mut app = App::new(String::new(), v);
         // Open ones by default, however long they've been idle
         assert_eq!((app.scope, titles(&app)), (Scope::Open, names(&["未读", "老闲", "跑", "错", "问", "闲"])));
-        assert_eq!(active_tab(&mut app), "未停止 6");
-        press(&mut app, KeyCode::Char('w'));
+        assert!(active_tab(&mut app).is_empty());
+        ctrl(&mut app, 'w');
         assert_eq!((app.scope, titles(&app)), (Scope::Week, names(&["停", "未读", "老闲", "跑", "错", "问", "闲"])));
-        assert_eq!(active_tab(&mut app), "近 7 天 7");
+        assert_eq!(active_tab(&mut app), "近 5 天 7");
         assert!(app.msg.is_none()); // lit in the top bar, nothing extra in the bottom bar
         let top = reader_rows(&mut app, 120, 20)[0].clone();
-        assert!(top.contains("未停止 6   近 7 天 7") && !top.contains("全部 "), "{top}");
+        assert!(top.contains("近 5 天 7") && !top.contains("未停止") && !top.contains("全部 "), "{top}");
         // Back to open ones: one stopped nine days ago is never listed by w, only by F's ■
-        press(&mut app, KeyCode::Char('w'));
+        ctrl(&mut app, 'w');
         assert_eq!(app.scope, Scope::Open);
         only(&mut app, '5');
         assert_eq!(titles(&app), ["停", "老停"]);
-        // Kept for next time
-        press(&mut app, KeyCode::Char('w'));
+        // Including stopped sessions is temporary.
+        ctrl(&mut app, 'w');
+        assert_eq!(app.scope, Scope::Week);
         let again = App::new(String::new(), sessions()).restore(app.view_state());
-        assert_eq!(again.scope, Scope::Week);
+        assert_eq!(again.scope, Scope::Open);
         // The keys that used to change the days and pick states on the list do nothing now
         let mut app = App::new(String::new(), sessions());
         for c in ['*', '!', '@', '#', '&', '^', '%'] {
@@ -3369,7 +3410,7 @@ mod tests {
     }
 
     #[test]
-    fn open_counts_what_f_counts_for_the_open_states_plus_pinned_stopped_ones() {
+    fn open_counts_only_open_states_even_when_stopped_sessions_are_pinned() {
         // A running child under a stopped parent, the child's window, a stopped one and a pinned stopped one
         let mut app = with_children(3 * 86400);
         let mut v = app.all.clone();
@@ -3381,18 +3422,18 @@ mod tests {
         pin(&mut app, "钉");
         to_scope(&mut app, Scope::Open);
         let f = |p| app.pick_count(p);
-        assert_eq!(app.scope_count(Scope::Open), f(Pick::Run) + f(Pick::Wait) + f(Pick::Idle) + f(Pick::Err) + 1);
-        assert_eq!(Scope::ALL.map(|s| app.scope_count(s)), [7, 9]); // 「闲」 and 「子旧」 stopped three days ago
-        // The stopped parent comes along with its running child, but isn't counted
-        assert!(titles(&app).contains(&"闲".to_string()));
-        assert_eq!(active_tab(&mut app), "未停止 7");
+        assert_eq!(app.scope_count(Scope::Open), f(Pick::Run) + f(Pick::Wait) + f(Pick::Idle) + f(Pick::Err));
+        assert_eq!(Scope::ALL.map(|s| app.scope_count(s)), [6, 8]);
+        assert!(!titles(&app).contains(&"闲".to_string()));
+        assert!(!titles(&app).contains(&"钉".to_string()));
+        assert!(active_tab(&mut app).is_empty());
         // In one group: that group's
         app.set_group(Some("work".into()));
         assert_eq!(Scope::ALL.map(|s| app.scope_count(s)), [4, 6]);
     }
 
     #[test]
-    fn nothing_open_says_so_and_w_goes_on_to_seven_days() {
+    fn nothing_open_points_to_history_and_ctrl_w_reaches_recent_days() {
         // After a reboot nothing is open. 「问」 stopped over a week ago, 「未读」 six days ago.
         let mut v = sessions();
         let unread = v.iter_mut().find(|s| s.title == "未读").unwrap();
@@ -3400,28 +3441,36 @@ mod tests {
         v.iter_mut().for_each(|s| s.state = State::Stopped);
         let mut app = App::new(String::new(), v);
         assert_eq!((titles(&app).len(), app.hidden), (0, 5));
-        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · w 近 7 天"]);
-        press(&mut app, KeyCode::Char('w'));
-        assert_eq!(titles(&app), ["未读", "跑", "错", "闲"]);
-        // Nothing in the last week either
+        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · b 历史"]);
+        ctrl(&mut app, 'w');
+        assert_eq!(titles(&app), ["跑", "错", "闲"]);
+        // Nothing in the last 5 days either
         let mut v = sessions();
         v.retain(|s| s.title == "问");
         v[0].state = State::Stopped;
         let mut app = App::new(String::new(), v);
-        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · F 查看已停止的"]); // w would list nothing either
-        press(&mut app, KeyCode::Char('w'));
-        shows(&reader_rows(&mut app, 60, 20), &["近 7 天暂无会话 · F 查看已停止的"]);
+        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · b 历史"]); // w would list nothing either
+        ctrl(&mut app, 'w');
+        shows(&reader_rows(&mut app, 60, 20), &["近 5 天暂无会话 · b 历史"]);
         only(&mut app, '5');
         assert_eq!(titles(&app), ["问"]);
         // No sessions at all: no key to point at
         let mut app = App::new(String::new(), vec![]);
         shows(&reader_rows(&mut app, 60, 20), &["没有会话"]);
-        press(&mut app, KeyCode::Char('w'));
+        ctrl(&mut app, 'w');
         shows(&reader_rows(&mut app, 60, 20), &["没有会话"]);
         // An empty group viewed alone: it's the group that has none
         let mut app = App::new(String::new(), sessions());
         app.set_group(Some("空".into()));
         shows(&reader_rows(&mut app, 60, 20), &["这一组没有会话"]);
+    }
+
+    #[test]
+    fn an_unreachable_backend_keeps_its_rows_visible_until_a_stop_is_confirmed() {
+        let row = mk("unknown", "work", State::Unavailable, 9 * 86_400);
+        assert!(in_scope(Scope::Open, &row));
+        assert!(Pick::Err.covers(row.state));
+        assert!(!Pick::Off.covers(row.state));
     }
 
     #[test]
@@ -3453,7 +3502,7 @@ mod tests {
         assert_eq!((app.status, app.scope), (None, Scope::Week));
         // w with a state picked: the state goes, on to the other scope from the one it set aside
         only(&mut app, '3');
-        press(&mut app, KeyCode::Char('w'));
+        ctrl(&mut app, 'w');
         assert_eq!((app.status, app.scope), (None, Scope::Open));
         // Esc at the bottom doesn't quit (only popups do), quitting is q q
         press(&mut app, KeyCode::Esc);
@@ -3472,12 +3521,12 @@ mod tests {
         only(&mut app, '0');
         assert_eq!((app.status, titles(&app).len()), (Some(Pick::Every), 7));
         assert!(titles(&app).contains(&"老停".to_string()));
-        // The top bar gets a third cell, 「所有 7」, the lit one (the two scopes are still there, neither lit), and no state cell is lit
+        // Only the active scope appears, and no state cell is lit.
         let top = reader_rows(&mut app, 120, 20)[0].clone();
-        assert!(top.contains("未停止 5   近 7 天 6   所有 7") && !top.contains("仅") && !top.contains("全部 7"), "{top}");
+        assert!(top.contains("所有 7") && !top.contains("未停止") && !top.contains("仅") && !top.contains("全部 7"), "{top}");
         assert_eq!(active_tab(&mut app), "所有 7");
         assert_eq!(lit_counts(&mut app, 120), "");
-        // With no room for all three, the lit one stays
+        // The active filter stays visible even on narrow screens.
         let top = reader_rows(&mut app, 30, 20)[0].clone();
         assert!(top.contains("所有 7") && !top.contains("未停止"), "{top}");
         // In F it's row 0, highlighted and numbered like the others
@@ -3518,8 +3567,9 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!((app.status, app.scope), (None, Scope::Open));
         // w from there: on to the other scope from the one it set aside, as with a state picked in F
-        keys(&mut app, "0w");
-        assert_eq!((app.status, app.scope, active_tab(&mut app).as_str()), (None, Scope::Week, "近 7 天 6"));
+        keys(&mut app, "0");
+        ctrl(&mut app, 'w');
+        assert_eq!((app.status, app.scope, active_tab(&mut app).as_str()), (None, Scope::Week, "近 5 天 6"));
         // Over a state picked in F it takes that state's place
         only(&mut app, '1');
         press(&mut app, KeyCode::Char('0'));
@@ -3579,26 +3629,30 @@ mod tests {
     }
 
     #[test]
-    fn the_popup_opened_from_a_session_whose_program_exited_lands_on_it() {
+    fn opening_a_popup_from_an_exited_program_does_not_bypass_the_filter() {
         let mut v = sessions();
         (v[3].state, v[3].attached) = (State::Dead, true); // 「闲」: its program exited, you're in its pane
         let mut app = App::new(String::new(), v);
         app.highlight_here("$闲", "");
-        assert_eq!((app.scope, app.current().unwrap().title.as_str()), (Scope::Open, "闲"));
+        assert_eq!(app.scope, Scope::Open);
+        assert!(!order(&app).contains(&"闲".into()));
+        assert!(open(app.current().unwrap()));
     }
 
     #[test]
-    fn pinned_ones_are_listed_in_every_scope_even_stopped() {
+    fn stopping_hides_a_pin_without_losing_its_rank_when_restarted() {
         let mut v = sessions();
         v[3].state = State::Stopped; // 「闲」
         v[3].idle_for = 9 * 86_400;
         let mut app = App::new(String::new(), v);
         only(&mut app, '5'); // stopped nine days ago: only ■ lists it
         pin(&mut app, "闲");
-        for scope in Scope::ALL {
-            to_scope(&mut app, scope);
-            assert_eq!(order(&app), ["闲", "问", "未读", "跑", "错"], "{scope:?}");
-        }
+        to_scope(&mut app, Scope::Open);
+        assert_eq!(order(&app), ["问", "未读", "跑", "错"]);
+        let mut fresh = app.all.clone();
+        fresh.iter_mut().find(|s| s.title == "闲").unwrap().state = State::Idle;
+        app.set_sessions(fresh);
+        assert_eq!(order(&app), ["闲", "问", "未读", "跑", "错"]);
     }
 
     #[test]
@@ -3855,7 +3909,7 @@ mod tests {
         let mut app = App::new(String::new(), v);
         app.set_group(Some("work".into()));
         assert_eq!(titles(&app), ["跑", "错"]); // only work's open ones
-        press(&mut app, KeyCode::Char('w'));
+        ctrl(&mut app, 'w');
         assert_eq!(titles(&app), ["跑", "错", "闲"]);
     }
 
@@ -4919,6 +4973,8 @@ mod tests {
         // A top-level session is the list's outermost level. This screen has no rail of its own: one is laid over its left
         press(&mut app, KeyCode::Char('W'));
         press(&mut app, KeyCode::Char('h'));
+        assert!(!order(&app).contains(&"子".to_string()));
+        press(&mut app, KeyCode::Char('h'));
         assert!(app.on_rail() && app.group.as_deref() == Some("work"));
         press(&mut app, KeyCode::Esc);
         assert!(!app.on_rail() && app.group.as_deref() == Some("work"));
@@ -5034,7 +5090,7 @@ mod tests {
         assert!(has(&app));
         // Listed in every scope (a new group has nothing in it yet), even with nothing else open
         for _ in 0..3 {
-            press(&mut app, KeyCode::Char('w'));
+            ctrl(&mut app, 'w');
             assert!(has(&app), "{:?}", app.scope);
         }
         app.all.retain(|s| s.blank || s.title == "未读");

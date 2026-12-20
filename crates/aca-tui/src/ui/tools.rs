@@ -53,6 +53,10 @@ impl App {
     /// they come. Answers are kept for `LOGINS_KEPT` (each ask is a process per account), and dropped when a login starts here
     fn ask_tool_logins(&mut self) {
         let Some((rows, _)) = &self.tool_menu else { return };
+        self.probe_logins(&rows.clone());
+    }
+
+    pub(super) fn probe_logins(&mut self, rows: &[Tool]) {
         let fresh = self.tool_logins_at.is_some_and(|t| t.elapsed() < LOGINS_KEPT);
         if !fresh {
             self.tool_logins.lock().unwrap_or_else(|e| e.into_inner()).clear();

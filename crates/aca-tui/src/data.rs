@@ -49,14 +49,29 @@ pub enum State {
 }
 
 impl State {
+    /// Session liveness is independent of whether a turn is currently running.
+    pub(crate) fn is_open(self) -> bool {
+        // A disconnected backend cannot confirm a stop. Keep the row out of history.
+        matches!(self, State::Ask | State::Running | State::Unread | State::Idle | State::Error | State::Unavailable)
+    }
+
     /// Not in tmux, still registered: ⏎ = `session::start` (recreates the tmux session)
     pub fn gone(self) -> bool {
         matches!(self, State::Stopped | State::Crashed)
     }
 }
 
+/// Already available at collection time. No transcript or runtime reads during navigation.
+#[derive(Clone, Debug, Default)]
+pub struct CardPreview {
+    pub prompt: String,
+    pub conv: String,
+    pub last_input: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
+    pub recall: CardPreview,
     /// The stable key: a registered session's id, a plain tmux session's name, a sub-pane's "session key \u{1} pane id".
     /// Pins, notes and read marks are all keyed by it
     pub name: String,
@@ -1088,9 +1103,8 @@ fn collect_for_preview(store: &Store, schedules: bool, reconcile: bool, preview:
     // are read only for what's newly written. Scheduled messages in the inbox are there even while it's stopped (if it isn't up
     // when one is due, it's delivered once it is)
     if schedules {
-        let open = |s: &Session| !matches!(s.state, State::Unavailable | State::Dead | State::Stopped | State::Crashed | State::Exited);
         for s in out.iter_mut().filter(|s| s.sub.is_none() && !s.deck_id.is_empty()) {
-            let mut due = if open(s) { aca_core::schedule::due(&status::load(&s.deck_id), now) } else { vec![] };
+            let mut due = if s.state.is_open() && s.state != State::Unavailable { aca_core::schedule::due(&status::load(&s.deck_id), now) } else { vec![] };
             due.extend(aca_core::inbox::scheduled_as_due(&s.deck_id));
             due.sort_by_key(|d| d.next.unwrap_or(u64::MAX));
             s.due = due;
@@ -1253,6 +1267,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
                 state,
                 question: scr_q,
                 asked: None,
+                recall: Default::default(),
                 replied: String::new(),
                 idle_for: now.saturating_sub(act),
                 active_at: act,
@@ -1345,6 +1360,11 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             state,
             question,
             asked,
+            recall: CardPreview {
+                prompt: r.prompt.chars().take(500).collect(),
+                conv: conv.clone(),
+                last_input: r.user_words.as_ref().map_or(0, |w| w.ts),
+            },
             replied: first_sentence(&r.last),
             idle_for: now.saturating_sub(act),
             active_at: act,
@@ -1426,6 +1446,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             state,
             question,
             asked: None,
+            recall: Default::default(),
             replied: String::new(),
             idle_for: now.saturating_sub(act),
             active_at: act,
@@ -1476,6 +1497,11 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             state: if r.status == "error" { State::Crashed } else { State::Stopped },
             question: String::new(),
             asked: None,
+            recall: CardPreview {
+                prompt: r.prompt.chars().take(500).collect(),
+                conv: conv.clone(),
+                last_input: r.user_words.as_ref().map_or(0, |w| w.ts),
+            },
             replied: first_sentence(&r.last),
             idle_for: now.saturating_sub(at),
             active_at: at,
@@ -1548,6 +1574,7 @@ pub fn blank_row(group: &str, rank: usize) -> Session {
         state: State::Idle,
         question: String::new(),
         asked: None,
+        recall: Default::default(),
         replied: String::new(),
         idle_for: 0,
         active_at: 0,
@@ -1734,6 +1761,7 @@ pub(crate) mod tests {
             state: State::Idle,
             question: String::new(),
             asked: None,
+            recall: Default::default(),
             replied: String::new(),
             idle_for: 0,
             active_at: 0,

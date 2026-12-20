@@ -152,6 +152,7 @@ pub(super) fn agent_row(parent: &Session, k: usize, a: &Subagent) -> Session {
         state: if a.running() { State::Running } else { State::Idle },
         question: String::new(),
         asked: None,
+        recall: Default::default(),
         replied: String::new(),
         idle_for: secs,
         ran: secs,
@@ -262,7 +263,7 @@ pub fn list_rows(view: &[&Session], sections: bool, width: usize, jump: Option<(
     // router is the desk, which stands for every group
     let own = view.iter().filter(|s| !s.desk);
     let routers: Vec<(String, Style)> = own.filter_map(|s| router_icon(s).map(|(_, st)| (s.group.clone(), st))).collect();
-    list_rows_keyed(view, sections, width, jump, &[], &routers, who_w, desk)
+    list_rows_keyed(view, sections, width, jump, &[], &routers, who_w, desk, &Default::default())
 }
 
 /// `list_rows`, with the groups' own letters of jump mode (`keys`: letter, group) leading their headers: where no rail is on
@@ -278,6 +279,7 @@ pub(super) fn list_rows_keyed(
     routers: &[(String, Style)],
     who_w: usize,
     desk: bool,
+    folds: &tree::Tree,
 ) -> Vec<Row> {
     let mut rows = vec![];
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -292,7 +294,13 @@ pub(super) fn list_rows_keyed(
         view.iter()
             .zip(&trees)
             .map(|(s, (t, _))| {
-                t.width() + row_loc(s).width() + s.title.width() + agents_badge(s).width() + due_badge(s, now).width() + marks(s).width()
+                t.width()
+                    + folds.branches.get(&s.name).map_or(0, |b| b.badge().width())
+                    + row_loc(s).width()
+                    + s.title.width()
+                    + agents_badge(s).width()
+                    + due_badge(s, now).width()
+                    + marks(s).width()
             })
             .max()
             .unwrap_or(0)
@@ -315,7 +323,7 @@ pub(super) fn list_rows_keyed(
     let numbers: Vec<Option<usize>> = view
         .iter()
         .map(|s| {
-            (s.subagent.is_none() && !s.blank).then(|| {
+            (s.subagent.is_none() && !s.blank && !folds.heading(s)).then(|| {
                 n += 1;
                 n
             })
@@ -342,7 +350,7 @@ pub(super) fn list_rows_keyed(
             let (line, head) = match s.pinned {
                 true => (pinned_line(desk.then_some((pinned, edge))), None),
                 false => {
-                    let n = counts.get(s.group.as_str()).copied().unwrap_or(0);
+                    let n = folds.totals.get(&s.group).or_else(|| counts.get(s.group.as_str())).copied().unwrap_or(0);
                     let hint = keys.iter().find(|(_, g)| *g == s.group).map(|(c, _)| hint_badge(&c.to_string(), ""));
                     let router = routers.iter().find(|(g, _)| *g == s.group).map(|(_, st)| (ROUTER, *st));
                     // The scratch group's own header has its mark where a router's @ goes (its router, the desk, is drawn
@@ -350,6 +358,7 @@ pub(super) fn list_rows_keyed(
                     let own = s.scratch > 0 && s.scratch == s.group.len();
                     let mark = router.or_else(|| own.then(|| (SCRATCH, group_style())));
                     let name = group_shown(&s.group, s.scratch);
+                    let name = if let Some(b) = folds.headings.get(&s.group) { format!("{}{name}", b.badge()) } else { name.to_string() };
                     let line = match desk {
                         true => desk_section_line(&name, n, s.group_noted, s.group_private, edge, hint, mark),
                         false => section_line(&name, n, s.group_noted, s.group_private, width, hint, mark),
@@ -359,7 +368,7 @@ pub(super) fn list_rows_keyed(
             };
             rows.push(Row { pos: None, head, lines: vec![line] });
         }
-        if s.blank {
+        if s.blank || folds.heading(s) {
             continue;
         }
         let lead = match (hint, nums) {
@@ -369,10 +378,11 @@ pub(super) fn list_rows_keyed(
             (None, false) => vec![("  ".into(), Style::new())],
         };
         let (tree, cont) = &trees[pos];
+        let badge = folds.branches.get(&s.name).map(|b| b.badge()).unwrap_or_default();
         rows.push(Row {
             pos: Some(pos),
             head: None,
-            lines: row_segments(lead, s, width, who_w, backend_w, any_remote, tree, cont, fit),
+            lines: row_segments(lead, s, width, who_w, backend_w, any_remote, tree, cont, fit, &badge),
         });
     }
     rows
@@ -599,6 +609,7 @@ fn row_segments(
     tree: &str,
     cont: &str,
     fit: usize,
+    branch: &str,
 ) -> Vec<Vec<(String, Style)>> {
     let lead_w: usize = lead.iter().map(|(t, _)| t.width()).sum();
     let (ic, ic_style) = s.subagent.as_ref().map_or_else(|| router_icon(s).unwrap_or_else(|| session_icon(s)), |a| agent_icon(a.phase));
@@ -614,7 +625,7 @@ fn row_segments(
     let tail_w = 2 + 1 + who_cols + backend_cols + age_w + 1;
     let pre = tree;
     let loc = row_loc(s);
-    let badge = agents_badge(s);
+    let badge = if branch.is_empty() { agents_badge(s) } else { format!(" {}{}", branch.trim(), agents_badge(s)) };
     let due = due_badge(s, epoch());
     // The minimum of 8 cells only matters on very narrow screens; the width set by the longest title isn't stretched per row any more,
     // or else the row with a long window number would have its time out of line
@@ -638,7 +649,8 @@ fn row_segments(
     if tail == 0 {
         first.push((clip(&s.title, title_w), title_style));
     } else {
-        let tw = s.title.width().min(title_w.saturating_sub(tail).max(title_w * 2 / 3));
+        let min_title = if branch.starts_with('▸') { 5 } else { title_w * 2 / 3 };
+        let tw = s.title.width().min(title_w.saturating_sub(tail).max(min_title));
         let shown = clip(&s.title, tw).trim_end().to_string();
         let room = title_w.saturating_sub(shown.width());
         let badge = clip(&badge, room).trim_end().to_string();
@@ -1467,8 +1479,14 @@ impl App {
     /// h / ←: one level out. Window / subagent / child session → the session it hangs off; on a session with subagents unfolded = fold
     /// them; at the outermost level (a top-level session, a group's header, a place that lists nothing) out of the list, onto the rail
     pub(super) fn step_out(&mut self) {
-        if self.head.is_some() {
-            return self.out_to_rail();
+        if let Some(g) = self.head.clone() {
+            if !self.fold_group(&g, true) {
+                self.out_to_rail();
+            }
+            return;
+        }
+        if self.fold_branch(true) {
+            return;
         }
         let Some(s) = self.current() else { return self.out_to_rail() };
         // A session with subagents unfolded: fold those first
@@ -1490,7 +1508,11 @@ impl App {
     /// (highlight stays), if already unfolded go to the first; none, do nothing
     pub(super) fn step_in(&mut self) {
         if let Some(g) = self.head.clone() {
-            self.set_group(Some(g));
+            if !self.fold_group(&g, false) {
+                self.set_group(Some(g));
+            }
+        } else if self.current().is_some_and(|s| self.tree.branches.get(&s.name).is_some_and(|b| b.folded || s.subagents.is_empty())) {
+            self.fold_branch(false);
         } else if let Some(name) = self.current().filter(|s| s.sub.is_none() && !s.subagents.is_empty()).map(|s| s.name.clone()) {
             if self.agents_open.insert(name.clone()) {
                 self.lay_agents();
@@ -1811,7 +1833,7 @@ mod tests {
         assert_eq!(keys, [('F', "fun".to_string()), ('W', "work".to_string())]);
         let heads = |keys: &[(char, String)]| -> Vec<String> {
             let view = app.visible().0;
-            let rows = list_rows_keyed(&view, true, 46, Some(("", &app.jump_stops())), keys, &[], 0, false);
+            let rows = list_rows_keyed(&view, true, 46, Some(("", &app.jump_stops())), keys, &[], 0, false, &Default::default());
             rows.iter().filter(|r| r.head.is_some()).map(|r| r.lines[0].iter().map(|(t, _)| t.as_str()).collect()).collect()
         };
         assert_eq!(heads(&keys), ["F ▾ fun  2", "W ▾ work  3"]);
@@ -2024,7 +2046,7 @@ mod tests {
             let stops = app.jump_stops();
             let keys = if jump.is_some() { app.group_keys() } else { vec![] };
             let jump = jump.map(|typed| (typed, &stops[..]));
-            let rows = list_rows_keyed(&view, true, 60, jump, &keys, &[], 0, true);
+            let rows = list_rows_keyed(&view, true, 60, jump, &keys, &[], 0, true, &Default::default());
             rows.iter().map(|r| r.lines[0].iter().map(|(t, _)| t.as_str()).collect()).collect()
         };
         let plain = lines(None);
@@ -2058,6 +2080,7 @@ mod tests {
             state,
             question: String::new(),
             asked: None,
+            recall: Default::default(),
             replied: String::new(),
             idle_for: 0,
             active_at: 0,
