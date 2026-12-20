@@ -83,7 +83,7 @@ pub struct Draft {
     pub default_model: Option<ModelChoice>,
     pub model_override: Option<ModelChoice>,
     model_agent: String,
-    /// Target backend for the new session (`^B` toggles between Tern and Tmux); None = default for this environment
+    /// Target backend for this session. None uses the host default.
     pub backend: Option<aca_core::backend::Kind>,
 }
 
@@ -150,14 +150,9 @@ impl Draft {
         }
     }
 
-    /// The backend this draft will launch on (`^B` toggles between Tern and Tmux).
+    /// The backend this draft will launch on.
     pub fn effective_backend(&self) -> aca_core::backend::Kind {
-        self.backend.unwrap_or_else(crate::data::default_new_backend)
-    }
-
-    /// Cycle target backend for creation (`^B`).
-    pub fn toggle_backend(&mut self) {
-        self.backend = Some(crate::host::next_create_backend(self.effective_backend()));
+        resolved_backend(self.backend)
     }
 
     /// `^N`: go into the named group, picking from its default directory (the input box holds it; fzf has no query while the path is

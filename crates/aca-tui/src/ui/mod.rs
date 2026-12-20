@@ -592,6 +592,7 @@ pub struct App {
     /// The tool menu opened by `n` (or `^E`), and which entry is highlighted
     tool_menu: Option<(Vec<Tool>, usize)>,
     router_picker: Option<(Vec<Tool>, usize)>,
+    backend_picker: Option<aca_core::backend::Kind>,
     draft_model_picker: Option<crate::modelpick::ModelPicker>,
     /// The special environments' rows while `n`'s are shown, for `^E` to switch to; empty = none
     tool_more: Vec<Tool>,
@@ -816,6 +817,7 @@ impl App {
             accounts_page: None,
             tool_menu: None,
             router_picker: None,
+            backend_picker: None,
             draft_model_picker: None,
             tool_more: vec![],
             tool_special: false,
@@ -2401,7 +2403,7 @@ mod tests {
         assert_eq!(req.backend, None);
         assert_eq!((to, note.as_deref()), (Agent::Codex, Some("id-跑")));
 
-        // H ignores a source session's other backend by default and toggles target backend via ^B.
+        // H defaults to the host backend and allows a manual override.
         let def = crate::data::default_new_backend();
         let other = crate::host::next_create_backend(def);
         let mut mixed = sessions();
@@ -2411,8 +2413,11 @@ mod tests {
         app_h.set_sessions(mixed);
         select(&mut app_h, "跑");
         press(&mut app_h, KeyCode::Char('H'));
-        shows(&reader_rows(&mut app_h, 60, 18), &["后端", def.as_str(), "^B 切换"]);
+        shows(&reader_rows(&mut app_h, 60, 18), &["后端", def.as_str(), "← 选择"]);
         ctrl(&mut app_h, 'b');
+        assert_eq!(app_h.handoff.as_ref().unwrap().draft.backend, None);
+        press(&mut app_h, KeyCode::Left);
+        keys(&mut app_h, "↓⏎");
         shows(&reader_rows(&mut app_h, 60, 18), &[other.as_str()]);
         press(&mut app_h, KeyCode::Char('2'));
         assert!(matches!(app_h.job, Some(Job::Handoff { ref req, .. }) if req.backend == Some(other)), "{:?}", app_h.job);

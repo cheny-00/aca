@@ -150,6 +150,9 @@ impl App {
             }
             return;
         }
+        if crate::backendpick::create_key(&mut self.backend_picker, &mut d.backend, k) {
+            return;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Enter => match d.finish() {
@@ -189,7 +192,6 @@ impl App {
             // A router is an agent, never a shell
             KeyCode::Char('t') if ctrl && !d.router => d.shell = !d.shell,
             KeyCode::Char('t') if ctrl => {}
-            KeyCode::Char('b') if ctrl => d.toggle_backend(),
             KeyCode::Char(c) if !ctrl => d.push(c),
             _ => {}
         }
@@ -267,6 +269,7 @@ pub(super) fn draw_model_picker(f: &mut Frame, d: &Draft, picker: &ModelPicker) 
 
 /// `N`'s new popup: which tool, which group it lands in (follows the path), the directory input box, below it Tab-completion candidates
 pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
+    let room = usize::from(f.area().height.saturating_sub(screen::modal_chrome(f.area())));
     modal(f, 78, theme::pal().accent, |w| {
         // The label column: Chinese labels are all two chars (4 cells); English ones are padded to the same width
         let lab = |t: &str| Span::styled(format!("{t}{}", " ".repeat(7usize.saturating_sub(t.width()).max(2))), dim());
@@ -386,7 +389,9 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
         } else if !d.hint.is_empty() {
             out.push(Line::styled(format!("{}{}", " ".repeat(7), clip(&d.hint, field).trim_end()), theme::warn()));
         }
-        out.push(Line::raw(""));
+        if out.len() + 1 < room {
+            out.push(Line::raw(""));
+        }
         let mut keys = vec![("Tab", t!("补全", "complete"))];
         if can_model {
             keys.push(("↑", t!("改模型", "model")));
@@ -406,7 +411,7 @@ pub(super) fn backend_line(kind: aca_core::backend::Kind, w: usize) -> Line<'sta
     } else {
         Style::new().add_modifier(Modifier::BOLD)
     };
-    spread(vec![lab, Span::styled(kind.as_str().to_string(), style)], vec![Span::styled(t!("^B 切换", "^B switch"), dim())], w)
+    spread(vec![lab, Span::styled(kind.as_str(), style)], vec![Span::styled(crate::backendpick::HINT.get(), dim())], w)
 }
 
 #[cfg(test)]
@@ -485,6 +490,42 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let r = app.create.take().unwrap();
         assert_eq!((r.tool.as_str(), r.account.as_str()), ("claude", ""));
+    }
+
+    #[test]
+    fn new_backend_menu_is_optional_and_only_applies_to_this_draft() {
+        let default = crate::data::default_new_backend();
+        let other = crate::host::next_create_backend(default);
+        for start in ["N", "n1"] {
+            let mut app = fixture().with_tools(|| Ok(vec![tool("Claude", "claude", "", Agent::Claude)]));
+            select(&mut app, "跑");
+            keys(&mut app, start);
+            let dir = app.new_draft.as_ref().unwrap().text.clone();
+            ctrl(&mut app, 'b');
+            assert!(app.backend_picker.is_none());
+            assert_eq!(app.new_draft.as_ref().unwrap().backend, None);
+            shows(&reader_rows(&mut app, 36, 16), &["← 选择", default.as_str()]);
+            let en = i18n::with(Lang::En, || reader_rows(&mut app, 32, 12));
+            shows(&en, &["← choose", "⏎ create"]);
+            press(&mut app, KeyCode::Left);
+            shows(&reader_rows(&mut app, 36, 16), &["选择后端", "默认", "tern", "tmux", "⏎ 确定"]);
+            let en = i18n::with(Lang::En, || reader_rows(&mut app, 36, 16));
+            shows(&en, &["Choose backend", "default", "↑↓ select", "⏎ apply"]);
+            keys(&mut app, "↓⎋");
+            assert_eq!(app.new_draft.as_ref().unwrap().backend, None);
+            press(&mut app, KeyCode::Left);
+            press(&mut app, KeyCode::Char(crate::host::adapter(other).filter_key()));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.create.is_none());
+            let d = app.new_draft.as_ref().unwrap();
+            assert_eq!((&d.text, d.backend), (&dir, Some(other)));
+            assert_eq!(app.dir_pick_from(vec![], 80, 24).unwrap().backend, other.as_str());
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.create.take().unwrap().backend, Some(other));
+            keys(&mut app, start);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.create.take().unwrap().backend, None);
+        }
     }
 
     #[test]
