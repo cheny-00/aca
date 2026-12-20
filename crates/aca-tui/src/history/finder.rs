@@ -44,7 +44,7 @@ impl Kind {
 
 #[derive(Default, PartialEq)]
 pub(crate) struct Catalog {
-    pub main: Vec<Entry>,
+    pub main: SearchIndex,
     pub visits: HashMap<String, u64>,
     pub states: HashMap<String, data::State>,
     pub parents: HashMap<String, String>,
@@ -92,7 +92,7 @@ impl History {
 }
 
 impl Page {
-    pub fn switch(&mut self, mode: Mode, entries: &[Entry]) {
+    pub fn switch(&mut self, mode: Mode, entries: &SearchIndex) {
         self.drop_picks();
         self.finder.mode = mode;
         self.sort_by = SortBy::Active;
@@ -103,33 +103,40 @@ impl Page {
         self.rebuild(entries, false);
     }
 
-    fn source<'a>(&'a self, entries: &'a [Entry]) -> Vec<&'a Entry> {
+    // Resolve precedence against the complete catalog. A matching stale card
+    // must not surface when its live counterpart does not match the query.
+    fn include(&self, entries: &SearchIndex, card: &Card, main: bool) -> bool {
         let f = &self.finder;
         if f.mode == Mode::Recent {
-            return f.catalog.main.iter().filter(|e| self.is_live(&e.card) && f.catalog.visits.contains_key(&e.card.id)).collect();
+            return main && self.is_live(card) && f.catalog.visits.contains_key(&card.id);
         }
-        // Resolve each registration once. A live session supersedes a stale index
-        // entry. After a stop, show the cached row until a full card is available.
-        let mut seen = HashSet::new();
-        f.catalog
-            .main
-            .iter()
-            .filter(|e| self.is_live(&e.card))
-            .chain(entries)
-            .chain(&f.catalog.main)
-            .filter(|e| seen.insert(&e.card.id))
-            .filter(|e| f.mode != Mode::History || (!self.is_live(&e.card) && f.kind.includes(&e.card)))
-            .collect()
+        if main {
+            if !self.is_live(card) && entries.get(&card.id).is_some() {
+                return false;
+            }
+        } else if f.catalog.main.get(&card.id).is_some_and(|e| self.is_live(&e.card)) {
+            return false;
+        }
+        f.mode != Mode::History || (!self.is_live(card) && f.kind.includes(card))
     }
 
-    pub(super) fn candidates(&self, entries: &[Entry]) -> (usize, Vec<Entry>) {
-        let src = self.source(entries);
-        let rows: Vec<_> = src.into_iter().cloned().collect();
+    fn source<'a>(&'a self, entries: &'a SearchIndex) -> impl Iterator<Item = &'a Arc<Entry>> {
+        let main = self.finder.catalog.main.rows().iter().filter(|e| self.include(entries, &e.card, true));
+        let history = if self.finder.mode == Mode::Recent { &[] } else { entries.rows() };
+        main.chain(history.iter().filter(|e| self.include(entries, &e.card, false)))
+    }
+
+    pub(super) fn candidates(&self, entries: &SearchIndex) -> Vec<Arc<Entry>> {
         if self.query.trim().is_empty() {
-            (rows.len(), rows)
-        } else {
-            (rows.len(), search_entries(&rows, &self.query).into_iter().map(|(e, _)| e).collect())
+            return self.source(entries).cloned().collect();
         }
+        let mut matches = self.finder.catalog.main.matches(&self.query);
+        matches.retain(|m| self.include(entries, &m.row.card, true));
+        if self.finder.mode != Mode::Recent {
+            matches.extend(entries.matches(&self.query).into_iter().filter(|m| self.include(entries, &m.row.card, false)));
+        }
+        matches.sort_unstable_by_key(history::Match::rank);
+        matches.into_iter().map(|m| Arc::clone(m.row)).collect()
     }
 
     pub fn time(&self, c: &Card) -> u64 {
@@ -140,10 +147,10 @@ impl Page {
         }
     }
 
-    pub fn rebuild(&mut self, entries: &[Entry], keep_cursor: bool) {
+    pub fn rebuild(&mut self, entries: &SearchIndex, keep_cursor: bool) {
         let cur = keep_cursor.then(|| self.rows.get(self.at).map(|e| e.card.id.clone())).flatten();
-        let (total, mut items) = self.candidates(entries);
-        self.finder.total = total;
+        let mut items = self.candidates(entries);
+        self.finder.total = if self.query.trim().is_empty() { items.len() } else { self.source(entries).count() };
         let mut groups = HashMap::<String, (usize, u64)>::new();
         for e in &items {
             let c = &e.card;
@@ -164,7 +171,7 @@ impl Page {
         });
         self.rows = items;
         if self.picking() {
-            let ids: HashSet<_> = self.source(entries).into_iter().map(|e| e.card.id.clone()).collect();
+            let ids: HashSet<_> = self.source(entries).map(|e| e.card.id.clone()).collect();
             self.retain_ids(&ids.iter().map(String::as_str).collect());
         }
         if let Some(pos) = cur.and_then(|id| self.rows.iter().position(|e| e.card.id == id)) {
@@ -190,11 +197,11 @@ impl Page {
         path.join(" › ")
     }
 
-    pub(super) fn facet(&self, entries: &[Entry], facet: Facet) -> Vec<(String, usize)> {
-        facet_options(&self.candidates(entries).1, &self.filter, "", facet)
+    pub(super) fn facet(&self, entries: &SearchIndex, facet: Facet) -> Vec<(String, usize)> {
+        facet_options(&self.candidates(entries), &self.filter, facet)
     }
 
-    fn cycle(&mut self, entries: &[Entry], facet: Facet) {
+    fn cycle(&mut self, entries: &SearchIndex, facet: Facet) {
         let opts = self.facet(entries, facet);
         let mut ring = opts.into_iter().filter(|(_, n)| *n > 0).map(|(s, _)| s);
         let value = match self.filter.get(facet) {
@@ -207,7 +214,7 @@ impl Page {
         self.filter.set(facet, value);
     }
 
-    pub(super) fn shortcuts(&mut self, entries: &[Entry], code: KeyCode) -> bool {
+    pub(super) fn shortcuts(&mut self, entries: &SearchIndex, code: KeyCode) -> bool {
         match code {
             KeyCode::Tab | KeyCode::BackTab if self.finder.mode == Mode::History => {
                 use Kind::*;
@@ -267,7 +274,7 @@ impl Page {
         rows
     }
 
-    pub(super) fn group_key(&mut self, entries: &[Entry], key: KeyEvent) {
+    pub(super) fn group_key(&mut self, entries: &SearchIndex, key: KeyEvent) {
         let Some(mut menu) = self.finder.groups.take() else { return };
         let rows = self.group_rows(&menu);
         // Keep an explicit 'all' option only before a query is typed.

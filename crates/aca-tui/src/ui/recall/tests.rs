@@ -362,3 +362,57 @@ fn tab_promotes_a_main_search_to_a_filterable_global_result() {
     keys(&mut app, ";R⏎");
     assert!(matches!(app.job, Some(Job::Start {ref id,..}) if id=="extra"));
 }
+
+#[test]
+fn batched_updates_keep_the_cursor_and_reject_stale_or_removed_rows() {
+    let mut app = ready();
+    let rows = vec![entry("first", "work", 40), entry("second", "work", 20)];
+    let ids = vec!["first".to_string(), "second".to_string()];
+    app.history.peeked(rows.clone(), ids, Default::default(), "fix");
+    keys(&mut app, "/fix⏎jv⎋");
+    assert_eq!(app.history.current().unwrap().card.id, "second");
+    let request = history::Request::cards(app.history.generation, None, false);
+    let batch = || {
+        history::Data::Patches(vec![
+            ("first".into(), Some(entry("first", "work", 30))),
+            ("second".into(), Some(entry("second", "work", 60))),
+        ])
+    };
+    app.history_done(history::Request::cards(request.generation + 1, None, false), Ok(batch()));
+    assert_eq!(app.history.indexing.len(), 2);
+    app.history_done(request.clone(), Ok(batch()));
+    assert!(app.history.indexing.is_empty());
+    assert_eq!(app.history.current().unwrap().card.id, "second");
+    let page = app.history.page.as_ref().unwrap();
+    assert_eq!(page.at, 0);
+    assert_eq!(page.chosen(), ["second"]);
+    app.history.removed("first");
+    app.history_done(request.clone(), Ok(batch()));
+    app.history_done(request, Ok(history::Data::Done));
+    assert_eq!(app.history.entries.len(), 1);
+    assert_eq!(app.history.page.as_ref().unwrap().rows.len(), 1);
+}
+
+#[test]
+fn a_live_row_shadows_a_matching_old_card_before_incremental_filtering() {
+    let mut app = fixture();
+    let mut past = entry("id-跑", "work", epoch());
+    past.card.title = "obsolete private text".into();
+    app.history.loaded(vec![past], "");
+    app.open_history();
+    app.switch_source(Source::Search);
+    keys(&mut app, "/obsolete⏎");
+    assert!(app.history.page.as_ref().unwrap().rows.is_empty());
+    keys(&mut app, "0/跑⏎");
+    assert_eq!(app.history.current().unwrap().card.id, "id-跑");
+}
+
+#[test]
+fn narrowing_uses_all_matches_even_after_the_main_list_hid_one() {
+    let mut h = history::History::default();
+    h.loaded(vec![entry("alpha", "work", 1), entry("beta", "work", 2)], "f");
+    h.hits.retain(|e| e.card.id != "alpha");
+    h.filter("fix alp");
+    assert_eq!(h.hits.len(), 1);
+    assert_eq!(h.hits[0].card.id, "alpha");
+}

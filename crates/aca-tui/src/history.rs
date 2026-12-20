@@ -1,16 +1,13 @@
 //! Scoped history cards shared by the History page and list search. Neither cursor is a live session.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
-use aca_core::acl::{Actor, GroupPolicy};
-use aca_core::paths::{self, Res};
-use aca_core::store::{Session, Store};
+use aca_core::paths;
+use aca_core::store::Session;
 use aca_core::{t, tr};
-use aca_records::agent::{Agent, agent_of_tool, kind_of};
-use aca_records::history::{self, Card, Entry, Scope};
+use aca_records::agent::{Agent, kind_of};
+use aca_records::history::{self, Card, Entry, SearchIndex};
 use aca_records::words;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -21,208 +18,24 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::kit::{agent_style, button, clip, clip_left, dim, esc_hint, keys_line, modal_title, spread, swatch, wrap_width};
-use crate::notes::Notes;
-use crate::{ansi, data, theme};
+use crate::{data, theme};
 
 mod finder;
+mod loader;
 mod rows;
 pub(crate) use finder::{Catalog, Finder, Kind, Mode};
+use loader::Patch;
+pub(crate) use loader::Stamp;
+#[cfg(test)]
+pub(crate) use loader::load;
+pub use loader::{Data, Record, Request};
 use rows::draw_rows;
 
-const REFRESH_WORKERS: usize = 4;
 const LOCAL_HOST: &str = "local";
 
 fn tz_offset() -> i64 {
     static TZ: OnceLock<i64> = OnceLock::new();
     *TZ.get_or_init(aca_records::usage::local_offset)
-}
-
-/// Captured by the normal refresh worker, without opening any cards or transcripts.
-#[derive(PartialEq)]
-pub(crate) struct Stamp {
-    actor: Actor,
-    policy: GroupPolicy,
-    is_owner: bool,
-    sessions: Vec<Session>,
-    ids: HashSet<String>,
-    tasks: Vec<(i64, String, String)>,
-    notes: Option<SystemTime>,
-}
-
-impl Stamp {
-    pub fn read(store: &Store) -> Res<Self> {
-        let actor = store.live_actor()?;
-        if &actor != store.actor() {
-            return Err(t!("调用者身份已变化", "caller identity changed").into());
-        }
-        let is_owner = store.is_owner();
-        let sessions = history::scoped_sessions(store, Scope::StoppedAndHistory)?;
-        let ids: HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();
-        let tasks = if ids.is_empty() {
-            vec![]
-        } else {
-            store.tasks()?.into_iter().filter(|t| ids.contains(&t.session)).map(|t| (t.n, t.session, t.title)).collect()
-        };
-        let notes = if is_owner { Notes::default_path().and_then(|p| p.metadata().ok()?.modified().ok()) } else { None };
-        Ok(Self { actor, policy: store.visibility_policy()?, is_owner, sessions, ids, tasks, notes })
-    }
-
-    pub fn same_scope(&self, other: &Self) -> bool {
-        self.actor == other.actor && self.policy == other.policy && self.is_owner == other.is_owner
-    }
-}
-
-pub fn load(store: &Store) -> Res<Vec<Entry>> {
-    let notes = if store.is_owner() { Notes::open(Notes::default_path()).into_map() } else { Default::default() };
-    history::list(store, &aca_core::config::load(), Scope::StoppedAndHistory, None, None, &notes)
-}
-
-pub enum Record {
-    Trace(Box<crate::trace::Trace>),
-    Dialog(Vec<ansi::Styled>),
-}
-
-fn record(store: &Store, id: &str) -> Res<Record> {
-    let cfg = aca_core::config::load();
-    let (agent, path) = history::record_entry(store, &cfg, id)?;
-    if agent == Agent::Agy {
-        let dialog = aca_records::dialog::dialog(&path, agent)?;
-        let text =
-            aca_records::dialog::render(id, &path, agent, &dialog, aca_records::dialog::unix_now(), tz_offset());
-        return Ok(Record::Dialog(ansi::parse_lines(&text.lines().map(String::from).collect::<Vec<_>>())));
-    }
-    crate::trace::load_record(path, agent).map(Box::new).map(Record::Trace)
-}
-
-fn tool_agents(cfg: &aca_core::config::Config, entries: &[Entry]) -> HashMap<String, Agent> {
-    let mut map = HashMap::new();
-    for e in entries {
-        map.entry(e.card.tool.clone()).or_insert_with(|| agent_of_tool(cfg, &e.card.tool));
-    }
-    map
-}
-
-pub enum Data {
-    Cards(Vec<Entry>),
-    Peek { entries: Vec<Entry>, pending: Vec<String>, agents: HashMap<String, Agent> },
-    Patch { id: String, entry: Option<Box<Entry>> },
-    Done,
-    Record(Record),
-}
-
-#[derive(Clone)]
-pub struct Request {
-    pub generation: u64,
-    pub id: Option<String>,
-    pub priority: Option<String>,
-    pub verify: bool,
-}
-
-impl Request {
-    pub fn cards(generation: u64, priority: Option<String>, verify: bool) -> Self {
-        Self { generation, id: None, priority, verify }
-    }
-
-    pub fn record(generation: u64, id: String) -> Self {
-        Self { generation, id: Some(id), priority: None, verify: false }
-    }
-
-    /// Synchronous single-shot execution used by snapshots and unit tests.
-    pub fn run(&self) -> Res<Data> {
-        let store = Store::open_scoped()?;
-        let before = Stamp::read(&store)?;
-        let result = match &self.id {
-            Some(id) => Data::Record(record(&store, id)?),
-            None => Data::Cards(load(&store)?),
-        };
-        if before != Stamp::read(&store)? {
-            return Err(t!("历史已变更，正在刷新", "History changed, refreshing").into());
-        }
-        Ok(result)
-    }
-
-    /// Two-phase streaming loader for the live UI: emits cached/metadata rows immediately, then refreshes
-    /// stale cards (selected first) in bounded parallel workers without blocking navigation.
-    pub fn run_stream(&self, active_gen: &AtomicU64, emit: &(impl Fn(Data) + Send + Sync)) -> Res<()> {
-        if active_gen.load(Ordering::Relaxed) != self.generation {
-            return Ok(());
-        }
-        if self.id.is_some() {
-            let data = self.run()?;
-            if active_gen.load(Ordering::Relaxed) == self.generation {
-                emit(data);
-            }
-            return Ok(());
-        }
-        let store = Store::open_scoped()?;
-        let before = Stamp::read(&store)?;
-        let cfg = aca_core::config::load();
-        let notes: HashMap<String, String> =
-            if before.is_owner { Notes::open(Notes::default_path()).into_map() } else { HashMap::new() };
-        let (entries, stale) = history::peek_list(&store, &cfg, Scope::StoppedAndHistory, &notes)?;
-        if active_gen.load(Ordering::Relaxed) != self.generation {
-            return Ok(());
-        }
-        let mut todo = if self.verify { entries.iter().map(|e| e.card.id.clone()).collect() } else { stale };
-        if let Some(first) = &self.priority
-            && let Some(pos) = todo.iter().position(|id| id == first)
-        {
-            let id = todo.remove(pos);
-            todo.insert(0, id);
-        }
-        let agents = tool_agents(&cfg, &entries);
-        let task_map: HashMap<String, Vec<String>> = entries.iter().map(|e| (e.card.id.clone(), e.tasks.clone())).collect();
-        emit(Data::Peek { entries, pending: todo.clone(), agents });
-        if todo.is_empty() {
-            emit(Data::Done);
-            return Ok(());
-        }
-        let queue = Mutex::new(VecDeque::from(todo));
-        let workers = REFRESH_WORKERS.min(queue.lock().map_or(1, |q| q.len()).max(1));
-        let aborted = AtomicU64::new(0);
-        let scope_err = Mutex::new(None::<String>);
-        std::thread::scope(|sc| {
-            for _ in 0..workers {
-                sc.spawn(|| {
-                    let Ok(st) = Store::open_scoped() else { return };
-                    loop {
-                        if active_gen.load(Ordering::Relaxed) != self.generation || aborted.load(Ordering::Relaxed) != 0 {
-                            break;
-                        }
-                        let Some(id) = queue.lock().ok().and_then(|mut q| q.pop_front()) else { break };
-                        let tasks = task_map.get(&id).cloned().unwrap_or_default();
-                        let note = notes.get(&id).cloned().unwrap_or_default();
-                        match history::load_one(&st, &cfg, &id, tasks, note) {
-                            Ok(entry) => {
-                                if active_gen.load(Ordering::Relaxed) != self.generation {
-                                    break;
-                                }
-                                emit(Data::Patch { id, entry: entry.map(Box::new) });
-                            }
-                            Err(_) => {
-                                emit(Data::Patch { id, entry: None });
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        if active_gen.load(Ordering::Relaxed) != self.generation {
-            return Ok(());
-        }
-        if let Ok(after) = Stamp::read(&store)
-            && !before.same_scope(&after)
-        {
-            aborted.store(1, Ordering::Relaxed);
-            *scope_err.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(t!("历史已变更，正在刷新", "History changed, refreshing").into());
-        }
-        if let Some(err) = scope_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(err);
-        }
-        emit(Data::Done);
-        Ok(())
-    }
 }
 
 pub fn host_label(host: &str) -> &str {
@@ -469,13 +282,6 @@ impl LayoutMode {
     }
 }
 
-fn search_entries(entries: &[Entry], query: &str) -> Vec<(Entry, u32)> {
-    history::search_loaded(entries, query, None)
-        .into_iter()
-        .map(|h| (Entry { card: h.card, tasks: h.tasks, note: h.note }, h.score))
-        .collect()
-}
-
 fn seed_entry(s: &Session, tasks: &HashMap<String, Vec<String>>, existing: Option<&Entry>) -> Entry {
     let mut card = existing.map(|e| e.card.clone()).unwrap_or_else(|| Card {
         version: 1,
@@ -517,9 +323,9 @@ pub struct History {
     pub loading: bool,
     pub indexing: HashSet<String>,
     pub error: Option<String>,
-    pub entries: Vec<Entry>,
+    pub entries: SearchIndex,
     pub page: Option<Page>,
-    pub hits: Vec<Entry>,
+    pub hits: Vec<Arc<Entry>>,
     pub selected: Option<usize>,
 }
 
@@ -530,7 +336,7 @@ impl History {
         let ids = if let Some(stamp) = &self.stamp {
             &stamp.ids
         } else {
-            fallback = self.entries.iter().map(|e| e.card.id.clone()).collect();
+            fallback = self.entries.rows().iter().map(|e| e.card.id.clone()).collect();
             &fallback
         };
         let mut n = ids.len();
@@ -561,7 +367,7 @@ impl History {
         self.synced = false;
         self.selected = None;
         if scope_changed {
-            self.entries.clear();
+            self.entries = SearchIndex::default();
             self.hits.clear();
             self.indexing.clear();
             self.agents.clear();
@@ -581,17 +387,16 @@ impl History {
             for (n, sid, title) in &st.tasks {
                 task_map.entry(sid.clone()).or_default().push(format!("#{n} {title}"));
             }
-            let by_id: HashMap<String, Entry> = self.entries.drain(..).map(|e| (e.card.id.clone(), e)).collect();
             let mut next = Vec::with_capacity(st.sessions.len());
             for s in &st.sessions {
-                next.push(seed_entry(s, &task_map, by_id.get(&s.id)));
+                next.push(seed_entry(s, &task_map, self.entries.get(&s.id)));
             }
             let keep: HashSet<&str> = next.iter().map(|e| e.card.id.as_str()).collect();
             self.indexing.retain(|id| keep.contains(id.as_str()));
             if let Some(page) = &mut self.page {
                 page.retain_ids(&keep);
             }
-            self.entries = next;
+            self.entries = next.into();
             if let Some(page) = &mut self.page {
                 page.rebuild(&self.entries, true);
             }
@@ -619,7 +424,7 @@ impl History {
             for (n, sid, title) in &st.tasks {
                 task_map.entry(sid.clone()).or_default().push(format!("#{n} {title}"));
             }
-            self.entries = st.sessions.iter().map(|s| seed_entry(s, &task_map, None)).collect();
+            self.entries = st.sessions.iter().map(|s| seed_entry(s, &task_map, None)).collect::<Vec<_>>().into();
         }
         page.rebuild(&self.entries, false);
         if let Some(id) = hit_id
@@ -664,18 +469,15 @@ impl History {
         self.hits = if query.trim().is_empty() {
             vec![]
         } else {
-            search_entries(&self.entries, query).into_iter().map(|(e, _)| e).collect()
+            let mut matches = self.entries.matches(query);
+            matches.sort_unstable_by_key(history::Match::rank);
+            matches.into_iter().map(|m| Arc::clone(m.row)).collect()
         };
         self.selected = None;
     }
 
-    pub fn loaded(&mut self, entries: Vec<Entry>, query: &str) {
+    fn refresh_results(&mut self, query: &str) {
         let selected = self.hit().map(|e| e.card.id.clone());
-        self.loading = false;
-        self.indexing.clear();
-        self.synced = true;
-        self.error = None;
-        self.entries = entries;
         self.filter(query);
         self.selected = selected.and_then(|id| self.hits.iter().position(|e| e.card.id == id));
         if let Some(page) = &mut self.page {
@@ -683,12 +485,21 @@ impl History {
         }
     }
 
+    pub fn loaded(&mut self, entries: Vec<Entry>, query: &str) {
+        self.loading = false;
+        self.indexing.clear();
+        self.synced = true;
+        self.error = None;
+        self.entries = entries.into();
+        self.refresh_results(query);
+    }
+
     pub fn failed(&mut self, err: String, query: &str) {
         self.loading = false;
         self.indexing.clear();
         self.synced = false;
         self.error = Some(err);
-        self.entries.clear();
+        self.entries = SearchIndex::default();
         self.filter(query);
         if let Some(page) = &mut self.page {
             page.drop_picks();
@@ -697,33 +508,30 @@ impl History {
     }
 
     pub fn peeked(&mut self, entries: Vec<Entry>, pending: Vec<String>, agents: HashMap<String, Agent>, query: &str) {
-        let selected = self.hit().map(|e| e.card.id.clone());
         self.agents.extend(agents);
         self.indexing = pending.into_iter().collect();
         self.loading = !self.indexing.is_empty();
         self.synced = self.indexing.is_empty();
         self.error = None;
-        self.entries = entries;
-        self.filter(query);
-        self.selected = selected.and_then(|id| self.hits.iter().position(|e| e.card.id == id));
-        if let Some(page) = &mut self.page {
-            page.rebuild(&self.entries, true);
-        }
+        self.entries = entries.into();
+        self.refresh_results(query);
     }
 
-    pub fn patched(&mut self, id: &str, entry: Option<Entry>, query: &str) {
-        let selected = self.hit().map(|e| e.card.id.clone());
-        self.indexing.remove(id);
-        if let Some(updated) = entry
-            && let Some(slot) = self.entries.iter_mut().find(|e| e.card.id == id)
-        {
-            *slot = updated;
+    pub fn patched(&mut self, patches: Vec<Patch>, query: &str) -> bool {
+        let mut changed = false;
+        for (id, entry) in patches {
+            self.indexing.remove(&id);
+            if let Some(entry) = entry
+                && entry.card.id == id
+            {
+                changed |= self.entries.replace(entry);
+            }
         }
-        self.filter(query);
-        self.selected = selected.and_then(|id| self.hits.iter().position(|e| e.card.id == id));
-        if let Some(page) = &mut self.page {
-            page.rebuild(&self.entries, true);
+        if !changed {
+            return false;
         }
+        self.refresh_results(query);
+        true
     }
 
     pub fn finished(&mut self) {
@@ -733,7 +541,7 @@ impl History {
     }
 
     pub fn removed(&mut self, id: &str) {
-        self.entries.retain(|e| e.card.id != id);
+        self.entries.remove(id);
         self.hits.retain(|e| e.card.id != id);
         self.indexing.remove(id);
         if let Some(st) = &mut self.stamp {
@@ -747,12 +555,12 @@ impl History {
     }
 
     pub fn hit(&self) -> Option<&Entry> {
-        self.hits.get(self.selected?)
+        self.hits.get(self.selected?).map(Arc::as_ref)
     }
 
     pub fn current(&self) -> Option<&Entry> {
         match &self.page {
-            Some(p) => p.rows.get(p.at),
+            Some(p) => p.rows.get(p.at).map(Arc::as_ref),
             None => self.hit(),
         }
     }
@@ -761,9 +569,9 @@ impl History {
     pub fn targets(&self) -> Vec<&Entry> {
         let Some(page) = &self.page else { return self.hit().into_iter().collect() };
         if !page.picking() {
-            return page.rows.get(page.at).into_iter().collect();
+            return page.rows.get(page.at).map(Arc::as_ref).into_iter().collect();
         }
-        page.chosen().into_iter().filter_map(|id| self.entries.iter().find(|e| e.card.id == id)).collect()
+        page.chosen().into_iter().filter_map(|id| self.entries.get(&id)).collect()
     }
 }
 
@@ -782,7 +590,7 @@ pub struct Page {
     pub picked: Vec<String>,
     pub anchor: Option<String>,
     pub unpick: bool,
-    pub rows: Vec<Entry>,
+    pub rows: Vec<Arc<Entry>>,
     pub at: usize,
     pub scroll: u16,
     pub list_area: Rect,
@@ -822,7 +630,7 @@ impl Page {
         false
     }
 
-    pub fn cycle_sort(&mut self, entries: &[Entry]) {
+    pub fn cycle_sort(&mut self, entries: &SearchIndex) {
         if self.finder.mode == Mode::Recent {
             return;
         }
@@ -835,7 +643,7 @@ impl Page {
         self.rebuild(entries, true);
     }
 
-    pub fn flip_sort(&mut self, entries: &[Entry]) {
+    pub fn flip_sort(&mut self, entries: &SearchIndex) {
         self.sort_dir = self.sort_dir.toggle();
         self.sort_pinned = true;
         self.rebuild(entries, true);
@@ -920,7 +728,7 @@ impl Page {
     }
 
     /// Consume filter modal, search typing, and cursor navigation before action keys.
-    pub fn navigate(&mut self, entries: &[Entry], key: KeyEvent) -> bool {
+    pub fn navigate(&mut self, entries: &SearchIndex, key: KeyEvent) -> bool {
         if self.finder.groups.is_some() {
             self.group_key(entries, key);
             return true;
@@ -1005,34 +813,34 @@ impl Page {
         true
     }
 
-    fn navigate_filter(&mut self, source: &[Entry], key: KeyEvent) {
+    fn navigate_filter(&mut self, source: &SearchIndex, key: KeyEvent) {
         let Some(mut menu) = self.filter_menu.clone() else { return };
-        let candidates = self.candidates(source).1;
+        let candidates = self.candidates(source);
         let entries = candidates.as_slice();
-        let switch = |facet: Facet, filter: &Filter, query: &str| {
-            let opts = facet_options(entries, filter, query, facet);
+        let switch = |facet: Facet, filter: &Filter| {
+            let opts = facet_options(entries, filter, facet);
             let at = filter.get(facet).and_then(|v| opts.iter().position(|(x, _)| x == v).map(|i| i + 1)).unwrap_or(0);
             FilterMenu { facet, at }
         };
-        let opts = facet_options(entries, &self.filter, &self.query, menu.facet);
+        let opts = facet_options(entries, &self.filter, menu.facet);
         let len = opts.len() + 1;
         match key.code {
             KeyCode::Esc | KeyCode::Char('F' | 'q') => {
                 self.filter_menu = None;
                 return;
             }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => menu = switch(menu.facet.step(-1), &self.filter, &self.query),
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => menu = switch(menu.facet.step(1), &self.filter, &self.query),
-            KeyCode::Char('1') => menu = switch(Facet::Tool, &self.filter, &self.query),
-            KeyCode::Char('2') => menu = switch(Facet::Account, &self.filter, &self.query),
-            KeyCode::Char('3') => menu = switch(Facet::Group, &self.filter, &self.query),
-            KeyCode::Char('4') => menu = switch(Facet::Host, &self.filter, &self.query),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => menu = switch(menu.facet.step(-1), &self.filter),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => menu = switch(menu.facet.step(1), &self.filter),
+            KeyCode::Char('1') => menu = switch(Facet::Tool, &self.filter),
+            KeyCode::Char('2') => menu = switch(Facet::Account, &self.filter),
+            KeyCode::Char('3') => menu = switch(Facet::Group, &self.filter),
+            KeyCode::Char('4') => menu = switch(Facet::Host, &self.filter),
             KeyCode::Down | KeyCode::Char('j') => menu.at = (menu.at + 1) % len,
             KeyCode::Up | KeyCode::Char('k') => menu.at = (menu.at + len - 1) % len,
             KeyCode::Char('c' | 'x') => {
                 self.filter.clear();
                 self.rebuild(source, true);
-                menu = switch(menu.facet, &self.filter, &self.query);
+                menu = switch(menu.facet, &self.filter);
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let next = if menu.at == 0 || opts.is_empty() {
@@ -1055,15 +863,9 @@ impl Page {
     }
 }
 
-fn facet_options(entries: &[Entry], filter: &Filter, query: &str, facet: Facet) -> Vec<(String, usize)> {
-    let base: Vec<&Entry> = if query.trim().is_empty() {
-        entries.iter().collect()
-    } else {
-        let matched: HashSet<String> = history::search_loaded(entries, query, None).into_iter().map(|h| h.card.id).collect();
-        entries.iter().filter(|e| matched.contains(&e.card.id)).collect()
-    };
+fn facet_options(entries: &[Arc<Entry>], filter: &Filter, facet: Facet) -> Vec<(String, usize)> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for e in base {
+    for e in entries {
         if !filter.matches_except(&e.card, facet) {
             continue;
         }
@@ -1136,7 +938,7 @@ struct Columns {
     show_fresh: bool,
 }
 
-fn columns(all: &[Entry], visible: &[Entry], width: usize, agents: &HashMap<String, Agent>) -> Columns {
+fn columns(all: &[Arc<Entry>], visible: &[Arc<Entry>], width: usize, agents: &HashMap<String, Agent>) -> Columns {
     let any_remote = all.iter().any(|e| !e.card.host.is_empty() && e.card.host != LOCAL_HOST);
     let any_acct = all.iter().any(|e| !e.card.account.is_empty());
     let nums = width >= 54;
