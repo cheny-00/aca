@@ -1006,7 +1006,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
             false => Set::Here(!app.tool_more.is_empty()),
         };
         let logins = app.tool_logins.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        draw_tools(f, menu, *sel, app.handoff.as_ref(), &app.tool_quotas, &logins, set, app.tool_relogin);
+        draw_tools(f, menu, *sel, app.handoff.as_ref(), app.tool_backend, &app.tool_quotas, &logins, set, app.tool_relogin);
     } else if let Some(o) = app.overlays.last() {
         // The bottom bar's line (just said, or else the background work) also goes at the bottom of the popup: on a phone the popup covers
         // the bottom bar, so results of things done with a popup open would be invisible

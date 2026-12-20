@@ -156,6 +156,7 @@ Creating, taking over
             for this session only. Move with ↑↓, press Enter to apply or Esc to go back.
             ↑ picks a model for this Claude / Codex session and keeps it across restarts.
   n         new: choose a tool and account (digits pick directly), then fill the path.
+            Press ← in the tool menu or directory field to choose a backend for this session only.
             ↑ picks a model for this Claude / Codex session and keeps it across restarts. The menu
             lists accounts registered in config.toml (named by account, Claude first then Codex; a harness with no
             account registered is listed by itself), one row each: name, tool, logged in or not, quota (the same row

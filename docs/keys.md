@@ -13,7 +13,7 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 |---|---|
 | `↑` `↓` or `j` `k` | Move. A number jumps to that row |
 | `Enter` | Go into the session. A stopped one (`■`) starts first. A Claude router opens a fresh conversation |
-| `n` / `N` | New / new with the current settings (same tool, account and directory as the selected session) |
+| `n` / `N` | Choose a tool or reuse the current settings. Press `←` in the tool menu or directory field to choose a backend for this session. |
 | `i` | Go to the next session waiting for you |
 | `Space` | Each session on screen gets a letter; press one to go into that session. Each group gets a capital letter of its own, on the rail: `Shift` + it goes into that group. `Space` again cancels |
 | `a` | From inside a group: to all groups, with those letters showing. `a` again goes back to where you were |

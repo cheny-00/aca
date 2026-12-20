@@ -591,6 +591,8 @@ pub struct App {
     accounts_page: Option<fn(crate::acctpage::Opening) -> Box<dyn Overlay>>,
     /// The tool menu opened by `n` (or `^E`), and which entry is highlighted
     tool_menu: Option<(Vec<Tool>, usize)>,
+    /// Backend chosen before a tool is picked and the new-session draft exists.
+    tool_backend: Option<aca_core::backend::Kind>,
     router_picker: Option<(Vec<Tool>, usize)>,
     backend_picker: Option<aca_core::backend::Kind>,
     draft_model_picker: Option<crate::modelpick::ModelPicker>,
@@ -816,6 +818,7 @@ impl App {
             tools_loader: || Ok(vec![]),
             accounts_page: None,
             tool_menu: None,
+            tool_backend: None,
             router_picker: None,
             backend_picker: None,
             draft_model_picker: None,
