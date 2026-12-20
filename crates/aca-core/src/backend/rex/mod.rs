@@ -811,8 +811,8 @@ impl Backend for Rex {
         self.create_in(new, held.as_ref().map(|(s, _)| s.as_str())).map(drop)
     }
 
-    fn mark(&self, window: &str, pane: &str, id: &str, agent: u32) -> Res<()> {
-        manage::adopt(window, pane, id, agent)
+    fn mark_checked(&self, window: &str, pane: &str, id: &str, agent: u32, verify: super::VerifyAgent) -> Res<()> {
+        manage::adopt(window, pane, id, agent, verify)
     }
 
     fn unmark(&self, _window: &str, pane: &str, _how: super::Unmark) -> Res<()> {

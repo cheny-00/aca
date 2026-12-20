@@ -1,8 +1,8 @@
 //! Only a full block ID can authorize closing a terminal. A window can hold unrelated splits.
 use super::{Processes, alive, group, lua, marks, read_world, resident};
 use crate::{
+    backend::VerifyAgent,
     paths::Res,
-    proc,
     runtime::{self, BackendState},
     t, tr,
 };
@@ -80,25 +80,15 @@ pub fn adoption_ended(mark: &BackendState) -> bool {
     mark.kind == super::KIND && mark.runner_pid.is_none() && mark.agent_pid.is_some_and(|pid| !alive(pid))
 }
 
-pub(crate) fn adopted_in(procs: &Processes, agent: u32) -> bool {
-    if agent <= 1 || !alive(agent) {
-        return false;
-    }
-    let Some(root) = &procs.child else { return false };
-    let kids = proc::fg_kids();
-    proc::agent_at(&kids, root.pid).is_some_and(|(_, pid)| pid == agent)
-        && (root.pid == agent
-            || procs
-                .foreground
-                .as_ref()
-                .is_some_and(|fg| fg.pid == agent || proc::agent_at(&kids, fg.pid).is_some_and(|(_, pid)| pid == agent)))
+pub(crate) fn adopted_in(procs: &Processes, agent: u32, verify: VerifyAgent) -> bool {
+    agent > 1 && alive(agent) && procs.child.as_ref().is_some_and(|root| verify(root.pid, procs.foreground.as_ref().map(|p| p.pid), agent))
 }
 
-pub(super) fn adopt(window: &str, block: &str, id: &str, agent: u32) -> Res<()> {
+pub(super) fn adopt(window: &str, block: &str, id: &str, agent: u32, verify: VerifyAgent) -> Res<()> {
     let world = read_world(false)?;
     if resident::exact(&world, block)?.window != window
         || marks().iter().any(|(_, b)| b.pane == block)
-        || !process(&world, block).is_some_and(|p| adopted_in(p, agent))
+        || !process(&world, block).is_some_and(|p| adopted_in(p, agent, verify))
     {
         return Err(t!("Rex 窗格或进程已变化，无法接管", "the Rex block or agent has changed").into());
     }

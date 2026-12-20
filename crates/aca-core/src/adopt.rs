@@ -551,7 +551,8 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     {
         return Err(t!("接管目标已改变", "adoption target changed").into());
     }
-    b.mark(&p.sid, target, &s.id, p.pid).map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
+    b.mark_checked(&p.sid, target, &s.id, p.pid, proc::matches_agent)
+        .map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
     let updated = match &p.previous {
         Some(previous) => store.attach_import(previous, &s),
         None => by_dir(store, &mut s).and_then(|()| store.insert(&s)),

@@ -296,6 +296,9 @@ pub enum Fill {
 /// have it, so it won't be taken for aca's and unbound
 pub const HOTKEY_MARK: &str = "--hotkey";
 
+/// Checks that a pane root and its foreground job still lead to the expected agent.
+pub type VerifyAgent = fn(root: u32, foreground: Option<u32>, agent: u32) -> bool;
+
 pub trait Backend: Send + Sync {
     /// Which backend this is: "tmux" / "rex" / "tern"
     fn kind(&self) -> &'static str;
@@ -381,6 +384,10 @@ pub trait Backend: Send + Sync {
     /// Default: can't
     fn mark(&self, _session: &str, _pane: &str, _id: &str, _agent: u32) -> Res<()> {
         Err(unsupported(self.kind()))
+    }
+    /// Backends that report both PIDs can recheck the agent just before writing its claim.
+    fn mark_checked(&self, session: &str, pane: &str, id: &str, agent: u32, _verify: VerifyAgent) -> Res<()> {
+        self.mark(session, pane, id, agent)
     }
     /// Default: can't
     fn unmark(&self, _session: &str, _pane: &str, _how: Unmark) -> Res<()> {

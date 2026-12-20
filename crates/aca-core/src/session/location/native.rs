@@ -120,7 +120,7 @@ impl Native<rex::World> {
         // replacement command. It can be resumed but must never receive input.
         let runner = if p.dead { rex::again::waiting(id, &p.pane) } else { Some(p.pid) };
         if let Some(agent) = m.agent_pid {
-            if p.dead || p.pid != agent || !rex::manage::adopted_in(procs, agent) {
+            if p.dead || p.pid != agent || !rex::manage::adopted_in(procs, agent, proc::matches_agent) {
                 return Err(location_conflict(id));
             }
         } else if let Some(pid) = runner {

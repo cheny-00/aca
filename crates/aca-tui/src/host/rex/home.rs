@@ -80,7 +80,7 @@ fn connect(key: &EndpointKey, world: &rex::World) -> Res<(ControlClient, bool)> 
         // the one we created, and only if nobody has repurposed it.
         let previous = read(key, "session").unwrap_or_default();
         let empty = world.sessions.iter().find(|s| previous["session"] == s.session_id && s.windows.is_empty() && s.label == "ACA 总览");
-        let id = resident::launch(empty.map(|s| s.session_id.as_str()))?;
+        let id = resident::launch(empty.map(|s| s.session_id.as_str()), aca_core::agent::self_exe())?;
         paths::write_private(&file(key, "launch"), &json!({"ts":paths::now(),"pane":id}).to_string()).map_err(|e| e.to_string())?;
         id
     };

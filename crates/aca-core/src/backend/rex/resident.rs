@@ -24,7 +24,7 @@ pub fn local_runner(b: &crate::runtime::BackendState, server: Option<&str>) -> b
 
 /// A separate session keeps the project's active tab intact. Only the launcher
 /// starts this command. Opening an arbitrary shell called "ACA" can't claim it.
-pub fn launch(empty: Option<&str>) -> Res<String> {
+pub fn launch(empty: Option<&str>, aca: String) -> Res<String> {
     let mut args: Vec<_> = match empty {
         Some(id) => ["window", "new", "-s", id, "ACA", "--json"].map(String::from).to_vec(),
         None => ["new", "ACA 总览", "--window", "ACA", "--json"].map(String::from).to_vec(),
@@ -32,7 +32,7 @@ pub fn launch(empty: Option<&str>) -> Res<String> {
     for value in runner_env().into_iter().chain(["ACA_REX_RESIDENT=1".to_string()]) {
         args.extend(["--env".into(), value]);
     }
-    super::direct(&mut args, vec![crate::agent::self_exe(), "ui".into()]);
+    super::direct(&mut args, vec![aca, "ui".into()]);
     created(&call(&args)?).map(|(_, pane)| pane).ok_or_else(|| tr!("Rex 未返回总览窗格", "no home block returned by Rex"))
 }
 
