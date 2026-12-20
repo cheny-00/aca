@@ -625,8 +625,8 @@ fn the_tasks_page_makes_hands_over_finishes_and_deletes_tickets_in_the_real_inte
     ui.keys(&["c"]);
     assert!(sb.until(|| task("1")["state"] == "done"), "{}", ui.screen());
     assert!(sb.until(|| ui.screen().contains("✓ 告警规则上测试集群  #1") && ui.screen().contains("任务 1   会话 ")), "{}", ui.screen());
-    // The session's row on the sessions page says which ticket it finished (it was never started: listed among the recent)
-    ui.keys(&["Tab", "w"]);
+    // Include recently stopped sessions. The held worker has no visits to list under w.
+    ui.keys(&["Tab", "C-w"]);
     assert!(sb.until(|| ui.screen().contains("fix-alert  ✓ #1")), "{}", ui.screen());
     ui.keys(&["Tab", "Tab"]);
     // d asks; y deletes the one under the cursor (#2: the first not done)
