@@ -14,6 +14,9 @@ use serde_json::Value;
 
 use crate::agent::Agent;
 
+mod locator;
+pub use locator::RecordLocator;
+
 /// Reuse a positive JSONL header check only for the same file and project. Paths, account
 /// boundaries, conversation names and candidate ambiguity are checked on every lookup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +36,16 @@ pub(crate) fn session_record(
     r: &Run,
     header: &mut Option<VerifiedHeader>,
 ) -> Result<(Agent, String, PathBuf), String> {
+    session_record_with(cfg, src, r, header, None)
+}
+
+pub(crate) fn session_record_with(
+    cfg: &Config,
+    src: &store::Session,
+    r: &Run,
+    header: &mut Option<VerifiedHeader>,
+    locator: Option<&RecordLocator>,
+) -> Result<(Agent, String, PathBuf), String> {
     let dir = Path::new(&src.dir);
     let canon = dir
         .is_absolute()
@@ -40,7 +53,7 @@ pub(crate) fn session_record(
         .flatten()
         .filter(|p| p.is_dir())
         .ok_or(t!("来源目录不存在或无法访问", "source directory does not exist or is inaccessible"))?;
-    resolve_verified_transcript(cfg, src, &canon, r, header)
+    resolve_with(cfg, src, &canon, r, header, locator)
 }
 
 pub(crate) fn is_plain_name(s: &str) -> bool {
@@ -72,6 +85,17 @@ pub(crate) fn resolve_verified_transcript(
     canon_src_dir: &Path,
     r: &Run,
     header: &mut Option<VerifiedHeader>,
+) -> Result<(Agent, String, PathBuf), String> {
+    resolve_with(cfg, src, canon_src_dir, r, header, None)
+}
+
+fn resolve_with(
+    cfg: &Config,
+    src: &store::Session,
+    canon_src_dir: &Path,
+    r: &Run,
+    header: &mut Option<VerifiedHeader>,
+    locator: Option<&RecordLocator>,
 ) -> Result<(Agent, String, PathBuf), String> {
     let (tool, _) = aca_core::agent::of(cfg, src)?;
     let agent = crate::agent::agent_of_tool(cfg, &src.tool);
@@ -120,8 +144,8 @@ pub(crate) fn resolve_verified_transcript(
     .then_some(r.fork_from.as_str());
 
     let mut probe = |conv: &str| match agent {
-        Agent::Claude => resolve_claude_transcript(&raw_home, &canon_home, src, r, conv, canon_src_dir, header),
-        Agent::Codex => resolve_codex_transcript(&raw_home, &canon_home, r, conv, canon_src_dir, header),
+        Agent::Claude => resolve_claude_transcript(&raw_home, &canon_home, src, r, conv, canon_src_dir, header, locator),
+        Agent::Codex => resolve_codex_transcript(&raw_home, &canon_home, r, conv, canon_src_dir, header, locator),
         _ => unreachable!(),
     };
     if let Some(log) = probe(primary)? {
@@ -283,6 +307,7 @@ fn resolve_claude_transcript(
     conv: &str,
     canon_src_dir: &Path,
     header: &mut Option<VerifiedHeader>,
+    locator: Option<&RecordLocator>,
 ) -> Result<Option<PathBuf>, String> {
     let Ok(canon_projects) = std::fs::canonicalize(canon_home.join("projects")) else { return Ok(None) };
     if !canon_projects.starts_with(canon_home) || !canon_projects.is_dir() {
@@ -310,24 +335,28 @@ fn resolve_claude_transcript(
         }
     }
 
+    let paths = if let Some(paths) = locator.and_then(|l| l.candidates(Agent::Claude, &canon_projects, &file_name)) {
+        paths
+    } else {
+        std::fs::read_dir(&canon_projects)
+            .map_err(|e| tr!("无法读取账号对话目录({e})", "cannot read account projects directory ({e})"))?
+            .flatten()
+            .map(|entry| entry.path().join(&file_name))
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .collect()
+    };
     let mut candidates = Vec::new();
-    for entry in std::fs::read_dir(&canon_projects)
-        .map_err(|e| tr!("无法读取账号对话目录({e})", "cannot read account projects directory ({e})"))?
-        .flatten()
-    {
-        let candidate = entry.path().join(&file_name);
-        if std::fs::symlink_metadata(&candidate).is_ok() {
-            let path = verify_file_within(&candidate, &canon_projects)?;
-            if path.file_name() != candidate.file_name() {
-                return Err(t!(
-                    "对话记录文件名与当前会话对话 ID 不一致",
-                    "conversation record filename does not match current conversation id"
-                )
-                .into());
-            }
-            let folder = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
-            candidates.push((folder, path));
+    for candidate in paths {
+        let path = verify_file_within(&candidate, &canon_projects)?;
+        if path.file_name() != candidate.file_name() {
+            return Err(t!(
+                "对话记录文件名与当前会话对话 ID 不一致",
+                "conversation record filename does not match current conversation id"
+            )
+            .into());
         }
+        let folder = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
+        candidates.push((folder, path));
     }
     if verified_rt.is_some() {
         if !attributed_rt && candidates.iter().map(|(_, p)| p).collect::<HashSet<_>>().len() > 1 {
@@ -356,6 +385,7 @@ fn resolve_codex_transcript(
     conv: &str,
     canon_src_dir: &Path,
     header: &mut Option<VerifiedHeader>,
+    locator: Option<&RecordLocator>,
 ) -> Result<Option<PathBuf>, String> {
     let Ok(canon_sessions) = std::fs::canonicalize(canon_home.join("sessions")) else { return Ok(None) };
     if !canon_sessions.starts_with(canon_home) || !canon_sessions.is_dir() {
@@ -368,7 +398,22 @@ fn resolve_codex_transcript(
 
     let mut candidates = Vec::new();
     if verified_rt.is_none() || header.is_none() {
-        collect_codex_candidates(&canon_sessions, &canon_sessions, &tail, 4, &mut candidates)?;
+        if let Some(paths) = locator.and_then(|l| l.candidates(Agent::Codex, &canon_sessions, &tail)) {
+            candidates = paths;
+        } else {
+            collect_codex_candidates(&canon_sessions, &canon_sessions, &tail, 4, &mut candidates)?;
+        }
+        for candidate in &mut candidates {
+            let canon = verify_file_within(candidate, &canon_sessions)?;
+            if !canon.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&tail)) {
+                return Err(t!(
+                    "对话记录文件名与当前会话对话 ID 不一致",
+                    "conversation record filename does not match current conversation id"
+                )
+                .into());
+            }
+            *candidate = canon;
+        }
     }
     if let Some(rt) = verified_rt {
         let (ok, _) = check_record_meta(&rt, Agent::Codex, conv, canon_src_dir, header)?;
@@ -421,15 +466,7 @@ fn collect_codex_candidates(dir: &Path, canon_root: &Path, tail: &str, depth: us
         if kind.is_dir() {
             collect_codex_candidates(&path, canon_root, tail, depth - 1, out)?;
         } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(tail)) {
-            let canon = verify_file_within(&path, canon_root)?;
-            if !canon.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(tail)) {
-                return Err(t!(
-                    "对话记录文件名与当前会话对话 ID 不一致",
-                    "conversation record filename does not match current conversation id"
-                )
-                .into());
-            }
-            out.push(canon);
+            out.push(path);
         } else if kind.is_symlink()
             && let Ok(canon) = std::fs::canonicalize(&path)
             && canon.is_dir()
