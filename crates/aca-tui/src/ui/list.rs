@@ -841,6 +841,7 @@ pub(super) fn state_word(s: &Session) -> String {
         };
     }
     match s.state {
+        State::Unavailable => t!("位置未知，检查后端连接", "location unknown, check the backend").into(),
         State::Ask => t!("等待回应", "needs you").to_string(),
         State::Running if s.ran > 0 => tr!("运行中 · {}", "running · {}", words::dur(s.ran)),
         State::Running => t!("运行中", "running").into(),

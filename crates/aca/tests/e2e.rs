@@ -10705,7 +10705,8 @@ fn v03_ui_ctl_rejects_invalid_commands_and_unavailable_hosts() {
     let refresh = ["ui", "ctl", "refresh"];
     fail(sb.run(&refresh), "当前宿主不支持");
     fail(sb.cmd().env("TMUX", "test").args(refresh).output().unwrap(), "当前宿主不支持");
-    fail(sb.cmd().env("ACA_BACKEND", "rex").args(refresh).output().unwrap(), "当前宿主不支持");
+    // Both Rex and Tern expose a control endpoint. This sandbox has no resident listening on it.
+    fail(sb.cmd().env("ACA_BACKEND", "rex").args(refresh).output().unwrap(), "无法连接当前窗口的常驻界面");
     fail(sb.cmd().env("ACA_BACKEND", "tern").env("ACA_LANG", "en").args(refresh).output().unwrap(), "can't connect");
     assert!(!sb.home.join("state").exists());
     assert!(sb.aca(&["ui", "ctl", "--help"]).contains("ui ctl select-session <id> [--json]"));

@@ -227,6 +227,8 @@ pub struct Open<'a> {
 }
 
 pub enum Place<'a> {
+    /// A new backend session with a first terminal. This does not register an ACA agent.
+    Session { name: &'a str },
     /// Covers the screen of terminal `client` (None = the current one); closing it brings you back
     Popup { client: Option<&'a str>, title: Option<&'a str>, size: Size<'a> },
     /// Beside a pane: `side` = left / right, else above / below; `share` = how much of the space it takes; `zoom` = fills the
@@ -294,6 +296,9 @@ pub enum Fill {
 /// have it, so it won't be taken for aca's and unbound
 pub const HOTKEY_MARK: &str = "--hotkey";
 
+/// Checks that a pane root and its foreground job still lead to the expected agent.
+pub type VerifyAgent = fn(root: u32, foreground: Option<u32>, agent: u32) -> bool;
+
 pub trait Backend: Send + Sync {
     /// Which backend this is: "tmux" / "rex" / "tern"
     fn kind(&self) -> &'static str;
@@ -356,6 +361,15 @@ pub trait Backend: Send + Sync {
     }
     fn kill_pane(&self, pane: &str) -> Res<()>;
     fn kill_session(&self, session: &str) -> Res<()>;
+    /// Called right after `session::stop` / `session::stop_idle` halts the session's process. Default: keep pane open.
+    fn close_after_stop(&self, _id: &str, _sid: &str, _pane: &str, _was_dead: bool) -> Res<()> {
+        Ok(())
+    }
+    /// Releases the backend surface owned by session `id` (`sid` + `pane`) during handover or history retirement.
+    /// Default: closes `pane` only.
+    fn release_session_pane(&self, _id: &str, _sid: &str, pane: &str) -> Res<()> {
+        self.kill_pane(pane)
+    }
     /// The session's name (and its agent window's) follows the title; None when it isn't running. Returns the name.
     /// Default: never renamed (None)
     fn rename(&self, _id: &str, _title: &str) -> Option<String> {
@@ -370,6 +384,10 @@ pub trait Backend: Send + Sync {
     /// Default: can't
     fn mark(&self, _session: &str, _pane: &str, _id: &str, _agent: u32) -> Res<()> {
         Err(unsupported(self.kind()))
+    }
+    /// Backends that report both PIDs can recheck the agent just before writing its claim.
+    fn mark_checked(&self, session: &str, pane: &str, id: &str, agent: u32, _verify: VerifyAgent) -> Res<()> {
+        self.mark(session, pane, id, agent)
     }
     /// Default: can't
     fn unmark(&self, _session: &str, _pane: &str, _how: Unmark) -> Res<()> {
@@ -608,7 +626,12 @@ pub fn get() -> &'static dyn Backend {
 /// Where session `id` runs when that isn't `target` (its kind), None when nowhere else.
 pub fn elsewhere_for(id: &str, target: Kind) -> Option<String> {
     let kind = target.as_str();
-    let recorded = crate::runtime::load(id).backend.filter(|b| b.kind != kind && b.runner_pid.or(b.agent_pid).is_some_and(rex::alive));
+    let recorded = crate::runtime::load(id).backend.filter(|b| {
+        b.runner_pid.or(b.agent_pid).is_some_and(rex::alive)
+            && (b.kind != kind
+                || (target == Kind::Rex
+                    && rex::resident::endpoint().is_some_and(|socket| !rex::resident::local_runner(b, Some(&socket)))))
+    });
     if let Some(b) = recorded {
         return Some(b.kind);
     }

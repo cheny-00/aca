@@ -4,7 +4,7 @@
 //! (`data.rs`, `ops.rs`, `create.rs`, `jump.rs`, `lib.rs`, `ui/*`) stays backend-agnostic:
 //!
 //! - [`HostSurface`]: the outer terminal environment hosting `aca-tui` itself (Tern resident tab, tmux popup/pane,
-//!   plain terminal, or a future Rex host). Owns resident-home lifecycle, return-origin handoff, session opening,
+//!   plain terminal, or Rex overview). Owns resident-home lifecycle, return-origin handoff, session opening,
 //!   and which backends are managed together.
 //! - [`BackendAdapter`]: each managed session backend shown in the list (`tmux`, `tern`, `rex`). Owns pane
 //!   collection/filtering, unregistered row metadata & mutations, filter shortcuts, and jump/origin semantics.
@@ -12,6 +12,8 @@
 //! Adding full TUI support for a new backend means adding one submodule under `src/host/` and registering it here.
 
 pub mod control;
+pub(crate) mod inventory;
+pub(crate) mod navigation;
 pub mod plain;
 pub mod rex;
 pub mod tern;
@@ -161,10 +163,14 @@ pub enum DirectOpen {
 
 /// Outer terminal host running `aca-tui`.
 pub trait HostSurface: Sync {
-    /// Backends whose live panes should be collected and managed together in this host.
+    /// Backends whose unregistered terminals are visible on this host.
     fn managed_backends(&self) -> &'static [Kind];
     /// Default backend used when creating a new session in the TUI.
     fn default_new_backend(&self) -> Kind;
+    /// Backends this host can display itself, including resident viewers.
+    fn displays(&self, kind: Kind) -> bool {
+        self.default_new_backend() == kind
+    }
     /// Locate this surface's control socket without registering a home.
     fn control_endpoint(&self) -> Option<control::EndpointKey> {
         None
@@ -172,6 +178,10 @@ pub trait HostSurface: Sync {
     /// Temporary and restricted views must never register a resident home.
     fn enter_home(&self, _temporary: bool) -> HomeGuard {
         HomeGuard::non_resident()
+    }
+    /// A resident opened by a local key should accept input on the first frame.
+    fn opened_by_key(&self) -> bool {
+        false
     }
     /// Consume a pending return-origin written by the host when jumping back to `aca-tui`.
     fn take_return_origin(&self) -> Option<ReturnOrigin> {
@@ -202,17 +212,6 @@ pub trait BackendAdapter: Sync {
     }
     /// Section title for unregistered panes/sessions (`group == "-"`).
     fn unregistered_group_label(&self) -> &'static str;
-    /// Target backend when pressing `B` (hop) on a session currently on this backend.
-    fn hop_target(&self) -> Option<Kind> {
-        None
-    }
-    /// Message shown when `B` (hop) is not supported for this backend.
-    fn hop_unsupported_msg(&self) -> &'static str {
-        t!("该后端不支持切换", "this backend can't switch")
-    }
-    /// Next backend when pressing `^B` in the new-session draft modal.
-    fn next_create_backend(&self) -> Kind;
-
     // --- Key / Pane Ownership ---
     /// If `key` is an unregistered row key belonging to this backend, returns its underlying pane/block handle.
     fn parse_unregistered_key<'a>(&self, _key: &'a str) -> Option<&'a str> {
@@ -238,6 +237,10 @@ pub trait BackendAdapter: Sync {
     }
 
     // --- Collection ---
+    /// Endpoint identity used by ownership probes. Legacy tmux marks have none.
+    fn inventory_server(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Collect live panes (after applying hidden and backend-internal filters) and attached session ids.
     fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String>;
     /// Whether capturing every pane on every background refresh is expensive (e.g. one subprocess per pane)
@@ -259,6 +262,14 @@ pub trait BackendAdapter: Sync {
     fn park_unregistered_blocked(&self) -> Option<&'static str> {
         None
     }
+    /// Stop and delete close only the selected terminal block, preserving its siblings.
+    fn closes_single_block(&self) -> bool {
+        false
+    }
+    /// Whether `D` (stop) is allowed on a `Dead` row that still has an open pane/block (e.g. closing an exited Tern tab).
+    fn stop_closes_dead_pane(&self) -> bool {
+        false
+    }
     /// Warning note in the delete confirmation dialog for an unregistered row on this backend.
     fn remove_unregistered_note(&self) -> &'static str;
     /// Close a specific pane on this backend.
@@ -279,6 +290,10 @@ pub trait BackendAdapter: Sync {
     // --- Return Origin, Jump, & Background Housekeeping ---
     /// Match a return-origin target string to an index in `sessions`.
     fn resolve_origin(&self, sessions: &[Session], target: &str) -> Option<usize>;
+    /// Return inside the current filtered view without navigating to another group.
+    fn preserve_origin_view(&self) -> bool {
+        false
+    }
     /// Whether `aca attach --json` / `aca next --json` immediately counts focus as seen.
     fn focus_marks_seen(&self) -> bool {
         false
@@ -337,24 +352,15 @@ pub fn current() -> &'static dyn HostSurface {
     }
 }
 
-/// Backends cycled by `^B` when creating a session.
-/// Rex is included only when active/selected because TernHost does not collect or open Rex panes.
-pub(crate) fn create_backends_with(include_rex: bool) -> &'static [Kind] {
-    static TWO: [Kind; 2] = [Kind::Tern, Kind::Tmux];
-    static THREE: [Kind; 3] = [Kind::Tern, Kind::Tmux, Kind::Rex];
-    if include_rex { &THREE } else { &TWO }
-}
-
-/// Next backend in the `^B` creation cycle after `current`.
-pub(crate) fn next_create_backend_with(current: Kind, include_rex: bool) -> Kind {
-    let list = create_backends_with(include_rex || current == Kind::Rex);
-    let idx = list.iter().position(|&k| k == current).unwrap_or(0);
-    list[(idx + 1) % list.len()]
-}
-
-/// Next backend in the `^B` creation cycle for the current process/host.
+/// Creation and migration share the adapter order. Migration skips the source.
 pub fn next_create_backend(current: Kind) -> Kind {
-    next_create_backend_with(current, rex::is_active())
+    let at = ALL_ADAPTERS.iter().position(|a| a.kind() == current).expect("every backend has an adapter");
+    ALL_ADAPTERS[(at + 1) % ALL_ADAPTERS.len()].kind()
+}
+
+pub fn next_destination(source: Kind, selected: Kind) -> Kind {
+    let next = next_create_backend(selected);
+    if next == source { next_create_backend(next) } else { next }
 }
 
 /// True when `aca-tui` is currently running in resident mode inside a host tab/panel.
@@ -378,15 +384,20 @@ pub fn filter_adapters(sessions: &[Session], active_filter: Option<Kind>) -> Vec
             a.filter_always_listed()
                 || active_filter == Some(k)
                 || current == k
-                || sessions.iter().any(|s| s.backend == Some(k))
+                || sessions.iter().any(|s| s.backend.or(s.last_backend) == Some(k))
         })
         .collect()
 }
 
-/// Resolves the `B` (hop) destination backend for a session whose current/last backend is `cur`.
-pub fn hop_target(cur: Option<Kind>) -> Result<Kind, &'static str> {
-    let a = adapter(cur.unwrap_or(Kind::Tmux));
-    a.hop_target().ok_or_else(|| a.hop_unsupported_msg())
+/// Keep the existing tmux/Tern default. Prefer the current host when bringing a session here.
+pub fn hop_target(source: Kind, host: Kind) -> Kind {
+    if source != host {
+        host
+    } else if source == Kind::Tmux {
+        Kind::Tern
+    } else {
+        Kind::Tmux
+    }
 }
 
 /// Infers backend kind from a session/row key prefix (`$3`, `tern:42`), if any adapter claims it.
@@ -561,16 +572,17 @@ mod tests {
     }
 
     #[test]
-    fn create_backend_cycle_includes_rex_only_when_active_or_selected() {
-        assert_eq!(create_backends_with(false), &[Kind::Tern, Kind::Tmux]);
-        assert_eq!(next_create_backend_with(Kind::Tern, false), Kind::Tmux);
-        assert_eq!(next_create_backend_with(Kind::Tmux, false), Kind::Tern);
-        assert_eq!(next_create_backend_with(Kind::Rex, false), Kind::Tern);
-
-        assert_eq!(create_backends_with(true), &[Kind::Tern, Kind::Tmux, Kind::Rex]);
-        assert_eq!(next_create_backend_with(Kind::Tern, true), Kind::Tmux);
-        assert_eq!(next_create_backend_with(Kind::Tmux, true), Kind::Rex);
-        assert_eq!(next_create_backend_with(Kind::Rex, true), Kind::Tern);
+    fn every_host_can_create_on_and_move_to_every_other_backend() {
+        for a in ALL_ADAPTERS {
+            let source = a.kind();
+            let other = next_create_backend(source);
+            let third = next_create_backend(other);
+            assert_eq!(HashSet::from([source, other, third]).len(), 3);
+            assert_eq!(next_create_backend(third), source);
+            assert_eq!(next_destination(source, other), third);
+            assert_eq!(next_destination(source, third), other);
+            assert_eq!(hop_target(source, third), third);
+        }
     }
 
     #[test]

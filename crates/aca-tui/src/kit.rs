@@ -80,6 +80,7 @@ pub fn icon(s: State) -> (&'static str, Style) {
     let p = theme::pal();
     let bold = |c| Style::new().fg(c).add_modifier(Modifier::BOLD);
     match s {
+        State::Unavailable => ("?", bold(p.amber)),
         State::Ask => ("◆", bold(p.red)),
         State::Running => ("●", bold(p.green)),
         State::Unread => ("◐", bold(p.amber)),
