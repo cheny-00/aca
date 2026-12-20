@@ -988,7 +988,9 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     }
 
     // Popups
-    if let Some((tools, selected)) = &app.router_picker {
+    if let Some(selected) = app.backend_picker {
+        modal(f, 40, theme::pal().accent, |w| crate::backendpick::create_lines(selected, w));
+    } else if let Some((tools, selected)) = &app.router_picker {
         super::draft::draw_router_choices(f, tools, *selected);
     } else if let Some(d) = &app.new_draft {
         if let Some(picker) = &app.draft_model_picker {

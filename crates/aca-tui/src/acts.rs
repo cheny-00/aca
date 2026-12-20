@@ -130,7 +130,7 @@ pub const ACTS: &[Act] = &[
     act(6, "↓ ^F", "查找目录", "find a directory", &[]),
     act(6, "^W ^U", "删除一级 / 清空", "del level / clear", &[]),
     act(6, "^T", "shell / 切回", "shell / back", &[]),
-    act(6, "^B", "切换后端", "switch backend", &[]),
+    act(6, "←", crate::backendpick::CHOOSE.zh, crate::backendpick::CHOOSE.en, &[]),
     act(6, "+", "添加账号(n 菜单中)", "add account (n menu)", &[]),
 ];
 

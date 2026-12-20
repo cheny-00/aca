@@ -210,7 +210,7 @@ pub trait BackendAdapter: Sync {
     fn hop_unsupported_msg(&self) -> &'static str {
         t!("该后端不支持切换", "this backend can't switch")
     }
-    /// Next backend when pressing `^B` in the new-session draft modal.
+    /// Next backend in the new-session menu.
     fn next_create_backend(&self) -> Kind;
 
     // --- Key / Pane Ownership ---
@@ -337,22 +337,30 @@ pub fn current() -> &'static dyn HostSurface {
     }
 }
 
-/// Backends cycled by `^B` when creating a session.
+/// Backends between which a registered session can move.
+pub(crate) const HOP_BACKENDS: &[Kind] = &[Kind::Tern, Kind::Tmux];
+
+/// Backends offered when creating a session.
 /// Rex is included only when active/selected because TernHost does not collect or open Rex panes.
 pub(crate) fn create_backends_with(include_rex: bool) -> &'static [Kind] {
-    static TWO: [Kind; 2] = [Kind::Tern, Kind::Tmux];
-    static THREE: [Kind; 3] = [Kind::Tern, Kind::Tmux, Kind::Rex];
-    if include_rex { &THREE } else { &TWO }
+    if include_rex { &[Kind::Tern, Kind::Tmux, Kind::Rex] } else { HOP_BACKENDS }
 }
 
-/// Next backend in the `^B` creation cycle after `current`.
-pub(crate) fn next_create_backend_with(current: Kind, include_rex: bool) -> Kind {
-    let list = create_backends_with(include_rex || current == Kind::Rex);
+pub(crate) fn create_backends(current: Kind) -> &'static [Kind] {
+    create_backends_with(rex::is_active() || current == Kind::Rex)
+}
+
+pub(crate) fn step_backend(list: &[Kind], current: Kind, back: bool) -> Kind {
     let idx = list.iter().position(|&k| k == current).unwrap_or(0);
-    list[(idx + 1) % list.len()]
+    let step = if back { list.len() - 1 } else { 1 };
+    list[(idx + step) % list.len()]
 }
 
-/// Next backend in the `^B` creation cycle for the current process/host.
+pub(crate) fn next_create_backend_with(current: Kind, include_rex: bool) -> Kind {
+    step_backend(create_backends_with(include_rex || current == Kind::Rex), current, false)
+}
+
+/// Next backend in the creation menu for the current process/host.
 pub fn next_create_backend(current: Kind) -> Kind {
     next_create_backend_with(current, rex::is_active())
 }
@@ -383,9 +391,13 @@ pub fn filter_adapters(sessions: &[Session], active_filter: Option<Kind>) -> Vec
         .collect()
 }
 
-/// Resolves the `B` (hop) destination backend for a session whose current/last backend is `cur`.
+/// Preselect the other backend for migration, or the host default for a never-started session.
 pub fn hop_target(cur: Option<Kind>) -> Result<Kind, &'static str> {
-    let a = adapter(cur.unwrap_or(Kind::Tmux));
+    let Some(kind) = cur else {
+        let default = current().default_new_backend();
+        return Ok(if HOP_BACKENDS.contains(&default) { default } else { HOP_BACKENDS[0] });
+    };
+    let a = adapter(kind);
     a.hop_target().ok_or_else(|| a.hop_unsupported_msg())
 }
 

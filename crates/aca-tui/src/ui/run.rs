@@ -1292,7 +1292,15 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     Ok(made) => {
                         app.adopt(&made.id);
                         app.created(&req, &made);
-                        app.attach = Some(made.id); // go on to the attach below
+                        if let Some(target) = req.backend.filter(|k| !host.managed_backends().contains(k)) {
+                            // Don't try to attach through a host that cannot open this backend.
+                            if made.unsaid.is_none() {
+                                let name = target.as_str();
+                                app.flash(&tr!("已新建会话，请在 {name} 中打开", "Session created. Open it in {name}."));
+                            }
+                        } else {
+                            app.attach = Some(made.id);
+                        }
                     }
                     Err(e) => app.flash(&tr!("新建失败:{e}", "creating failed: {e}")),
                 }
@@ -1643,6 +1651,9 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         let mut flags = String::new();
         if !r.group.is_empty() {
             flags += &format!(" -g {}", r.group);
+        }
+        if let Some(kind) = r.backend {
+            flags += &format!(" --backend {}", kind.as_str());
         }
         if r.create_dir {
             flags += " (先建目录)";

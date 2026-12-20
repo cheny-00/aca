@@ -189,6 +189,11 @@ impl App {
             return;
         }
         let Some((menu, sel)) = self.tool_menu.as_mut() else { return };
+        if let Some(pass) = &mut self.handoff
+            && crate::backendpick::create_key(&mut self.backend_picker, &mut pass.draft.backend, k)
+        {
+            return;
+        }
         let n = menu.len();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if k.code == KeyCode::Char('?') && !ctrl {
@@ -243,11 +248,6 @@ impl App {
                 if let Some(page) = self.accounts_page {
                     self.close_tools();
                     self.open(page(crate::acctpage::Opening::Adding));
-                }
-            }
-            KeyCode::Char('b') if ctrl => {
-                if let Some(p) = self.handoff.as_mut() {
-                    p.draft.toggle_backend();
                 }
             }
             // The special environments' rows, switched to from n's (a hand off in progress carries on there)
@@ -469,7 +469,7 @@ fn tool_keys(cur: Option<&Tool>, pass: bool, logins: &HashMap<String, Login>, se
         keys.push(key("+", t!("添加账号", "add account")));
     }
     if pass {
-        keys.push(key("^B", t!("切换后端", "backend")));
+        keys.push(key("←", crate::backendpick::CHOOSE.get()));
     }
     if set == Set::Here(true) {
         keys.push(key("^E", t!("特殊环境", "special environments")));

@@ -132,7 +132,7 @@ Opening, or just looking
             anchor then Space stages the range, d toggles the source's Diff; in Staged Order ⇧↑ / ⇧↓ (or K / J) reorder,
             x / ⌫ remove; u undoes, c clears, - / + adjust the byte budget, r reloads live checks. Enter opens explicit
             preview confirmation to paste only the verified handoff note into the pinned target (no auto-Enter); N opens
-            explicit preview confirmation to create one new session with explicit tool/account (t) and group (g); Esc
+            explicit preview confirmation to create one new session with a tool/account (t), group (g) and backend (←). Esc
             cancels with zero file writes, zero launches, and zero input; press ? inside the basket for all keys
   prefix b  insert a reference (the same key as inside a session): pick a session, its reference goes into the
             highlighted session's input box, no Enter; then back on that row. Esc cancels
@@ -152,6 +152,8 @@ Creating, taking over
             same rules as aca new -g ., see aca help group; the popup says which); tool and
             account follow the selected session; ^T switches to a shell (open a shell, cd and start claude / codex
             yourself), press again to switch back
+            The current host supplies the default backend. In the directory field, press ← to choose a backend
+            for this session only. Move with ↑↓, press Enter to apply or Esc to go back.
             ↑ picks a model for this Claude / Codex session and keeps it across restarts.
   n         new: choose a tool and account (digits pick directly), then fill the path.
             ↑ picks a model for this Claude / Codex session and keeps it across restarts. The menu
@@ -170,16 +172,16 @@ Creating, taking over
             listed here, one block per environment, its heading saying where it runs, its time zone and proxy;
             ⏎ / digits create with it, i logs in, a the accounts page. ^E in n switches here too, and then Esc goes
             back to n (aca help config)
-  ^N        new group: name it first (“parent/name” works, spaces become -), then Enter goes straight to fzf to pick a
+  ^N        name a new group (“parent/name” works, spaces become -). Press ← to choose a backend. Enter opens fzf to pick a
             directory (the first line is the default directory, [new_group] default_path in config.toml, ~/workspace
             if unset); the new session opens in this group, and the directory becomes the group's default path
   f         fork: open another session carrying the conversation, with its group, account and tool, as a child of the
-            original; name it in the popup first (prefilled “<title> (fork)”, Enter takes it unlocked so Claude can
-            still rename it; a changed name is locked, ^U clears it); it starts right away and the highlight follows.
+            original. Press ← to choose the backend in the title popup. Enter keeps “<title> (fork)” unlocked so Claude can
+            still rename it. A changed name is locked, ^U clears it. It starts right away and the highlight follows.
             Only for registered Claude / Codex sessions, and only once there's a conversation
-  H         hand off: open another session to carry on its work. Pick the new session's tool / account first (the n
-            menu, without shell); it's created in its directory and group, and the handoff note is sent over: its
-            conversation record, an extracted text version (what both sides said, subagent reports, the files it
+  H         open another session to carry on its work. Pick the tool and account from the n menu (without shell).
+            Press ← to choose the backend. The new session uses the same directory and group. It receives a handoff
+            note with the original conversation record, an extracted text version (what both sides said, subagent reports, the files it
             changed, in ~/.local/state/aca/ui/handoff/), the directory, the conversation id, and its draft; the new
             session reads it all and carries on, asking you first only if the original ended with a question its draft
             doesn't answer. The original is left alone; while it's still running the popup says both would change this
@@ -193,7 +195,9 @@ Creating, taking over
             running or needs you the box says switching interrupts the turn. The new account's cache is cold:
             the first turn writes the whole context again. A session stopped by quota or login shows the error and
             "X switch account" under its row. Same as aca restart <id> --as ACCOUNT
-  B         switch backend: migrate a registered session between Tern and tmux (asks first; y restarts and resumes on the target backend)
+  B         choose a backend for a registered session. Use ↑↓ or t (Tern) and m (tmux), then y to confirm or Esc to cancel.
+            Moving restarts and resumes the conversation. Keeping the current backend leaves the session running.
+            A stopped session starts on the selected backend.
   I         group visibility (on a group heading / rail row, owner-only): toggle between share and private (private groups show 🔒)
   A         adopt: register an ordinary tmux session or Tern tab (not started by aca: by hand, by agent-deck) as aca's, without
             stopping it. A confirmation shows which agent, which account, which conversation it recognized and what the

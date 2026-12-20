@@ -2,6 +2,7 @@
 //! they show about what is about to happen.
 
 use super::*;
+use crate::backendpick;
 
 /// Things waiting for y to confirm
 pub(super) enum Confirm {
@@ -38,8 +39,9 @@ pub(super) enum Confirm {
     /// B: hop a registered session to another backend (Tern ↔ tmux)
     Hop {
         t: Target,
+        current: Option<aca_core::backend::Kind>,
         to: aca_core::backend::Kind,
-        why: String,
+        why: Tr,
     },
     /// s on a row waiting for you (◆): answer it from the list. question: what the box says it asks; shown: that as answering reads
     /// it (None for an unregistered one: only its own screen answers it), checked against every refresh and once more before
@@ -116,13 +118,13 @@ pub(super) struct Prompt {
 pub(super) enum Ask {
     /// `r`: new title
     Rename(Target),
-    /// `^N`: new group name; after Enter, go on to fill in the path (backend toggled via `^B`)
+    /// `^N`: new group name and optional backend, then fill in the path.
     NewGroup { backend: Option<aca_core::backend::Kind> },
     /// `e`: the note (key in `notes::key`); orig: the note when opened, if it changed when done, record an undo step
     Note { key: String, title: String, orig: String },
     /// `s`: a reply to send it. Written to its note as typed (key, title, orig as for `Note`); t / pane: whom ⏎ sends it to
     Reply { key: String, title: String, orig: String, t: Target, pane: String },
-    /// `f`: what to call the forked session (backend toggled via `^B`; see `Job::Fork`)
+    /// `f`: title and optional backend for the forked session (see `Job::Fork`).
     Fork { t: Target, backend: Option<aca_core::backend::Kind> },
     /// ^R in S: the workspace's new name
     Space(char),
@@ -373,12 +375,14 @@ impl App {
             Ok(to) => to,
             Err(msg) => return self.flash(msg),
         };
+        let current = s.backend.filter(|_| open(s));
         let why = match s.state {
-            State::Running => t!("正在运行,将重启并在新后端继续对话", "running; restarts and resumes on the new backend"),
-            State::Ask => t!("正在等待回应,将重启并在新后端继续对话", "waiting for your choice; restarts and resumes on the new backend"),
-            _ => t!("将在新后端重新启动并继续原对话", "restarts on the new backend and resumes the conversation"),
+            State::Running => Tr::new("本轮结束后才能迁移", "Wait for this turn to finish before moving."),
+            State::Ask => Tr::new("请先回应会话中的提问", "Answer the pending question before moving."),
+            _ if !open(s) => Tr::new("在所选后端启动会话", "Start the session on the selected backend."),
+            _ => Tr::new("在新后端重启并继续原对话", "Restart and resume the conversation on the new backend."),
         };
-        self.confirm = Some(Confirm::Hop { t, to, why: why.into() });
+        self.confirm = Some(Confirm::Hop { t, current, to, why });
     }
 
     /// I on a group row: toggle group visibility between `share` and `private` (owner-only).
@@ -1070,6 +1074,11 @@ impl App {
             let (key, text) = (key.clone(), p.text.clone());
             return self.save_note(&key, &text);
         }
+        if let Ask::NewGroup { backend } | Ask::Fork { backend, .. } = &mut p.ask
+            && backendpick::create_key(&mut self.backend_picker, backend, k)
+        {
+            return;
+        }
         match k.code {
             KeyCode::Enter => return self.finish_prompt(),
             KeyCode::Tab if matches!(p.ask, Ask::GroupDir | Ask::ScratchDir { .. } | Ask::GroupHome { .. } | Ask::MoveHome { .. }) => {
@@ -1095,14 +1104,6 @@ impl App {
                 let cut = t.rfind([' ', '/']).map_or(0, |i| i + 1);
                 p.text.truncate(cut);
             }
-            KeyCode::Char('b') if ctrl => match &mut p.ask {
-                Ask::NewGroup { backend } | Ask::Fork { backend, .. } => {
-                    let cur = backend.unwrap_or_else(crate::data::default_new_backend);
-                    *backend = Some(crate::host::next_create_backend(cur));
-                    return;
-                }
-                _ => return,
-            },
             KeyCode::Char(c) if !ctrl => p.text.push(c),
             _ => return,
         }
@@ -1367,14 +1368,14 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             vec![],
             t!("接管", "adopt"),
         ),
-        Confirm::Hop { t, to, why } => (
+        Confirm::Hop { t, current, to, why } => (
             t.name.as_str(),
             t.title.as_str(),
             theme::pal().accent,
-            t!("切换后端？", "Switch backend?"),
-            tr!("目标后端：{}", "Target backend: {}", to.as_str()),
-            vec![why.clone()],
-            t!("切换", "switch"),
+            backendpick::TARGET.get(),
+            if *current == Some(*to) { String::new() } else { why.to_string() },
+            vec![],
+            if *current == Some(*to) { backendpick::KEEP.get() } else { backendpick::SWITCH.get() },
         ),
         Confirm::Many { act, ts, notes } => return draw_many(f, *act, ts, notes, all),
         Confirm::Note { name, .. } => (
@@ -1398,6 +1399,7 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
     };
     let s = all.iter().find(|s| !name.is_empty() && s.name == name);
     let head_style = if border == danger { red } else { theme::accent() };
+    let spacious = f.area().height >= 14;
     modal(f, 60, border, |w| {
         let (ic, sty) = match c {
             Confirm::Group(_) => ("▾", theme::faint()),
@@ -1423,10 +1425,24 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
                 w,
             ),
         ];
+        if let Confirm::Hop { current, to, .. } = c {
+            if spacious {
+                out.push(Line::raw(""));
+            }
+            out.extend(backendpick::rows(crate::host::HOP_BACKENDS, *to, *current, backendpick::CURRENT.get(), w));
+            if spacious {
+                out.push(Line::raw(""));
+            }
+        }
         out.extend(what.lines().flat_map(|l| wrap_width(l, w)).map(|l| Line::styled(l, dim())));
         out.extend(notes.iter().map(|n| Line::styled(clip(n, w).trim_end().to_string(), warn)));
         out.push(Line::raw(""));
-        out.push(Line::from(vec![button(&format!("y {act}"), border)]));
+        let action = vec![button(&format!("y {act}"), border)];
+        out.push(if matches!(c, Confirm::Hop { .. }) {
+            keys_line(&[("↑↓", backendpick::SELECT.get())], action, w)
+        } else {
+            Line::from(action)
+        });
         out
     });
 }
@@ -3282,7 +3298,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_filter_hop_confirm_group_visibility_and_draft_backend_toggle() {
+    fn backend_filter_hop_confirm_group_visibility_and_draft_backend_choice() {
         let mut s1 = mk("甲", "work", State::Idle, 10);
         s1.host = "local".into();
         s1.backend = Some(aca_core::backend::Kind::Tern);
@@ -3310,6 +3326,18 @@ mod tests {
         select(&mut app, "甲");
         press(&mut app, KeyCode::Char('B'));
         assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Tmux, .. })));
+        shows(&reader_rows(&mut app, 48, 18), &["选择目标后端", "当前", "tern", "tmux", "y 切换"]);
+        let en = i18n::with(Lang::En, || reader_rows(&mut app, 32, 12));
+        shows(&en, &["Target backend", "Esc cancel", "current", "Restart and resume", "y switch"]);
+        press(&mut app, KeyCode::Up);
+        shows(&reader_rows(&mut app, 48, 18), &["y 保持不变"]);
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.confirm.is_none() && app.take_job().is_none());
+        keys(&mut app, "Bt⎋");
+        assert!(app.confirm.is_none() && app.take_job().is_none());
+        keys(&mut app, "Btm");
+        assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Tmux, .. })));
+        assert!(app.job.is_none());
         press(&mut app, KeyCode::Char('y'));
         let job = app.take_job().unwrap();
         assert!(matches!(job, Job::Hop { to: aca_core::backend::Kind::Tmux, .. }), "{job:?}");
@@ -3324,14 +3352,20 @@ mod tests {
             "{job:?}"
         );
 
-        // ^B in the new-session modal toggles Draft::backend between Tern and Tmux.
+        // Selecting the host default again clears the override.
         let sample = mk("甲", "work", State::Idle, 10);
         let mut d = crate::create::Draft::in_group(&sample, "work", "/tmp", Default::default);
         let before = d.effective_backend();
-        d.toggle_backend();
+        let mut picker = None;
+        for code in [KeyCode::Left, KeyCode::Down, KeyCode::Enter] {
+            assert!(backendpick::create_key(&mut picker, &mut d.backend, KeyEvent::from(code)));
+        }
         assert_ne!(d.effective_backend(), before);
-        d.toggle_backend();
+        for code in [KeyCode::Left, KeyCode::Up, KeyCode::Enter] {
+            assert!(backendpick::create_key(&mut picker, &mut d.backend, KeyEvent::from(code)));
+        }
         assert_eq!(d.effective_backend(), before);
+        assert_eq!(d.backend, None);
 
         // focus_origin jumps straight to the source Tern block even when a backend filter, status filter, or text filter was hiding it.
         let mut s1 = mk("甲", "work", State::Idle, 10);
@@ -3358,7 +3392,26 @@ mod tests {
     }
 
     #[test]
-    fn creation_modals_default_to_active_backend_and_toggle_via_ctrl_b() {
+    fn stopped_session_can_start_on_either_backend_only_after_confirmation() {
+        use aca_core::backend::Kind;
+
+        for (choice, expected) in [('t', Kind::Tern), ('m', Kind::Tmux)] {
+            let mut s = mk("off", "work", State::Stopped, 0);
+            s.last_backend = Some(Kind::Tern);
+            let mut app = App::new(String::new(), vec![s]);
+            keys(&mut app, "0");
+            select(&mut app, "off");
+            keys(&mut app, "B");
+            press(&mut app, KeyCode::Char(choice));
+            assert!(matches!(app.confirm, Some(Confirm::Hop { to, current: None, .. }) if to == expected));
+            assert!(app.job.is_none());
+            press(&mut app, KeyCode::Char('y'));
+            assert!(matches!(app.take_job(), Some(Job::Hop { to, .. }) if to == expected));
+        }
+    }
+
+    #[test]
+    fn creation_modals_default_to_active_backend_and_offer_manual_selection() {
         let def = crate::data::default_new_backend();
         let other = crate::host::next_create_backend(def);
         assert_ne!(def, other);
@@ -3371,14 +3424,16 @@ mod tests {
         assert_eq!(d.backend, None);
         assert_eq!(d.effective_backend(), def);
 
-        // ^N (new group) shows backend, toggles via ^B, preserves it across empty submit, and carries it into Draft + DirPick.
+        // ^N preserves the chosen backend across empty submit and carries it into Draft + DirPick.
         let mut app = App::new(String::new(), vec![s.clone()]);
         select(&mut app, "跑");
         ctrl(&mut app, 'n');
         let rows = reader_rows(&mut app, 64, 16);
-        shows(&rows, &["新建分组", "后端", def.as_str(), "^B 切换"]);
+        shows(&rows, &["新建分组", "后端", def.as_str(), "← 选择"]);
         ctrl(&mut app, 'b');
-        press(&mut app, KeyCode::Enter); // empty name keeps toggled backend
+        assert!(matches!(&app.prompt.as_ref().unwrap().ask, Ask::NewGroup { backend: None }));
+        press(&mut app, KeyCode::Left);
+        keys(&mut app, "↓⏎⏎");
         shows(&reader_rows(&mut app, 64, 16), &["分组名不能为空", other.as_str()]);
         typ(&mut app, "fresh");
         press(&mut app, KeyCode::Enter);
@@ -3387,7 +3442,7 @@ mod tests {
         assert_eq!(app.dir_pick_from(vec![], 100, 30).unwrap().backend, other.as_str());
         press(&mut app, KeyCode::Esc);
 
-        // Without ^B, ^N on a session from another backend still defaults to the active host backend.
+        // Without a manual selection, ^N still defaults to the active host backend.
         let mut app = App::new(String::new(), vec![s.clone()]);
         select(&mut app, "跑");
         ctrl(&mut app, 'n');
@@ -3397,12 +3452,13 @@ mod tests {
         assert_eq!((draft.backend, draft.effective_backend()), (None, def));
         press(&mut app, KeyCode::Esc);
 
-        // f (fork) shows backend, defaults to None (active host), and emits toggled backend in Job::Fork.
+        // f (fork) shows the default and emits the selected backend in Job::Fork.
         let mut app = App::new(String::new(), vec![s]);
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('f'));
-        shows(&reader_rows(&mut app, 64, 16), &["分叉", "后端", def.as_str(), "^B 切换"]);
-        ctrl(&mut app, 'b');
+        shows(&reader_rows(&mut app, 64, 16), &["分叉", "后端", def.as_str(), "← 选择"]);
+        press(&mut app, KeyCode::Left);
+        keys(&mut app, "↓⏎");
         shows(&reader_rows(&mut app, 64, 16), &[other.as_str()]);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.job, Some(Job::Fork { backend, .. }) if backend == Some(other)), "{:?}", app.job);
