@@ -10,7 +10,7 @@ pub use home::command;
 
 use std::collections::HashSet;
 
-use aca_core::backend::{self, Kind, Pane};
+use aca_core::backend::{self, Kind, Pane, rex::RexClient};
 use aca_core::{t, tr};
 
 use crate::data::Session;
@@ -78,6 +78,18 @@ impl HostSurface for RexHost {
     }
 }
 
+fn attached_elsewhere<'a>(clients: &'a [RexClient], viewer: Option<&str>, here: Option<&str>) -> HashSet<&'a str> {
+    let online = clients.iter().filter(|c| c.connection_state == "connected");
+    // Before Ctrl+Q registers the viewer, only a unique client on our own session identifies us.
+    let viewer = viewer.or_else(|| {
+        let here = here?;
+        let mut local = online.clone().filter(|c| c.session_ids.iter().any(|s| s == here));
+        let first = local.next()?;
+        local.next().is_none().then_some(first.client_id.as_str())
+    });
+    online.filter(|c| Some(c.client_id.as_str()) != viewer).flat_map(|c| c.session_ids.iter().map(String::as_str)).collect()
+}
+
 impl BackendAdapter for RexAdapter {
     fn pane_env_vars(&self) -> &'static [&'static str] {
         &["REX_BLOCK", "ACA_REX_RESIDENT"]
@@ -132,17 +144,19 @@ impl BackendAdapter for RexAdapter {
     fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
         let world = backend::rex::read_world(true)?;
         let mut panes = backend::rex::panes_in(&world, &backend::rex::marks(), &backend::rex::alive);
-        if super::is_resident()
-            && let Ok(home) = std::env::var("REX_BLOCK")
-        {
+        let block = std::env::var("REX_BLOCK").ok().filter(|_| in_rex_pane() && super::current().displays(Kind::Rex));
+        let here = block.as_ref().and_then(|b| panes.iter().find(|p| p.pane == *b)).map(|p| p.space.as_str());
+        let home = block.filter(|_| super::is_resident());
+        let viewer = home.as_ref().and_then(|_| home::source().ok()).map(|(client, _)| client);
+        let elsewhere = attached_elsewhere(&world.clients, viewer.as_deref(), here);
+        if let Some(home) = home {
             panes.retain(|p| p.pane != home);
         }
         if let Some(viewer) = viewer::recorded() {
             panes.retain(|p| !p.id.is_empty() || p.pane != viewer);
         }
         filter_hidden_panes(&mut panes, hidden);
-        let attached =
-            panes.iter().filter(|p| world.clients.iter().any(|c| c.session_ids.contains(&p.space))).map(|p| p.sid.clone()).collect();
+        let attached = panes.iter().filter(|p| elsewhere.contains(p.space.as_str())).map(|p| p.sid.clone()).collect();
         Ok((panes, attached))
     }
 
@@ -244,6 +258,23 @@ impl BackendAdapter for RexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_elsewhere_excludes_this_app_and_lost_connections() {
+        let mut clients = vec![
+            RexClient { client_id: "mac".into(), connection_state: "connected".into(), session_ids: vec!["home".into(), "work".into()] },
+            RexClient { client_id: "phone".into(), connection_state: "lost".into(), session_ids: vec!["work".into()] },
+        ];
+        assert!(attached_elsewhere(&clients, Some("mac"), None).is_empty());
+        assert!(attached_elsewhere(&clients, None, Some("home")).is_empty());
+        // A Tern or tmux overview has no local Rex client.
+        assert_eq!(attached_elsewhere(&clients, None, None), HashSet::from(["home", "work"]));
+        clients[1].connection_state = "connected".into();
+        assert_eq!(attached_elsewhere(&clients, Some("mac"), Some("home")), HashSet::from(["work"]));
+        clients[1].session_ids = vec!["home".into()];
+        assert_eq!(attached_elsewhere(&clients, Some("mac"), Some("home")), HashSet::from(["home"]));
+        assert_eq!(attached_elsewhere(&clients, None, Some("home")), HashSet::from(["home", "work"]));
+    }
 
     #[test]
     fn unregistered_rows_keep_their_block_id_even_with_duplicate_titles() {
