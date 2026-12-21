@@ -88,8 +88,8 @@ pub(crate) fn begin_receipt(
     focus: Option<&str>,
     direct_pane: bool,
 ) -> Option<Result<TmuxReceipt, String>> {
-    let b = backend::get();
-    if b.kind() != "tmux" || target.is_empty() {
+    let b = backend::of(Kind::Tmux);
+    if target.is_empty() {
         return None;
     }
     let id = reg_id?;
@@ -125,7 +125,7 @@ fn confirm_receipt(mut rc: TmuxReceipt, pane: &Pane) -> ReceiptOutcome {
         rc.view.cancel(&rc.receipt.ticket);
         return ReceiptOutcome::default();
     }
-    let observed_server = backend::get().server();
+    let observed_server = backend::of(Kind::Tmux).server();
     let observed = backend::route::Location {
         session: backend::route::SessionRef { host: "local", id: &rc.id },
         kind: Kind::Tmux,
@@ -149,7 +149,7 @@ fn finish_client_receipt(pending: Option<Result<TmuxReceipt, String>>) -> Receip
         Some(Err(e)) => return ReceiptOutcome { confirmed_id: None, err: Some(e) },
         None => return ReceiptOutcome::default(),
     };
-    let b = backend::get();
+    let b = backend::of(Kind::Tmux);
     let client_ok = b.clients().iter().any(|c| !c.control && c.name == rc.view.client() && c.session == rc.sid && c.pane == rc.pane);
     if !client_ok {
         rc.view.cancel(&rc.receipt.ticket);
@@ -180,13 +180,30 @@ impl DisplayReceipt for TmuxReceipt {
             self.view.cancel(&self.receipt.ticket);
             return ReceiptOutcome::default();
         }
-        let b = backend::get();
+        let b = backend::of(Kind::Tmux);
         let Ok(pane) = b.pane(&b.session_pane(&self.sid)) else {
             self.view.cancel(&self.receipt.ticket);
             return ReceiptOutcome::default();
         };
         confirm_receipt(*self, &pane)
     }
+}
+
+/// A non-resident native terminal may temporarily hand its tty to tmux.
+pub(super) fn foreground(req: &OpenRequest<'_>) -> OpenOutcome {
+    let mut effects = OpenEffects::default();
+    let b = backend::of(Kind::Tmux);
+    if let Some(pane) = req.row_pane {
+        b.focus(pane);
+        if let Some((key, text)) = req.fill
+            && crate::data::paste_into_on(Kind::Tmux, pane, text).is_ok()
+        {
+            effects.filled_key = Some(key.to_owned());
+        }
+    }
+    let receipt = begin_receipt(req.reg_id, req.target, req.row_pane, false).map(|r| r.map(|rc| Box::new(rc) as Box<dyn DisplayReceipt>));
+    let entry = crate::data::prepare_on(Kind::Tmux, req.target);
+    OpenOutcome::Foreground { effects, entry, receipt }
 }
 
 impl HostSurface for TmuxHost {
@@ -275,14 +292,6 @@ impl BackendAdapter for TmuxAdapter {
         t!("其他 tmux 会话", "Other tmux sessions")
     }
 
-    fn hop_target(&self) -> Option<Kind> {
-        Some(Kind::Tern)
-    }
-
-    fn next_create_backend(&self) -> Kind {
-        Kind::Tern
-    }
-
     fn owns_key(&self, key: &str) -> bool {
         key.starts_with('$')
     }
@@ -323,6 +332,16 @@ impl BackendAdapter for TmuxAdapter {
 
     fn adopt_target(&self, s: &Session) -> String {
         if s.sub.is_some() { s.pane.clone() } else { s.tmux.clone() }
+    }
+
+    fn adopt_plan(
+        &self,
+        store: &aca_core::store::Store,
+        cfg: &aca_core::config::Config,
+        target: &str,
+    ) -> Option<Result<aca_core::adopt::Plan, String>> {
+        (self.owns_pane(target) || self.owns_key(target))
+            .then(|| aca_core::adopt::plan_on(store, cfg, Kind::Tmux, target, &Default::default()))
     }
 
     fn adopt_rename_note(&self, title: &str) -> String {

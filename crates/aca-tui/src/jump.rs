@@ -47,7 +47,7 @@ pub fn last_line(reply: &str) -> String {
     runtime::clip(line, LAST)
 }
 
-/// A row as `aca ls --json` prints it, with where it runs, whatever the backend: `backend` (tmux / rex), `session` (what holds its
+/// A row as `aca ls --json` prints it, with where it runs, whatever the backend: `backend` (tmux / tern / rex), `session` (what holds its
 /// tab: the tmux session `$3`, the Rex session `session:…`), `window` (its tab: the window index in that tmux session, the Rex
 /// window `window:…`), next to the `pane` the row has; empty when it isn't running. And `attention` ([`Attention::name`]), and
 /// `last` ([`last_line`] of its last reply)
@@ -66,10 +66,14 @@ pub fn listed(row: &Row, pane: Option<&Pane>, reads: &Reads, kind: &str, reply: 
     v
 }
 
-/// Every row [`listed`], each found among `panes`
-pub fn list(rows: &[Row], panes: &[Pane], reads: &Reads) -> Vec<Value> {
-    let kind = backend::get().kind();
-    rows.iter().map(|r| listed(r, backend::agent_pane(panes, &r.id), reads, kind, &runtime::load(&r.id).last)).collect()
+/// Use the verified owner of each row, even when the CLI is running elsewhere.
+pub fn list(rows: &[Row], places: &aca_core::status::Locations, reads: &Reads) -> Vec<Value> {
+    rows.iter()
+        .map(|r| {
+            let (kind, pane) = places.get(&r.id).map(|(k, p)| (k.as_str(), p)).unwrap_or(("", None));
+            listed(r, pane, reads, kind, &runtime::load(&r.id).last)
+        })
+        .collect()
 }
 
 /// The seen / unread marks the interface keeps

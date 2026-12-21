@@ -13,12 +13,17 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 |---|---|
 | `↑` `↓` or `j` `k` | Move. A number jumps to that row |
 | `Enter` | Go into the session. A stopped one (`■`) starts first. A Claude router opens a fresh conversation |
-| `n` / `N` | Choose a tool or reuse the current settings. Press `←` in the tool menu or directory field to choose a backend for this session. |
+| `F` then `r` / `t` / `m` | Filter by Rex / Tern / tmux. Clear with `Esc` |
+| `←` | Choose a backend in the tool menu or directory field. Use `↑↓` and press Enter to apply it to this session only. |
+| `B` | Move a registered session. Choose a backend with `↑↓` or `Tab` and confirm with `y` |
+| `A` | Review and adopt a manually started agent. Confirm with `y` |
+| `n` / `N` | New / new with the current settings (same tool, account and directory as the selected session) |
 | `i` | Go to the next session waiting for you |
 | `Space` | Each session on screen gets a letter; press one to go into that session. Each group gets a capital letter of its own, on the rail: `Shift` + it goes into that group. `Space` again cancels |
 | `a` | From inside a group: to all groups, with those letters showing. `a` again goes back to where you were |
 | `` ` `` | The cursor onto the rail (on a narrow screen it is laid over the left), with each group's letter showing: press one to put the cursor on that group's row, with its router's exchange beside it. Then `Enter` goes in, `o` into its router, `s` says something to it. `` ` `` again goes back |
 | `/` | Filter the list |
+| `O` | Switch between manual order (default) and most recently active first. Use `Shift+↑` / `Shift+↓` in manual order. The choice is saved |
 | `z` | Read its output full screen, without going in |
 | `x` | What it changed: the git diff of the directory it is working in |
 | `Z` | The conversation record, turn by turn: what it ran, what it changed, what each turn cost |
@@ -28,8 +33,9 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `H` | Hand off: a new session, with any tool or account, picks up where this one is |
 | `X` | Switch accounts when this one runs out of quota. A Claude router starts a new shift on the new account |
 | `r` / `R` / `D` | Rename / restart / stop |
-| `d` | Delete; on a group, the group with its sessions. Deleted things stay in the trash for a day; `Ctrl+Z` undoes |
-| `b` | Trash: what you deleted in the last day (sessions, groups, notes), `⏎` brings it back; `v` selects several to bring back or delete together |
+| `d` | Confirm moving to History. On a group this affects the group. `Ctrl+Z` undoes it |
+| `w` / `b` | [Recent and History](many-sessions.md). `F` searches groups, `W` locates one, `;` opens launch and reference actions |
+| `h` / `l` | Fold or expand groups and parent sessions. `-` folds dispatched sessions and `+` expands all |
 | `m` / `p` | Move to another group / pin to the top |
 | `v` `V` | Select several (as in yazi): `v` then move to stretch a range (`Esc` ends it), `V` stretches one that unselects, `Space` selects one; then `d` `D` `R` `m` `u` `p` `Q` act on all of them, `Ctrl+Z` undoes the batch in one step |
 | `h` | Onto the rail down the left, to pick a group to show, or all of them (under 130 columns it is laid over the left) |
@@ -58,7 +64,7 @@ is watched or the group has another ticket to assign.
 |---|---|
 | `Ctrl+Q` | Back to the list. The agent keeps working |
 | `Ctrl+Alt+N` | Go straight to the next session waiting for you |
-| prefix, then `b` | Pick a session and put its reference (the two lines `c` `b` copies) into the input box, without Enter. Works in the list too: into the highlighted session |
+| prefix, then `b` | Pick a session. `w` recent, `B` history, `Tab` global search, `F` groups. Enter pastes into the original input box without sending |
 
 These only apply in sessions that aca started; anywhere else they go to the program as usual (prefix + `b` does
 nothing there). In other tmux

@@ -46,6 +46,7 @@ use crate::runtime::{self, Run, UserWords, clip};
 use crate::schedule::Due;
 pub use crate::screen::draft;
 use crate::screen::plain;
+use crate::session::location::LiveLoc;
 use crate::status::{self, State};
 use crate::store::{Session, Store};
 use crate::backend;
@@ -1043,7 +1044,7 @@ pub(crate) fn deliver_soon(id: &str) {
 /// - a compaction is left for after its turn ([`Run::compact_after`]) and it's still running or asking: its turn's end puts the
 ///   compaction on its way. Not running any more on the screen: looked at again once after [`RETRY_SECS`], as the turn's end may
 ///   be on its way; still the same then, it was interrupted (Esc reports nothing) and they go, its next turn's end compacts it
-fn held_for_compaction(cfg: &Config, s: &Session, agent: &dyn Agent, r: &Run, pane: Option<&backend::Pane>, retry: bool) -> Option<String> {
+fn held_for_compaction(cfg: &Config, s: &Session, agent: &dyn Agent, r: &Run, loc: Option<&LiveLoc>, retry: bool) -> Option<String> {
     let now = paths::now();
     if let Some((why, until)) = crate::session::compaction_hold(r, now) {
         let (before, _) = runtime::update(&s.id, |x| x.compact_wake = until);
@@ -1052,15 +1053,15 @@ fn held_for_compaction(cfg: &Config, s: &Session, agent: &dyn Agent, r: &Run, pa
         }
         return Some(why.into());
     }
-    let pane = pane?;
+    let loc = loc?;
     agent.compact()?;
-    if agent.compacting(&backend::capture(&pane.pane)) {
+    if agent.compacting(&backend::capture_in(loc.kind, &loc.pane.pane)) {
         later(&s.id, RETRY_SECS, &["--retry"]);
         return Some(crate::session::HELD_COMPACTING.get().into());
     }
     r.compact_after.as_ref()?;
     let why = crate::session::HELD_AFTER_TURN.get();
-    match status::one(cfg, s, true).state {
+    match status::one_in(cfg, s, backend::of(loc.kind), Some(&loc.pane), true).state {
         State::Running | State::Ask => {
             // Hooks never said a turn is running: its end won't be reported either, look again (as `wait_turn` does)
             if !retry && !matches!(r.status.as_str(), "running" | "waiting") {
@@ -1142,15 +1143,13 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     if s.history != 0 {
         return Ok(Sent::Held(NOT_RUNNING.get().into()));
     }
-    let slot = backend::find(&s.id);
-    let pane = slot.as_ref().filter(|p| !p.dead);
     let mut msgs = pending_deliverable(store, &s)?;
     if !msgs.iter().any(|m| m.wake) {
         return Ok(Sent::Nothing);
     }
     let (agent, _) = agent::of(cfg, &s)?;
     if shift.is_some() {
-        if crate::session::wake_shift(store, cfg, &s, slot.as_ref())? {
+        if crate::session::wake_shift(store, cfg, &s)? {
             return Ok(Sent::Starting);
         }
         // The hook may have acknowledged the opening while we checked the pane. Take a consistent new batch.
@@ -1163,10 +1162,12 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
             return Ok(Sent::Nothing);
         }
     }
+    let target = crate::session::location::live(&s.id)?;
+    let loc = target.as_ref();
     let r = runtime::load(&s.id);
     let held = |why: &str| Ok(Sent::Held(why.to_string()));
     if agent.delivery() != Delivery::Keep
-        && let Some(why) = held_for_compaction(cfg, &s, &*agent, &r, pane, retry)
+        && let Some(why) = held_for_compaction(cfg, &s, &*agent, &r, loc, retry)
     {
         return held(&why);
     }
@@ -1175,7 +1176,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
         Delivery::Keep => {
             held(t!("它是 shell,不会输入到其中;可在 aca inbox 中查看", "it's a shell, nothing is typed into it; see aca inbox"))
         }
-        Delivery::Bell if pane.is_none() => held(NOT_RUNNING.get()),
+        Delivery::Bell if loc.is_none() => held(NOT_RUNNING.get()),
         Delivery::Bell if r.bell => {
             // A concurrent sender or FileChanged hook may have taken the first snapshot.
             let _mail = lock(&s.id)?;
@@ -1187,7 +1188,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
             msgs.retain(Msg::carries_user_words);
             // A connected bell may take over only before a paste is attempted.
             if !msgs.is_empty()
-                && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) = type_in_locked(cfg, &s, &parent, &*agent, pane.unwrap(), &msgs, true)
+                && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) = type_in_locked(cfg, &s, &parent, &*agent, loc.unwrap(), &msgs, true)
             {
                 return Ok(sent);
             }
@@ -1197,10 +1198,15 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
         }
         // Not into a cage's queue: that's a Codex run here on its config directory, which the one inside has open too
         Delivery::Queue => {
-            if crate::sandbox::cage_of_session(cfg, &s).is_some() || !pane.is_some_and(|p| queue_target(&s, &r, &p.pane)) {
+            let Some(loc) = loc else { return held(NOT_RUNNING.get()) };
+            let bound_here = |run: &Run| {
+                (s.conv.is_empty() || s.conv == run.conv)
+                    && verified_in(&backend::of(loc.kind).panes(), &s.id, run).as_deref() == Some(loc.pane.pane.as_str())
+            };
+            if crate::sandbox::cage_of_session(cfg, &s).is_some() || !bound_here(&r) {
                 return held(t!("无法确认目标对话,不输入", "unverified target thread, no input"));
             }
-            match status::one(cfg, &s, true).state {
+            match status::one_in(cfg, &s, backend::of(loc.kind), Some(&loc.pane), true).state {
                 State::Running => {
                     return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
                 }
@@ -1228,7 +1234,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
             let (ids, wire) = {
                 let _mail = lock(&s.id)?;
                 let current = runtime::load(&s.id);
-                if current.conv != r.conv || !pane.is_some_and(|p| queue_target(&s, &current, &p.pane)) {
+                if current.conv != r.conv || !bound_here(&current) || loc.recheck().is_err() {
                     return held(t!("目标对话已改变", "target thread changed"));
                 }
                 msgs = eligible_with(store, &s, Some(&current))?;
@@ -1242,7 +1248,7 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
             }
             Ok(queued(&s.id, &ids).unwrap_or(Sent::Unconfirmed))
         }
-        _ => match pane {
+        _ => match loc {
             None => held(NOT_RUNNING.get()),
             // Another delivery may be typing the same undelivered ones right now (a second sender, its own end of turn): take a
             // fresh batch, type it and mark it under the lock, as the doorbell does, so each goes in once
@@ -1315,8 +1321,10 @@ pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, owner: &dyn backend:
 
 /// Delivers by typing: only types when it's idle, you aren't typing in that pane, and the input box has no unsent text of
 /// yours; otherwise look again after a while
-fn type_in_locked(cfg: &Config, s: &Session, parent: &str, agent: &dyn Agent, pane: &backend::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
-    let why = match status::one(cfg, s, true).state {
+fn type_in_locked(cfg: &Config, s: &Session, parent: &str, agent: &dyn Agent, loc: &LiveLoc, msgs: &[Msg], retry: bool) -> Res<Sent> {
+    let pane = &loc.pane;
+    let owner = backend::of(loc.kind);
+    let why = match status::one_in(cfg, s, owner, Some(pane), true).state {
         State::Running => return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn")),
         State::Ask => {
             return wait_turn(
@@ -1325,7 +1333,7 @@ fn type_in_locked(cfg: &Config, s: &Session, parent: &str, agent: &dyn Agent, pa
                 t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
             );
         }
-        State::Idle | State::Unread => input_blocked(s, agent, backend::get(), &pane.pane),
+        State::Idle | State::Unread => input_blocked(s, agent, owner, &pane.pane),
         _ => Some(t!("无法确认输入状态", "cannot verify input state")),
     };
     if let Some(why) = why {
@@ -1336,13 +1344,14 @@ fn type_in_locked(cfg: &Config, s: &Session, parent: &str, agent: &dyn Agent, pa
         return Ok(Sent::Held(why.into()));
     }
     let input = render_as_input(msgs, paths::now(), parent);
+    loc.recheck()?;
     // Callers hold the inbox lock across this reservation and the terminal side effect.
     // A backend error may follow a partial paste. Never try another transport.
     let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
     let mut claimed = ledger(&s.id)?;
     claimed.unconfirmed.extend(ids.iter().cloned());
     save(&s.id, &claimed)?;
-    if backend::paste(&pane.pane, backend::Paste::Text(&input)).is_err() {
+    if owner.paste(&pane.pane, backend::Paste::Text(&input)).is_err() {
         return Ok(Sent::Unconfirmed);
     }
     let words = opening_words(msgs);
@@ -1350,7 +1359,7 @@ fn type_in_locked(cfg: &Config, s: &Session, parent: &str, agent: &dyn Agent, pa
         runtime::update(&s.id, |r| r.router_input = Some((pasted_input_hash(r, &input), words)));
     }
     std::thread::sleep(Duration::from_millis(150));
-    if backend::get().keys(&pane.pane, &[backend::Key::Enter]).is_err() {
+    if loc.recheck().is_err() || owner.keys(&pane.pane, &[backend::Key::Enter]).is_err() {
         return Ok(Sent::Unconfirmed);
     }
     Ok(Sent::Typed)
@@ -1639,7 +1648,7 @@ impl Outcome {
 /// last turn's "finished"); with messages still undelivered, it hasn't started yet
 fn outcome(store: &Store, cfg: &Config, s: &Session, since: u64, now: u64) -> Option<Outcome> {
     // Read the screen: Claude sends no hook when interrupted with Esc, so going by hooks alone it would be "running" forever
-    let (pane, r, seen) = status::observe(cfg, s, true);
+    let Ok((pane, r, seen)) = status::observe_local(cfg, s, true) else { return Some(Outcome::Failed) };
     let (state, _, _) = status::merge(pane.as_ref(), &r, seen.as_ref(), now);
     match state {
         State::Running => None,
@@ -1647,7 +1656,7 @@ fn outcome(store: &Store, cfg: &Config, s: &Session, since: u64, now: u64) -> Op
         // answer for you, so it doesn't need you yet
         State::Ask if crate::trust::answering(cfg, s) => None,
         State::Ask => Some(Outcome::Asking),
-        State::Error => Some(Outcome::Failed),
+        State::Error | State::Unknown => Some(Outcome::Failed),
         State::Exited | State::Stopped => Some(Outcome::Exited),
         State::Idle | State::Unread => {
             if pane.and_then(|p| r.codex_turn(p.pid)).is_some_and(|t| t != runtime::CodexTurn::Done) {

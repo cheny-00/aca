@@ -10,6 +10,7 @@ use crate::tr;
 pub(super) fn open(o: &Open) -> Res<Opened> {
     let popup = matches!(o.place, Place::Popup { .. });
     let mut args: Vec<String> = match &o.place {
+        Place::Session { .. } => return Err(crate::backend::unsupported("tmux")),
         Place::Popup { client, title, size } => {
             let mut a = vec!["display-popup".to_string(), "-E".into()];
             if let Some(t) = title {

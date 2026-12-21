@@ -13,7 +13,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -27,6 +27,10 @@ use crate::tr;
 pub mod again;
 pub mod group;
 pub mod keys;
+pub mod manage;
+mod open;
+pub use open::open_terminal;
+pub mod resident;
 
 /// The Rex backend
 pub struct Rex;
@@ -337,7 +341,9 @@ pub fn marks() -> Vec<(String, BackendState)> {
         else {
             continue;
         };
-        if b.kind == KIND && !b.pane.is_empty() {
+        // An adopted process may have returned control to the user's shell.
+        // Once it exits that shell is an ordinary terminal again.
+        if b.kind == KIND && !b.pane.is_empty() && !manage::adoption_ended(&b) {
             out.push((id, b));
         }
     }
@@ -364,7 +370,7 @@ pub fn panes_in(world: &World, marks: &[(String, BackendState)], alive: &dyn Fn(
                 let fg = procs.foreground.clone().or_else(|| procs.child.clone()).unwrap_or_default();
                 let (id, pid, dead) = match marks.iter().find(|(_, m)| m.pane == b.block_id) {
                     Some((id, m)) => {
-                        let live = m.runner_pid.filter(|&p| alive(p));
+                        let live = m.runner_pid.or(m.agent_pid).filter(|&p| alive(p));
                         (id.clone(), live.unwrap_or(0), live.is_none())
                     }
                     None => (String::new(), procs.child.as_ref().map_or(0, |c| c.pid), procs.child.is_none()),
@@ -476,14 +482,15 @@ fn wait_up(id: &str, block: &str, run: &Spawn) -> Res<()> {
     runtime::update(id, |r| {
         let b = r.backend.get_or_insert_with(Default::default);
         b.kind = KIND.into();
-        // The runner may have written its own already
+        // A resume may be requested from a different terminal. Preserve the
+        // runner's endpoint for this block, and drop stale ones on a new block.
         if b.pane != block {
             b.pane = block.to_string();
+            b.agent_pid = None;
             b.runner_pid = None;
-        }
-        // The server the tab is on, for the runner to put back if Rex brings the tab back without it
-        if let Some(s) = server() {
-            b.server = Some(s);
+            b.server = server();
+        } else if b.server.is_none() {
+            b.server = server();
         }
     });
     super::again::wait_for_agent(id, run, UP_WITHIN, || {
@@ -495,41 +502,15 @@ fn wait_up(id: &str, block: &str, run: &Spawn) -> Res<()> {
     })
 }
 
-/// Waits for a new tab's shell to be at its prompt: it's the block's foreground process and has drawn something
-fn shell_ready(rex: &Rex, block: &str) -> Res<()> {
-    let t = Instant::now();
-    loop {
-        if rex.pane(block).is_ok_and(|p| at_a_shell(&p)) && !rex.capture(block, Shot::default()).trim().is_empty() {
-            return Ok(());
-        }
-        if t.elapsed() > UP_WITHIN {
-            return Err(tr!(
-                "Rex 新标签页里的 shell 在 {} 秒内没有就绪",
-                "the shell in the new Rex tab wasn't ready within {} seconds",
-                UP_WITHIN.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+/// Rex starts the runner as the terminal's child. Only the runner and the
+/// session ID are recorded by Rex. The agent's launch stays in the private file.
+fn direct(args: &mut Vec<String>, command: Vec<String>) {
+    // A direct child does not source login files to find the user's tools.
+    if let Some(path) = std::env::var("PATH").ok().filter(|s| !s.is_empty()) {
+        args.extend(["--env".into(), format!("PATH={path}")]);
     }
-}
-
-/// Shells a block can be sitting at (a login shell's name starts with `-`)
-const SHELLS: [&str; 8] = ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "nu"];
-
-/// Whether the block is at a shell's prompt: the shell is what runs in its foreground
-fn at_a_shell(p: &Pane) -> bool {
-    !p.pane.is_empty() && SHELLS.contains(&p.cmd.trim_start_matches('-'))
-}
-
-/// A command line for a shell: `env NAME=value … argv…`, each word in single quotes. It starts with a space, so it stays out
-/// of your shell history where the shell skips such lines (zsh's `HIST_IGNORE_SPACE`, bash's `HISTCONTROL=ignorespace`) and
-/// out of atuin's, which always skips them (checked with atuin 18.24.6)
-fn shell_line(env: &[String], argv: &[String]) -> String {
-    let q = |w: &str| format!("'{}'", w.replace('\'', "'\\''"));
-    let mut words = vec![" env".to_string()];
-    words.extend(env.iter().map(|e| q(e)));
-    words.extend(argv.iter().map(|a| q(a)));
-    words.join(" ")
+    args.extend(["--shell=none".into(), "--".into()]);
+    args.extend(command);
 }
 
 /// The fields of `rex window new --json` / `rex new --json` that matter here
@@ -571,10 +552,13 @@ fn runner_env() -> Vec<String> {
 /// it (Rex reserves `REX_*` names); whether a tab Rex brings back after a restart still has it isn't checked
 fn runner_env_of(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out = vec![format!("ACA_BACKEND={KIND}")];
-    for k in ["ACA_HOME", "ACA_LANG", "REX_SERVER"] {
+    for k in ["ACA_HOME", "ACA_LANG", "REX_SERVER", "ACA_LOGIN_BROWSER_APP", "ACA_TMUX_SOCKET", "TMUX_TMPDIR", "TERN_DAEMON_SOCKET"] {
         if let Some(v) = var(k).filter(|v| !v.is_empty()) {
             out.push(format!("{k}={v}"));
         }
+    }
+    if let Some(browser) = var("ACA_REX_BROWSER").filter(|p| p.starts_with('/')) {
+        out.extend([format!("ACA_REX_BROWSER={browser}"), format!("BROWSER={browser}")]);
     }
     out
 }
@@ -762,6 +746,17 @@ impl Backend for Rex {
         sessions_in(&w, &panes_in(&w, &marks(), &alive))
     }
 
+    fn open(&self, request: &super::Open) -> Res<super::Opened> {
+        use super::{Opened, Want};
+        let spot = open_terminal(request)?;
+        Ok(match request.want {
+            Want::Pane => Opened::Pane(spot.block),
+            Want::Done => Opened::Done,
+            // For a split/tab the foreground operation is creating the pane, as in tmux.
+            Want::Code => Opened::Code(0),
+        })
+    }
+
     fn capture(&self, pane: &str, how: Shot) -> String {
         screens(&[pane], how).pop().unwrap_or_default()
     }
@@ -773,21 +768,20 @@ impl Backend for Rex {
         screens(panes, how)
     }
 
-    /// A tab with your shell, and `aca rex-run <id>` typed into it once it's at its prompt: the runner starts the agent the
-    /// session layer prepared (left for it in a file). A shell under it, not the runner as the tab's program, so the tab is the
-    /// same as one Rex brings back after a restart: once the agent has stopped it's back at the prompt, and starting the
-    /// session again types the runner in again ([`Backend::respawn`]). Returns once the runner is up, with the window id; a
-    /// runner that doesn't come up takes its tab with it
+    /// A dedicated block whose child is rex-run. Exiting the agent releases
+    /// that block without leaving a login shell behind.
     fn create(&self, new: &New) -> Res<String> {
         self.create_in(new, None)
     }
 
     /// [`Backend::create`] in Rex session `held` (its group's), else where tabs of no group go
     fn create_in(&self, new: &New, held: Option<&str>) -> Res<String> {
-        let here = std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty());
+        // Ungrouped work launched by the overview belongs in the regular ACA session.
+        let here = std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty() && std::env::var_os("ACA_REX_RESIDENT").is_none());
         let home = group::place_for(&try_world()?, here.as_deref(), held)?;
         leave_spawn(new.id, &Spawned::of(&new.run))?;
-        let args = open_args(home.as_deref(), new.run.dir, &runner_env());
+        let mut args = open_args(home.as_deref(), new.run.dir, &runner_env());
+        direct(&mut args, runner_argv(&new.run, new.id));
         let out = call(&args).inspect_err(|_| {
             take_spawn(new.id);
         })?;
@@ -795,45 +789,46 @@ impl Backend for Rex {
             take_spawn(new.id);
             return Err(tr!("rex 没有给出新标签页:{}", "rex gave no new tab: {}", out.trim()));
         };
-        let line = shell_line(&runner_env(), &runner_argv(&new.run, new.id));
-        let up = shell_ready(self, &block)
-            .and_then(|_| self.paste_and_enter(&block, Paste::Text(&line)))
-            .and_then(|_| wait_up(new.id, &block, &new.run));
-        if let Err(e) = up {
-            take_spawn(new.id);
-            let _ = call(&["window", "close", window.as_str()]);
+        if let Err(e) = wait_up(new.id, &block, &new.run) {
+            // A user may already have added a split. Only our new block is ours.
+            let _ = self.kill_pane(&block);
             return Err(e);
         }
         Ok(window)
     }
 
-    /// Rex can't start another program in a terminal block. What it can do: type the runner's command into the shell the
-    /// block is at (what a tab Rex brought back after a restart is left with once its runner exits). A block whose program
-    /// exited with nothing left in it can't be used again: close it, and starting the session opens a new tab
-    fn respawn(&self, pane: &str, run: Option<&Spawn>) -> Res<()> {
-        let run = run.ok_or_else(|| super::unsupported(KIND))?;
-        let id = run.env.iter().rev().find(|(k, _)| k == "ACA_SESSION_ID").map(|(_, v)| v.clone()).unwrap_or_default();
-        if again::waiting(&id, pane).is_some() {
-            return again::resume(&id, pane, run);
+    /// Account changes keep the live runner and its exact block. A finished
+    /// runner gets a fresh terminal, never keystrokes sent to a leftover shell.
+    fn respawn_as(&self, pane: &str, new: &New) -> Res<()> {
+        if again::waiting(new.id, pane).is_some() {
+            return again::resume(new.id, pane, &new.run);
         }
-        let p = self.pane(pane)?;
-        if id.is_empty() || !at_a_shell(&p) {
-            return Err(tr!(
-                "Rex 不能在原处重新启动这个标签页里的程序:关掉这个标签页后再启动(会打开新标签页)",
-                "Rex can't start a program again in this tab: close the tab, then start the session (it opens a new one)"
-            ));
+        let world = try_world()?;
+        let held = group::holder(&world, pane);
+        if let Some((_, window)) = &held {
+            self.release_session_pane(new.id, window, pane)?;
         }
-        leave_spawn(&id, &Spawned::of(run))?;
-        let line = shell_line(&runner_env(), &runner_argv(run, &id));
-        if let Err(e) = self.paste_and_enter(pane, Paste::Text(&line)) {
-            take_spawn(&id);
-            return Err(e);
-        }
-        wait_up(&id, pane, run)
+        self.create_in(new, held.as_ref().map(|(s, _)| s.as_str())).map(drop)
+    }
+
+    fn mark_checked(&self, window: &str, pane: &str, id: &str, agent: u32, verify: super::VerifyAgent) -> Res<()> {
+        manage::adopt(window, pane, id, agent, verify)
+    }
+
+    fn unmark(&self, _window: &str, pane: &str, _how: super::Unmark) -> Res<()> {
+        manage::detach(pane)
     }
 
     fn kill_pane(&self, pane: &str) -> Res<()> {
         call(&["block", "close", pane]).map(drop)
+    }
+
+    fn close_after_stop(&self, id: &str, sid: &str, pane: &str, _was_dead: bool) -> Res<()> {
+        self.release_session_pane(id, sid, pane)
+    }
+
+    fn release_session_pane(&self, id: &str, sid: &str, pane: &str) -> Res<()> {
+        manage::release(id, sid, pane)
     }
 
     /// `session` is the window (tab)
@@ -1076,22 +1071,31 @@ mod tests {
         }
         let all = [("ACA_HOME", "/h"), ("ACA_LANG", "en"), ("REX_SERVER", "unix:///lab/rex.sock"), ("REX_BLOCK", "block:b1")];
         assert_eq!(runner_env_of(vars(&all)), ["ACA_BACKEND=rex", "ACA_HOME=/h", "ACA_LANG=en", "REX_SERVER=unix:///lab/rex.sock"]);
+        assert_eq!(
+            runner_env_of(vars(&[("ACA_TMUX_SOCKET", "lab"), ("TMUX_TMPDIR", "/tmp/lab"), ("TERN_DAEMON_SOCKET", "/tmp/t.sock")])),
+            ["ACA_BACKEND=rex", "ACA_TMUX_SOCKET=lab", "TMUX_TMPDIR=/tmp/lab", "TERN_DAEMON_SOCKET=/tmp/t.sock"]
+        );
         // Unset or empty: left out (the default server's terminals have Rex's own)
         assert_eq!(runner_env_of(vars(&[("REX_SERVER", ""), ("ACA_HOME", "/h")])), ["ACA_BACKEND=rex", "ACA_HOME=/h"]);
         assert_eq!(runner_env_of(vars(&[])), ["ACA_BACKEND=rex"]);
+        assert_eq!(
+            runner_env_of(vars(&[("ACA_REX_BROWSER", "/bin/chrome")])),
+            ["ACA_BACKEND=rex", "ACA_REX_BROWSER=/bin/chrome", "BROWSER=/bin/chrome"]
+        );
     }
 
     #[test]
     fn a_new_tab_goes_into_a_session_or_makes_the_aca_one() {
         let env = vec!["ACA_BACKEND=rex".to_string()];
-        let argv = ["/x/aca".to_string(), "rex-run".into(), "ab12".into()];
+        let argv = vec!["/x/aca".to_string(), "rex-run".into(), "ab12".into()];
         assert_eq!(
             open_args(Some("session:s1"), "/p", &env),
             ["window", "new", "-s", "session:s1", "--json", "--focus=false", "-c", "/p", "--env", "ACA_BACKEND=rex"]
         );
         assert_eq!(open_args(None, "/p", &env)[..3], ["new", "aca", "--json"]);
-        // What's typed into it
-        assert_eq!(shell_line(&env, &argv), " env 'ACA_BACKEND=rex' '/x/aca' 'rex-run' 'ab12'");
+        let mut args = open_args(None, "/p", &env);
+        direct(&mut args, argv);
+        assert_eq!(&args[args.len() - 5..], ["--shell=none", "--", "/x/aca", "rex-run", "ab12"]);
         // Both answers rex gives: a new window, and a new session with its first window
         let run = r#"{"window_id":"window:w9","block_ids":["block:b9"],"revision":4}"#;
         assert_eq!(created(run), Some(("window:w9".into(), "block:b9".into())));
@@ -1108,16 +1112,6 @@ mod tests {
         let out = "    | |   \"HIDIdleTime\" = 42621625000\n    | |   \"Other\" = 1\n";
         assert_eq!(hid_idle(out), Some(42));
         assert_eq!(hid_idle("nothing"), None);
-    }
-
-    #[test]
-    fn a_tab_at_a_shell_gets_the_runner_typed_in() {
-        let line = shell_line(&["ACA_BACKEND=rex".into()], &["/a b/aca".into(), "rex-run".into(), "it's".into()]);
-        // The leading space keeps it out of the shell's history
-        assert_eq!(line, " env 'ACA_BACKEND=rex' '/a b/aca' 'rex-run' 'it'\\''s'");
-        let at = |cmd: &str| at_a_shell(&Pane { pane: "block:1".into(), cmd: cmd.into(), ..Default::default() });
-        assert!(at("zsh") && at("-zsh") && at("fish"));
-        assert!(!at("aca") && !at("") && !at("claude"));
     }
 
     /// Two Rex sessions, each with aca sessions in tabs, and two apps: one showing `work`, one (on another device) showing `lab`;

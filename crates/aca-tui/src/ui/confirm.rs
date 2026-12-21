@@ -30,16 +30,16 @@ pub(super) enum Confirm {
         why: String,
         next: Option<String>,
     },
-    /// A: adopt this plain tmux session or Tern tab. plan: what was recognized and how it will be registered (that's what's shown, and what y
+    /// A: adopt the agent running in this terminal. plan: what was recognized and how it will be registered (that's what's shown, and what y
     /// carries out)
     Adopt {
         t: Target,
         plan: Box<aca_core::adopt::Plan>,
     },
-    /// B: hop a registered session to another backend (Tern ↔ tmux)
+    /// B: choose another backend and confirm the move.
     Hop {
         t: Target,
-        current: Option<aca_core::backend::Kind>,
+        from: aca_core::session::HopSource,
         to: aca_core::backend::Kind,
         why: Tr,
     },
@@ -116,6 +116,8 @@ pub(super) struct Prompt {
 }
 
 pub(super) enum Ask {
+    /// Optional instruction for this handoff only.
+    HandoffGoal,
     /// `r`: new title
     Rename(Target),
     /// `^N`: new group name and optional backend, then fill in the path.
@@ -284,6 +286,10 @@ impl App {
         if s.pane.is_empty() || (s.sub.is_none() && !s.deck_id.is_empty()) {
             return false;
         }
+        if s.backend.is_some_and(|k| crate::host::adapter(k).closes_single_block()) {
+            self.ask_remove();
+            return true;
+        }
         if let Some(b) = self.doing() {
             self.flash(&tr!("请稍候:{b}", "still busy: {b}"));
             return true;
@@ -333,7 +339,11 @@ impl App {
         }
         let Some(t) = self.deck_target(t!("停止", "stop")) else { return };
         let (state, attached) = self.current().map_or((State::Idle, false), |s| (s.state, s.attached));
-        if state.gone() || state == State::Dead {
+        let dead_closable = state == State::Dead
+            && self
+                .current()
+                .is_some_and(|s| !s.pane.is_empty() && s.backend.is_some_and(|k| crate::host::adapter(k).stop_closes_dead_pane()));
+        if (state.gone() || state == State::Dead) && !dead_closable {
             self.flash(t!("已停止 · ⏎ 启动", "already stopped · ⏎ starts it"));
         } else {
             self.confirm = Some(Confirm::Stop { t, attached });
@@ -371,18 +381,21 @@ impl App {
     pub(super) fn ask_hop(&mut self) {
         let Some(t) = self.deck_target(t!("切换后端", "switch backend")) else { return };
         let Some(s) = self.current() else { return };
-        let to = match crate::host::hop_target(s.backend.or(s.last_backend)) {
-            Ok(to) => to,
-            Err(msg) => return self.flash(msg),
-        };
-        let current = s.backend.filter(|_| open(s));
+        if s.state == State::Unavailable {
+            return self.flash(t!("无法确认会话位置，暂不能迁移", "cannot verify the session location"));
+        }
+        let host = crate::data::default_new_backend();
+        let source = s.backend.or(s.last_backend);
+        let to = source.map_or(host, |kind| crate::host::hop_target(kind, host));
+        let live_pane = (s.backend.is_some() && open(s)).then(|| s.pane.clone());
+        let from = aca_core::session::HopSource { kind: source.unwrap_or(host), live_pane };
         let why = match s.state {
             State::Running => Tr::new("本轮结束后才能迁移", "Wait for this turn to finish before moving."),
             State::Ask => Tr::new("请先回应会话中的提问", "Answer the pending question before moving."),
             _ if !open(s) => Tr::new("在所选后端启动会话", "Start the session on the selected backend."),
-            _ => Tr::new("在新后端重启并继续原对话", "Restart and resume the conversation on the new backend."),
+            _ => Tr::new("在新后端重启并继续原对话", "Restart and resume on the new backend."),
         };
-        self.confirm = Some(Confirm::Hop { t, current, to, why });
+        self.confirm = Some(Confirm::Hop { t, from, to, why });
     }
 
     /// I on a group row: toggle group visibility between `share` and `private` (owner-only).
@@ -606,7 +619,7 @@ impl App {
     }
 
     /// H: hand off to a new session — first pick the new session's tool / account (`n`'s menu, without shell), create it in the
-    /// same directory and group, send the handoff note, and have the new session read its conversation and carry on
+    /// same directory and group, and have the new session read the reference as needed
     /// (see `handoff`). Its note goes along too
     pub(super) fn ask_handoff(&mut self) {
         self.digits.clear();
@@ -622,13 +635,10 @@ impl App {
             let m = tr!("{} 是窗口,只能按 ⏎ / d / D", "{} is a window: only ⏎ / d / D", x.loc());
             return self.flash(&m);
         }
-        if !matches!(s.agent, Agent::Claude | Agent::Codex) {
-            return self.flash(t!("只能交接 Claude / Codex 会话", "only Claude / Codex sessions can be handed off"));
+        if s.profile != crate::data::REGISTERED || s.deck_id.is_empty() || s.agent == Agent::None {
+            return self.flash(t!("只能交接已登记的 agent 会话", "choose a registered agent session"));
         }
-        let mut from = match (self.source_loader)(&s) {
-            Ok(f) => f,
-            Err(e) => return self.flash(&e),
-        };
+        let mut from = Source { id: s.deck_id.clone(), title: s.title.clone(), ..Default::default() };
         let key = notes::key(&s);
         from.note = self.notes.get(&key).map(String::from);
         let draft = Draft::from(Some(&s), self.group_hints);
@@ -640,9 +650,8 @@ impl App {
             return self.flash(t!("工具菜单中没有可接手的工具(只有 shell)", "nothing in the tool menu can take over (only shell)"));
         }
         let t = Target { name: s.name.clone(), title: s.title.clone(), profile: s.profile.clone(), id: s.deck_id.clone() };
-        let note = from.note.is_some().then_some(key);
         let busy = matches!(s.state, State::Running | State::Ask);
-        self.handoff = Some(Pass { t, from: Box::new(from), draft, note, busy });
+        self.handoff = Some(Pass { t, from: Box::new(from), draft, busy });
         self.load_tool_quotas();
         self.show_tools(menu);
     }
@@ -1113,6 +1122,14 @@ impl App {
     fn finish_prompt(&mut self) {
         let Some(Prompt { ask, text, .. }) = self.prompt.take() else { return };
         match ask {
+            Ask::HandoffGoal => {
+                let goal = text.trim().to_string();
+                if let Some(pass) = &mut self.handoff {
+                    pass.from.goal = goal;
+                } else if let Some(d) = &mut self.recall.dialog {
+                    d.goal = goal;
+                }
+            }
             Ask::Rename(t) => {
                 let to = text.trim().to_string();
                 if to.is_empty() {
@@ -1261,6 +1278,11 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, t!("关闭", "close"))
         }
         Confirm::Remove(r) => {
+            let single_block = if r.id.is_empty() {
+                crate::host::adapter_for_key(&r.name).closes_single_block()
+            } else {
+                all.iter().find(|s| s.name == r.name).and_then(|s| s.backend).is_some_and(|k| crate::host::adapter(k).closes_single_block())
+            };
             let mut notes = if r.id.is_empty() {
                 vec![crate::host::adapter_for_key(&r.name).remove_unregistered_note().to_string()]
             } else {
@@ -1270,7 +1292,11 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
                 notes.push(t!("保留 worktree 目录", "the worktree directory stays").to_string());
             }
             if r.others > 0 {
-                notes.push(tr!("另有 {} 个窗口 / 窗格，请先检查", "Check {} other windows / panes first", r.others));
+                notes.push(if single_block {
+                    tr!("保留同一标签页的其他 {} 个窗格", "Keep the other {} panes in this tab", r.others)
+                } else {
+                    tr!("另有 {} 个窗口 / 窗格，请先检查", "Check {} other windows / panes first", r.others)
+                });
             }
             if r.attached {
                 notes.push(t!("⇄ 在别处打开，将被断开", "⇄ open elsewhere; it will be disconnected").to_string());
@@ -1278,12 +1304,13 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             if r.kids > 0 {
                 notes.push(tr!("{} 个子会话不会删除", "{} child sessions won't be deleted with it", r.kids));
             }
-            let head = if r.id.is_empty() {
-                t!("删除会话？", "Delete the session?")
-            } else {
-                t!("从主列表删除会话？", "Move session to History?")
+            let (head, action) = match (r.id.is_empty(), single_block) {
+                (true, true) => (t!("关闭此窗格？", "Close this pane?"), t!("关闭", "close")),
+                (true, false) => (t!("删除会话？", "Delete the session?"), t!("删除", "remove")),
+                (false, true) => (t!("将会话移入历史？", "Move session to History?"), t!("移入历史", "move to History")),
+                (false, false) => (t!("从主列表删除会话？", "Move session to History?"), t!("删除", "remove")),
             };
-            (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, t!("删除", "remove"))
+            (r.name.as_str(), r.title.as_str(), danger, head, String::new(), notes, action)
         }
         Confirm::Group(g) => {
             let mut notes = vec![];
@@ -1368,15 +1395,18 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
             vec![],
             t!("接管", "adopt"),
         ),
-        Confirm::Hop { t, current, to, why } => (
-            t.name.as_str(),
-            t.title.as_str(),
-            theme::pal().accent,
-            backendpick::TARGET.get(),
-            if *current == Some(*to) { String::new() } else { why.to_string() },
-            vec![],
-            if *current == Some(*to) { backendpick::KEEP.get() } else { backendpick::SWITCH.get() },
-        ),
+        Confirm::Hop { t, from, to, why } => {
+            let keep = from.live_pane.is_some() && from.kind == *to;
+            (
+                t.name.as_str(),
+                t.title.as_str(),
+                theme::pal().accent,
+                backendpick::TARGET.get(),
+                if keep { String::new() } else { why.to_string() },
+                vec![],
+                if keep { backendpick::KEEP.get() } else { backendpick::SWITCH.get() },
+            )
+        }
         Confirm::Many { act, ts, notes } => return draw_many(f, *act, ts, notes, all),
         Confirm::Note { name, .. } => (
             "",
@@ -1425,11 +1455,12 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
                 w,
             ),
         ];
-        if let Confirm::Hop { current, to, .. } = c {
+        if let Confirm::Hop { from, to, .. } = c {
             if spacious {
                 out.push(Line::raw(""));
             }
-            out.extend(backendpick::rows(crate::host::HOP_BACKENDS, *to, *current, backendpick::CURRENT.get(), w));
+            let current = from.live_pane.as_ref().map(|_| from.kind);
+            out.extend(backendpick::rows(*to, current, backendpick::CURRENT.get(), w));
             if spacious {
                 out.push(Line::raw(""));
             }
@@ -1614,6 +1645,7 @@ pub(super) fn reply_keys() -> [(&'static str, &'static str); 4] {
 pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
     let reply = reply_keys();
     let (title, keys): (String, &[(&str, &str)]) = match &p.ask {
+        Ask::HandoffGoal => (t!("接下来做什么（可选）", "Next step (optional)").into(), &[("⏎", t!("确定", "apply"))]),
         Ask::Rename(_) => (t!("重命名", "Rename").into(), &[("⏎", t!("确定", "ok"))]),
         Ask::NewGroup { .. } => (t!("新建分组", "New group").into(), &[("⏎", t!("下一步", "next"))]),
         // A note's Esc means done (not cancel): like the bottom bar when writing a note in the preview, first in the key line
@@ -1930,11 +1962,11 @@ mod tests {
         assert!(t.contains("▪cx "), "{t}");
         // The count in the section header counts sessions only
         assert!(has_head(&rows, "work", 3), "{rows:#?}");
-        // A session whose own program has exited but with a window running: still among the open ones, the whole family with it
+        // A running window stays visible after its parent exits. The stopped parent stays out.
         let mut v = app.all.clone();
         v.iter_mut().find(|s| s.title == "错").unwrap().state = State::Dead;
         app.set_sessions(v);
-        assert!(order(&app).contains(&"构建".to_string()) && order(&app).contains(&"错".to_string()));
+        assert!(order(&app).contains(&"构建".to_string()) && !order(&app).contains(&"错".to_string()));
         // Enter: go into its session, switching to that pane first
         select(&mut app, "zsh");
         press(&mut app, KeyCode::Enter);
@@ -1984,7 +2016,9 @@ mod tests {
         let mut fresh = with_windows().all;
         fresh.iter_mut().find(|s| s.title == "zsh").unwrap().state = State::Dead;
         app.job_done(&job, Outcome::Done("已停「#2「zsh」」 · ⏎ 再启动".into()), fresh.clone());
-        // Stopped: D says so, ⏎ starts it again in place (attaching once the run loop is up)
+        assert!(!order(&app).contains(&"zsh".into()));
+        // Explicitly reveal a stopped pane to restart it in place.
+        press(&mut app, KeyCode::Char('0'));
         select(&mut app, "zsh");
         press(&mut app, KeyCode::Char('D'));
         assert_eq!(said(&app), "已停止 · ⏎ 启动");
@@ -2012,6 +2046,8 @@ mod tests {
         let h = v.iter_mut().find(|s| s.title == "闲").unwrap();
         (h.state, h.pane) = (State::Dead, "%0".into());
         let mut app = App::new(String::new(), v);
+        assert!(!order(&app).contains(&"闲".into()));
+        press(&mut app, KeyCode::Char('0'));
         select(&mut app, "闲");
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.start.take(), app.attach.take(), app.respawn.take()), (Some(target("闲")), None, None));
@@ -2041,6 +2077,25 @@ mod tests {
         to_scope(&mut app, Scope::Week); // stopped: no longer among the open ones
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.respawn.take(), app.start.take()), (Some(("外".to_string(), p)), None));
+    }
+
+    #[test]
+    fn rex_delete_and_stop_close_the_selected_plain_block() {
+        for key in ['d', 'D'] {
+            let mut s = mk("shell", "-", State::Idle, 5);
+            s.name = "block:selected".into();
+            s.pane.clone_from(&s.name);
+            s.tmux = "window:1".into();
+            s.deck_id.clear();
+            s.profile.clear();
+            s.backend = Some(aca_core::backend::Kind::Rex);
+            let mut app = App::new(String::new(), vec![s]);
+            press(&mut app, KeyCode::Char(key));
+            assert!(matches!(&app.confirm, Some(Confirm::Remove(r)) if r.name == "block:selected"));
+            shows(&reader_rows(&mut app, 105, 28), &["关闭此窗格？", "只关闭此 Rex 窗格", "y 关闭"]);
+            press(&mut app, KeyCode::Char('y'));
+            assert!(matches!(app.take_job(), Some(Job::Remove { t, pane: None }) if t.name == "block:selected" && t.id.is_empty()));
+        }
     }
 
     #[test]
@@ -2140,8 +2195,11 @@ mod tests {
         select(&mut app, "曾孙");
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.current().unwrap().title, "孙");
+        press(&mut app, KeyCode::Char('h')); // fold 孙 first
+        assert!(!order(&app).contains(&"曾孙".to_owned()));
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.current().unwrap().title, "子跑");
+        keys(&mut app, "+");
         // Removing the middle one: the confirmation counts the ones it spawned (once it's gone they're top level; deeper ones
         // stay below them)
         select(&mut app, "子跑");
@@ -2885,10 +2943,10 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         typ(&mut app, "再提交");
         let before = [
-            " 全部分组   未停止 5   近 7 天 5                  ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
+            " 全部分组                                         ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
             " ▾ fun  2                                        ○ 闲                                       Claude",
             "  ◆ 问                                 11天      空闲 · 10 秒前   /p/work",
-            "  ◐ 未读                                5天      ─────────────────────────────────────────────────",
+            "  ◐ 未读                               11天      ─────────────────────────────────────────────────",
             " ▾ work  3                                       ✎ 便签",
             "  ● 跑                                  5秒        先跑测试",
             "▌ ○ 闲                              ✎  10秒        再提交▏",
@@ -2913,10 +2971,10 @@ mod tests {
         assert_eq!(reader_rows(&mut app, 100, 24), before);
         app.preview = Preview::Off;
         let before = [
-            " 全部分组   未停止 5   近 7 天 5                  ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
+            " 全部分组                                         ◆ 1 等待回应    ● 1 运行中    ◐ 1 未读    ✕ 1 出错",
             " ▾ fun  2",
             "  1 ◆ 问                                                                                       11天",
-            "  2 ◐ 未读                                                                                      5天",
+            "  2 ◐ 未读                                                                                     11天",
             " ▾ work  3",
             "  3 ● 跑                                                                                        5秒",
             "▌ 4 ○ 闲          ╭──────────────────────────────────────────────────────────────╮          ✎  10秒",
@@ -3302,6 +3360,7 @@ mod tests {
         let mut s1 = mk("甲", "work", State::Idle, 10);
         s1.host = "local".into();
         s1.backend = Some(aca_core::backend::Kind::Tern);
+        s1.pane = "42".into();
         let mut s2 = mk("乙", "work", State::Idle, 20);
         s2.host = "local".into();
         s2.backend = Some(aca_core::backend::Kind::Tmux);
@@ -3322,11 +3381,11 @@ mod tests {
         assert_eq!(app.backend_filter, None);
         assert_eq!(titles(&app).len(), 2);
 
-        // B opens Confirm::Hop for the opposite backend and y produces Job::Hop.
+        // B preserves the default. Tab cycles through alternatives without moving anything.
         select(&mut app, "甲");
         press(&mut app, KeyCode::Char('B'));
         assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Tmux, .. })));
-        shows(&reader_rows(&mut app, 48, 18), &["选择目标后端", "当前", "tern", "tmux", "y 切换"]);
+        shows(&reader_rows(&mut app, 48, 18), &["选择目标后端", "当前", "tern", "tmux", "rex", "y 切换"]);
         let en = i18n::with(Lang::En, || reader_rows(&mut app, 32, 12));
         shows(&en, &["Target backend", "Esc cancel", "current", "Restart and resume", "y switch"]);
         press(&mut app, KeyCode::Up);
@@ -3337,10 +3396,16 @@ mod tests {
         assert!(app.confirm.is_none() && app.take_job().is_none());
         keys(&mut app, "Btm");
         assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Tmux, .. })));
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.confirm, Some(Confirm::Hop { to: aca_core::backend::Kind::Rex, .. })));
         assert!(app.job.is_none());
         press(&mut app, KeyCode::Char('y'));
         let job = app.take_job().unwrap();
-        assert!(matches!(job, Job::Hop { to: aca_core::backend::Kind::Tmux, .. }), "{job:?}");
+        assert!(
+            matches!(&job, Job::Hop { from, to: aca_core::backend::Kind::Rex, .. }
+            if from.kind == aca_core::backend::Kind::Tern && from.live_pane.as_deref() == Some("42")),
+            "{job:?}"
+        );
         app.job_done(&job, Outcome::Done("ok".into()), app.all.clone());
 
         // I on a group row toggles group visibility (`share` -> `private`).
@@ -3361,7 +3426,13 @@ mod tests {
             assert!(backendpick::create_key(&mut picker, &mut d.backend, KeyEvent::from(code)));
         }
         assert_ne!(d.effective_backend(), before);
-        for code in [KeyCode::Left, KeyCode::Up, KeyCode::Enter] {
+        let second = d.effective_backend();
+        for code in [KeyCode::Left, KeyCode::Down, KeyCode::Enter] {
+            assert!(backendpick::create_key(&mut picker, &mut d.backend, KeyEvent::from(code)));
+        }
+        assert_ne!(d.effective_backend(), before);
+        assert_ne!(d.effective_backend(), second);
+        for code in [KeyCode::Left, KeyCode::Down, KeyCode::Enter] {
             assert!(backendpick::create_key(&mut picker, &mut d.backend, KeyEvent::from(code)));
         }
         assert_eq!(d.effective_backend(), before);
@@ -3392,10 +3463,10 @@ mod tests {
     }
 
     #[test]
-    fn stopped_session_can_start_on_either_backend_only_after_confirmation() {
+    fn stopped_session_can_start_on_any_backend_only_after_confirmation() {
         use aca_core::backend::Kind;
 
-        for (choice, expected) in [('t', Kind::Tern), ('m', Kind::Tmux)] {
+        for (choice, expected) in [('t', Kind::Tern), ('m', Kind::Tmux), ('r', Kind::Rex)] {
             let mut s = mk("off", "work", State::Stopped, 0);
             s.last_backend = Some(Kind::Tern);
             let mut app = App::new(String::new(), vec![s]);
@@ -3403,7 +3474,7 @@ mod tests {
             select(&mut app, "off");
             keys(&mut app, "B");
             press(&mut app, KeyCode::Char(choice));
-            assert!(matches!(app.confirm, Some(Confirm::Hop { to, current: None, .. }) if to == expected));
+            assert!(matches!(app.confirm, Some(Confirm::Hop { to, ref from, .. }) if to == expected && from.live_pane.is_none()));
             assert!(app.job.is_none());
             press(&mut app, KeyCode::Char('y'));
             assert!(matches!(app.take_job(), Some(Job::Hop { to, .. }) if to == expected));

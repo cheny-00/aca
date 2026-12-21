@@ -8,7 +8,6 @@ use aca_core::answer::Unanswered;
 use aca_core::session::{self, HistoryMode, ToHistoryOutcome, Unsent};
 use aca_core::store::{GroupMounts, Store};
 use aca_core::{t, tr};
-use aca_records::agent::Agent;
 
 use crate::create::{NewReq, fzf_with};
 use crate::handoff::Source;
@@ -65,19 +64,20 @@ pub enum Job {
     Order { t: Target, by: String, after: bool },
     /// ⇧↑ ⇧↓ on a group: move the group (with its subgroups) to just before / after its sibling by. Not aimed at any session
     GroupOrder { group: String, by: String, after: bool },
-    /// H: create a new session per req (to is its agent), send it from's handoff note (see `handoff`).
-    /// note: from's note was carried over; delete it once the new session is created (its key)
-    Handoff { t: Target, from: Box<Source>, req: NewReq, to: Agent, note: Option<String> },
+    /// H: create a new session per req, send it from's handoff note (see `handoff`).
+    Handoff { t: Target, from: Box<Source>, req: NewReq },
     /// An account picked in X's box: switch to it, restart in place, resume this conversation (see `session::rehome`).
     /// to is "tool:account", label is the name shown in the menu
     Rehome { t: Target, to: String, label: String },
     /// B: migrate a registered session between backends (Tern ↔ tmux, resuming its conversation on the target backend)
-    Hop { t: Target, to: aca_core::backend::Kind },
+    Hop { t: Target, from: session::HopSource, to: aca_core::backend::Kind },
     /// A: adopt an ordinary tmux session (not started by aca), registering it as shown in the confirmation (see `aca_core::adopt`)
     Adopt { t: Target, plan: Box<aca_core::adopt::Plan> },
     /// `^Z`: undo a stop (start it again)
     Revive { t: Target },
     Start { id: String, title: String },
+    /// Start a stopped main-list session directly from the History page.
+    StartMain { id: String, title: String },
     PutBack { id: String, title: String },
     /// Retained for the deferred History permanent-removal flow (P3 session-erase).
     #[allow(dead_code)]
@@ -205,6 +205,7 @@ impl Job {
             | Job::FromHistory { .. }
             | Job::GroupRestore(_)
             | Job::Start { .. }
+            | Job::StartMain { .. }
             | Job::PutBack { .. }
             | Job::DropHistory { .. }
             | Job::GroupMounts { .. }
@@ -243,10 +244,10 @@ impl Job {
             Job::GroupOrder { group, .. } => tr!("正在移动分组 {}…", "moving group {}…", short(group)),
             Job::Handoff { t, .. } => tr!("正在交接「{}」…", "handing off “{}”…", short(&t.title)),
             Job::Rehome { t, label, .. } => tr!("正在将「{}」切换到 {label}…", "moving “{}” to {label}…", short(&t.title)),
-            Job::Hop { t, to } => tr!("正在将「{}」切到 {}…", "moving “{}” to {}…", short(&t.title), to.as_str()),
+            Job::Hop { t, to, .. } => tr!("正在将「{}」切到 {}…", "moving “{}” to {}…", short(&t.title), to.as_str()),
             Job::Adopt { t, .. } => tr!("正在接管「{}」…", "adopting “{}”…", short(&t.title)),
             Job::Revive { t, .. } => tr!("正在撤销「{}」…", "undoing “{}”…", short(&t.title)),
-            Job::Start { title, .. } => tr!("正在启动「{title}」…", "starting “{title}”…"),
+            Job::Start { title, .. } | Job::StartMain { title, .. } => tr!("正在启动「{title}」…", "starting “{title}”…"),
             Job::PutBack { title, .. } => tr!("正在恢复「{title}」…", "restoring “{title}”…"),
             Job::DropHistory { title, .. } => tr!("正在移除「{title}」的历史登记…", "removing “{title}” from History…"),
             Job::Group(a) => a.doing(),
@@ -496,7 +497,7 @@ pub fn run(job: &Job) -> Outcome {
         },
         Job::Order { t, by, after } => order(&store, t, by, *after),
         Job::GroupOrder { group, by, after } => group_order(&store, group, by, *after),
-        Job::Handoff { from, req, to, .. } => crate::handoff::run(from, req, *to),
+        Job::Handoff { from, req, .. } => crate::handoff::run_within(from, req, None),
         Job::Rehome { t, to, label } => match session::rehome(&store, &cfg, &t.id, to) {
             Ok(r) => {
                 let mut msg = match r.copied {
@@ -510,7 +511,7 @@ pub fn run(job: &Job) -> Outcome {
             }
             Err(e) => Outcome::Failed(tr!("换账号失败:{e}", "switching accounts failed: {e}")),
         },
-        Job::Hop { t, to } => match session::hop(&store, &cfg, &t.id, *to) {
+        Job::Hop { t, from, to } => match session::hop_checked(&store, &cfg, &t.id, Some(from), *to) {
             Ok(_) => Outcome::Done(tr!("已将「{}」切到 {}", "moved “{}” to {}", short(&t.title), to.as_str())),
             Err(e) => Outcome::Failed(tr!("切换后端失败:{e}", "switching backend failed: {e}")),
         },
@@ -537,6 +538,15 @@ pub fn run(job: &Job) -> Outcome {
             Outcome::Failed(t!("会话已不在历史中", "session is no longer in History").into())
         }
         Job::Start { id, .. } => match session::start_on(&store, &cfg, id, crate::create::start_backend_for(id)) {
+            Ok(msg) => Outcome::Done(msg.into()),
+            Err(e) => Outcome::Failed(e),
+        },
+        Job::StartMain { id, .. }
+            if !store.get(id).is_ok_and(|s| s.id == *id && s.history == 0 && s.archived == 0) =>
+        {
+            Outcome::Failed(t!("会话状态已变化", "session state changed").into())
+        }
+        Job::StartMain { id, .. } => match session::start_on(&store, &cfg, id, crate::create::start_backend_for(id)) {
             Ok(msg) => Outcome::Done(msg.into()),
             Err(e) => Outcome::Failed(e),
         },

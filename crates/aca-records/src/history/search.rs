@@ -11,7 +11,26 @@ use crate::dialog;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     History,
+    /// Archived History plus stopped main-list sessions (e.g. stopped within the recent window before auto-history).
+    StoppedAndHistory,
     MainAndHistory,
+}
+
+pub fn scoped_sessions(store: &Store, scope: Scope) -> Res<Vec<aca_core::store::Session>> {
+    match scope {
+        Scope::History => store.history_sessions(),
+        Scope::MainAndHistory => store.main_and_history_sessions(),
+        Scope::StoppedAndHistory => {
+            let mut list = store.history_sessions()?;
+            let hist_ids: std::collections::HashSet<String> = list.iter().map(|s| s.id.clone()).collect();
+            for s in store.main_and_history_sessions()? {
+                if s.history == 0 && s.archived == 0 && !hist_ids.contains(&s.id) && aca_core::status::is_stopped_main(&s) {
+                    list.push(s);
+                }
+            }
+            Ok(list)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,10 +70,7 @@ fn visit(
     full: bool,
     mut f: impl FnMut(Entry, Option<Record>),
 ) -> Res<()> {
-    let sessions = match scope {
-        Scope::History => store.history_sessions()?,
-        Scope::MainAndHistory => store.main_and_history_sessions()?,
-    };
+    let sessions = scoped_sessions(store, scope)?;
     let mut tasks: HashMap<String, Vec<String>> = HashMap::new();
     for task in store.tasks()? {
         if !task.session.is_empty() {
@@ -92,10 +108,7 @@ pub fn list(
 /// Returns scoped entries immediately from cached cards or registration metadata, plus IDs needing refresh.
 /// Never acquires per-card locks or parses transcripts.
 pub fn peek_list(store: &Store, cfg: &Config, scope: Scope, notes: &HashMap<String, String>) -> Res<(Vec<Entry>, Vec<String>)> {
-    let sessions = match scope {
-        Scope::History => store.history_sessions()?,
-        Scope::MainAndHistory => store.main_and_history_sessions()?,
-    };
+    let sessions = scoped_sessions(store, scope)?;
     let mut tasks: HashMap<String, Vec<String>> = HashMap::new();
     for task in store.tasks()? {
         if !task.session.is_empty() {

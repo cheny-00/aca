@@ -9,6 +9,7 @@ use std::path::Path;
 
 use aca_records::paths::write_atomic;
 
+use crate::nav::SessionOrder;
 use crate::view::{Preview, Scope};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -16,6 +17,7 @@ pub struct View {
     /// None = all groups
     pub group: Option<String>,
     pub scope: Scope,
+    pub session_order: SessionOrder,
     /// The layout on a wide screen (desktop)
     pub preview: Preview,
     /// The layout on a narrow screen (phone). Each is kept separately: the phone shows only the list, the desktop still has the
@@ -32,6 +34,7 @@ impl Default for View {
         View {
             group: None,
             scope: Scope::Open,
+            session_order: SessionOrder::Manual,
             preview: Preview::Auto,
             preview_narrow: Preview::Auto,
             selected: None,
@@ -53,6 +56,8 @@ impl View {
             match k {
                 "group" => v.group = some(val),
                 "list" => list = Scope::from_key(val),
+                "order" if val == "recent" => v.session_order = SessionOrder::Recent,
+                "order" if val == "manual" => v.session_order = SessionOrder::Manual,
                 // Even older: "open" was a range of its own (scope=working, earlier pending)
                 "scope" if matches!(val, "working" | "pending") => old_open = true,
                 "scope" => old_scope = Some(val.to_string()),
@@ -106,8 +111,12 @@ impl View {
             Preview::Off => "off",
         };
         let (preview, narrow) = (name(self.preview), name(self.preview_narrow));
+        let order = match self.session_order {
+            SessionOrder::Recent => "recent",
+            SessionOrder::Manual => "manual",
+        };
         let text = format!(
-            "group={}\nlist={}\npreview={preview}\npreview_narrow={narrow}\nselected={}\nspace={}\n",
+            "group={}\nlist={}\norder={order}\npreview={preview}\npreview_narrow={narrow}\nselected={}\nspace={}\n",
             self.group.as_deref().unwrap_or(""),
             self.scope.key(),
             self.selected.as_deref().unwrap_or(""),
@@ -126,9 +135,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aca-view-test-{}", std::process::id()));
         let path = dir.join("view");
         assert_eq!(View::load(&path), View::default()); // no file yet
+        assert_eq!(View::default().session_order, SessionOrder::Manual);
+        View { session_order: SessionOrder::Recent, ..View::default() }.save(&path).unwrap();
+        assert_eq!(View::load(&path).session_order, SessionOrder::Recent);
         let v = View {
             group: Some("work/sub".into()),
             scope: Scope::Week,
+            session_order: SessionOrder::Manual,
             preview: Preview::Below,
             preview_narrow: Preview::Focus,
             selected: Some("s1".into()),

@@ -85,10 +85,36 @@ yazi 是可选的,需要自己安装。
 ```sh
 aca show 3f2a          # 状态、目录、对话 id 和它最后的回复
 aca output 3f2a        # 只要它最后的回复
-aca output 3f2a --turns 3   # 最近 3 轮双方说的话,第一行是它现在的状态、目录和分支
-aca output 3f2a --file      # 整段对话的文字版写成文件(和 H 交接时给新会话的是同一份)
+aca history search 登录 --all --brief --json  # 找主列表和历史里的候选会话
+aca ref 3f2a                # 输出可粘贴的单行引用，--short 只给标记
+aca output 3f2a --recent    # 最近 5 轮，折叠旧摘要。读不到记录时显示最后回复
+aca output 3f2a --first 2   # 最初 2 轮
+aca output 3f2a --turns 3   # 最近 3 轮
+aca output 3f2a --search 登录  # 关键词命中的轮次和摘录，最多 20 轮
+aca output 3f2a --turns 3..5  # 第 3 到 5 轮，从 1 起，含两端
+aca output 3f2a --files     # 会话记录里提到的文件改动
+aca output 3f2a --file      # 显式导出整段对话的文字版
 aca show 3f2a --json   # 同样的内容,给脚本用
 ```
+
+在会话里按 tmux 前缀键再按 `b`，可以从列表选会话，不用记 ID。用 `w` 看最近访问，`B` 看历史，
+`Tab` 扩大搜索范围，`F` 按分组筛选。回车只粘贴引用，方便再补一句要求。
+
+默认插入 `[aca:3f2a 登录失败] (aca output '3f2a' --recent)`。接手方可以直接执行括号中的命令。
+只需要标记时用 `aca ref 3f2a --short`。引用始终指向原会话，之后的进展也能读到。
+详细轮次需要 Claude、Codex 或 Antigravity 的对话记录。`--recent` 回退到最后回复时会标明内容可能截断。
+
+### 可选的会话引用 MCP
+
+想让 agent 自己找会话，在仓库根目录执行 `aca plugin link ./integrations/aca-refs`，然后新建或重启会话。
+[aca-refs](../integrations/aca-refs) 用 Python 3 标准库启动，直接调用上面的 CLI，无需安装 `aca.core`。
+例如，告诉 agent「找上次排查登录失败的会话，看看最后验证了什么」。它可以用 `find_sessions` 找候选，
+再用 `read_ref` 读取选定的 ID。用 `aca plugin unlink aca.refs` 取消挂载。
+
+其他 MCP 客户端可以直接运行 `python3 -I /绝对路径/aca-refs/server.py`，每个调用会话启动一个 stdio 进程。
+由客户端传入调用方的 `ACA_SESSION_ID`，不要填被引用的 ID。缺少身份时，服务拒绝读取。
+默认从 PATH 查找 `aca`，也可指定 `ACA_BIN`。用 `ACA_LANG=zh` 或 `en` 选择工具说明和提示语言。
+直接启动时只需脚本和同目录的两份 JSON 语言文件。
 
 ## 更多
 

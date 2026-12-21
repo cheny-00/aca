@@ -435,7 +435,8 @@ impl Spawned {
 }
 
 /// The variables the runner takes from its command line ([`runner_env`]); it sets no others from there
-pub const RUNNER_VARS: [&str; 5] = ["ACA_BACKEND", "ACA_HOME", "ACA_LANG", "TERN_DAEMON_SOCKET", "ACA_TMUX_SOCKET"];
+pub const RUNNER_VARS: [&str; 7] =
+    ["ACA_BACKEND", "ACA_HOME", "ACA_LANG", "TERN_DAEMON_SOCKET", "ACA_TMUX_SOCKET", "TMUX_TMPDIR", "REX_SERVER"];
 
 /// The variables the runner has to be started with, as `NAME=value`: which backend, and where aca keeps its things, the
 /// daemon and the tmux server it checks sessions against when they aren't the usual ones. A block's program gets your login shell's environment from Tern, not this

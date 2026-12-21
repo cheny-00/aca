@@ -7,17 +7,17 @@ use aca_records::workdir::Where;
 /// Output within this many seconds after coming back from viewing doesn't count as "new activity" (detach may redraw once)
 pub(crate) const SEEN_SLACK: u64 = 3;
 
-/// "Last 7 days": stopped sessions idle for less than this are listed too
-pub const WEEK: u64 = 7 * 86400;
+/// "Last 5 days": stopped sessions idle for less than this are listed too
+pub const RECENT_WINDOW: u64 = 5 * 86_400;
 
-/// Which sessions the list shows. The second lists everything the first does and more; `w` switches between them. Older
+/// Which sessions the list shows. The second lists everything the first does and more; `Ctrl+w` switches between them. Older
 /// stopped ones are reached through `F` and search, so the list never grows to every session ever started. Picking one state
 /// with `F` sets this aside until it's cleared (see `App::status`)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
-    /// The default: everything whose pane is still there (● ◆ ◐ ○ ✕), plus pinned ones
+    /// The default: open sessions (● ◆ ◐ ○ ✕), excluding stopped panes and stopped pins.
     Open,
-    /// The above, plus stopped ones idle for less than [`WEEK`]
+    /// The above, plus stopped ones idle for less than [`RECENT_WINDOW`]
     Week,
 }
 
@@ -34,7 +34,7 @@ impl Scope {
     pub fn name(self) -> &'static str {
         match self {
             Scope::Open => t!("未停止", "Open"),
-            Scope::Week => t!("近 7 天", "7 days"),
+            Scope::Week => t!("近 5 天", "5 days"),
         }
     }
 

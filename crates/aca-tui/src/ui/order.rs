@@ -97,12 +97,27 @@ impl App {
         self.all.iter().filter(|s| counted(s) && s.space == self.space && p.hit(s)).count()
     }
 
+    pub(super) fn toggle_session_order(&mut self) {
+        self.session_order = match self.session_order {
+            SessionOrder::Recent => SessionOrder::Manual,
+            SessionOrder::Manual => SessionOrder::Recent,
+        };
+        self.apply_pins();
+        self.rebuild();
+        self.flash(match self.session_order {
+            SessionOrder::Recent => t!("组内按最近活动排序", "most recently active first in each group"),
+            SessionOrder::Manual => t!("组内手动排序 · ⇧↑ ⇧↓ 移动", "manual order within groups · ⇧↑ ⇧↓ to move"),
+        });
+    }
+
     /// Pinned ones go on top in pin order, the rest sort as usual. Everything is
     /// re-sorted first, so a just-unpinned one goes back to its place
     pub(super) fn apply_pins(&mut self) {
         self.apply_group_reorders();
-        sort_sessions(&mut self.all);
-        self.apply_reorders();
+        crate::nav::sort_sessions_by(&mut self.all, self.session_order);
+        if self.session_order == SessionOrder::Manual {
+            self.apply_reorders();
+        }
         // Child panes go with their own session (pinned together); hanging child sessions that aren't pinned themselves go with the
         // nearest pinned one above (the parent, the one above that…)
         let hangs = hangs(&self.all);
@@ -238,6 +253,9 @@ impl App {
             q += d;
         }
         let Some(by) = hit else { return };
+        if self.session_order == SessionOrder::Recent {
+            return self.flash(t!("按 O 切换到手动排序后可移动会话", "press O for manual order before moving sessions"));
+        }
         let t = Target { name: s.name.clone(), title: s.title.clone(), profile: s.profile.clone(), id: s.deck_id.clone() };
         self.queue_reorder(Job::Order { t, by, after: d > 0 });
     }
@@ -355,8 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn switching_order_keeps_selection_and_manual_moves_do_not_override_recency() {
+        let mut app = App::new(String::new(), reordered(&["错", "闲", "跑"]));
+        select(&mut app, "闲");
+        assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错"]);
+        shift(&mut app, KeyCode::Up);
+        assert!(app.take_job().is_none() && said(&app).contains("按 O"));
+
+        keys(&mut app, "O");
+        assert_eq!(order(&app), ["问", "未读", "错", "闲", "跑"]);
+        assert_eq!(app.current().unwrap().title, "闲");
+        let mut app = App::new(String::new(), reordered(&["错", "闲", "跑"])).restore(app.view_state());
+        assert_eq!(order(&app), ["问", "未读", "错", "闲", "跑"]);
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(order(&app), ["问", "未读", "闲", "错", "跑"]);
+        keys(&mut app, "O");
+        assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错"]);
+        assert_eq!(app.current().unwrap().title, "闲");
+    }
+
+    #[test]
     fn shift_arrows_swap_within_the_group_right_away_and_write_one_at_a_time() {
-        let mut app = fixture();
+        let mut app = fixture().restore(View { session_order: SessionOrder::Manual, ..View::default() });
         to_scope(&mut app, Scope::Week);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错"]);
         select(&mut app, "闲");
@@ -408,16 +446,18 @@ mod tests {
         // The 2-second refresh reads the registry's order again: it stays
         app.set_sessions(routed());
         assert_eq!(order(&app), ["未读", "问", "错", "派", "跑", "闲"]);
-        // Another aca wrote 「闲」 before everything in work: it goes before 「跑」, not before the router
+        // A change to manual order only affects the manual view. The router stays at the front in both.
         let mut v = routed();
         v.iter_mut().find(|s| s.title == "闲").unwrap().slot.1 = -10;
         app.set_sessions(v);
+        assert_eq!(order(&app), ["未读", "问", "错", "派", "跑", "闲"]);
+        keys(&mut app, "O");
         assert_eq!(order(&app), ["未读", "问", "错", "派", "闲", "跑"]);
     }
 
     #[test]
     fn the_router_doesnt_move_and_nothing_moves_above_it() {
-        let mut app = App::new(String::new(), routed());
+        let mut app = App::new(String::new(), routed()).restore(View { session_order: SessionOrder::Manual, ..View::default() });
         to_scope(&mut app, Scope::Week);
         // The router itself: stays, and says why
         for d in [KeyCode::Up, KeyCode::Down] {
@@ -514,7 +554,7 @@ mod tests {
             [vec![name.to_string(), r.n.to_string()], marks].concat().join(" ")
         };
         let list = reader_rows(&mut app, 80, 24);
-        assert!(list.iter().any(|r| r.contains("▾ work  3")) && list[0].contains("未停止 5"), "{list:#?}");
+        assert!(list.iter().any(|r| r.contains("▾ work  3")) && !list[0].contains("未停止") && !list[0].contains("w 最近"), "{list:#?}");
         assert_eq!(row(&app, "work"), "work 3 ●1 ✕1");
         assert_eq!(row(&app, "全部"), "全部 5 ◆1 ●1 ◐1 ✕1");
         assert_eq!(row(&app, "lab"), "lab 0");
@@ -539,8 +579,8 @@ mod tests {
         let shown = |app: &mut App| reader_rows(app, 80, 24);
         // No rail of its own at this width
         assert!(!shown(&mut app).iter().any(|r| r.contains("历史")));
-        // h at the list's outermost level: the rail, over the left, the cursor on the row of where the list is
-        keys(&mut app, "h");
+        // Fold the first branch, then leave the outermost level for the rail.
+        keys(&mut app, "hh");
         let rows = shown(&mut app);
         assert!(app.on_rail() && rows[0].starts_with("▌   全部") && rows.iter().any(|r| r.contains("历史")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains(&caps("⏎ 进入"))), "{rows:#?}");

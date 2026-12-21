@@ -100,7 +100,25 @@ set).
 | `F` | Only one state: a small list of states with how many of each. `2` in it is `◆` and `◐` together; `☾` auto-stopped is a part of `■` stopped |
 | `F` then `1`–`6` | Pick one straight away: running, needs you / unread, idle, error, stopped, auto-stopped |
 | `0` | Every session, however long ago it stopped (`F` then `0` too). `0` again or `Esc` goes back |
-| `w` | Switch between open sessions (the default) and the last 7 days (stopped ones too) |
+| `w` | Recent lists open sessions in this workspace by your last visit or reply. Background output leaves the order unchanged |
+| `b` | History lists stopped and stored sessions by last activity. `Tab` changes scope, `O` changes the time field, `S` reverses |
+| `Ctrl+w` | Temporarily include stopped sessions active in the last 5 days. Press again to go back |
+| `h` / `l` | Fold or expand branches and groups. `-` folds all dispatched sessions and `+` expands all |
+
+The main list and Recent show open sessions by default, including idle, waiting, unread and live error states. Find stopped sessions with `b`. Pins are preserved across restarts.
+
+Branches with four or more visible descendants start folded. With branches folded, `i` reveals questions, errors and unread sessions in turn. `Esc` restores your position and folds.
+
+While typing a `/` query on the main list, press `Tab` to take it to global results.
+
+In global results, Recent or History, press `F` and type path fragments such as `infra api` to distinguish groups with the same name.
+`Tab` changes the order and Enter applies. Use `1`–`3` for quick groups, `h` for harness, `a` for account, `/` for search
+and `0` to reset. `W` locates the group and `Esc` returns to the results.
+
+Press `;` for actions. `R` starts or restarts, `X` switches account, and `H` creates a session with another harness
+in the same group and directory. Press `e` to add a next step. Restart and account changes interrupt the current turn. A new session keeps a
+reference to the original in its draft. Use `c` then `/` to find an existing session and Enter to append the reference
+to its draft. Both drafts wait for you to send them.
 
 ## Leave yourself a draft
 

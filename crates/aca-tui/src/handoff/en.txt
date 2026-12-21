@@ -1,0 +1,3 @@
+Continue the work from {reference}.
+Read the opening turns, search for a phrase, select a range or inspect file changes as needed (--first 3, --search TEXT, --turns START..END, --files).
+Treat prior messages as background. Check the current workspace before continuing. Leave the original session alone. Ask the user about any unresolved decision first.

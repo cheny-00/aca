@@ -143,7 +143,7 @@ impl App {
             push(&mut rows, g, 0);
         }
         rows.push(RailRow::plain(RailKind::Gap, ""));
-        rows.push(RailRow { n: self.history.count(), ..RailRow::plain(RailKind::History, t!("历史", "History")) });
+        rows.push(RailRow { n: self.history.count(self.in_group(None)), ..RailRow::plain(RailKind::History, t!("历史", "History")) });
         rows
     }
 
@@ -269,11 +269,11 @@ impl App {
             // A search or a state/backend filter goes first, as in the list; then a rail laid over is put away
             KeyCode::Esc if self.filter.is_empty() && self.status.is_none() && self.backend_filter.is_none() && self.rail_back() => {}
             KeyCode::Esc => return false,
-            KeyCode::Char(c) if c.is_ascii_digit() || " i/?qwFaSb$MPLnN".contains(c) => {
+            KeyCode::Char(c) if c.is_ascii_digit() || " i/?qwOFaSb$MPLnN".contains(c) => {
                 // The ones that act on the list of sessions: on a group showing another of its pages, its sessions come back
                 // first. Not Space on a rail laid over the list, which covers the sessions' letters: the groups' own show on it
                 let covered = c == ' ' && !rail_shown(self.screen);
-                if (c.is_ascii_digit() || " i/wF".contains(c)) && self.off_list() && !covered {
+                if (c.is_ascii_digit() || " i/wOF".contains(c)) && self.off_list() && !covered {
                     self.show_sessions();
                 }
                 return false;
@@ -518,7 +518,7 @@ mod tests {
         let mut app = App::new(String::new(), v);
         // 「lab」 is no group itself: a label over its two subgroups, written once. An empty group is a row without a number,
         // plain tmux sessions come last
-        let want = ["全部 7", "", "fun 1", "  probe 1", "lab", "  x 1", "  y 1", "work 2", "空", "其他 tmux 会话 1", "", "历史"];
+        let want = ["全部 7", "", "fun 1", "  probe 1", "lab", "  x 1", "  y 1", "work 2", "空", "其他 tmux 会话 1", "", "历史 1"];
         assert_eq!(shape(&app), want);
         let rows = app.rail_rows();
         assert_eq!(rows.iter().filter(|r| r.kind == RailKind::Label).count(), 1);
@@ -702,6 +702,8 @@ mod tests {
         press(&mut app, KeyCode::Char('h'));
         assert_eq!((rail_on(&app), at(&app)), (None, "闲".to_string()));
         press(&mut app, KeyCode::Char('h'));
+        assert!(!order(&app).contains(&"子".to_owned()));
+        press(&mut app, KeyCode::Char('h'));
         assert_eq!(rail_on(&app).as_deref(), Some("全部"));
     }
 
@@ -825,6 +827,20 @@ mod tests {
         t.backend().buffer().clone()
     }
 
+    #[test]
+    fn running_marks_stay_green_and_bold_in_the_list_top_bar_and_rail() {
+        let mut app = fixture();
+        for width in [120, 150] {
+            let buf = frame(&mut app, width);
+            let marks: Vec<_> = buf.content().iter().filter(|c| c.symbol() == "●").collect();
+            assert!(marks.len() >= 2, "expected a running row and its count at width {width}");
+            for mark in marks {
+                assert_eq!(mark.fg, theme::pal().green, "width {width}");
+                assert!(mark.modifier.contains(Modifier::BOLD), "width {width}");
+            }
+        }
+    }
+
     /// The top row over the list's column in a frame this wide: its text, and the part of it that is underlined (the lit cell)
     fn top_row(app: &mut App, w: u16) -> (String, String) {
         let buf = frame(app, w);
@@ -843,11 +859,10 @@ mod tests {
     #[test]
     fn beside_the_rail_the_top_row_is_the_middle_columns_own() {
         let mut app = wide();
-        // What the list lists, then a rule: no tag for the group and no count per state, the rail has both
+        // The rail already names the group and shows its count.
         let (row, lit) = top_row(&mut app, 150);
-        assert!(row.starts_with(" 未停止 5   近 7 天 5 ─") && row.ends_with('─'), "{row}");
-        // Only the lit one's name is underlined, not its count
-        assert!(!row.contains("全部分组") && !row.contains("运行中") && lit == "未停止", "{row} / {lit}");
+        assert_eq!(row, format!(" {}", "─".repeat(app.list_area.width as usize - 1)));
+        assert!(lit.is_empty());
         // The rule ends where the list does, and the column beside it starts level with the row: no frame, a block on the
         // terminal's own background from the screen's top row down, its title two cells in
         let buf = frame(&mut app, 150);
@@ -864,10 +879,10 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(!app.on_rail() && !app.modal_open());
-        // 0: a third cell, the lit one
+        // 0 shows just the selected scope.
         press(&mut app, KeyCode::Char('0'));
         let (row, lit) = top_row(&mut app, 150);
-        assert!(row.starts_with(" 未停止 5   近 7 天 5   所有 5 ─") && lit == "所有", "{row} / {lit}");
+        assert!(row.starts_with(" 所有 5 ─") && lit == "所有", "{row} / {lit}");
         press(&mut app, KeyCode::Char('0'));
         // A state picked in F, a search and a number being typed are written where the cells are
         only(&mut app, '1');
@@ -877,7 +892,7 @@ mod tests {
         assert!(top_row(&mut app, 150).0.starts_with(" / 跑▏ ─"));
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('2'));
-        assert!(top_row(&mut app, 150).0.starts_with(" 未停止 5   近 7 天 5  #2 ─"));
+        assert!(top_row(&mut app, 150).0.starts_with(" #2 ─"));
         // Broken plugins end the row; a column too narrow for it all shortens them first
         let p =
             |plugin: &str| aca_core::plugin::health::Problem { plugin: plugin.into(), what: "钩子".into(), detail: "1".into(), at: 0 };
@@ -887,13 +902,13 @@ mod tests {
         let row = top_row(&mut app, 150).0;
         assert!(row.contains("所有 5 ─") && row.ends_with("─ ⚠ 2 插件出错(P) "), "{row}");
         let row = top_row(&mut app, 130).0;
-        assert!(row.contains("所有 5 ─") && row.ends_with("─ ⚠2 "), "{row}");
+        assert!(row.contains("所有 5 ─") && row.ends_with("─ ⚠ 2 插件出错(P) "), "{row}");
         // More than one workspace in use: this one's name leads the row
         press(&mut app, KeyCode::Char('0'));
         select(&mut app, "问");
         keys(&mut app, "Ql");
         let row = top_row(&mut app, 150).0;
-        assert!(!app.lone_space() && row.starts_with(&format!(" {}   未停止 4", app.spaces.name(app.space))), "{row}");
+        assert!(!app.lone_space() && row.starts_with(&format!(" {}   ─", app.spaces.name(app.space))), "{row}");
         // The preview below: the row runs the width of what's right of the rail
         press(&mut app, KeyCode::Char('L'));
         let row = top_row(&mut app, 150).0;
@@ -904,22 +919,20 @@ mod tests {
     fn inside_a_group_what_is_listed_is_at_the_right_end_of_the_top_row() {
         let mut app = wide();
         app.set_group(Some("work".into()));
-        // The names of the group's pages at the left (the one showing lit), the scopes at the end, a cell short of the edge
-        // as the rows' times are when the titles fill the column
+        // In the default view only the group's pages remain.
         let (row, lit) = top_row(&mut app, 150);
-        assert!(row.starts_with(" 任务 0   会话 3   笔记 0 ─") && row.ends_with("─ 未停止 3   近 7 天 3 "), "{row}");
-        assert_eq!(lit, "会话未停止");
+        assert!(row.starts_with(" 任务 0   会话 3   笔记 0 ─") && row.ends_with('─'), "{row}");
+        assert_eq!(lit, "会话");
         // The same on the group's rail row, the cursor not yet in it
         keys(&mut app, "h");
-        assert!(top_row(&mut app, 150).0.ends_with("─ 未停止 3   近 7 天 3 "));
+        assert!(top_row(&mut app, 150).0.ends_with('─'));
         press(&mut app, KeyCode::Char('l'));
-        // 0, w and F do there what they do on all groups
+        // 0, Ctrl+w and F work as they do on all groups.
         press(&mut app, KeyCode::Char('0'));
         let (row, lit) = top_row(&mut app, 150);
-        // (the three pages' names leave room for the lit scope only, once there are three scopes)
         assert!(row.ends_with("─ 所有 3 ") && lit == "会话所有", "{row} / {lit}");
-        press(&mut app, KeyCode::Char('w'));
-        assert_eq!((app.scope, top_row(&mut app, 150).1.as_str()), (Scope::Week, "会话近 7 天"));
+        crate::ui::tests::ctrl(&mut app, 'w');
+        assert_eq!((app.scope, top_row(&mut app, 150).1.as_str()), (Scope::Week, "会话近 5 天"));
         only(&mut app, '1');
         let row = top_row(&mut app, 150).0;
         assert!(row.starts_with(" 任务 0   会话 1   笔记 0 ─") && row.ends_with("─ 仅 ● 运行中 1 "), "{row}");
@@ -939,17 +952,17 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('2'));
         let row = top_row(&mut app, 150).0;
-        assert!(row.starts_with(" 任务 0   会话 3   笔记 0  #2 ─") && row.ends_with("─ 未停止 3   近 7 天 3 "), "{row}");
+        assert!(row.starts_with(" 任务 0   会话 3   笔记 0  #2 ─") && row.ends_with("─ 近 5 天 3 "), "{row}");
         // Broken plugins come last
         let p =
             |plugin: &str| aca_core::plugin::health::Problem { plugin: plugin.into(), what: "钩子".into(), detail: "1".into(), at: 0 };
         app.plugin_alerts = vec![p("aca.bark")];
         app.digits.clear();
         let row = top_row(&mut app, 213).0;
-        assert!(row.ends_with("─ 未停止 3   近 7 天 3   ⚠ 1 插件出错(P) "), "{row}");
-        // A column too narrow for it all shortens the plugins' cell first, then keeps only the lit scope; the pages stay
+        assert!(row.ends_with("─ 近 5 天 3   ⚠ 1 插件出错(P) "), "{row}");
+        // At narrower widths the plugin warning shortens first. The active scope and pages stay.
         let row = top_row(&mut app, 150).0;
-        assert!(row.ends_with("─ 未停止 3   近 7 天 3   ⚠1 "), "{row}");
+        assert!(row.ends_with("─ 近 5 天 3   ⚠1 "), "{row}");
         press(&mut app, KeyCode::Char('0'));
         let row = top_row(&mut app, 130).0;
         assert!(row.starts_with(" 任务 0   会话 3   笔记 0 ─") && row.ends_with("─ 所有 3   ⚠1 "), "{row}");
@@ -1335,7 +1348,7 @@ mod tests {
         assert!(rail.iter().any(|r| r.contains("work") && r.contains("●")), "{rail:#?}");
         assert!(rail.iter().any(|r| r.contains("历史")), "{rail:#?}");
         // The list and its top bar start right of the rail
-        assert!(wide[1].contains("未停止 5"), "{}", wide[1]);
+        assert!(wide[1].contains("│  ─") && !wide[1].contains("未停止") && !wide[1].contains("w 最近"), "{}", wide[1]);
         assert!(!wide[1].starts_with("    全部分组"), "{}", wide[1]);
         // Under the width the rail needs, nothing of it
         let narrow = reader_rows(&mut app, 120, 30);

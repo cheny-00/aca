@@ -160,6 +160,13 @@ pub fn agent_at(kids: &Kids, pid: u32) -> Option<(&'static str, u32)> {
     name_of(kids, pid).and_then(|n| agent_of(n, pid)).map(|a| (a, pid)).or_else(|| agent_under(kids, pid))
 }
 
+/// The pane and its foreground job must still lead to the same agent.
+pub(crate) fn matches_agent(root: u32, foreground: Option<u32>, agent: u32) -> bool {
+    let kids = fg_kids();
+    let matches = |pid| agent_at(&kids, pid).is_some_and(|(_, found)| found == agent);
+    matches(root) && (root == agent || foreground.is_some_and(|fg| fg == agent || matches(fg)))
+}
+
 /// Whether it's still there (being able to signal it counts)
 pub fn alive(pid: u32) -> bool {
     pid > 0 && (unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))

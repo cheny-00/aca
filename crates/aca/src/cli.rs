@@ -42,6 +42,8 @@ const SCREEN_LINES: usize = 40;
 
 struct Args(Vec<String>);
 
+mod output;
+
 fn router_tool() -> bool {
     std::env::var("ACA_PLUGIN_ID").as_deref() == Ok("aca.router") && std::env::var("ACA_INVOKED_BY").as_deref() == Ok("agent")
 }
@@ -70,8 +72,8 @@ impl Args {
     /// An argument with a value (take out both it and its value)
     fn opt(&mut self, name: &str) -> Res<Option<String>> {
         let prefix = format!("{name}=");
-        // Packed name=value arguments are private to plugins/router/router.sh.
-        let packed = router_tool();
+        // Only --backend and the router plugin accept packed name=value arguments.
+        let packed = name == "--backend" || router_tool();
         let Some(i) = self.0.iter().position(|a| a == name || packed && a.starts_with(&prefix)) else { return Ok(None) };
         if let Some(v) = self.0[i].strip_prefix(&prefix).map(String::from) {
             self.0.remove(i);
@@ -947,6 +949,7 @@ fn history_field(field: &str) -> &str {
 fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool, json_out: bool) -> Res<String> {
     let (mut group, mut limit) = (None, None);
     let (mut scope, mut full) = (Scope::History, false);
+    let mut brief = false;
     let mut words = vec![];
     while let Some(arg) = a.maybe() {
         match arg.as_str() {
@@ -968,6 +971,7 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
             }
             "--all" if search => scope = Scope::MainAndHistory,
             "--full" if search => full = true,
+            "--brief" if search => brief = true,
             _ if search && !arg.starts_with('-') => words.push(arg),
             _ => return Err(tr!("无法识别的参数 {arg}", "unrecognized argument {arg}")),
         }
@@ -976,7 +980,7 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
     if search && text.trim().is_empty() {
         return Err(t!("请提供搜索关键词", "provide a search keyword").into());
     }
-    let notes = if store.is_owner() {
+    let notes = if !brief && store.is_owner() {
         aca_records::paths::state_file("notes")
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -991,7 +995,14 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
     if search {
         let q = Query { text: &text, scope, group, full, limit: limit.or(Some(20)) };
         for hit in history::search(store, cfg, &q, &notes)? {
-            if json_out {
+            if brief {
+                let c = &hit.card;
+                if json_out {
+                    rows.push(json!({"id": c.id, "title": c.title, "group": c.group, "tool": c.tool, "active_at": c.active_at}));
+                } else {
+                    lines.push(history_line(c, now));
+                }
+            } else if json_out {
                 let mut row = history_json(&hit.card, &hit.tasks, &hit.note);
                 row["score"] = json!(hit.score);
                 row["matched_fields"] = json!(hit.matched_fields);
@@ -2352,6 +2363,56 @@ fn unknown(name: &str) -> String {
     }
 }
 
+/// Raw Rex terminals have no ACA agent registration. Keep the command after
+/// "--" intact, including any flags that happen to have the same name as ours.
+fn rex_cmd(mut a: Args) -> Res<i32> {
+    use backend::{Open, Place, Program, Want};
+
+    if a.0.is_empty() || help::asked(&a.0) {
+        page(&help::of("rex").unwrap_or_default());
+        return Ok(0);
+    }
+    if a.0[0] == "tui" {
+        return aca_tui::host::rex::command(&a.0);
+    }
+    let object = a.next(SUB)?;
+    if !matches!(object.as_str(), "block" | "session") || a.maybe().as_deref() != Some("new") {
+        return Err(help::usage("rex").unwrap_or_default());
+    }
+    let argv = a.0.iter().position(|arg| arg == "--").map(|i| a.0.split_off(i).split_off(1));
+    let json = a.flag("--json");
+    let dir = a.opt("--cwd")?.unwrap_or_else(|| ".".into());
+    let dir = std::fs::canonicalize(paths::expand(&dir)).map_err(|e| format!("{dir}: {e}"))?;
+    if !dir.is_dir() {
+        return Err(tr!("需要目录 {}", "expected a directory {}", dir.display()));
+    }
+    let new_session = object == "session";
+    let name = if new_session { Some(a.next(Tr::new("名称", "name"))?) } else { None };
+    let session = a.opt("--session")?;
+    let beside = a.opt("--beside")?;
+    let below = a.flag("--below");
+    let place = match (name.as_deref(), session.as_deref(), beside.as_deref()) {
+        (Some(name), None, None) if !below => Place::Session { name },
+        (None, Some(session), None) if !below => Place::Window { session, name: None },
+        (None, None, Some(beside)) => Place::Split { beside, side: !below, share: None, zoom: false },
+        _ => return Err(help::usage("rex").unwrap_or_default()),
+    };
+    if let Some(arg) = a.maybe() {
+        return Err(tr!("无法识别的参数 {arg}", "unrecognized argument {arg}"));
+    }
+    if !Store::open_scoped()?.is_owner() {
+        return Err(t!("只有所有者可以直接创建 Rex 终端", "only the owner can create raw Rex terminals").into());
+    }
+    let run = argv.as_deref().map_or(Program::Shell, Program::Argv);
+    let spot = backend::rex::open_terminal(&Open { place, dir: &dir.to_string_lossy(), env: &[], run, want: Want::Pane, own: None })?;
+    if json {
+        println!("{}", json!({"session_id":spot.session, "window_id":spot.window, "block_id":spot.block}));
+    } else {
+        println!("{}", if new_session { spot.session } else { spot.block });
+    }
+    Ok(0)
+}
+
 fn run(mut a: Args) -> Res<i32> {
     // Nothing given: the UI
     let Some(cmd) = a.maybe() else { return ui(vec![]) };
@@ -2389,6 +2450,7 @@ fn run(mut a: Args) -> Res<i32> {
             let id = a.next(ID)?;
             return Ok(aca_core::tern_run::run(&id, &a.0));
         }
+        "rex" => return rex_cmd(a),
         // What aca's Tern plugin asks for (see aca_tui::ternui): the jump page, going there, the new-session menu, pins.
         // It means the Tern backend: typed in a shell, where nothing says which backend, that is the one it gets
         "tern" => {
@@ -2587,12 +2649,22 @@ fn run(mut a: Args) -> Res<i32> {
         ));
     }
     let store = Store::open_scoped()?;
+    if cmd == "output" {
+        return output::run(&store, &cfg, a);
+    }
     // What follows `--` goes to the agent as is, not taken as aca's own arguments
     let passed = a.0.iter().position(|x| x == "--").map(|i| a.0.split_off(i).split_off(1));
     let pass = passed.clone().unwrap_or_default();
     let json_out = a.flag("--json");
     match cmd.as_str() {
         "new" => {
+            let target = a
+                .opt("--backend")?
+                .map(|raw| backend::Kind::parse(&raw).ok_or_else(|| tr!("无法识别的后端 {raw}", "unknown backend {raw}")))
+                .transpose()?;
+            if target.is_some() && a.opt("--backend")?.is_some() {
+                return Err(t!("只能指定一个后端", "specify only one backend").into());
+            }
             let say = a.opt("--say")?;
             let notify = a.opt("--notify")?.unwrap_or_default();
             if let Some(odd) =
@@ -2633,7 +2705,7 @@ fn run(mut a: Args) -> Res<i32> {
                 args: pass,
                 by_you: false,
                 router: false,
-                backend: None,
+                backend: target,
             };
             let wt = !n.worktree.is_empty();
             let (s, unsaid) = match say.filter(|t| !t.trim().is_empty()) {
@@ -2649,20 +2721,25 @@ fn run(mut a: Args) -> Res<i32> {
                 eprintln!("{}", tr!("已创建,但开场消息未发送:{e}", "created, but the first message wasn't sent: {e}"));
             }
             if json_out {
-                println!("{}", serde_json::to_string(&status::one(&cfg, &s, false)).unwrap());
+                println!("{}", serde_json::to_string(&status::one_local(&cfg, &s, false)?).unwrap());
             } else {
                 println!("{}", s.id);
             }
         }
         "ls" => {
-            let (mut rows, panes) = status::collect_placed(&store, &cfg, !a.flag("--no-screen"))?;
+            let (mut rows, places) = status::collect_local(&store, &cfg, !a.flag("--no-screen"))?;
             let reads = aca_tui::jump::reads();
             if a.flag("--attention") {
                 aca_tui::jump::by_attention(&mut rows, &reads);
             }
             // Every session is in hand here: note which are running, for `aca restore` after a restart
-            if store.is_owner() {
-                aca_core::boot::note(&rows);
+            if store.is_owner() && rows.iter().all(|r| r.state != status::State::Unknown) {
+                let local = rows
+                    .iter()
+                    .filter(|r| places.get(&r.id).is_some_and(|(k, _)| k == backend::current_kind()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                aca_core::boot::note(&local);
             }
             let group = a.opt("-g")?;
             if let Some(group) = &group {
@@ -2683,8 +2760,8 @@ fn run(mut a: Args) -> Res<i32> {
                 }
             }
             if json_out {
-                let mut listed = aca_tui::jump::list(&rows, &panes, &reads);
-                aca_tui::jump::with_keys(&mut listed, &panes);
+                let mut listed = aca_tui::jump::list(&rows, &places, &reads);
+                aca_tui::jump::with_keys(&mut listed, &places.panes_on(backend::current_kind()));
                 println!("{}", serde_json::to_string(&listed).unwrap());
             } else if !print::rows(&cfg, &store, &rows) {
                 print_rows(&rows);
@@ -2694,7 +2771,7 @@ fn run(mut a: Args) -> Res<i32> {
             // Internal output for plugins/router/router.sh.
             let summary = a.flag("--summary");
             let s = store.get(&a.id()?)?;
-            let (mut row, r) = (status::one(&cfg, &s, true), runtime::load(&s.id));
+            let (mut row, r) = (status::one_local(&cfg, &s, true)?, runtime::load(&s.id));
             status::with_context(&cfg, std::slice::from_mut(&mut row));
             if summary {
                 let context = row.context.map(|c| format!("  {}", c.said())).unwrap_or_default();
@@ -2975,9 +3052,9 @@ fn run(mut a: Args) -> Res<i32> {
                 Some(reply) => println!("{}", answer::answer(&store, &cfg, &key, &reply)?),
                 None => {
                     let s = store.get(&key)?;
-                    match status::one(&cfg, &s, true).state {
+                    match status::one_local(&cfg, &s, true)?.state {
                         status::State::Ask => {
-                            let screen = backend::find(&s.id).map(|p| backend::capture(&p.pane)).unwrap_or_default();
+                            let screen = session::locate_live(&s.id)?.map(|(k, p)| backend::capture_in(k, &p.pane)).unwrap_or_default();
                             println!("{}", answer::show(&s, &runtime::load(&s.id), &screen))
                         }
                         _ => println!("{}", tr!("{} 当前未在等待确认", "{} isn't waiting for a confirmation", s.id)),
@@ -2987,41 +3064,6 @@ fn run(mut a: Args) -> Res<i32> {
         }
         "interrupt" => println!("{}", answer::interrupt(&store, &cfg, &a.id()?)?),
         "compact" => return compact_cmd(&store, &cfg, a, json_out),
-        "output" => {
-            // Flags first: with no id left, id() falls back to the session this window is in
-            let turns = a.opt("--turns")?;
-            let fold = a.flag("--fold-summaries");
-            let summary = a.opt("--summary")?;
-            // Internal output for plugins/router/router.sh.
-            let tail = a.opt("--tail")?.map(|n| n.parse::<usize>().map_err(|e| e.to_string())).transpose()?;
-            let file = a.flag("--file");
-            if summary.is_some() && (turns.is_some() || file || fold || tail.is_some()) {
-                return Err(t!("--summary 应单独使用", "use --summary on its own").into());
-            }
-            if fold && (turns.is_none() || file || tail.is_some()) {
-                return Err(t!("--fold-summaries 需配合 --turns 使用", "use --fold-summaries with --turns").into());
-            }
-            let s = store.get(&a.id()?)?;
-            if let Some(key) = summary {
-                println!("{}", aca_records::dialog::summary(&cfg, &s, &key)?);
-            } else if file {
-                println!("{}", aca_records::dialog::text_file(&cfg, &s)?);
-            } else if let Some(n) = turns {
-                let n = n
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| tr!("--turns 要一个正整数", "--turns needs a positive whole number"))?;
-                print!("{}", aca_records::dialog::turns_view(&cfg, &s, n, fold)?);
-            } else {
-                let last = runtime::load(&s.id).last;
-                if let Some(n) = tail {
-                    print!("{}", last.chars().skip(last.chars().count().saturating_sub(n)).collect::<String>());
-                } else if !print::reply(&last) {
-                    print!("{last}");
-                }
-            }
-        }
         "screen" => {
             let n = match a.opt("-n")? {
                 Some(v) => {
@@ -3031,18 +3073,19 @@ fn run(mut a: Args) -> Res<i32> {
             };
             let s = store.get(&a.next(ID)?)?;
             // Stopped or exited, the pane is kept (dead) with tmux's own note on it: that's not the session's screen
-            let Some(p) = backend::find(&s.id).filter(|p| !p.dead) else {
+            let Some((kind, p)) = session::locate_live(&s.id)? else {
                 eprintln!("{}", tr!("{} 未在运行:没有可显示的屏幕", "{} isn't running: there's no screen to show", s.id));
                 return Ok(1);
             };
-            let lines = backend::capture(&p.pane);
+            let lines = backend::capture_in(kind, &p.pane);
             lines[lines.len().saturating_sub(n)..].iter().for_each(|l| println!("{l}"));
         }
         "seen" => session::seen(&store, &a.next(ID)?)?,
-        // The two lines the interface's `c` → `b` pastes for this session (Rex's 「引用会话」 (quote a session) pastes them)
+        // The same one-line reference as the UI, optionally without the CLI fallback.
         "ref" => {
+            let short = a.flag("--short");
             let s = store.get(&a.next(ID)?)?;
-            match aca_tui::reference_of(&s.id) {
+            match aca_tui::reference_for_target(&s.id, short) {
                 Some(text) => println!("{text}"),
                 None => {
                     return Err(tr!("{} 不是登记的 agent 会话,没有引用", "{} isn't a registered agent session: no reference", s.id));
@@ -3341,6 +3384,7 @@ mod tests {
             assert_eq!(ids(&st, "--json"), ["past", "hidden"]);
             assert_eq!(ids(&st, "search topic --all --json"), ["past", "hidden", "caller"]);
             assert_eq!(ids(&st, "search topic --group private --json"), ["hidden"]);
+            assert!(history_rows(&st, "search draft --brief --json").is_empty());
             let hits = history_rows(&st, "search draft --json");
             assert_eq!(hits[0]["note"], "owner draft");
             assert_eq!(hits[0]["matched_fields"], json!(["note"]));
@@ -3352,6 +3396,7 @@ mod tests {
             assert_eq!(rows[0]["note"], "");
             assert!(!rows[0]["resumable"].as_bool().unwrap());
             assert_eq!(ids(&restricted, "search topic --all --full --json"), ["past", "caller"]);
+            assert_eq!(ids(&restricted, "search topic --all --brief --json"), ["past", "caller"]);
             for words in ["--group private --json", "search hidden --full --json", "search draft --all --json"] {
                 assert!(history_rows(&restricted, words).is_empty(), "{words}");
             }

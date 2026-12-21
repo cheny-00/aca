@@ -125,6 +125,37 @@ impl Notes {
         self.map.iter().filter_map(|(k, t)| Some((group_of(k)?.to_string(), t.clone()))).collect()
     }
 
+    /// Append a reference without replacing a draft edited on another client.
+    pub(crate) fn append(&mut self, key: &str, text: &str) -> std::io::Result<()> {
+        self.reload();
+        self.push(key, text);
+        self.save()
+    }
+
+    fn push(&mut self, key: &str, text: &str) {
+        let draft = self.map.entry(key.to_owned()).or_default();
+        if !draft.is_empty() && !draft.ends_with('\n') {
+            draft.push('\n');
+        }
+        draft.push_str(text);
+    }
+
+    /// Move the handed-off note and save an undelivered message in one atomic file replacement.
+    /// Keep edits made on another client while the new session was starting.
+    pub(crate) fn handoff(&mut self, source: &str, sent: Option<&str>, pending: Option<(&str, &str)>) -> std::io::Result<()> {
+        if sent.is_none() && pending.is_none() {
+            return Ok(());
+        }
+        self.reload();
+        if sent.is_some() && self.get(source) == sent {
+            self.map.remove(source);
+        }
+        if let Some((id, message)) = pending {
+            self.push(id, message);
+        }
+        self.save().inspect_err(|_| self.reload())
+    }
+
     /// Save a note; nothing but whitespace = delete it
     pub fn set(&mut self, key: &str, text: &str) -> std::io::Result<()> {
         self.reload();
@@ -226,6 +257,24 @@ mod tests {
         assert_eq!(phone.take("b").unwrap().as_deref(), Some("看看 CI"));
         desk.set("a", "  \n").unwrap();
         assert!(Notes::open(Some(path.clone())).map.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_preserves_edits_on_both_sides_while_waiting_for_the_new_session() {
+        let dir = std::env::temp_dir().join(format!("aca-note-handoff-{}", std::process::id()));
+        let mut phone = Notes::open(Some(dir.join("notes")));
+        phone.set("from", "before").unwrap();
+        let mut desk = Notes::open(Some(dir.join("notes")));
+        phone.set("from", "updated").unwrap();
+        phone.set("to", "new draft").unwrap();
+        desk.handoff("from", Some("before"), Some(("to", "handoff"))).unwrap();
+        phone.reload();
+        assert_eq!(phone.get("from"), Some("updated"));
+        assert_eq!(phone.get("to"), Some("new draft\nhandoff"));
+        desk.handoff("from", Some("updated"), None).unwrap();
+        phone.reload();
+        assert_eq!(phone.get("from"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
