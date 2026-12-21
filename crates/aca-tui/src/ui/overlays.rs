@@ -244,6 +244,10 @@ impl App {
     pub(super) fn observe_history(&mut self, stamp: Option<history::Stamp>) {
         let searching = self.insert_to.is_none() && (self.filtering || !self.filter.is_empty());
         if self.history.observe(stamp, searching) {
+            if searching {
+                self.history.filter(&self.filter);
+                self.rebuild();
+            }
             // Consume the next confirmation if the source or recipient list was invalidated.
             if let Some(dialog) = &mut self.recall.dialog {
                 dialog.invalidate();
@@ -297,9 +301,8 @@ impl App {
                 self.history.peeked(entries, pending, agents, &self.filter);
                 self.rebuild();
             }
-            Ok(history::Data::Patch { id, entry }) => {
-                self.history.patched(&id, entry.map(|e| *e), &self.filter);
-                if !self.filter.is_empty() {
+            Ok(history::Data::Patches(patches)) => {
+                if self.history.patched(patches, &self.filter) && !self.filter.is_empty() {
                     self.rebuild();
                 }
             }
@@ -707,7 +710,7 @@ mod tests {
                 keys(&mut app, "d");
                 assert!(app.job.is_none() && app.confirm.is_none());
                 assert_eq!(said(&app), "已在历史中，暂不支持在历史页移除（待后续版本接入）");
-                app.history.entries.insert(0, entry("other", "另一项"));
+                app.history.loaded(vec![entry("other", "另一项"), app.history.hit().unwrap().clone()], &app.filter);
                 keys(&mut app, "b");
                 assert_eq!(app.history.current().unwrap().card.id, "id-旧");
                 cards(&mut app, vec![entry("id-旧", "跑过")]);
@@ -1170,9 +1173,9 @@ mod tests {
                 Ok(history::Data::Peek { entries: vec![e1, e2, e3], pending: vec!["h1".into()], agents: Default::default() }),
             );
             assert!(app.history.loading && app.history.indexing.contains("h1"));
-            let mut patched = app.history.entries[0].clone();
+            let mut patched = app.history.entries.get("h1").unwrap().clone();
             patched.card.last_reply = "patched reply".into();
-            app.history_done(req.clone(), Ok(history::Data::Patch { id: "h1".into(), entry: Some(Box::new(patched)) }));
+            app.history_done(req.clone(), Ok(history::Data::Patches(vec![("h1".into(), Some(patched))])));
             app.history_done(req, Ok(history::Data::Done));
             assert!(!app.history.loading && app.history.indexing.is_empty());
 

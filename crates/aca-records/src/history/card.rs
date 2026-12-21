@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -134,7 +134,27 @@ pub fn refresh_card(store: &Store, cfg: &Config, id: &str) -> Res<Option<Card>> 
     Ok(load(store, cfg, &s, false)?.map(|(card, _)| card))
 }
 
-pub(super) type Record = (Agent, PathBuf);
+// A full search can defer a read until higher ranked candidates finish. Pin
+// the identity, not an open descriptor for every registration in the query.
+pub(super) struct Record {
+    agent: Agent,
+    path: PathBuf,
+    identity: (u64, u64, i64, i64),
+}
+
+impl Record {
+    fn identity(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    }
+
+    pub(super) fn stream(&self, visit: impl FnMut(&dialog::Turn) -> ControlFlow<()>) -> Option<()> {
+        let file = File::open(&self.path).ok()?;
+        if Self::identity(&file.metadata().ok()?) != self.identity {
+            return None;
+        }
+        dialog::stream_open_turns(&self.path, file, self.agent, visit).ok()
+    }
+}
 
 /// Read a cached card or synthesize a metadata-only placeholder without locking or touching transcripts.
 /// Returns `true` when the on-disk card still matches the session's registration and runtime timestamps.
@@ -199,6 +219,16 @@ fn fallback_card(agent: Agent, s: &Session, r: &runtime::Run, title: String, con
 
 /// The caller supplies a visible registration. Keep the verified path local to this operation.
 pub(super) fn load(store: &Store, cfg: &Config, s: &Session, full: bool) -> Res<Option<(Card, Option<Record>)>> {
+    load_with(store, cfg, s, full, None)
+}
+
+pub(super) fn load_with(
+    store: &Store,
+    cfg: &Config,
+    s: &Session,
+    full: bool,
+    locator: Option<&transcript::RecordLocator>,
+) -> Res<Option<(Card, Option<Record>)>> {
     let _guard = lock(&s.id)?;
     let path = dir()?.join(format!("{}.json", s.id));
     let agent = agent_of_tool(cfg, &s.tool);
@@ -214,11 +244,12 @@ pub(super) fn load(store: &Store, cfg: &Config, s: &Session, full: bool) -> Res<
     let mut header = cached.as_ref().filter(|_| !full).and_then(|c| c.fingerprint.header.clone());
     let reuse = header.is_some();
     let record = if valid_run && matches!(agent, Agent::Claude | Agent::Codex | Agent::Agy) {
-        transcript::session_record(cfg, s, &r, &mut header).ok().map(|(a, _, p)| (a, p))
+        transcript::session_record_with(cfg, s, &r, &mut header, locator).ok().map(|(a, _, p)| (a, p))
     } else {
         None
     };
     let meta = record.as_ref().and_then(|(_, p)| p.metadata().ok());
+    let record = record.zip(meta.as_ref()).map(|((agent, path), meta)| Record { agent, path, identity: Record::identity(meta) });
     let fingerprint = CardFingerprint {
         conv: if r.conv.is_empty() { s.conv.clone() } else { r.conv.clone() },
         account: s.account.clone(),
@@ -260,8 +291,8 @@ pub(super) fn load(store: &Store, cfg: &Config, s: &Session, full: bool) -> Res<
         ..Card::default()
     };
     // A cache hint may save a header read on a hit, but cannot authorize a fresh body read.
-    if let Some((agent, log)) = &record {
-        if reuse && !transcript::session_record(cfg, s, &r, &mut None).is_ok_and(|(_, _, p)| p == *log) {
+    if let Some(Record { agent, path: log, .. }) = &record {
+        if reuse && !transcript::session_record_with(cfg, s, &r, &mut None, locator).is_ok_and(|(_, _, p)| p == *log) {
             card.fingerprint.header = None;
         } else {
             card.extract(log, *agent);

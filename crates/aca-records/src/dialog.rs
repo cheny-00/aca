@@ -135,16 +135,22 @@ fn parse_dialog(log: &Path, agent: Agent, scan_subagents: bool) -> Result<Dialog
 }
 
 fn each_line(p: &Path, mut f: impl FnMut(&Value)) -> Result<(), String> {
-    scan_lines(p, false, |v| {
+    scan_lines(open_log(p)?, false, |v| {
         f(v);
         ControlFlow::Continue(())
     })
     .map(drop)
 }
 
-fn scan_lines(p: &Path, strict: bool, mut f: impl FnMut(&Value) -> ControlFlow<()>) -> Result<ControlFlow<()>, String> {
-    let read_error = |e| tr!("无法读取对话记录({e})", "can't read the conversation record ({e})");
-    let file = std::fs::File::open(p).map_err(read_error)?;
+fn read_error(e: std::io::Error) -> String {
+    tr!("无法读取对话记录({e})", "can't read the conversation record ({e})")
+}
+
+fn open_log(p: &Path) -> Result<std::fs::File, String> {
+    std::fs::File::open(p).map_err(read_error)
+}
+
+fn scan_lines(file: std::fs::File, strict: bool, mut f: impl FnMut(&Value) -> ControlFlow<()>) -> Result<ControlFlow<()>, String> {
     for line in BufReader::new(file).split(b'\n') {
         let line = match line {
             Ok(line) => line,
@@ -173,13 +179,23 @@ pub(crate) struct Turn {
 }
 
 /// Keep one turn and one decoded line. Never follow subagent logs for history.
-pub(crate) fn stream_turns(log: &Path, agent: Agent, mut on_turn: impl FnMut(&Turn) -> ControlFlow<()>) -> Result<(), String> {
+pub(crate) fn stream_turns(log: &Path, agent: Agent, on_turn: impl FnMut(&Turn) -> ControlFlow<()>) -> Result<(), String> {
+    stream_open_turns(log, open_log(log)?, agent, on_turn)
+}
+
+/// Parse the very handle checked by a deferred history lookup.
+pub(crate) fn stream_open_turns(
+    log: &Path,
+    file: std::fs::File,
+    agent: Agent,
+    mut on_turn: impl FnMut(&Turn) -> ControlFlow<()>,
+) -> Result<(), String> {
     let mut agents = HashMap::new();
     let mut agy = AgyRead::new(log);
     let mut line = Dialog::default();
     let mut turn = Turn::default();
     let mut last_user = false;
-    let flow = scan_lines(log, true, |v| {
+    let flow = scan_lines(file, true, |v| {
         match agent {
             Agent::Claude => claude_line(v, &mut line, &mut agents),
             Agent::Codex => codex_line(v, &mut line),

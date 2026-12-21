@@ -385,6 +385,10 @@ fn caller_supplements_and_visibility_never_cross_the_disk_boundary() {
         assert!(query(text).is_empty());
     }
     assert_eq!(query("ShArEd memo")[0].matched_fields, ["tasks", "note"]);
+    let limited = Query { text: "hidden", group: None, scope: Scope::MainAndHistory, full: true, limit: Some(1) };
+    assert!(search(&viewer, &cfg, &limited, &notes).unwrap().is_empty());
+    let shared = Query { text: "shared memo", ..limited };
+    assert_eq!(search(&viewer, &cfg, &shared, &notes).unwrap(), query("shared memo"));
     assert!(refresh_card(&viewer, &cfg, "hidden").unwrap().is_none());
     assert!(!hidden.with_extension("lock").exists());
     assert_eq!(hidden.metadata().unwrap().accessed().unwrap(), access);
@@ -401,6 +405,8 @@ fn caller_supplements_and_visibility_never_cross_the_disk_boundary() {
     for id in ["visible", "hidden", "viewer", "archived"] {
         assert!(cache(id).exists());
     }
+    st.set_group("viewer", "another").unwrap();
+    assert!(search(&viewer, &cfg, &shared, &notes).is_err());
 }
 
 #[test]
@@ -547,4 +553,173 @@ fn stopped_and_history_scope_includes_stopped_main_and_reads_transcript() {
     assert_eq!(agent, Agent::Claude);
     assert_eq!(path, fs::canonicalize(log(&stopped)).unwrap());
     assert!(record_entry(&st, &cfg, &running.id).is_err());
+}
+
+#[test]
+fn incremental_index_matches_detailed_scoring_across_edits_and_updates() {
+    let mut rows = vec![];
+    for i in 0..30 {
+        let mut e = Entry::default();
+        e.card.id = format!("r{i}");
+        e.card.tool = ["claude", "codex", "agy"][i % 3].into();
+        e.card.active_at = (i % 5) as u64;
+        e.card.history_at = (i % 4) as u64;
+        e.card.files = vec!["foo".into(), "bar".into(), "src/Dir.rs".into()];
+        e.card.title = if i % 2 == 0 { "登录卡顿" } else { "ΟΣΑ" }.into();
+        e.card.group = "team".into();
+        e.card.host = "GPU".into();
+        e.card.last_reply = "登录".into();
+        e.note = format!("ticket{i}");
+        e.tasks = vec!["#5 Fix".into()];
+        rows.push(e);
+    }
+    let mut index = SearchIndex::from(rows.clone());
+    let check = |idx: &SearchIndex, rows: &[Entry], query| {
+        let mut actual = idx.matches(query);
+        actual.sort_by_key(Match::rank);
+        let expected = search_loaded(rows, query, None);
+        assert!(actual.iter().map(|m| (&m.row.card.id, m.score)).eq(expected.iter().map(|h| (&h.card.id, h.score))), "{query}");
+    };
+    for q in [
+        "",
+        "c",
+        "co",
+        "cod",
+        "codex",
+        "codex 登",
+        "codex 登录",
+        "登录",
+        "登录 登录",
+        "ΟΣ",
+        "ΟΣΑ",
+        "GPU #5",
+        "ticket1",
+        "ticket11",
+        "foo bar",
+        "foobar",
+        "src/DIR.rs",
+        "无匹配",
+        "",
+    ] {
+        check(&index, &rows, q);
+    }
+    check(&index, &rows, "unique");
+    rows[1].note = "uniquely".into();
+    assert!(index.replace(rows[1].clone()));
+    assert!(!index.replace(rows[1].clone()));
+    check(&index, &rows, "uniquely");
+    index.remove("r1");
+    assert!(!index.replace(rows.remove(1)));
+    check(&index, &rows, "unique");
+    check(&index, &rows, "ticket29");
+    assert!(index.get("r1").is_none());
+}
+
+#[test]
+fn parallel_text_build_preserves_positions_across_chunks_and_removals() {
+    let rows = (0..4097)
+        .map(|i| {
+            let mut entry = Entry::default();
+            entry.card.id = format!("id{i}");
+            entry.card.title = format!("record-{i}.");
+            entry
+        })
+        .collect::<Vec<_>>();
+    let mut index = SearchIndex::from(rows);
+    for i in [0, 1024, 1025, 2050, 3075, 4096] {
+        let matched = index.matches(&format!("record-{i}."));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].row.card.id, format!("id{i}"));
+    }
+    index.remove("id1025");
+    assert_eq!(index.matches("record-4096.")[0].row.card.id, "id4096");
+    assert!(index.matches("record-1025.").is_empty());
+}
+
+#[test]
+fn batch_discovery_preserves_hyphenated_ids_and_detects_new_ambiguity() {
+    if isolated() {
+        return;
+    }
+    let st = Store::memory();
+    let cfg = Config::default();
+    let locator = RecordLocator::default();
+    let load = |id: &str| locator.load_one(&st, &cfg, id, vec![], String::new()).unwrap().unwrap().card;
+    for tool in ["claude", "codex"] {
+        let s = register(&st, &format!("{tool}-part-x"), tool, "one");
+        let path = log(&s);
+        let body = |text| {
+            if tool == "claude" {
+                json!({"type":"user","sessionId":s.conv,"cwd":s.dir,"message":{"content":text}}).to_string()
+            } else {
+                format!(
+                    "{}\n{}",
+                    json!({"type":"session_meta","payload":{"id":s.conv,"cwd":s.dir}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+                )
+            }
+        };
+        write(&path, &body("visible"));
+        write(&path.with_file_name("rollout-wrong-part-x.jsonl"), &body("other"));
+        let duplicate = path.parent().unwrap().parent().unwrap().join("02").join(path.file_name().unwrap());
+        fs::create_dir_all(duplicate.parent().unwrap()).unwrap();
+        assert_eq!(load(&s.id).first_prompt, "visible");
+        // A new candidate in a previously empty sibling invalidates the listing.
+        write(&duplicate, &body("ambiguous"));
+        assert_eq!(load(&s.id).turn_count, 0);
+        fs::remove_file(&duplicate).unwrap();
+        assert_eq!(load(&s.id).first_prompt, "visible");
+        let outside = paths::home().join("foreign").join(path.file_name().unwrap());
+        write(&outside, &body("private"));
+        symlink(&outside, &duplicate).unwrap();
+        assert_eq!(load(&s.id).turn_count, 0);
+    }
+}
+
+#[test]
+fn deferred_read_does_not_follow_a_replacement_after_ranking() {
+    if isolated() {
+        return;
+    }
+    let st = Store::memory();
+    let s = register(&st, "pending", "claude", "one");
+    let path = log(&s);
+    write(&path, &json!({"type":"user","cwd":s.dir,"message":{"content":"old"}}).to_string());
+    point_at(&s, &path);
+    let (_, record) = card::load(&st, &Config::default(), &s, true).unwrap().unwrap();
+    let outside = paths::home().join("different.jsonl");
+    write(&outside, &json!({"type":"user","cwd":s.dir,"message":{"content":"new"}}).to_string());
+    fs::remove_file(&path).unwrap();
+    symlink(outside, path).unwrap();
+    assert!(record.unwrap().stream(|_| panic!("replacement was read")).is_none());
+}
+
+#[test]
+fn parallel_limits_match_exhaustive_search_including_ties_and_misses() {
+    if isolated() {
+        return;
+    }
+    let st = Store::memory();
+    for i in 0..18 {
+        let s = register(&st, &format!("item{i}"), "claude", "team");
+        let path = log(&s);
+        let question = if i % 3 == 0 { "target" } else { "miss" };
+        let middle = if i % 4 == 0 { "needle" } else { "target needle" };
+        let rows = [
+            json!({"type":"user","sessionId":s.conv,"cwd":s.dir,"message":{"content":question}}),
+            json!({"type":"assistant","message":{"content":middle}}),
+            json!({"type":"user","message":{"content":"second"}}),
+            json!({"type":"assistant","message":{"content":"done"}}),
+        ];
+        write(&path, &rows.map(|row| row.to_string()).join("\n"));
+        point_at(&s, &path);
+    }
+    for text in ["target needle", "target", "done", "absent", "item1 needle", "NEEDLE needle"] {
+        let expected = full(&st, text);
+        for limit in [0, 1, 3, 7, 18, 100] {
+            let q = Query { text, scope: Scope::History, group: None, full: true, limit: Some(limit) };
+            let hits = search(&st, &Config::default(), &q, &HashMap::new()).unwrap();
+            assert_eq!(hits, expected[..limit.min(expected.len())], "{text} {limit}");
+        }
+    }
 }
