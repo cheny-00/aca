@@ -193,6 +193,33 @@ fn write_as(path: &Path, text: &str, perm: Option<std::fs::Permissions>) -> std:
     })
 }
 
+/// The path of this program, or `"aca"` if unavailable.
+pub fn self_exe() -> String {
+    self_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "aca".into())
+}
+
+/// The path of this program. Written into hooks, the status bar and tmux settings, and ^L restarts by exec'ing it: after an
+/// upgrade it must point at the newly installed one
+pub fn self_path() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|p| stable_exe(&p))
+}
+
+/// - Linux reads /proc/self/exe: once the program file is replaced (upgraded), " (deleted)" is appended. Strip it, and it's
+///   the new version installed in place
+/// - Installed with Homebrew: on Linux it reads the versioned `<prefix>/Cellar/aca/<version>/bin/aca` (macOS reads the
+///   bin/aca link), and upgrading removes the old version. Use the unversioned `<prefix>/opt/aca/bin/aca` that brew keeps
+///   pointing at the current one
+fn stable_exe(p: &Path) -> PathBuf {
+    let p = match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) if !p.exists() => PathBuf::from(s),
+        _ => p.to_path_buf(),
+    };
+    let parts: Vec<_> = p.components().collect();
+    let Some(i) = parts.iter().rposition(|c| c.as_os_str() == "Cellar").filter(|i| parts.len() > i + 3) else { return p };
+    let opt = parts[..i].iter().collect::<PathBuf>().join("opt").join(parts[i + 1]).join(parts[i + 3..].iter().collect::<PathBuf>());
+    if opt.exists() { opt } else { p }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +301,29 @@ mod tests {
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_private(&secret, "t = 2\n").unwrap();
         assert_eq!((std::fs::read_to_string(&secret).unwrap().as_str(), mode(&secret)), ("t = 2\n", 0o600));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_recorded_path_outlives_an_upgrade() {
+        let dir = std::env::temp_dir().join(format!("aca-exe-{}", std::process::id()));
+        let keg = dir.join("Cellar/aca/0.1.0");
+        std::fs::create_dir_all(keg.join("bin")).unwrap();
+        std::fs::write(keg.join("bin/aca"), "").unwrap();
+        let cellar = keg.join("bin/aca");
+        // brew's opt/aca doesn't point here yet (mid-install): keep using the one in Cellar
+        assert_eq!(stable_exe(&cellar), cellar);
+        std::fs::create_dir_all(dir.join("opt")).unwrap();
+        std::os::unix::fs::symlink("../Cellar/aca/0.1.0", dir.join("opt/aca")).unwrap();
+        assert_eq!(stable_exe(&cellar), dir.join("opt/aca/bin/aca"));
+        // Replaced by an upgrade on Linux: the same path now holds the new version
+        let local = dir.join("bin/aca");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(&local, "").unwrap();
+        assert_eq!(stable_exe(&dir.join("bin/aca (deleted)")), local);
+        // Everything else unchanged: not under Cellar, or not deep enough under Cellar
+        assert_eq!(stable_exe(&local), local);
+        assert_eq!(stable_exe(Path::new("/x/Cellar/aca")), Path::new("/x/Cellar/aca"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

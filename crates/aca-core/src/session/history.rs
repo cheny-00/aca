@@ -33,6 +33,24 @@ fn exclusive(id: &str, panes: &[Pane]) -> Res<Option<Pane>> {
     Ok(Some(p.clone()))
 }
 
+fn exclusive_tern(id: &str, mark: &runtime::BackendState, panes: &[Pane]) -> Res<Option<Pane>> {
+    let mut mine = panes.iter().filter(|p| p.id == id);
+    let Some(p) = mine.next() else { return Ok(None) };
+    let adopted = mark.agent_pid.is_some();
+    let bad_tab = if adopted {
+        p.win_panes != 1 || panes.iter().filter(|other| other.sid == p.sid || other.pane == p.pane).count() != 1
+    } else {
+        // An aca-opened Tern tab belongs to this session as a whole (including split shells and viewer blocks);
+        // only refuse if another aca session also lives in the same tab or the same block is double-claimed.
+        panes.iter().any(|other| other.sid == p.sid && !other.id.is_empty() && other.id != id)
+            || panes.iter().filter(|other| other.pane == p.pane).count() != 1
+    };
+    if !p.agent || p.pane.is_empty() || p.sid.is_empty() || mine.next().is_some() || bad_tab {
+        return Err(tr!("{id} 有其他窗格或无法确认独占,请先检查", "can't close {id} exclusively, check its other windows or panes"));
+    }
+    Ok(Some(p.clone()))
+}
+
 /// History may have to retire a dead tmux placeholder as well as a native
 /// block. Preserve its stricter exclusivity and adopted-shell rules.
 fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
@@ -52,7 +70,7 @@ fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
         } else if let (_, Some(p)) = slot.on(kind) {
             if kind == Kind::Tern {
                 let (panes, block) = view.tern_resource(id, &p.pane)?;
-                exclusive(id, panes)?;
+                exclusive_tern(id, m, panes)?;
                 if block.exited.is_none() && (p.dead || m.agent_pid.is_some() && backend::tern::block_pids(&p.pane)?.0 != Some(p.pid)) {
                     return Err(tr!(
                         "{id} 的 Tern 宿主仍在运行,请先关闭该格子",
@@ -137,7 +155,12 @@ fn release(store: &Store, s: &Session, mode: HistoryMode, resources: Vec<(Kind, 
         }
         // Some backends remove the pane on exit. Never close a replacement or a still-running host.
         let fresh = panes(&s.id, &runtime::try_load(&s.id)?)?;
-        let Some((_, dead)) = fresh.iter().find(|(k, _)| *k == kind) else { continue };
+        let Some((_, dead)) = fresh.iter().find(|(k, _)| *k == kind) else {
+            if backend::of(kind).owns_whole_tab() {
+                backend::of(kind).release_session_pane(&s.id, &p.sid, &p.pane)?;
+            }
+            continue;
+        };
         if !dead.dead || dead.pane != p.pane || dead.sid != p.sid || !manual && dead.seen.attached > 0 {
             return Err(location_conflict(&s.id));
         }

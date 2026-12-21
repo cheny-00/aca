@@ -610,7 +610,7 @@ fn parse_panes_strict(out: &str) -> Res<Vec<Pane>> {
     Ok(panes)
 }
 
-/// Whether a `list-panes` failure simply means no tmux server is running yet (first start or cold recovery).
+/// Whether a listing failed because no tmux server is running yet (first start or cold recovery).
 fn is_no_server(err: &str) -> bool {
     let msg = err.trim().to_ascii_lowercase();
     !msg.contains('\n')
