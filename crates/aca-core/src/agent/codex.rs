@@ -94,6 +94,9 @@ fn config_writable_roots(home: &Path, args: &[String]) -> Vec<String> {
 
 fn lexical_abs_path(raw: &Path) -> PathBuf {
     use std::path::Component;
+    if raw.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     let expanded = raw.to_str().map(crate::paths::expand).map_or_else(|| raw.to_path_buf(), PathBuf::from);
     let abs = if expanded.is_absolute() {
         expanded
@@ -114,49 +117,72 @@ fn lexical_abs_path(raw: &Path) -> PathBuf {
 }
 
 fn resolve_path_for_policy(raw: &Path) -> PathBuf {
-    let mut current = lexical_abs_path(raw);
-    for _ in 0..16 {
-        // Canonicalize the deepest existing ancestor so non-existent leaf paths (e.g. `state/hooks`
-        // before any hook runs) resolve platform symlinks such as `/tmp -> /private/tmp` identically
-        // to live paths, and expand dangling symlinks up to 16 hops.
-        let mut probe = current.as_path();
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let mut followed_dangling = None;
-        while !probe.as_os_str().is_empty() {
-            if let Ok(canon) = std::fs::canonicalize(probe) {
-                let mut out = canon;
-                for seg in tail.into_iter().rev() {
-                    out.push(seg);
-                }
-                return out;
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    if raw.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    let expanded = raw.to_str().map(crate::paths::expand).map_or_else(|| raw.to_path_buf(), PathBuf::from);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().map_or(expanded.clone(), |cwd| cwd.join(expanded))
+    };
+
+    let push_components = |path: &Path, queue: &mut VecDeque<OsString>, front: bool| {
+        let mut items = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => items.push(OsString::from("..")),
+                Component::Normal(name) => items.push(name.to_os_string()),
             }
-            if let Ok(target) = std::fs::read_link(probe) {
-                let base = if target.is_absolute() {
-                    target
-                } else {
-                    probe.parent().unwrap_or_else(|| Path::new("/")).join(target)
-                };
-                let mut next = base;
-                for seg in tail.iter().rev() {
-                    next.push(seg);
-                }
-                followed_dangling = Some(lexical_abs_path(&next));
-                break;
-            }
-            let Some(name) = probe.file_name() else { break };
-            tail.push(name.to_os_string());
-            let Some(parent) = probe.parent() else { break };
-            if parent == probe {
-                break;
-            }
-            probe = parent;
         }
-        match followed_dangling {
-            Some(next) if next != current => current = next,
-            _ => return current,
+        if front {
+            for item in items.into_iter().rev() {
+                queue.push_front(item);
+            }
+        } else {
+            queue.extend(items);
+        }
+    };
+
+    // Left-to-right POSIX component walk: resolves intermediate symlinked parent directories BEFORE
+    // applying `..` segments or relative symlink targets (both for live and dangling symlinks).
+    let mut resolved = PathBuf::from("/");
+    let mut queue = VecDeque::new();
+    push_components(&abs, &mut queue, false);
+    let mut hops_left = 40usize;
+
+    while let Some(comp) = queue.pop_front() {
+        if comp == ".." {
+            let _ = resolved.pop();
+            if resolved.as_os_str().is_empty() {
+                resolved.push("/");
+            }
+            continue;
+        }
+        let candidate = resolved.join(&comp);
+        let is_link = std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link {
+            if hops_left == 0 {
+                return PathBuf::new();
+            }
+            hops_left -= 1;
+            let Ok(target) = std::fs::read_link(&candidate) else {
+                return PathBuf::new();
+            };
+            if target.is_absolute() {
+                resolved = PathBuf::from("/");
+            }
+            push_components(&target, &mut queue, true);
+        } else {
+            resolved = candidate;
         }
     }
-    current
+    resolved
 }
 
 fn is_shared_temp_root(cand: &Path) -> bool {
@@ -198,8 +224,9 @@ impl SensitiveRoots {
     }
 
     fn register_state_dir(&mut self, raw_state: &Path) {
-        let state_variants = [lexical_abs_path(raw_state), resolve_path_for_policy(raw_state)];
-        for st in &state_variants {
+        let lit_state = lexical_abs_path(raw_state);
+        let res_state = resolve_path_for_policy(raw_state);
+        for st in [&lit_state, &res_state] {
             if st.as_os_str().is_empty() {
                 continue;
             }
@@ -238,22 +265,26 @@ impl SensitiveRoots {
                     self.add_forbidden_tree(&ep);
                 }
             }
-            if st.file_name().and_then(|n| n.to_str()) == Some("state")
-                && let Some(aca_root) = st.parent().filter(|p| !p.as_os_str().is_empty())
-            {
-                for root_var in [lexical_abs_path(aca_root), resolve_path_for_policy(aca_root)] {
-                    Self::push_unique(&mut self.explicit_roots, root_var.clone());
-                    for sub in ["data", "cache", "config"] {
-                        self.add_forbidden_tree(&root_var.join(sub));
-                    }
+        }
+        // Derive sibling ACA / XDG directories only from the literal `state` location, never from
+        // an arbitrary external symlink target's parent directory.
+        if lit_state.file_name().and_then(|n| n.to_str()) == Some("state")
+            && let Some(aca_root) = lit_state.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            for root_var in [lexical_abs_path(aca_root), resolve_path_for_policy(aca_root)] {
+                Self::push_unique(&mut self.explicit_roots, root_var.clone());
+                for sub in ["data", "cache", "config"] {
+                    self.add_forbidden_tree(&root_var.join(sub));
                 }
-            } else if st.file_name().and_then(|n| n.to_str()) == Some("aca")
-                && let Some(xdg_state) = st.parent()
-                && xdg_state.file_name().and_then(|n| n.to_str()) == Some("state")
-                && let Some(dot_local) = xdg_state.parent()
-            {
-                self.add_forbidden_tree(&dot_local.join("share").join("aca"));
-                if let Some(user_home) = dot_local.parent() {
+            }
+        } else if lit_state.file_name().and_then(|n| n.to_str()) == Some("aca")
+            && let Some(xdg_state) = lit_state.parent()
+            && xdg_state.file_name().and_then(|n| n.to_str()) == Some("state")
+            && let Some(dot_local) = xdg_state.parent()
+        {
+            for local_var in [lexical_abs_path(dot_local), resolve_path_for_policy(dot_local)] {
+                self.add_forbidden_tree(&local_var.join("share").join("aca"));
+                if let Some(user_home) = local_var.parent() {
                     for rel in [".config/aca", ".cache/aca"] {
                         self.add_forbidden_tree(&user_home.join(rel));
                     }
@@ -263,9 +294,10 @@ impl SensitiveRoots {
     }
 
     fn collect(codex_home: &Path, inbox_dir: &Path, include_process_paths: bool) -> Self {
+        let inbox_literal = lexical_abs_path(inbox_dir);
         let inbox_resolved = resolve_path_for_policy(inbox_dir);
         let mut inbox_paths = Vec::new();
-        for p in [lexical_abs_path(inbox_dir), inbox_resolved.clone()] {
+        for p in [inbox_literal.clone(), inbox_resolved.clone()] {
             Self::push_unique(&mut inbox_paths, p);
         }
         let mut out = Self {
@@ -278,11 +310,10 @@ impl SensitiveRoots {
 
         out.add_forbidden_tree(codex_home);
 
-        let inbox_snapshot = out.inbox_paths.clone();
-        for ib in &inbox_snapshot {
-            if let Some(state) = ib.parent().filter(|p| !p.as_os_str().is_empty()) {
-                out.register_state_dir(state);
-            }
+        // Only register the parent of the literal `inbox_dir` (the actual ACA `state` directory),
+        // never the external parent of a symlinked `inbox` target.
+        if let Some(state) = inbox_literal.parent().filter(|p| !p.as_os_str().is_empty()) {
+            out.register_state_dir(state);
         }
 
         if include_process_paths {
@@ -314,11 +345,21 @@ impl SensitiveRoots {
             return true;
         }
         let cands = [&cand_lit, &cand_res];
+        let hits_real_sensitive = self
+            .forbidden_trees
+            .iter()
+            .any(|sens| cands.iter().any(|c| c.starts_with(sens) || sens.starts_with(c)));
+        // Allow the legitimate inbox directory (and its subdirectories) upfront even when `state/inbox`
+        // is a symlink to an external directory named `run` or `hooks`, as long as it does not overlap
+        // `CODEX_HOME` or any real sensitive tree.
+        if !self.inbox_resolved.as_os_str().is_empty()
+            && cand_res.starts_with(&self.inbox_resolved)
+            && !hits_real_sensitive
+        {
+            return false;
+        }
         if self.forbidden_trees.iter().any(|sens| cands.iter().any(|c| c.starts_with(sens))) {
             return true;
-        }
-        if !self.inbox_resolved.as_os_str().is_empty() && cand_res.starts_with(&self.inbox_resolved) {
-            return false;
         }
         if self.state_dirs.iter().any(|st| cands.iter().any(|c| c.starts_with(st))) {
             return true;
@@ -1701,6 +1742,168 @@ mod tests {
                     bad_tmux.display()
                 );
             }
+
+            // (D) Symlinked parent directory containing live and dangling relative `../...` symlinks:
+            // `alias_holder/sym_parent -> real_tree/nested`, with `rel_live -> ../live_secret` and
+            // `rel_dangling -> ../dangling_secret`. Must resolve `sym_parent` BEFORE applying `..`
+            // (landing in `real_tree/*`, never `alias_holder/*`).
+            let rel_ext = std::env::temp_dir().join(format!("aca-cx-relsym-{}", crate::paths::short_id()));
+            let _ = std::fs::remove_dir_all(&rel_ext);
+            let real_tree = rel_ext.join("real-tree");
+            let real_nested = real_tree.join("nested");
+            let real_live_secret = real_tree.join("live-secret");
+            let real_dangling_secret = real_tree.join("dangling-secret");
+            std::fs::create_dir_all(&real_nested).unwrap();
+            std::fs::create_dir_all(real_live_secret.join("sub")).unwrap();
+            assert!(!real_dangling_secret.exists());
+
+            let alias_holder = rel_ext.join("alias-holder");
+            let decoy_live = alias_holder.join("live-secret");
+            let decoy_dangling = alias_holder.join("dangling-secret");
+            std::fs::create_dir_all(&decoy_live).unwrap();
+            std::fs::create_dir_all(&decoy_dangling).unwrap();
+            let sym_parent = alias_holder.join("sym-parent");
+            std::os::unix::fs::symlink(&real_nested, &sym_parent).unwrap();
+
+            std::os::unix::fs::symlink(Path::new("../live-secret"), real_nested.join("rel-live")).unwrap();
+            std::os::unix::fs::symlink(Path::new("../dangling-secret"), real_nested.join("rel-dangling")).unwrap();
+
+            let via_sym_live = sym_parent.join("rel-live");
+            let via_sym_dangling = sym_parent.join("rel-dangling");
+            assert_eq!(resolve_path_for_policy(&via_sym_live), resolve_path_for_policy(&real_live_secret));
+            assert_eq!(resolve_path_for_policy(&via_sym_dangling), resolve_path_for_policy(&real_dangling_secret));
+            assert_ne!(resolve_path_for_policy(&via_sym_dangling), resolve_path_for_policy(&decoy_dangling));
+
+            let rel_aca = d.join("rel-parent-aca");
+            let rel_state = rel_aca.join("state");
+            let rel_inbox = rel_state.join("inbox");
+            std::fs::create_dir_all(&rel_inbox).unwrap();
+            // Point `cache` through `sym_parent/rel-live` (live `../`) and `state/hooks` through
+            // `sym_parent/rel-dangling` (dangling `../`).
+            std::os::unix::fs::symlink(&via_sym_live, rel_aca.join("cache")).unwrap();
+            std::os::unix::fs::symlink(&via_sym_dangling, rel_state.join("hooks")).unwrap();
+
+            let rel_profile_entries = [
+                existing_custom.display().to_string(),
+                decoy_live.display().to_string(),
+                rel_aca.join("cache").display().to_string(),
+                via_sym_live.display().to_string(),
+                real_live_secret.display().to_string(),
+                real_live_secret.join("sub").display().to_string(),
+                sym_parent.join("..").join("live-secret").display().to_string(),
+                rel_state.join("hooks").display().to_string(),
+                via_sym_dangling.display().to_string(),
+                real_dangling_secret.display().to_string(),
+                real_dangling_secret.join("sub").display().to_string(),
+                sym_parent.join("..").join("dangling-secret").display().to_string(),
+            ];
+            let rel_toml: Vec<String> = rel_profile_entries.iter().map(|s| format!("{s:?}")).collect();
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.rel_parent.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                    rel_toml.join(", ")
+                ),
+            )
+            .unwrap();
+
+            for bad_tmux in [&rel_aca.join("cache"), &via_sym_live, &real_live_secret, &real_live_secret.join("sub")] {
+                let filtered = merged_writable_roots_with(
+                    &codex_home,
+                    &["--profile".into(), "rel_parent".into()],
+                    rel_inbox.clone(),
+                    Some(bad_tmux.clone()),
+                );
+                let canon: Vec<String> = filtered.iter().map(|r| crate::paths::real(r)).collect();
+                assert_eq!(
+                    canon,
+                    vec![
+                        crate::paths::real(&existing_custom.to_string_lossy()),
+                        crate::paths::real(&decoy_live.to_string_lossy()),
+                        crate::paths::real(&rel_inbox.to_string_lossy()),
+                    ],
+                    "relative `../` symlink under symlinked parent must reject real target {}, got: {filtered:?}",
+                    bad_tmux.display()
+                );
+            }
+            let _ = std::fs::remove_dir_all(&rel_ext);
+
+            // (E) Legitimate `state/inbox` symlinked to an external standalone directory named `run`
+            // (e.g. `state/inbox -> ext_inbox_holder/run`): the resolved inbox and its subdirectories must
+            // remain allowed, while the real `state/run` and `state/hooks` remain strictly rejected.
+            let ext_inbox_holder = std::env::temp_dir().join(format!("aca-cx-ext-inbox-{}", crate::paths::short_id()));
+            let _ = std::fs::remove_dir_all(&ext_inbox_holder);
+            let ext_inbox_named_run = ext_inbox_holder.join("run");
+            let ext_inbox_sub = ext_inbox_named_run.join("sub");
+            std::fs::create_dir_all(&ext_inbox_sub).unwrap();
+
+            let ib_aca = d.join("inbox-link-aca");
+            let ib_state = ib_aca.join("state");
+            let real_ib_run = ib_state.join("run");
+            let real_ib_hooks = ib_state.join("hooks");
+            std::fs::create_dir_all(&real_ib_run).unwrap();
+            std::fs::create_dir_all(&real_ib_hooks).unwrap();
+            let sym_inbox_to_ext_run = ib_state.join("inbox");
+            std::os::unix::fs::symlink(&ext_inbox_named_run, &sym_inbox_to_ext_run).unwrap();
+
+            let ib_profile_entries = [
+                existing_custom.display().to_string(),
+                ext_inbox_sub.display().to_string(),
+                real_ib_run.display().to_string(),
+                real_ib_hooks.display().to_string(),
+                ib_aca.display().to_string(),
+            ];
+            let ib_toml: Vec<String> = ib_profile_entries.iter().map(|s| format!("{s:?}")).collect();
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.ext_inbox_run.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                    ib_toml.join(", ")
+                ),
+            )
+            .unwrap();
+
+            let filtered_ib = merged_writable_roots_with(
+                &codex_home,
+                &["--profile".into(), "ext_inbox_run".into()],
+                sym_inbox_to_ext_run.clone(),
+                Some(real_ib_run.clone()),
+            );
+            let canon_ib: Vec<String> = filtered_ib.iter().map(|r| crate::paths::real(r)).collect();
+            assert_eq!(
+                canon_ib,
+                vec![
+                    crate::paths::real(&existing_custom.to_string_lossy()),
+                    crate::paths::real(&ext_inbox_sub.to_string_lossy()),
+                    crate::paths::real(&ext_inbox_named_run.to_string_lossy()),
+                ],
+                "legitimate symlinked inbox named `run` must be kept while real state/run is rejected: {filtered_ib:?}"
+            );
+
+            // Explicit profile entries naming `state/inbox` or its external `.../run` target directly must also pass and deduplicate.
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.ext_inbox_explicit.sandbox_workspace_write]\nwritable_roots = [{:?}, {:?}, {:?}]\n",
+                    sym_inbox_to_ext_run.display().to_string(),
+                    ext_inbox_named_run.display().to_string(),
+                    real_ib_run.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let filtered_explicit_ib = merged_writable_roots_with(
+                &codex_home,
+                &["--profile".into(), "ext_inbox_explicit".into()],
+                sym_inbox_to_ext_run.clone(),
+                Some(real_ib_hooks.clone()),
+            );
+            let canon_explicit_ib: Vec<String> = filtered_explicit_ib.iter().map(|r| crate::paths::real(r)).collect();
+            assert_eq!(
+                canon_explicit_ib,
+                vec![crate::paths::real(&ext_inbox_named_run.to_string_lossy())],
+                "explicit symlinked inbox entries must survive and deduplicate while real state/run & state/hooks are rejected: {filtered_explicit_ib:?}"
+            );
+            let _ = std::fs::remove_dir_all(&ext_inbox_holder);
         }
 
         // `ours` / `not_carried` recognize ACA_BACKEND, TMUX_TMPDIR, and writable_roots so adopt/restart won't duplicate them.
