@@ -911,7 +911,7 @@ mod tests {
             assert!(has("history ", "sub", sub));
         }
         for cmd in ["history", "history ls", "history search two words"] {
-            for flag in ["-g", "--group", "-n", "--limit", "--json"] {
+            for flag in ["-g", "--group", "--stopped", "-n", "--limit", "--json"] {
                 assert!(has(&format!("{cmd} -"), "flag", flag), "{cmd} {flag}");
             }
             for flag in ["-g", "--group"] {

@@ -1034,12 +1034,12 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
                 brief: Tr::new("列出、搜索、收起或找回历史会话", "list, search, close or restore sessions"),
                 usage: &[
                     Tr::new(
-                        "history [ls] [-g|--group 分组名] [-n|--limit 条数] [--json]",
-                        "history [ls] [-g|--group GROUP-NAME] [-n|--limit N] [--json]",
+                        "history [ls] [-g|--group 分组名] [--stopped] [-n|--limit 条数] [--json]",
+                        "history [ls] [-g|--group GROUP-NAME] [--stopped] [-n|--limit N] [--json]",
                     ),
                     Tr::new(
-                        "history search <关键词>… [-g|--group 分组名] [--all] [--full] [--brief] [-n|--limit 条数] [--json]",
-                        "history search <KEYWORD>… [-g|--group GROUP-NAME] [--all] [--full] [--brief] [-n|--limit N] [--json]",
+                        "history search <关键词>… [-g|--group 分组名] [--all] [--stopped] [--full] [--brief] [-n|--limit 条数] [--json]",
+                        "history search <KEYWORD>… [-g|--group GROUP-NAME] [--all] [--stopped] [--full] [--brief] [-n|--limit N] [--json]",
                     ),
                     Tr::same("history add <id>…"),
                     Tr::same("history restore <id>…"),
@@ -1054,6 +1054,7 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
   -n 条数          最多返回多少条(正整数,ls 默认 30,search 默认 20)
   --limit 条数     同 -n
   --all            同时搜索主列表和历史,不含旧归档
+  --stopped        同时包含主列表中已停止的会话
   --full           逐轮搜索对话正文,显示命中轮次
   --brief          跳过便签，省略摘录。JSON 只含 id、标题、分组、工具和活动时间
   --json           输出单行 JSON 数组,搜索结果还包括匹配字段、摘录和得分",
@@ -1066,6 +1067,7 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
   -n N                positive result limit (default 30 for ls, 20 for search)
   --limit N           same as -n
   --all               search both the main list and history, excluding legacy archives
+  --stopped           include stopped sessions still in the main list
   --full              scan conversation text one turn at a time and show the matching turn
   --brief             skip notes and excerpts. JSON includes only id, title, group, tool and activity time
   --json              print a one-line JSON array. Search includes matching fields, snippets and scores",
@@ -2174,9 +2176,8 @@ Claude router 的每一班(以下为默认值)
   stop_after = \"3h\"                # 空闲这么久就停止,列表里显示 ☾(30m、3h、1d、1h30m;never 或不写 = 不自动停止)。aca 界面打开时每 5 分钟检查一次;
                                    # 本轮未结束的、未读的、等待回应的、有人连着的、有后台任务的、输入框里有未发送文字的、
                                    # 派出去的会话仍未停止的、自己设了定时且还没到点的都不停止(aca help stop)。⏎ 启动并继续原来的对话
-  remove_after = \"30d\"             # 已停止(■ ☾,包括已归档的)这么久没有动静就删除,和 d 一样移到回收站,1 天内可用 ^Z / b 恢复
-                                   # (never 或不写 = 不删除)。置顶的、有便签的、派出去的会话仍未停止的不删除。Claude 自己的对话记录
-                                   # 默认保留 30 天,停止超过这么久的,重新启动也无法恢复原来的对话
+  history_after = \"5d\"             # 已停止(■ ☾)这么久没有动静就自动收进历史(never = 不自动收;兼容旧键名 remove_after)。
+                                   # 置顶的、有便签的、派出去的会话仍未停止的除外
 
 按后端注入启动上下文(Codex / Claude Code 的 SessionStart 钩子;未配置时不注入)
   [context]
@@ -2293,10 +2294,8 @@ Idle stops for ordinary sessions and session cleanup (aca help stop; a mistake d
                                    # Checked every 5 minutes while the aca interface is open; never mid-turn, finished-unread,
                                    # waiting for you, attached, with background tasks or unsent text, with dispatched
                                    # sessions still open, or with a schedule of its own not yet due (aca help stop). ⏎ resumes
-  remove_after = \"30d\"             # delete sessions stopped (■ ☾, archived ones too) this long, into the trash like d: ^Z / b
-                                   # brings them back within a day (never or unset = never). Not pinned ones, ones with a draft,
-                                   # or ones with dispatched sessions still open. Claude keeps its own records 30 days by
-                                   # default, so one stopped longer can't resume its conversation anyway
+  history_after = \"5d\"             # move stopped sessions (■ ☾) to History after this long (never = disable; accepts legacy remove_after).
+                                   # Pinned ones, ones with a note, or ones with dispatched sessions still open stay in the main list
 
 Per-backend SessionStart context (Codex / Claude Code; injects nothing when unset)
   [context]

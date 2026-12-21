@@ -178,13 +178,12 @@ An idle agent still uses CPU. Add this to `~/.config/aca/config.toml`:
 ```toml
 [idle]
 stop_after = "3h"       # stop sessions idle this long; they show ☾
-remove_after = "30d"    # delete sessions stopped this long (into the trash)
+history_after = "5d"    # move stopped sessions to History after this long (default: 5d; legacy remove_after still works)
 ```
 
 While the interface is open, aca checks every 5 minutes. For ordinary sessions it skips those in the middle
 of a turn, waiting for you, unread, attached, or has unsent text in its input box or something scheduled
-(the full list is in `aca help stop`). `Enter` restarts a `☾` session. Claude routers use their own idle limit and start with a handoff. Deleted ones stay in the trash for a day (`b`, or
-`Ctrl+Z` right away); pinned sessions and sessions with a draft are never deleted. `aca stop --idle 3h` does
+(the full list is in `aca help stop`). `Enter` restarts a `☾` session. Claude routers use their own idle limit and start with a handoff. Stopped sessions moved to History keep their records and can be searched or restored later (`aca history restore <id>`); pinned sessions and sessions with a note stay in the main list. `aca stop --idle 3h` does
 the same once, by hand.
 
 ## More

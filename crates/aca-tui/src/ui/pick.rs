@@ -358,14 +358,20 @@ impl App {
         let hangs = hangs(&self.all);
         let mut needed: HashSet<&str> = self.all.iter().filter(|s| open(s)).flat_map(|s| s.ancestors(&hangs)).collect();
         needed.extend(self.all.iter().filter_map(|s| s.sub.as_ref().map(|x| x.parent.as_str())));
-        self.all.iter().filter(|s| {
-            s.stopped_placeholder()
-                && !s.pinned && !s.noted && !s.attached
-                && !needed.contains(s.name.as_str())
-                && times.get(&s.deck_id).is_some_and(|&(at, restored)| {
-                    at > 0 && restored <= at && at <= now && now.saturating_sub(at) >= after
-                })
-        }).map(target_of).collect()
+        self.all
+            .iter()
+            .filter(|s| {
+                s.stopped_placeholder()
+                    && !s.pinned
+                    && !s.noted
+                    && !s.attached
+                    && !needed.contains(s.name.as_str())
+                    && times
+                        .get(&s.deck_id)
+                        .is_some_and(|&(at, restored)| at > 0 && restored <= at && at <= now && now.saturating_sub(at) >= after)
+            })
+            .map(target_of)
+            .collect()
     }
 
     /// m after multi-select: pick a group in fzf, the selected ones move into it together (ones already in it stay)
