@@ -10,6 +10,7 @@ mod accounts;
 mod acts;
 mod acctpage;
 mod ansi;
+mod backendpick;
 mod basket;
 mod bill;
 mod book;

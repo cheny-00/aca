@@ -237,7 +237,7 @@ enum Pane {
 enum Mode {
     Pick,
     ConfirmPaste { preview: Box<Preview>, scroll: usize },
-    ConfirmNew { preview: Box<Preview>, scroll: usize },
+    ConfirmNew { preview: Box<Preview>, scroll: usize, backend_picker: Option<aca_core::backend::Kind> },
 }
 
 /// Interactive context staging basket overlay.
@@ -255,7 +255,7 @@ pub struct Basket {
     group_idx: usize,
     /// Working directory for `N`.
     new_dir: String,
-    /// Optional target backend override for `N` (`^B` toggles; `None` uses active host default).
+    /// Optional target backend override for `N`. None uses the active host default.
     new_backend: Option<aca_core::backend::Kind>,
     /// Live ACL-visible sources (cleared on every reload/error).
     sources: Vec<SourceEntry>,
@@ -356,10 +356,6 @@ impl Basket {
 
     fn effective_backend(&self) -> aca_core::backend::Kind {
         crate::create::resolved_backend(self.new_backend)
-    }
-
-    fn toggle_backend(&mut self) {
-        self.new_backend = Some(crate::host::next_create_backend(self.effective_backend()));
     }
 
     fn current_new_spec(&self) -> NewSpec {
@@ -890,7 +886,7 @@ impl Basket {
         match self.provider.preview(&req) {
             Ok(pv) => {
                 self.preview_err = None;
-                self.mode = Mode::ConfirmNew { preview: Box::new(pv), scroll: 0 };
+                self.mode = Mode::ConfirmNew { preview: Box::new(pv), scroll: 0, backend_picker: None };
             }
             Err(e) => {
                 self.preview_err = Some(e.clone());
@@ -907,7 +903,7 @@ impl Basket {
         self.tool_idx = (self.tool_idx + 1) % self.tools.len();
         let req = Request { target: self.new_target(), items: self.items.clone(), budget: self.budget };
         match self.provider.preview(&req) {
-            Ok(pv) => self.mode = Mode::ConfirmNew { preview: Box::new(pv), scroll: 0 },
+            Ok(pv) => self.mode = Mode::ConfirmNew { preview: Box::new(pv), scroll: 0, backend_picker: None },
             Err(e) => {
                 self.tool_idx = prev;
                 fx.say(e);
@@ -923,7 +919,7 @@ impl Basket {
         self.group_idx = (self.group_idx + 1) % self.groups.len();
         let req = Request { target: self.new_target(), items: self.items.clone(), budget: self.budget };
         match self.provider.preview(&req) {
-            Ok(pv) => self.mode = Mode::ConfirmNew { preview: Box::new(pv), scroll: 0 },
+            Ok(pv) => self.mode = Mode::ConfirmNew { preview: Box::new(pv), scroll: 0, backend_picker: None },
             Err(e) => {
                 self.group_idx = prev;
                 fx.say(e);
@@ -1123,14 +1119,16 @@ impl Basket {
             let grp = self.current_group();
             let grp_s = if grp.is_empty() { t!("(未分组)", "(ungrouped)") } else { grp };
             let backend_s = self.effective_backend().as_str();
-            let cfg_line = tr!(
-                "工具:{tool} · 账号:{acct_s} · 分组:{grp_s} · 后端:{backend_s}",
-                "Tool: {tool} · Account: {acct_s} · Group: {grp_s} · Backend: {backend_s}"
-            );
+            let cfg_line = tr!("工具:{tool} · 账号:{acct_s} · 分组:{grp_s}", "Tool: {tool} · Account: {acct_s} · Group: {grp_s}");
             out.push(Line::from(Span::styled(
                 kit::clip(&cfg_line, w).trim_end().to_string(),
                 Style::new().fg(theme::pal().accent).add_modifier(Modifier::BOLD),
             )));
+            out.push(kit::spread(
+                vec![Span::styled(tr!("后端:{backend_s}", "Backend: {backend_s}"), accent)],
+                vec![Span::styled(crate::backendpick::HINT.get(), kit::dim())],
+                w,
+            ));
             let dir_line = tr!("目录: {}", "Dir: {}", kit::clip_left(&self.new_dir, w.saturating_sub(6)));
             out.push(Line::from(Span::styled(kit::clip(&dir_line, w).trim_end().to_string(), kit::dim())));
         } else {
@@ -1196,7 +1194,7 @@ impl Basket {
         if is_new {
             keys.push(sheet::key("t", t!("切换工具/账号", "tool/account")));
             keys.push(sheet::key("g", t!("切换分组", "group")));
-            keys.push(sheet::key("^B", t!("切换后端", "backend")));
+            keys.push(sheet::key("←", crate::backendpick::CHOOSE.get()));
         }
         keys.push(sheet::key("Esc", t!("返回修改", "back")));
         keys.push(sheet::more("↑↓ jk", t!("滚动预览", "scroll preview")));
@@ -1241,7 +1239,8 @@ impl Overlay for Basket {
         match &self.mode {
             Mode::Pick => self.render_pick(w, h),
             Mode::ConfirmPaste { preview, scroll } => self.render_confirm(false, preview, *scroll, w, h),
-            Mode::ConfirmNew { preview, scroll } => self.render_confirm(true, preview, *scroll, w, h),
+            Mode::ConfirmNew { backend_picker: Some(selected), .. } => crate::backendpick::create_lines(*selected, w),
+            Mode::ConfirmNew { preview, scroll, .. } => self.render_confirm(true, preview, *scroll, w, h),
         }
     }
 
@@ -1257,11 +1256,17 @@ impl Overlay for Basket {
         Some(match &self.mode {
             Mode::Pick => self.pick_keys(),
             Mode::ConfirmPaste { .. } => self.confirm_keys(false),
+            Mode::ConfirmNew { backend_picker: Some(_), .. } => return None,
             Mode::ConfirmNew { .. } => self.confirm_keys(true),
         })
     }
 
     fn on_key(&mut self, k: KeyEvent, fx: &mut Fx) -> Flow {
+        if let Mode::ConfirmNew { backend_picker, .. } = &mut self.mode
+            && crate::backendpick::create_key(backend_picker, &mut self.new_backend, k)
+        {
+            return Flow::Stay;
+        }
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         if !matches!(self.mode, Mode::Pick) {
             let is_new = matches!(self.mode, Mode::ConfirmNew { .. });
@@ -1285,7 +1290,6 @@ impl Overlay for Basket {
                 },
                 KeyCode::Char('t') if is_new => self.cycle_new_tool(fx),
                 KeyCode::Char('g') if is_new => self.cycle_new_group(fx),
-                KeyCode::Char('b') if is_new && k.modifiers.contains(KeyModifiers::CONTROL) => self.toggle_backend(),
                 KeyCode::Enter => {
                     if is_new {
                         let spec = self.current_new_spec();
@@ -1763,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_new_shows_default_backend_and_toggles_via_ctrl_b() {
+    fn confirm_new_shows_default_backend_and_applies_manual_selection() {
         let def = crate::data::default_new_backend();
         let other = crate::host::next_create_backend(def);
         let mut h = setup("backend-toggle", 1);
@@ -1774,7 +1778,14 @@ mod tests {
             h.basket.on_key(key(KeyCode::Char('N')), &mut Fx::default());
             let before = render_text(&h.basket);
             assert!(before.contains(&format!("Backend: {}", def.as_str())), "{before}");
+            let narrow = h.basket.lines_in(28, 12).iter().map(ToString::to_string).collect::<String>();
+            assert!(narrow.contains(&format!("Backend: {}", def.as_str())) && narrow.contains("← choose"), "{narrow}");
             h.basket.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), &mut Fx::default());
+            assert_eq!(h.basket.new_backend, None);
+            h.basket.on_key(key(KeyCode::Left), &mut Fx::default());
+            assert!(render_text(&h.basket).contains("Choose backend"));
+            h.basket.on_key(key(KeyCode::Down), &mut Fx::default());
+            assert_eq!(h.basket.on_key(key(KeyCode::Enter), &mut Fx::default()), Flow::Stay);
             let after = render_text(&h.basket);
             assert!(after.contains(&format!("Backend: {}", other.as_str())), "{after}");
             let mut fx = Fx::default();

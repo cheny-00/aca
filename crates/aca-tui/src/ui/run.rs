@@ -1672,6 +1672,9 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         if !r.group.is_empty() {
             flags += &format!(" -g {}", r.group);
         }
+        if let Some(kind) = r.backend {
+            flags += &format!(" --backend {}", kind.as_str());
+        }
         if r.create_dir {
             flags += " (先建目录)";
         }

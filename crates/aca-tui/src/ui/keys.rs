@@ -72,11 +72,14 @@ impl App {
         if matches!(self.confirm, Some(Confirm::Answer { .. })) {
             return self.on_answer_key(k);
         }
-        if k.code == KeyCode::Tab
-            && let Some(Confirm::Hop { from, to, .. }) = &mut self.confirm
-        {
-            *to = crate::host::next_destination(from.kind, *to);
-            return;
+        if let Some(Confirm::Hop { from, to, .. }) = &mut self.confirm {
+            if k.code == KeyCode::Tab && from.live_pane.is_some() {
+                *to = crate::host::next_destination(from.kind, *to);
+                return;
+            }
+            if crate::backendpick::navigate(k, to) {
+                return;
+            }
         }
         // Confirm: only y counts, any other key (Enter included) cancels
         if let Some(c) = self.confirm.take() {
@@ -130,7 +133,9 @@ impl App {
                 Confirm::Answer { .. } => {}
                 Confirm::Adopt { t, plan } if yes => self.job = Some(Job::Adopt { t, plan }),
                 Confirm::Adopt { .. } => said = no(t!("未接管", "not adopted")),
-                Confirm::Hop { t, from, to, .. } if yes => self.job = Some(Job::Hop { t, from, to }),
+                Confirm::Hop { t, from, to, .. } if yes && k.modifiers.is_empty() && (from.live_pane.is_none() || from.kind != to) => {
+                    self.job = Some(Job::Hop { t, from, to })
+                }
                 Confirm::Hop { .. } => said = no(t!("未切换", "not switched")),
                 Confirm::Note { id, name } if yes => self.note_gone(&id, &name),
                 Confirm::Note { .. } => said = no(t!("未删除", "not deleted")),

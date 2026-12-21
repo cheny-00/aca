@@ -46,6 +46,7 @@ impl App {
     /// Close the menu, whichever rows it shows
     fn close_tools(&mut self) {
         (self.tool_menu, self.tool_back, self.tool_special, self.tool_relogin) = (None, None, false, None);
+        self.tool_backend = None;
         self.tool_more.clear();
     }
 
@@ -193,6 +194,10 @@ impl App {
             return;
         }
         let Some((menu, sel)) = self.tool_menu.as_mut() else { return };
+        let backend = self.handoff.as_mut().map_or(&mut self.tool_backend, |pass| &mut pass.draft.backend);
+        if crate::backendpick::create_key(&mut self.backend_picker, backend, k) {
+            return;
+        }
         let n = menu.len();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if k.code == KeyCode::Char('?') && !ctrl {
@@ -253,11 +258,6 @@ impl App {
                     self.open(page(crate::acctpage::Opening::Adding));
                 }
             }
-            KeyCode::Char('b') if ctrl => {
-                if let Some(p) = self.handoff.as_mut() {
-                    p.draft.toggle_backend();
-                }
-            }
             // The special environments' rows, switched to from n's (a hand off in progress carries on there)
             KeyCode::Char('e') if k.modifiers.contains(KeyModifiers::CONTROL) && !self.tool_more.is_empty() => {
                 let more = std::mem::take(&mut self.tool_more);
@@ -299,6 +299,7 @@ impl App {
             return self.flash(&p);
         }
         let Some((menu, _)) = self.tool_menu.take() else { return };
+        let backend = self.tool_backend;
         self.close_tools();
         let t = &menu[i];
         if let Some(p) = self.handoff.take() {
@@ -313,6 +314,7 @@ impl App {
         }
         match self.draft() {
             Ok(mut d) => {
+                d.backend = backend;
                 (d.tool, d.account) = (t.tool.clone(), t.account.clone());
                 d.label = t.name.clone();
                 d.load_model(&aca_core::config::load());
@@ -341,6 +343,7 @@ pub(super) fn draw_tools(
     menu: &[Tool],
     sel: usize,
     pass: Option<&Pass>,
+    backend: Option<aca_core::backend::Kind>,
     quotas: &[aca_records::usage::Quota],
     logins: &HashMap<String, crate::accounts::Login>,
     set: Set,
@@ -368,8 +371,9 @@ pub(super) fn draw_tools(
             };
         }
         let esc = if matches!(set, Set::Special { back: true, .. }) { t!("返回", "back") } else { t!("取消", "cancel") };
-        let mut out = vec![modal_title(&title, Style::new().fg(color), esc_hint(esc), w), Line::raw("")];
+        let mut out = vec![modal_title(&title, Style::new().fg(color), esc_hint(esc), w)];
         if let Some(p) = pass {
+            out.push(Line::raw(""));
             // Target backend first, then what running on means (wrapped on a phone), then that the note goes along
             let mut said = vec![super::draft::backend_line(p.draft.effective_backend(), w)];
             if p.busy {
@@ -384,6 +388,8 @@ pub(super) fn draw_tools(
             }
             out.extend(said);
             out.push(Line::raw(""));
+        } else {
+            out.push(super::draft::backend_line(create::resolved_backend(backend), w));
         }
         for (i, t) in menu.iter().enumerate().skip(start).take(TOOL_ROWS) {
             // An environment's first row (or the first one shown): its heading
@@ -481,7 +487,9 @@ fn tool_keys(cur: Option<&Tool>, pass: bool, logins: &HashMap<String, Login>, se
     }
     if pass {
         keys.push(key("e", t!("交代下一步", "next step")));
-        keys.push(key("^B", t!("切换后端", "backend")));
+        keys.push(key("←", crate::backendpick::CHOOSE.get()));
+    } else {
+        keys.push(more("←", crate::backendpick::CHOOSE.get()));
     }
     if set == Set::Here(true) {
         keys.push(key("^E", t!("特殊环境", "special environments")));
@@ -577,6 +585,34 @@ mod tests {
     use crate::ui::tests::{
         ctrl, fixture, handoff_tools, hints, keys, pin, press, reader_rows, sandbox_tools, select, sessions, shows,
     };
+
+    #[test]
+    fn n_can_choose_a_backend_before_the_tool_for_one_session() {
+        let mut app = fixture().with_tools(sandbox_tools);
+        select(&mut app, "跑");
+        let default = crate::data::default_new_backend();
+        let other = crate::host::next_create_backend(default);
+        keys(&mut app, "n");
+        shows(&reader_rows(&mut app, 40, 14), &["选择工具", "后端", default.as_str(), "← 选择"]);
+        let en = i18n::with(Lang::En, || reader_rows(&mut app, 32, 12));
+        shows(&en, &["Pick a tool", "backend", "← choose"]);
+        ctrl(&mut app, 'b');
+        assert!(app.backend_picker.is_none());
+        press(&mut app, KeyCode::Left);
+        shows(&reader_rows(&mut app, 32, 12), &["选择后端", "默认", "⏎ 确定"]);
+        keys(&mut app, "↓⏎");
+        shows(&reader_rows(&mut app, 40, 14), &["选择工具", other.as_str()]);
+        press(&mut app, KeyCode::Left);
+        keys(&mut app, "↓⎋1");
+        assert_eq!(app.new_draft.as_ref().unwrap().backend, Some(other));
+        keys(&mut app, "⏎");
+        assert_eq!(app.create.take().unwrap().backend, Some(other));
+
+        keys(&mut app, "n");
+        press(&mut app, KeyCode::Left);
+        keys(&mut app, "↓⏎⎋n⏎");
+        assert_eq!(app.new_draft.as_ref().unwrap().backend, None);
+    }
 
     #[test]
     fn ctrl_e_shows_the_special_environments_apart_each_under_its_heading() {

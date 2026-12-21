@@ -352,10 +352,15 @@ pub fn current() -> &'static dyn HostSurface {
     }
 }
 
-/// Creation and migration share the adapter order. Migration skips the source.
-pub fn next_create_backend(current: Kind) -> Kind {
+/// Creation and migration share the adapter order.
+pub(crate) fn step_backend(current: Kind, back: bool) -> Kind {
     let at = ALL_ADAPTERS.iter().position(|a| a.kind() == current).expect("every backend has an adapter");
-    ALL_ADAPTERS[(at + 1) % ALL_ADAPTERS.len()].kind()
+    let step = if back { ALL_ADAPTERS.len() - 1 } else { 1 };
+    ALL_ADAPTERS[(at + step) % ALL_ADAPTERS.len()].kind()
+}
+
+pub fn next_create_backend(current: Kind) -> Kind {
+    step_backend(current, false)
 }
 
 pub fn next_destination(source: Kind, selected: Kind) -> Kind {

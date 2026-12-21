@@ -14,8 +14,8 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `↑` `↓` or `j` `k` | Move. A number jumps to that row |
 | `Enter` | Go into the session. A stopped one (`■`) starts first. A Claude router opens a fresh conversation |
 | `F` then `r` / `t` / `m` | Filter by Rex / Tern / tmux. Clear with `Esc` |
-| `Ctrl+B` | Cycle through target backends in the new session dialog |
-| `B` | Move a registered session. Choose a backend with `Tab` and confirm with `y` |
+| `←` | Choose a backend in the tool menu or directory field. Use `↑↓` and press Enter to apply it to this session only. |
+| `B` | Move a registered session. Choose a backend with `↑↓` or `Tab` and confirm with `y` |
 | `A` | Review and adopt a manually started agent. Confirm with `y` |
 | `n` / `N` | New / new with the current settings (same tool, account and directory as the selected session) |
 | `i` | Go to the next session waiting for you |
