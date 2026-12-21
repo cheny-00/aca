@@ -335,6 +335,7 @@ fn set_raw(saved: Option<&libc::termios>, raw: bool) {
 fn hang_up(agent: u32) {
     unsafe {
         libc::kill(-(agent as i32), libc::SIGHUP);
+        libc::kill(-(agent as i32), libc::SIGTERM);
         libc::kill(-(agent as i32), libc::SIGCONT);
     }
 }

@@ -361,6 +361,16 @@ pub trait Backend: Send + Sync {
     }
     fn kill_pane(&self, pane: &str) -> Res<()>;
     fn kill_session(&self, session: &str) -> Res<()>;
+    /// Whether an aca-opened session owns its whole container/tab (e.g. Tern), so releasing it should still sweep
+    /// sibling split blocks even if the agent block auto-closed on exit. Default: false.
+    fn owns_whole_tab(&self) -> bool {
+        false
+    }
+    /// Whether removing/archiving a live session must confirm the process stopped first and release via
+    /// [`Backend::release_session_pane`] instead of killing the whole backend session blindly. Default: false.
+    fn releases_on_kill(&self) -> bool {
+        false
+    }
     /// Called right after `session::stop` / `session::stop_idle` halts the session's process. Default: keep pane open.
     fn close_after_stop(&self, _id: &str, _sid: &str, _pane: &str, _was_dead: bool) -> Res<()> {
         Ok(())

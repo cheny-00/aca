@@ -1354,10 +1354,28 @@ fn halt_on(kind: backend::Kind, p: &Pane) {
     let b = backend::of(kind);
     let kill = |pid: u32, sig: libc::c_int| unsafe { libc::kill(pid as i32, sig) };
     let dead = || !b.pane(&p.pane).is_ok_and(|x| !x.dead);
+    let inner = proc::agent_at(&proc::fg_kids(), p.pid).map(|a| a.1).filter(|pid| *pid != p.pid);
+    // For a Tern runner (`aca tern-run`), signal the runner with SIGTERM *before* stopping the inner agent so its STOP
+    // flag is latched before the agent exits. Otherwise an agent that traps SIGTERM and exits non-zero (or needs SIGKILL)
+    // makes `tern-run` exit non-zero too, which leaves a dead tab stuck open in Tern.
+    let tern_runner =
+        kind == backend::Kind::Tern && !p.id.is_empty() && matches!(check_tern_runner(&p.id, p.pid), PidCheck::Matches);
+    if tern_runner {
+        kill(p.pid, libc::SIGTERM);
+        if let Some(pid) = inner {
+            kill(pid, libc::SIGTERM);
+            if !wait_gone(|| !proc::alive(pid) || dead()) {
+                kill(pid, libc::SIGKILL);
+            }
+        }
+        if !wait_gone(|| !proc::alive(p.pid) || dead()) {
+            kill(p.pid, libc::SIGKILL);
+        }
+        return;
+    }
     // In an adopted session the agent isn't the pane's root process (wrapped in a shell, or started by hand in a shell):
     // first have the agent exit cleanly, then reap the outer layer. Killing only the outer layer frees the pane, but the
     // agent may still be wrapping up, and one started in place right after would collide with it on the same conversation
-    let inner = proc::agent_at(&proc::fg_kids(), p.pid).map(|a| a.1).filter(|pid| *pid != p.pid);
     if let Some(pid) = inner {
         kill(pid, libc::SIGTERM);
         if !wait_gone(|| !proc::alive(pid) || dead()) {
@@ -2173,7 +2191,7 @@ pub fn move_all(store: &Store, keys: &[String], group: &str, tree: bool, by: &st
 
 fn kill_live(kind: backend::Kind, p: &Pane) -> Res<()> {
     let b = backend::of(kind);
-    if kind == backend::Kind::Rex {
+    if b.releases_on_kill() {
         halt_confirmed(kind, p)?;
         return b.release_session_pane(&p.id, &p.sid, &p.pane);
     }

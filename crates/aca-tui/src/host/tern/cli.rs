@@ -1362,7 +1362,7 @@ fn op(args: &[String]) -> Res<Value> {
         }
         "stop" => {
             let t = target()?;
-            if backend::find(&t.id).is_none_or(|p| p.dead) {
+            if backend::find(&t.id).is_none_or(|p| p.dead && backend::current_kind() != backend::Kind::Tern) {
                 return Err(t!("会话已停止或已移走", "session stopped or moved").into());
             }
             Job::Stop { t }

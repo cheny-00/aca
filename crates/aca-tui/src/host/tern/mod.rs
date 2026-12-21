@@ -317,6 +317,10 @@ impl BackendAdapter for TernAdapter {
         Some(t!("Tern 标签页请用 d 关闭", "use d to close a Tern tab"))
     }
 
+    fn stop_closes_dead_pane(&self) -> bool {
+        true
+    }
+
     fn remove_unregistered_note(&self) -> &'static str {
         t!("Tern 标签页:将直接关闭,无法撤销", "a Tern tab: closed for good, no undo")
     }

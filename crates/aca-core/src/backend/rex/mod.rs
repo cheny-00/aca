@@ -823,6 +823,10 @@ impl Backend for Rex {
         call(&["block", "close", pane]).map(drop)
     }
 
+    fn releases_on_kill(&self) -> bool {
+        true
+    }
+
     fn close_after_stop(&self, id: &str, sid: &str, pane: &str, _was_dead: bool) -> Res<()> {
         self.release_session_pane(id, sid, pane)
     }

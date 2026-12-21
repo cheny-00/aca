@@ -82,7 +82,7 @@ impl Native<tern::World> {
         let verified = verify_tern_block(id, block, m)?;
         p.pid = verified.unwrap_or(0);
         p.dead = verified.is_none();
-        p.seen.attached = u32::from(tern::in_front(&self.world, &p.pane));
+        p.seen.attached = u32::from(tern::tab_in_front(&self.world, &p.sid, &p.pane));
         Ok(Some(p))
     }
 }
