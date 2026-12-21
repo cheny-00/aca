@@ -44,7 +44,7 @@
 //!                              # ⏎ / aca start resumes). Write 30m, 3h, 1d, 1h30m or never.
 //!                              # Checked every 5 minutes while the aca interface is open; not stopped: mid-turn,
 //!                              # someone attached, background tasks running, etc. (see session::stop_idle)
-//! history_after = "7d"         # time stopped before moving to History. Accepts the legacy remove_after key.
+//! history_after = "5d"         # time stopped before moving to History. Accepts the legacy remove_after key.
 //!
 //! [keys]                       # keys aca binds in tmux itself (no prefix, only caught in aca's sessions;
 //!                              # nothing written to your tmux.conf)
@@ -448,6 +448,9 @@ pub fn context_problem_in(text: &str) -> Option<String> {
     ))
 }
 
+/// Default duration stopped before moving a session to History (`5d`).
+pub const DEFAULT_HISTORY_AFTER: u64 = 5 * 86400;
+
 /// `[idle]`: idle sessions (see [`crate::session::stop_idle`])
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -475,11 +478,11 @@ impl Idle {
 
     pub fn history_after(&self) -> Result<Option<u64>, String> {
         if self.history_after.is_some() {
-            after("history_after", "7d", &self.history_after)
+            after("history_after", "5d", &self.history_after)
         } else if self.remove_after.is_some() {
             self.remove_after()
         } else {
-            Ok(Some(7 * 86400))
+            Ok(Some(DEFAULT_HISTORY_AFTER))
         }
     }
 
@@ -1045,7 +1048,7 @@ mod tests {
         assert_eq!(parse("idle = 3").idle.stop_after(), Ok(None));
         assert_eq!(parse("idle = 3").idle.history_after(), Ok(None));
         let idle = |text: &str| parse(&format!("[idle]\n{text}\n")).idle;
-        assert_eq!(idle("").history_after(), Ok(Some(7 * 86400)));
+        assert_eq!(idle("").history_after(), Ok(Some(5 * 86400)));
         assert_eq!(idle("remove_after = '2d'").history_after(), Ok(Some(2 * 86400)));
         assert_eq!(idle("remove_after = 'never'").history_after(), Ok(None));
         assert_eq!(idle("history_after = '4d'\nremove_after = 'never'").history_after(), Ok(Some(4 * 86400)));

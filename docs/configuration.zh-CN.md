@@ -26,8 +26,8 @@ folder = true                             # 替你回答「是否信任这个目
 [idle]
 stop_after = "3h"                         # 界面打开时,停止空闲超过这么久的普通会话(⏎ 重新启动并继续原来的对话);
                                           # 空闲的 agent 也会一直占用 CPU
-remove_after = "30d"                      # 删除已停止超过这么久的会话(移到回收站,1 天内可用 ^Z / b 恢复);
-                                          # 写 "never" 或不写 = 不删除;置顶的、有便签的不会删除
+history_after = "5d"                      # 已停止的会话超过这么久自动收进历史(默认 5d;写 "never" 不自动收;
+                                          # 兼容旧键名 remove_after)。置顶、有便签或派出的子会话未停的除外
 
 [router]                                  # Claude 的项目 router 和总台,以下是默认值
 model = "sonnet"

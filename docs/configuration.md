@@ -27,9 +27,9 @@ folder = true                             # answer "do you trust this folder?" f
 [idle]
 stop_after = "3h"                         # while the interface is open, stop ordinary sessions idle this long (they
                                           # resume their conversation with ⏎); idle agents still use CPU
-remove_after = "30d"                      # delete sessions stopped this long (into the trash, ^Z / b brings
-                                          # them back within a day); "never" or unset keeps them. Pinned ones
-                                          # and ones with a draft are never deleted
+history_after = "5d"                      # move stopped sessions to History after this long (default: 5d; "never"
+                                          # disables; accepts the legacy remove_after key). Pinned sessions, ones
+                                          # with a note, and ones with open dispatched workers stay in the main list
 
 [router]                                  # Claude project routers and the desk; defaults shown
 model = "sonnet"

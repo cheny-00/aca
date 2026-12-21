@@ -207,7 +207,7 @@ On sessions
             Auto-stopped sessions show ☾. While the interface is open, sessions stop after 3 idle days by default
             ([idle] stop_after = "3d"). The check skips sessions mid-turn, attached, with background tasks, with unsent text in the
             input box or with something scheduled not yet due (CronCreate, /loop, aca msg --in) (see aca help stop).
-            After 7 days stopped, sessions move to History by default ([idle] history_after = "7d").
+            After 5 days stopped, sessions move to History by default ([idle] history_after = "5d").
             Pinned sessions and those with drafts stay in the main list.
             D on a window / pane opened inside a session, or on an ordinary tmux session: stops only that pane (the
             program stops, the pane stays, shows ■), ⏎ starts its original command again in place

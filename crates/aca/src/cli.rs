@@ -970,6 +970,7 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
                 );
             }
             "--all" if search => scope = Scope::MainAndHistory,
+            "--stopped" => scope = Scope::StoppedAndHistory,
             "--full" if search => full = true,
             "--brief" if search => brief = true,
             _ if search && !arg.starts_with('-') => words.push(arg),
@@ -1017,7 +1018,7 @@ fn history_query(store: &Store, cfg: &config::Config, mut a: Args, search: bool,
             }
         }
     } else {
-        for entry in history::list(store, cfg, Scope::History, group, limit.or(Some(30)), &notes)? {
+        for entry in history::list(store, cfg, scope, group, limit.or(Some(30)), &notes)? {
             let c = &entry.card;
             if json_out {
                 rows.push(history_json(c, &entry.tasks, &entry.note));

@@ -4296,12 +4296,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_manual_stops_both_wait_seven_full_days() {
+    fn idle_and_manual_stops_both_wait_five_full_days() {
         const DAY: u64 = 86_400;
         let idle = aca_core::config::Idle::default();
         let stopped = 1 + idle.stop_after().unwrap().unwrap();
         let after = idle.history_after().unwrap().unwrap();
-        assert_eq!((stopped, after), (1 + 3 * DAY, 7 * DAY));
+        assert_eq!((stopped, after), (1 + 3 * DAY, 5 * DAY));
         let mut auto = mk("auto", "work", State::Idle, 999_999);
         let mut manual = mk("manual", "work", State::Dead, 999_999);
         manual.pane = "%1".into();
@@ -4313,11 +4313,11 @@ mod tests {
         unknown.pane.clear();
         assert!(!unknown.stopped_placeholder());
         app.healthy = true;
-        for now in [stopped, 1 + 7 * DAY, 10 * DAY] {
+        for now in [stopped, 1 + 5 * DAY, 8 * DAY] {
             app.sweep(after, now, &times);
             assert!(app.job.is_none());
         }
-        app.sweep(after, 1 + 10 * DAY, &times);
+        app.sweep(after, 1 + 8 * DAY, &times);
         assert_eq!(app.job, Some(Job::AutoHistory { ts: vec![target("auto"), target("manual")], after }));
     }
 

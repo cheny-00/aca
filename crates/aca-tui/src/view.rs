@@ -7,8 +7,8 @@ use aca_records::workdir::Where;
 /// Output within this many seconds after coming back from viewing doesn't count as "new activity" (detach may redraw once)
 pub(crate) const SEEN_SLACK: u64 = 3;
 
-/// "Last 5 days": stopped sessions idle for less than this are listed too
-pub const RECENT_WINDOW: u64 = 5 * 86_400;
+/// "Last 5 days" (matches `DEFAULT_HISTORY_AFTER`): stopped sessions idle for less than this are listed too
+pub const RECENT_WINDOW: u64 = aca_core::config::DEFAULT_HISTORY_AFTER;
 
 /// Which sessions the list shows. The second lists everything the first does and more; `Ctrl+w` switches between them. Older
 /// stopped ones are reached through `F` and search, so the list never grows to every session ever started. Picking one state
