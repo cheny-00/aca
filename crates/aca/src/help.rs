@@ -2178,6 +2178,12 @@ Claude router 的每一班(以下为默认值)
                                    # (never 或不写 = 不删除)。置顶的、有便签的、派出去的会话仍未停止的不删除。Claude 自己的对话记录
                                    # 默认保留 30 天,停止超过这么久的,重新启动也无法恢复原来的对话
 
+按后端注入启动上下文(Codex / Claude Code 的 SessionStart 钩子;未配置时不注入)
+  [context]
+  presets = [\"mermaid\"]            # 启用的内置模板(mermaid = 在 Tern 中引导用 tern open 原生渲染复杂图,非 Tern 引导用基础语法/ASCII)
+  tools = [\"codex\", \"claude\"]      # 仅对指定工具生效(不写 = 所有支持的工具);enabled = false 可整体关闭
+  tern = \"...\"                     # 按后端覆写文案(支持 tern / tmux / rex / default;写 \"\" 可屏蔽该后端模板);extra 追加到所有后端
+
 aca 绑定在 tmux 上的键(只在 aca 的会话里拦截;不写入你的 tmux.conf;写成 prefix b 的是前缀键之后的键)
   [keys]
   next = \"C-M-n\"                   # 进入下一个待处理的会话(aca help next)。不写时就是它;\"\" = 不绑定;aca tmux key next <键> 也是修改这里
@@ -2291,6 +2297,12 @@ Idle stops for ordinary sessions and session cleanup (aca help stop; a mistake d
                                    # brings them back within a day (never or unset = never). Not pinned ones, ones with a draft,
                                    # or ones with dispatched sessions still open. Claude keeps its own records 30 days by
                                    # default, so one stopped longer can't resume its conversation anyway
+
+Per-backend SessionStart context (Codex / Claude Code; injects nothing when unset)
+  [context]
+  presets = [\"mermaid\"]            # built-in presets to enable (mermaid = Tern native preview vs non-Tern terminal limits)
+  tools = [\"codex\", \"claude\"]      # limit to specific tools (unset = all supported tools); enabled = false turns it off
+  tern = \"...\"                     # per-backend overrides (tern / tmux / rex / default; \"\" suppresses presets); extra appends to all
 
 Keys aca binds in tmux (only inside aca's sessions; nothing written to your tmux.conf; prefix b = b after the prefix key)
   [keys]

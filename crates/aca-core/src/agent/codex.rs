@@ -93,11 +93,14 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
         env
     };
     let hook_cmd = if tool.bare { String::new() } else { hook_command(aca) };
+    let context_cmd = if tool.bare { String::new() } else { format!("{} hook-context", super::sh_quote(aca)) };
+    let start_hooks: Vec<&str> = (!context_cmd.is_empty()).then_some(context_cmd.as_str()).into_iter().collect();
     aca_harness::codex::launch_argv(&aca_harness::codex::LaunchPlan {
         base: &base,
         mode,
         bare: tool.bare,
         hook_command: &hook_cmd,
+        session_start_hooks: &start_hooks,
         bypass_hook_trust: tool.hook_trust == "bypass",
         aca_bin: aca,
         env: &env,

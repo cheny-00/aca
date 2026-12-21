@@ -2426,6 +2426,8 @@ fn run(mut a: Args) -> Res<i32> {
         "hook" if !help::asked(&a.0) => return Ok(hook::run(&a.next(Tr::new("工具", "which tool"))?)),
         // The one run alongside when Claude starts and on every message sent: hands it the session's name (see aca_core::hook::name_cmd)
         "hook-name" => return Ok(hook::name_cmd()),
+        // SessionStart backend-aware context injection for Codex and Claude Code (see aca_core::hook::context_cmd)
+        "hook-context" => return Ok(hook::context_cmd()),
         "hook-title" => return Ok(hook::title_cmd(&a.next(Tr::new("工具", "which tool"))?, aca_records::limits::record_agy)),
         "agy-question" => {
             let (id, pane, token) = (a.next(ID)?, a.next(Tr::new("窗格", "pane"))?, a.next(Tr::new("确认序号", "confirmation number"))?);

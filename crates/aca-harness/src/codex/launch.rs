@@ -35,6 +35,8 @@ pub struct LaunchPlan<'a> {
     pub bare: bool,
     /// Already shell-quoted hook command string (for example, `"'/path/to/aca' hook codex"`).
     pub hook_command: &'a str,
+    /// Additional already shell-quoted commands to attach to `SessionStart` alongside `hook_command`.
+    pub session_start_hooks: &'a [&'a str],
     /// Add `--dangerously-bypass-hook-trust` at startup.
     pub bypass_hook_trust: bool,
     /// Unquoted program path passed as `command` in `-c mcp_servers.<name>`.
@@ -52,14 +54,26 @@ pub struct LaunchPlan<'a> {
 /// One event's `-c` value: one hook written in TOML, `hooks.Stop=[{ hooks = [{ type = "command", command = "…" }] }]`,
 /// with an extra `matcher` for tool events. `hook_command` must already be shell-quoted.
 pub fn hook_flag(event: &str, matcher: Option<&str>, hook_command: &str) -> String {
-    let mut handler = toml::Table::new();
-    handler.insert("type".into(), "command".into());
-    handler.insert("command".into(), hook_command.into());
+    hook_flag_commands(event, matcher, &[hook_command])
+}
+
+/// One event's `-c` value with one or more command handlers in the same matcher group.
+pub fn hook_flag_commands(event: &str, matcher: Option<&str>, commands: &[&str]) -> String {
+    let handlers: Vec<toml::Value> = commands
+        .iter()
+        .filter(|c| !c.is_empty())
+        .map(|cmd| {
+            let mut handler = toml::Table::new();
+            handler.insert("type".into(), "command".into());
+            handler.insert("command".into(), (*cmd).into());
+            toml::Value::Table(handler)
+        })
+        .collect();
     let mut group = toml::Table::new();
     if let Some(m) = matcher {
         group.insert("matcher".into(), m.into());
     }
-    group.insert("hooks".into(), toml::Value::Array(vec![handler.into()]));
+    group.insert("hooks".into(), toml::Value::Array(handlers));
     format!("hooks.{event}={}", toml::Value::Array(vec![group.into()]))
 }
 
@@ -88,7 +102,15 @@ pub fn launch_argv(plan: &LaunchPlan<'_>) -> Vec<String> {
         return argv;
     }
     for (ev, matcher) in HOOK_EVENTS {
-        argv.extend(["-c".to_string(), hook_flag(ev, *matcher, plan.hook_command)]);
+        let flag = if *ev == "SessionStart" && !plan.session_start_hooks.is_empty() {
+            let mut cmds = Vec::with_capacity(1 + plan.session_start_hooks.len());
+            cmds.push(plan.hook_command);
+            cmds.extend_from_slice(plan.session_start_hooks);
+            hook_flag_commands(ev, *matcher, &cmds)
+        } else {
+            hook_flag(ev, *matcher, plan.hook_command)
+        };
+        argv.extend(["-c".to_string(), flag]);
     }
     if plan.bypass_hook_trust {
         argv.push("--dangerously-bypass-hook-trust".into());
@@ -152,6 +174,7 @@ mod tests {
             mode: StartMode::Resume("th-1"),
             bare: false,
             hook_command: "'aca' hook codex",
+            session_start_hooks: &["'aca' hook-context"],
             bypass_hook_trust: true,
             aca_bin: "/bin/aca",
             env: &env,
@@ -161,6 +184,13 @@ mod tests {
         });
         assert_eq!(argv[..3], ["codex", "resume", "th-1"]);
         assert_eq!(argv.iter().filter(|a| a.starts_with("hooks.")).count(), HOOK_EVENTS.len());
+        let start_flag = argv.iter().find(|a| a.starts_with("hooks.SessionStart=")).unwrap();
+        let (_, val) = start_flag.split_once('=').unwrap();
+        let parsed: toml::Value = toml::from_str(&format!("x = {val}")).unwrap();
+        let start_hooks = parsed["x"][0]["hooks"].as_array().unwrap();
+        assert_eq!(start_hooks.len(), 2);
+        assert_eq!(start_hooks[0]["command"].as_str(), Some("'aca' hook codex"));
+        assert_eq!(start_hooks[1]["command"].as_str(), Some("'aca' hook-context"));
         assert!(argv.iter().any(|a| a == "--dangerously-bypass-hook-trust"));
         assert!(argv.iter().any(|a| a == "shell_environment_policy.set.ACA_SESSION_ID=\"s1\""));
         assert!(argv.iter().any(|a| a.starts_with("mcp_servers.aca=")));
@@ -172,6 +202,7 @@ mod tests {
             mode: StartMode::Fork("th-2"),
             bare: true,
             hook_command: "'aca' hook codex",
+            session_start_hooks: &["'aca' hook-context"],
             bypass_hook_trust: true,
             aca_bin: "/bin/aca",
             env: &env,
