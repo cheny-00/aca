@@ -941,6 +941,50 @@ fn open_regular_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Exclusive holder of `run/<id>.lock`, allowing storage callers to pre-acquire the runtime lock
+/// before committing external state and later write back atomically without re-acquiring the lock.
+pub(crate) struct LockedRun {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+impl LockedRun {
+    pub(crate) fn load(&self) -> Run {
+        load_from(&self.path)
+    }
+
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Run)) -> paths::Res<(Run, Run)> {
+        let before = try_load_from(&self.path)?;
+        let mut after = before.clone();
+        f(&mut after);
+        if after != before {
+            let json = serde_json::to_string(&after).map_err(|e| {
+                crate::tr!("无法序列化运行状态 {}:{e}", "can't serialize runtime state {}: {e}", self.path.display())
+            })?;
+            paths::write_atomic(&self.path, &json)
+                .map_err(|e| crate::tr!("无法写入运行状态 {}:{e}", "can't write runtime state {}: {e}", self.path.display()))?;
+        }
+        Ok((before, after))
+    }
+}
+
+/// Pre-acquires `run/<id>.lock` exclusively with non-blocking regular-file verification (`O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`).
+pub(crate) fn lock_run(id: &str) -> paths::Res<LockedRun> {
+    check_id(id)?;
+    let path = paths::run_file(id);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            crate::tr!("无法创建运行状态目录 {}:{e}", "can't create runtime state directory {}: {e}", parent.display())
+        })?;
+    }
+    let lock_path = path.with_extension("lock");
+    let lock = open_regular_lock(&lock_path)
+        .map_err(|e| crate::tr!("无法打开运行状态锁 {}:{e}", "can't open runtime state lock {}: {e}", lock_path.display()))?;
+    lock.lock()
+        .map_err(|e| crate::tr!("无法锁定运行状态 {}:{e}", "can't lock runtime state {}: {e}", lock_path.display()))?;
+    Ok(LockedRun { path, _lock: lock })
+}
+
 fn try_update_at<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::Res<T>) -> paths::Res<(Run, Run, T)> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)

@@ -25,7 +25,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Agent, How, Live, tail};
+use super::{Agent, How, Live, QueueMode, QueuePreflight, tail};
 use crate::config::Tool;
 use crate::key::Key;
 use crate::paths::Res;
@@ -817,6 +817,19 @@ impl Agent for Codex {
         super::Delivery::Queue
     }
 
+    /// Inspect `CODEX_HOME` read-only before reserving or spawning `codex queue`:
+    /// - Hold if a daemon startup/shutdown lock is held or the control socket cannot be probed within a bounded timeout.
+    /// - Use `SharedDaemon` when `app-server-control/app-server-control.sock` accepts a connection.
+    /// - Use `Standalone` when no control socket is listening (missing or stale `ECONNREFUSED`).
+    fn queue_preflight(&self, home: Option<&Path>) -> QueuePreflight {
+        queue_preflight_with_timeout(home, PROBE_TIMEOUT)
+    }
+
+    /// Zero-wait non-blocking preflight for re-checking under the mailbox lock right before reservation.
+    fn queue_preflight_nonblocking(&self, home: Option<&Path>) -> QueuePreflight {
+        queue_preflight_with_timeout(home, std::time::Duration::ZERO)
+    }
+
     /// Pass a `-c`: then `codex queue` writes the queue within its own process and leaves, rather than starting a long-lived
     /// background service for this account. When that service is already running it refuses (to avoid both writing
     /// separately), so the only way is to drop `-c` and hand it to that service
@@ -909,6 +922,225 @@ impl Agent for Codex {
         }
         Seen::Quiet
     }
+}
+
+const DAEMON_LOCKS: &[&str] = &["app-server-control/app-server-startup.lock", "app-server-daemon/daemon.lock"];
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const PROBE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
+
+fn queue_preflight_with_timeout(home: Option<&Path>, timeout: std::time::Duration) -> QueuePreflight {
+    let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
+        return QueuePreflight::Hold("daemon_probe_error");
+    };
+    if let Some(hold) = daemon_transition_check(home) {
+        return hold;
+    }
+    let sock = home.join("app-server-control/app-server-control.sock");
+    let mode = match std::fs::metadata(&sock) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => QueueMode::Standalone,
+        Err(_) => return QueuePreflight::Hold("daemon_probe_error"),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    return QueuePreflight::Hold("daemon_probe_error");
+                }
+            }
+            // Codex 0.177.4 symlinks app-server-control.sock to a short path under /tmp/codex-daemon-<uid>/
+            // to stay under the 108-byte Unix socket sun_path limit; resolve the symlink before connecting.
+            let target = std::fs::canonicalize(&sock).unwrap_or_else(|_| sock.clone());
+            match probe_control_socket_with_timeout(&target, timeout) {
+                SocketProbe::Listening => QueueMode::SharedDaemon,
+                SocketProbe::Stale => QueueMode::Standalone,
+                SocketProbe::Vanished => return QueuePreflight::Hold("daemon_transition"),
+                SocketProbe::Timeout => return QueuePreflight::Hold("daemon_probe_timeout"),
+                SocketProbe::Error => return QueuePreflight::Hold("daemon_probe_error"),
+            }
+        }
+    };
+    if let Some(hold) = daemon_transition_check(home) {
+        return hold;
+    }
+    QueuePreflight::Ready(mode)
+}
+
+#[cfg(unix)]
+fn open_lock_file_nonblocking(path: &Path) -> Result<Option<std::fs::File>, ()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => {
+            let Ok(meta) = f.metadata() else { return Err(()) };
+            if !meta.file_type().is_file() {
+                return Err(());
+            }
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_lock_file_nonblocking(path: &Path) -> Result<Option<std::fs::File>, ()> {
+    match std::fs::File::open(path) {
+        Ok(f) => {
+            let Ok(meta) = f.metadata() else { return Err(()) };
+            if !meta.file_type().is_file() {
+                return Err(());
+            }
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn daemon_transition_check(home: &Path) -> Option<QueuePreflight> {
+    for rel in DAEMON_LOCKS {
+        let path = home.join(rel);
+        let file = match open_lock_file_nonblocking(&path) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            Err(()) => return Some(QueuePreflight::Hold("daemon_probe_error")),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Some(QueuePreflight::Hold("daemon_transition")),
+            Err(std::fs::TryLockError::Error(_)) => return Some(QueuePreflight::Hold("daemon_probe_error")),
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketProbe {
+    Listening,
+    Stale,
+    Vanished,
+    Timeout,
+    Error,
+}
+
+#[cfg(unix)]
+fn probe_control_socket_with_timeout(sock: &Path, timeout: std::time::Duration) -> SocketProbe {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Instant;
+
+    struct OwnedFd(libc::c_int);
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    let bytes = sock.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return SocketProbe::Error;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    let deadline = Instant::now() + timeout;
+    let mut eintr_left = 4u8;
+    loop {
+        #[cfg(target_os = "linux")]
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+        #[cfg(not(target_os = "linux"))]
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if raw_fd < 0 {
+            return SocketProbe::Error;
+        }
+        let fd = OwnedFd(raw_fd);
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            let _ = libc::fcntl(fd.0, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(fd.0, libc::F_GETFL, 0);
+            if flags < 0 || libc::fcntl(fd.0, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return SocketProbe::Error;
+            }
+        }
+        let rc = unsafe { libc::connect(fd.0, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+        if rc == 0 {
+            return SocketProbe::Listening;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        match err {
+            libc::ECONNREFUSED => return SocketProbe::Stale,
+            libc::ENOENT => return SocketProbe::Vanished,
+            libc::EINTR => {
+                if eintr_left == 0 {
+                    return SocketProbe::Error;
+                }
+                eintr_left -= 1;
+                continue;
+            }
+            libc::EINPROGRESS => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return SocketProbe::Timeout;
+                };
+                if rem.is_zero() {
+                    return SocketProbe::Timeout;
+                }
+                let mut pfd = libc::pollfd { fd: fd.0, events: libc::POLLOUT, revents: 0 };
+                let wait_ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if prc == 0 {
+                    return SocketProbe::Timeout;
+                }
+                if prc < 0 {
+                    let pe = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if pe == libc::EINTR && eintr_left > 0 {
+                        eintr_left -= 1;
+                        continue;
+                    }
+                    return SocketProbe::Error;
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let grc = unsafe {
+                    libc::getsockopt(fd.0, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut so_err).cast(), &mut so_len)
+                };
+                if grc < 0 {
+                    return SocketProbe::Error;
+                }
+                return match so_err {
+                    0 => SocketProbe::Listening,
+                    libc::ECONNREFUSED => SocketProbe::Stale,
+                    libc::ENOENT => SocketProbe::Vanished,
+                    e if e == libc::EAGAIN || e == libc::EWOULDBLOCK || e == libc::ETIMEDOUT => SocketProbe::Timeout,
+                    _ => SocketProbe::Error,
+                };
+            }
+            e if e == libc::EAGAIN || e == libc::EWOULDBLOCK => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return SocketProbe::Timeout;
+                };
+                if rem.is_zero() {
+                    return SocketProbe::Timeout;
+                }
+                std::thread::sleep(rem.min(PROBE_BACKOFF));
+            }
+            _ => return SocketProbe::Error,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_control_socket_with_timeout(_sock: &Path, _timeout: std::time::Duration) -> SocketProbe {
+    SocketProbe::Error
 }
 
 /// The `-c` value for one MCP server on the Codex side: `mcp_servers.<name>={ command = …, args = […], env = {…} }`.
@@ -1924,6 +2156,219 @@ mod tests {
             |rest| not_carried(rest, rest.len() + 1 == 8),
         );
         assert_eq!(carried, Some(vec!["--search".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn queue_preflight_distinguishes_standalone_shared_daemon_stale_and_transitions() {
+        use std::os::unix::net::UnixListener;
+
+        let d = std::env::temp_dir().join(format!("aca-cx-pf-{}", crate::paths::short_id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // Non-existent home: standalone, and preflight must never create any directory or file.
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+        assert!(!d.exists());
+        assert_eq!(Codex.queue_preflight(None), QueuePreflight::Hold("daemon_probe_error"));
+        assert_eq!(Codex.queue_preflight(Some(Path::new(""))), QueuePreflight::Hold("daemon_probe_error"));
+
+        let ctrl = d.join("app-server-control");
+        let daemon = d.join("app-server-daemon");
+        std::fs::create_dir_all(&ctrl).unwrap();
+        std::fs::create_dir_all(&daemon).unwrap();
+        let sock = ctrl.join("app-server-control.sock");
+
+        // Live listener (use short /tmp target via symlink when TMPDIR makes sock path approach SUN_LEN).
+        let direct_bind = sock.as_os_str().len() < 96;
+        let short_sock = PathBuf::from(format!("/tmp/acx-pf-{}.sock", crate::paths::short_id()));
+        let listener = if direct_bind {
+            UnixListener::bind(&sock).unwrap()
+        } else {
+            let l = UnixListener::bind(&short_sock).unwrap();
+            std::os::unix::fs::symlink(&short_sock, &sock).unwrap();
+            l
+        };
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        assert_eq!(Codex.queue_args("th-1", "hi", true), vec!["queue", "--thread", "th-1", "--message", "hi"]);
+        assert_eq!(Codex.queue_args("th-1", "hi", false), vec!["-c", "notify=[]", "queue", "--thread", "th-1", "--message", "hi"]);
+
+        // Transition lock held while listener exists -> Hold("daemon_transition").
+        let startup_lock =
+            std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(ctrl.join("app-server-startup.lock")).unwrap();
+        startup_lock.lock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_transition"));
+        startup_lock.unlock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+
+        let daemon_lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(daemon.join("daemon.lock")).unwrap();
+        daemon_lock.lock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_transition"));
+        daemon_lock.unlock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+
+        // Stale socket file left behind after listener closes -> Standalone.
+        drop(listener);
+        assert!(sock.exists());
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+        let _ = std::fs::remove_file(&short_sock);
+
+        // Non-socket regular file at socket path -> Hold("daemon_probe_error").
+        std::fs::remove_file(&sock).unwrap();
+        std::fs::write(&sock, "not a socket").unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+
+        // Symlinked control socket (matches real codex-cli 0.177.4 daemon layout) -> SharedDaemon while live,
+        // Standalone when target is stale or symlink is dangling.
+        std::fs::remove_file(&sock).unwrap();
+        let target_sock = PathBuf::from(format!("/tmp/acx-t-{}.sock", crate::paths::short_id()));
+        let sym_listener = UnixListener::bind(&target_sock).unwrap();
+        std::os::unix::fs::symlink(&target_sock, &sock).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        drop(sym_listener);
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+        std::fs::remove_file(&target_sock).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_preflight_bounds_full_backlog_socket_and_recovers_after_drain() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let d = std::env::temp_dir().join(format!("aca-cx-bl-{}", crate::paths::short_id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let ctrl = d.join("app-server-control");
+        std::fs::create_dir_all(&ctrl).unwrap();
+        let sock_link = ctrl.join("app-server-control.sock");
+        let short_sock = PathBuf::from(format!("/tmp/acx-bl-{}.sock", crate::paths::short_id()));
+        let _ = std::fs::remove_file(&short_sock);
+
+        #[cfg(target_os = "linux")]
+        let srv_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        #[cfg(not(target_os = "linux"))]
+        let srv_fd = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            if fd >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            fd
+        };
+        assert!(srv_fd >= 0);
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = short_sock.as_os_str().as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            addr.sun_path[i] = b as libc::c_char;
+        }
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+        assert_eq!(unsafe { libc::bind(srv_fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) }, 0);
+        assert_eq!(unsafe { libc::listen(srv_fd, 1) }, 0);
+        let listener = unsafe { UnixListener::from_raw_fd(srv_fd) };
+        std::os::unix::fs::symlink(&short_sock, &sock_link).unwrap();
+
+        let t0 = Instant::now();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        assert!(t0.elapsed() < Duration::from_millis(150));
+
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        let mut held_clients: Vec<libc::c_int> = Vec::new();
+        for _ in 0..64 {
+            #[cfg(target_os = "linux")]
+            let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+            #[cfg(not(target_os = "linux"))]
+            let cfd = unsafe {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                if fd >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                fd
+            };
+            assert!(cfd >= 0);
+            let rc = unsafe { libc::connect(cfd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+            if rc == 0 {
+                held_clients.push(cfd);
+            } else {
+                unsafe { libc::close(cfd) };
+                break;
+            }
+        }
+        assert!(!held_clients.is_empty(), "expected at least one pending connection to fill backlog");
+
+        #[cfg(target_os = "macos")]
+        let expected_full = QueuePreflight::Ready(QueueMode::Standalone);
+        #[cfg(not(target_os = "macos"))]
+        let expected_full = QueuePreflight::Hold("daemon_probe_timeout");
+
+        for _ in 0..2 {
+            let start = Instant::now();
+            assert_eq!(Codex.queue_preflight(Some(&d)), expected_full);
+            assert!(start.elapsed() < Duration::from_millis(500), "preflight took {:?}", start.elapsed());
+        }
+
+        let nb_start = Instant::now();
+        assert_eq!(Codex.queue_preflight_nonblocking(Some(&d)), expected_full);
+        assert!(nb_start.elapsed() < Duration::from_millis(50), "nonblocking took {:?}", nb_start.elapsed());
+
+        while let Ok((conn, _)) = listener.accept() {
+            drop(conn);
+        }
+        for cfd in held_clients {
+            unsafe { libc::close(cfd) };
+        }
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        assert_eq!(Codex.queue_preflight_nonblocking(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+
+        drop(listener);
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+
+        let _ = std::fs::remove_file(&short_sock);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_transition_check_rejects_fifo_directory_and_symlink_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+
+        let d = std::env::temp_dir().join(format!("aca-cx-lock-kind-{}", crate::paths::short_id()));
+        let daemon_dir = d.join("app-server-daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let lock_path = daemon_dir.join("daemon.lock");
+
+        // 1. Directory at daemon.lock -> must NOT be misclassified as unlocked lock file.
+        std::fs::create_dir_all(&lock_path).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+        std::fs::remove_dir(&lock_path).unwrap();
+
+        // 2. FIFO (named pipe) with no writer at daemon.lock -> O_NONBLOCK prevents hanging, fstat rejects non-file.
+        let cpath = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let start = Instant::now();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+        assert!(start.elapsed() < Duration::from_millis(100), "FIFO check blocked for {:?}", start.elapsed());
+        std::fs::remove_file(&lock_path).unwrap();
+
+        // 3. Live symlink at daemon.lock -> O_NOFOLLOW rejects immediately.
+        let target = d.join("real-target.lock");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+        std::fs::remove_file(&lock_path).unwrap();
+
+        // 4. Dangling symlink at daemon.lock -> O_NOFOLLOW rejects immediately.
+        std::os::unix::fs::symlink(d.join("nonexistent-target.lock"), &lock_path).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
 
         let _ = std::fs::remove_dir_all(&d);
     }

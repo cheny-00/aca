@@ -94,6 +94,47 @@ pub enum Delivery {
     Keep,
 }
 
+/// Queue delivery mode chosen before reserving and spawning any external command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueMode {
+    /// Run in-process without starting a background daemon (`shared = false`).
+    Standalone,
+    /// Hand off to the running shared local daemon (`shared = true`).
+    SharedDaemon,
+}
+
+impl QueueMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueueMode::Standalone => "standalone",
+            QueueMode::SharedDaemon => "shared_daemon",
+        }
+    }
+
+    pub fn is_shared(self) -> bool {
+        matches!(self, QueueMode::SharedDaemon)
+    }
+}
+
+/// Result of inspecting a queue tool's local runtime state before any external input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuePreflight {
+    Ready(QueueMode),
+    /// Unsafe to decide (e.g. daemon starting/stopping or probe error); hold before reserving.
+    Hold(&'static str),
+}
+
+/// Structured screen classification for tools that require a recognized empty composer before typing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerCheck {
+    Ready,
+    Draft,
+    Busy,
+    Modal,
+    Auth,
+    Unknown,
+}
+
 pub trait Agent: Sync {
     /// Built-in: the word written as `kind` in config.toml; declared: the tool name. `[accounts.<it>]` is looked up by this too
     fn name(&self) -> &str;
@@ -217,6 +258,17 @@ pub trait Agent: Sync {
         Delivery::Type
     }
 
+    /// For a [`Delivery::Queue`] tool: inspect local runtime state before reserving or spawning,
+    /// choosing a compatible mode or holding when a daemon transition makes the choice unsafe.
+    fn queue_preflight(&self, _home: Option<&Path>) -> QueuePreflight {
+        QueuePreflight::Ready(QueueMode::Standalone)
+    }
+
+    /// Non-blocking consistency check performed under the mailbox lock immediately before reservation.
+    fn queue_preflight_nonblocking(&self, home: Option<&Path>) -> QueuePreflight {
+        self.queue_preflight(home)
+    }
+
     /// For a [`Delivery::Queue`] tool: the arguments after its program that put a message in conversation `conv`'s queue.
     /// `shared` = hand it to its shared background service (the only way once that service is already running)
     fn queue_args(&self, _conv: &str, _text: &str, _shared: bool) -> Vec<String> {
@@ -237,6 +289,21 @@ pub trait Agent: Sync {
     /// Check the verified composer for unsent text, preserving ANSI styling for placeholders.
     fn composer_draft(&self, lines: &[String]) -> Option<bool> {
         self.prompt_mark().and_then(|mark| crate::screen::draft(mark, lines))
+    }
+
+    /// Classified composer check given ANSI-styled lines (allows distinguishing styled placeholders
+    /// from literal user drafts). Defaults to requiring [`Agent::composer_visible`] on plain lines
+    /// and [`Agent::composer_draft`] reporting no unsent draft.
+    fn composer_check_ansi(&self, ansi_lines: &[String]) -> ComposerCheck {
+        let plain: Vec<String> = ansi_lines.iter().map(|l| strip_ansi(l)).collect();
+        if !self.composer_visible(&plain) {
+            return ComposerCheck::Unknown;
+        }
+        match self.composer_draft(ansi_lines) {
+            Some(false) => ComposerCheck::Ready,
+            Some(true) => ComposerCheck::Draft,
+            None => ComposerCheck::Unknown,
+        }
     }
 
     /// Reject unsafe restart arguments before attaching to a live process.
@@ -352,6 +419,25 @@ pub struct Compact {
 /// and its status bar
 pub(crate) fn near_bottom(lines: &[String], text: &str) -> bool {
     lines.iter().rev().filter(|l| !l.trim().is_empty()).take(8).any(|l| l.contains(text))
+}
+
+/// Strip CSI ANSI escape sequences from a single line.
+pub(crate) fn strip_ansi(line: &str) -> String {
+    let mut out = String::new();
+    let mut cs = line.chars().peekable();
+    while let Some(c) = cs.next() {
+        if c == '\x1b' && cs.peek() == Some(&'[') {
+            cs.next();
+            for d in cs.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What the conversation record says about the turn that just ended ([`Agent::turn_record`])

@@ -1,5 +1,5 @@
 //! The inbox: passing messages between sessions. Each session has an `inbox/<id>.jsonl`, one message per line, append
-//! only; which ones were delivered is recorded next to it in `<id>.state`.
+//! only; SQLite inbox_heads commits receipts. `<id>.state` guards against rollback.
 //!
 //! Who puts things in: `aca msg` (people, agents, scripts), and a worker's own hooks — when it finishes a turn, errors,
 //! exits or waits for a confirmation, it leaves a notice for the session that delegated it (`parent`) ([`notify`]).
@@ -38,14 +38,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agent::{self, Agent, Delivery};
+use crate::agent::{self, Agent, ComposerCheck, Delivery, QueueMode, QueuePreflight};
 use crate::config::Config;
 use crate::i18n::Tr;
 use crate::paths::{self, Res};
 use crate::runtime::{self, Run, UserWords, clip};
 use crate::schedule::Due;
 pub use crate::screen::draft;
-use crate::screen::plain;
 use crate::status::{self, State};
 use crate::store::{Session, Store};
 use crate::backend;
@@ -83,6 +82,16 @@ pub struct Msg {
     pub target_thread: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub target_launch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_target: Option<TypeTarget>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub enum TypeTarget {
+    Conversation(String),
+    // Ordinary mail before the first conversation may only reach that same blank pane.
+    BlankPane(String, u32),
+    Unbound,
 }
 
 impl Msg {
@@ -111,6 +120,10 @@ struct Ledger {
     unconfirmed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     batches: Vec<QueueBatch>,
+    // Pre-emit reservation written before external side effects; always treated as Pending
+    // until atomically promoted into `unconfirmed` (or cleared by the next locked writer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    preparing_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -143,6 +156,44 @@ impl Stage {
             Stage::Got => t!("已送达", "delivered"),
         }
     }
+}
+
+/// One sanitized delivery lifecycle event linked by `msg_id` and `attempt_id`.
+/// Never persists message text, raw stderr, screen contents, paths, or credentials.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DeliveryDiag {
+    pub ts: u64,
+    pub msg_id: String,
+    pub attempt_id: String,
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub phase: String,
+    pub outcome: String,
+    pub effect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+}
+
+/// Read-only per-message diagnostic timeline (never includes message body text).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MessageDiag {
+    pub message_id: String,
+    pub session: String,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_thread: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<DeliveryDiag>,
+    pub events: Vec<DeliveryDiag>,
 }
 
 /// The result of one delivery attempt
@@ -191,6 +242,8 @@ pub(crate) const TYPING_SECS: u64 = 15;
 const BELL_CHECK_SECS: u64 = 10;
 /// When typing can't deliver (you're typing, there's a draft), look again after this long
 const RETRY_SECS: u64 = 20;
+/// Bounded guard window after a typed `Key::Enter` while waiting for the agent TUI to redraw or emit its first hook.
+const TYPE_INFLIGHT_GUARD_MS: u64 = 5_000;
 
 fn file(id: &str) -> PathBuf {
     paths::inbox_dir().join(format!("{id}.jsonl"))
@@ -198,6 +251,136 @@ fn file(id: &str) -> PathBuf {
 
 fn ledger_file(id: &str) -> PathBuf {
     paths::inbox_dir().join(format!("{id}.state"))
+}
+
+/// Sentinel `msg_id` for session-level diagnostics (e.g. `bell/take_failed` when inbox storage cannot be read).
+pub const SESSION_DIAG_ID: &str = "__session__";
+
+fn diag_file(id: &str) -> PathBuf {
+    paths::inbox_dir().join(format!("{id}.diag.jsonl"))
+}
+
+fn diag_lock_file(id: &str) -> PathBuf {
+    paths::inbox_dir().join(format!("{id}.diag.lock"))
+}
+
+const DIAG_LOCK_TIMEOUT: Duration = Duration::from_millis(40);
+const REMOVE_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+const DIAG_LOCK_RETRY_STEP: Duration = Duration::from_millis(5);
+
+#[cfg(unix)]
+fn open_regular_write_nonblocking(path: &std::path::Path, create: bool, append: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(create)
+        .append(append)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    Ok(f)
+}
+
+#[cfg(not(unix))]
+fn open_regular_write_nonblocking(path: &std::path::Path, create: bool, append: bool) -> std::io::Result<std::fs::File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    let f = std::fs::OpenOptions::new().write(true).create(create).append(append).open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    Ok(f)
+}
+
+#[cfg(unix)]
+fn read_regular_nonblocking(path: &std::path::Path) -> Res<Option<String>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(mail_error(e)),
+    };
+    let meta = f.metadata().map_err(mail_error)?;
+    if !meta.file_type().is_file() {
+        return Err(mail_error("target is not a regular file"));
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(mail_error)?;
+    Ok(Some(text))
+}
+
+#[cfg(not(unix))]
+fn read_regular_nonblocking(path: &std::path::Path) -> Res<Option<String>> {
+    read(path.to_path_buf())
+}
+
+fn try_lock_path_bounded(path: &std::path::Path, timeout: Duration) -> Res<Option<std::fs::File>> {
+    std::fs::create_dir_all(paths::inbox_dir()).map_err(mail_error)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let f = open_regular_write_nonblocking(path, true, true).map_err(mail_error)?;
+        match f.try_lock() {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let fd_meta = f.metadata().map_err(mail_error)?;
+                    match std::fs::symlink_metadata(path) {
+                        Ok(cur) if cur.file_type().is_file() && cur.dev() == fd_meta.dev() && cur.ino() == fd_meta.ino() => {
+                            return Ok(Some(f));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        Ok(_) | Err(_) => {
+                            drop(f);
+                            if Instant::now() >= deadline {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                return Ok(Some(f));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                drop(f);
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Ok(None);
+                };
+                if rem.is_zero() {
+                    return Ok(None);
+                }
+                std::thread::sleep(DIAG_LOCK_RETRY_STEP.min(rem));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(mail_error(e)),
+        }
+    }
+}
+
+/// Independent bounded non-blocking leaf lock for `<id>.diag.jsonl` (`<id>.diag.lock`), serializing `record_diag`
+/// and `prune_diag` without ever blocking the data plane beyond [`DIAG_LOCK_TIMEOUT`] (<= 40ms) or deadlocking
+/// against the mailbox lock `<id>.lock`.
+/// Lock ordering: `shift_lock` -> `lock(id)` -> `try_diag_lock(id)`. Readers (`read_diag`, `diagnostics`) remain lock-free.
+fn try_diag_lock(id: &str) -> Res<Option<std::fs::File>> {
+    try_lock_path_bounded(&diag_lock_file(id), DIAG_LOCK_TIMEOUT)
+}
+
+fn session_or_inbox_alive(id: &str) -> bool {
+    if file(id).exists() || ledger_file(id).exists() || paths::run_file(id).exists() {
+        return true;
+    }
+    if !paths::db().exists() {
+        return true;
+    }
+    Store::open().ok().and_then(|st| st.raw_get_exact(id).ok().flatten()).is_some()
 }
 
 pub fn bell(id: &str) -> PathBuf {
@@ -231,22 +414,344 @@ pub fn all(id: &str) -> Res<Vec<Msg>> {
     read(file(id))?.unwrap_or_default().lines().map(|line| serde_json::from_str(line).map_err(mail_error)).collect()
 }
 
-fn ledger(id: &str) -> Res<Ledger> {
-    let file = ledger_file(id);
-    let state = read(file.clone())?;
-    let marker = read(file.with_extension("receipts"))?;
-    let head = Store::open()?.receipt_head(id)?;
-    match (head.as_deref(), marker.as_deref()) {
-        (Some(body), Some("2")) if state.as_deref() == Some(body) => {}
-        // Legacy installations wrote "1" or no marker. Upgrade at the next locked save.
-        (None, None) => {}
-        (None, Some("1")) if state.is_some() => {}
-        _ => return Err(mail_error("delivery ledger missing or stale, restore the committed snapshot")),
+fn try_record_diag(id: &str, entries: &[DeliveryDiag]) -> Res<()> {
+    if entries.is_empty() {
+        return Ok(());
     }
-    let Some(text) = state else { return Ok(Ledger::default()) };
+    if !session_or_inbox_alive(id) {
+        return Err(t!("会话或收件箱已移除,跳过诊断写入", "session or inbox removed; diagnostic write skipped").into());
+    }
+    let Some(_dl) = try_diag_lock(id)? else {
+        return Err(t!("诊断锁繁忙,跳过写入", "diagnostic lock busy; skipped").into());
+    };
+    if !session_or_inbox_alive(id) {
+        let _ = std::fs::remove_file(diag_file(id));
+        let _ = std::fs::remove_file(diag_lock_file(id));
+        return Err(t!("会话或收件箱已移除,跳过诊断写入", "session or inbox removed; diagnostic write skipped").into());
+    }
+    let mut buf = Vec::new();
+    for entry in entries {
+        serde_json::to_writer(&mut buf, entry).map_err(mail_error)?;
+        buf.push(b'\n');
+    }
+    if buf.is_empty() {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut f = open_regular_write_nonblocking(&diag_file(id), true, true).map_err(mail_error)?;
+    f.write_all(&buf).map_err(mail_error)?;
+    Ok(())
+}
+
+fn record_diag(id: &str, entries: &[DeliveryDiag]) {
+    let _ = try_record_diag(id, entries);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_record_batch_diag(
+    session_id: &str,
+    msg_ids: &[String],
+    attempt_id: &str,
+    channel: &str,
+    mode: Option<&str>,
+    phase: &str,
+    outcome: &str,
+    effect: &str,
+    error_class: Option<&str>,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    thread: Option<&str>,
+) -> Res<()> {
+    if msg_ids.is_empty() {
+        return Ok(());
+    }
+    let ts = paths::now_ms();
+    let batch_size = Some(msg_ids.len());
+    let entries: Vec<DeliveryDiag> = msg_ids
+        .iter()
+        .map(|msg_id| DeliveryDiag {
+            ts,
+            msg_id: msg_id.clone(),
+            attempt_id: attempt_id.to_string(),
+            channel: channel.to_string(),
+            mode: mode.map(str::to_string),
+            phase: phase.to_string(),
+            outcome: outcome.to_string(),
+            effect: effect.to_string(),
+            error_class: error_class.map(str::to_string),
+            exit_code,
+            signal,
+            thread: thread.filter(|t| !t.is_empty()).map(str::to_string),
+            batch_size,
+        })
+        .collect();
+    try_record_diag(session_id, &entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_batch_diag(
+    session_id: &str,
+    msg_ids: &[String],
+    attempt_id: &str,
+    channel: &str,
+    mode: Option<&str>,
+    phase: &str,
+    outcome: &str,
+    effect: &str,
+    error_class: Option<&str>,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    thread: Option<&str>,
+) {
+    let _ = try_record_batch_diag(
+        session_id,
+        msg_ids,
+        attempt_id,
+        channel,
+        mode,
+        phase,
+        outcome,
+        effect,
+        error_class,
+        exit_code,
+        signal,
+        thread,
+    );
+}
+
+fn try_record_session_diag(
+    session_id: &str,
+    attempt_id: &str,
+    channel: &str,
+    phase: &str,
+    outcome: &str,
+    effect: &str,
+    error_class: Option<&str>,
+) -> Res<()> {
+    let entry = DeliveryDiag {
+        ts: paths::now_ms(),
+        msg_id: SESSION_DIAG_ID.to_string(),
+        attempt_id: attempt_id.to_string(),
+        channel: channel.to_string(),
+        mode: None,
+        phase: phase.to_string(),
+        outcome: outcome.to_string(),
+        effect: effect.to_string(),
+        error_class: error_class.map(str::to_string),
+        exit_code: None,
+        signal: None,
+        thread: None,
+        batch_size: None,
+    };
+    try_record_diag(session_id, &[entry])
+}
+
+/// Strictly read-only non-blocking diagnostic log reader (skips empty or truncated lines).
+pub fn read_diag(id: &str) -> Res<Vec<DeliveryDiag>> {
+    let Some(text) = read_regular_nonblocking(&diag_file(id))? else { return Ok(vec![]) };
+    Ok(text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str::<DeliveryDiag>(l).ok()).collect())
+}
+
+/// Latest sanitized delivery record per message id (strictly read-only).
+pub fn latest_diag_map(id: &str) -> std::collections::HashMap<String, DeliveryDiag> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(entries) = read_diag(id) {
+        for e in entries {
+            map.insert(e.msg_id.clone(), e);
+        }
+    }
+    map
+}
+
+fn stage_str(st: Stage) -> &'static str {
+    match st {
+        Stage::Scheduled => "scheduled",
+        Stage::Pending => "pending",
+        Stage::Unconfirmed => "unconfirmed",
+        Stage::Queued => "queued",
+        Stage::Got => "got",
+    }
+}
+
+/// Read-only per-message diagnostic timeline. Never triggers delivery, retries, locks, or read receipts.
+pub fn diagnostics(id: &str, msg_id: Option<&str>) -> Res<Vec<MessageDiag>> {
+    let events = read_diag(id)?;
+    let mut storage_error = false;
+    let items = match list(id) {
+        Ok(items) => items,
+        Err(e) => {
+            if events.is_empty() {
+                return Err(e);
+            }
+            storage_error = true;
+            Vec::new()
+        }
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: std::collections::HashMap<String, Vec<DeliveryDiag>> = std::collections::HashMap::new();
+    for ev in events {
+        if msg_id.is_some_and(|want| want != ev.msg_id) {
+            continue;
+        }
+        grouped
+            .entry(ev.msg_id.clone())
+            .or_insert_with(|| {
+                order.push(ev.msg_id.clone());
+                Vec::new()
+            })
+            .push(ev);
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (m, st) in items {
+        if msg_id.is_some_and(|want| want != m.id) {
+            continue;
+        }
+        seen.insert(m.id.clone());
+        let evs = grouped.remove(&m.id).unwrap_or_default();
+        let latest = evs.last().cloned();
+        out.push(MessageDiag {
+            message_id: m.id,
+            session: id.to_string(),
+            stage: stage_str(st).to_string(),
+            target_thread: m.target_thread,
+            latest,
+            events: evs,
+        });
+    }
+    if msg_id.is_none_or(|want| want == SESSION_DIAG_ID)
+        && let Some(evs) = grouped.remove(SESSION_DIAG_ID)
+    {
+        seen.insert(SESSION_DIAG_ID.to_string());
+        let latest = evs.last().cloned();
+        out.push(MessageDiag {
+            message_id: SESSION_DIAG_ID.to_string(),
+            session: id.to_string(),
+            stage: "session".to_string(),
+            target_thread: String::new(),
+            latest,
+            events: evs,
+        });
+    }
+    let missing_stage = if storage_error { "storage_error" } else { "pruned" };
+    if let Some(want) = msg_id {
+        if !seen.contains(want)
+            && let Some(evs) = grouped.remove(want)
+        {
+            let latest = evs.last().cloned();
+            let thread = evs.iter().rev().find_map(|e| e.thread.clone()).unwrap_or_default();
+            out.push(MessageDiag {
+                message_id: want.to_string(),
+                session: id.to_string(),
+                stage: missing_stage.to_string(),
+                target_thread: thread,
+                latest,
+                events: evs,
+            });
+        }
+    } else if storage_error {
+        for mid in order {
+            if !seen.contains(&mid)
+                && let Some(evs) = grouped.remove(&mid)
+            {
+                seen.insert(mid.clone());
+                let latest = evs.last().cloned();
+                let thread = evs.iter().rev().find_map(|e| e.thread.clone()).unwrap_or_default();
+                out.push(MessageDiag {
+                    message_id: mid,
+                    session: id.to_string(),
+                    stage: "storage_error".to_string(),
+                    target_thread: thread,
+                    latest,
+                    events: evs,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Group-ACL-scoped read-only diagnostic timeline for `target`.
+pub fn diagnostics_for(store: &Store, target: &Session, msg_id: Option<&str>) -> Res<Vec<MessageDiag>> {
+    if store.is_owner() {
+        return diagnostics(&target.id, msg_id);
+    }
+    let items = list_for(store, target)?;
+    let events = read_diag(&target.id).unwrap_or_default();
+    let mut grouped: std::collections::HashMap<String, Vec<DeliveryDiag>> = std::collections::HashMap::new();
+    for ev in events {
+        if msg_id.is_some_and(|want| want != ev.msg_id) {
+            continue;
+        }
+        grouped.entry(ev.msg_id.clone()).or_default().push(ev);
+    }
+    let mut out = Vec::new();
+    for (m, st) in items {
+        if msg_id.is_some_and(|want| want != m.id) {
+            continue;
+        }
+        let evs = grouped.remove(&m.id).unwrap_or_default();
+        let latest = evs.last().cloned();
+        out.push(MessageDiag {
+            message_id: m.id,
+            session: target.id.clone(),
+            stage: stage_str(st).to_string(),
+            target_thread: m.target_thread,
+            latest,
+            events: evs,
+        });
+    }
+    Ok(out)
+}
+
+// While replacing a mirror, name the only two SQLite snapshots it may
+// correspond to. Never infer delivery from the candidate or from file order.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preparing {
+    before: [u8; 32],
+    after: [u8; 32],
+}
+
+fn receipt_snapshot(store: &Store, id: &str) -> Res<(Option<String>, bool)> {
+    let file = ledger_file(id);
+    for _ in 0..4 {
+        let head = store.receipt_head(id)?;
+        let state = read(file.clone())?;
+        let marker = read(file.with_extension("receipts"))?;
+        match (head.as_deref(), marker.as_deref(), state.as_deref()) {
+            (Some(body), Some("2"), Some(mirror)) => {
+                if body == mirror
+                    || serde_json::from_str::<Preparing>(mirror).is_ok_and(|p| {
+                        let digest = digest_bytes(body);
+                        digest == p.before || digest == p.after
+                    })
+                {
+                    return Ok((head, true));
+                }
+            }
+            (old, Some("importing"), Some(original)) if old.is_none_or(|body| body == original) => return Ok((state, false)),
+            (None, None, _) | (None, Some("1"), Some(_)) => return Ok((state, false)),
+            _ => {}
+        }
+        if store.receipt_head(id)? == head && state == read(file.clone())? && marker == read(file.with_extension("receipts"))? {
+            return Err(mail_error("delivery ledger missing or stale, restore the committed snapshot"));
+        }
+    }
+    Err(mail_error("delivery ledger busy"))
+}
+
+fn ledger(id: &str) -> Res<Ledger> {
+    let Some(text) = receipt_snapshot(&Store::open()?, id)?.0 else { return Ok(Ledger::default()) };
     let ledger: Ledger = serde_json::from_str(&text).map_err(mail_error)?;
     let mut seen = std::collections::HashSet::new();
-    if ledger.got.iter().chain(&ledger.queued).chain(&ledger.unconfirmed).any(|id| id.is_empty() || !seen.insert(id))
+    if ledger
+        .got
+        .iter()
+        .chain(&ledger.queued)
+        .chain(&ledger.unconfirmed)
+        .chain(&ledger.preparing_ids)
+        .any(|id| id.is_empty() || !seen.insert(id))
         || ledger.batches.iter().any(|batch| {
             batch.thread.is_empty()
                 || batch.ids.is_empty()
@@ -258,23 +763,86 @@ fn ledger(id: &str) -> Res<Ledger> {
     Ok(ledger)
 }
 
-// Hold the mailbox lock. No output, event or external operation until both copies commit.
-// An interrupted write leaves a detectable mismatch, never an automatic replay.
-fn save(id: &str, l: &Ledger) -> Res<()> {
-    let state = ledger_file(id);
-    let body = serde_json::to_string(l).map_err(mail_error)?;
+fn clear_preparing(id: &str) -> Res<()> {
+    let mut l = ledger(id)?;
+    if l.preparing_ids.is_empty() {
+        return Ok(());
+    }
+    l.preparing_ids.clear();
+    save(id, &l)
+}
+
+const ACL_REVOKED_ERR: &str = "delivery acl revoked";
+
+fn is_acl_revoked(err: &str) -> bool {
+    err == ACL_REVOKED_ERR
+}
+
+fn verify_batch_acl(store: &Store, expected_target: &Session, expected_parent: Option<&str>, msgs: &[Msg]) -> Res<()> {
+    let Some(latest) = store.raw_get_exact(&expected_target.id)? else {
+        return Err(ACL_REVOKED_ERR.into());
+    };
+    if latest.id != expected_target.id
+        || latest.created != expected_target.created
+        || latest.tool != expected_target.tool
+        || latest.history != 0
+        || latest.archived != 0
+    {
+        return Err(ACL_REVOKED_ERR.into());
+    }
+    let policy = store.visibility_policy()?;
+    if !msgs.iter().all(|m| is_deliverable(store, &policy, &latest, m)) {
+        return Err(ACL_REVOKED_ERR.into());
+    }
+    if let Some(parent) = expected_parent
+        && visible_parent(store, &latest) != parent
+    {
+        return Err(ACL_REVOKED_ERR.into());
+    }
+    Ok(())
+}
+
+fn verify_batch_acl_fresh(expected_target: &Session, expected_parent: Option<&str>, msgs: &[Msg]) -> Res<()> {
     let store = Store::open()?;
-    let marker = state.with_extension("receipts");
-    if read(marker.clone())?.as_deref() != Some("2") {
-        let original = read(state.clone())?.unwrap_or_else(|| r#"{"got":[],"queued":[]}"#.to_string());
+    verify_batch_acl(&store, expected_target, expected_parent, msgs)
+}
+
+// Under the mailbox lock, reserve the transition before committing. A reader
+// (even one racing the writer) uses only SQLite while this reservation exists.
+// On either side of a crash the next save can replace it directly.
+fn save(id: &str, l: &Ledger) -> Res<()> {
+    save_checked(id, l, |_| Ok(()))
+}
+
+fn save_checked<F>(id: &str, l: &Ledger, check: F) -> Res<()>
+where
+    F: FnOnce(&Store) -> Res<()>,
+{
+    let state = ledger_file(id);
+    let store = Store::open()?;
+    let (snapshot, installed) = receipt_snapshot(&store, id)?;
+    let original = snapshot.unwrap_or_else(|| r#"{"got":[],"queued":[]}"#.to_string());
+    if !installed {
+        let marker = state.with_extension("receipts");
         if !state.exists() {
             paths::write_atomic(&state, &original).map_err(mail_error)?;
         }
-        store.save_receipt_head(id, &original)?;
+        paths::write_atomic(&marker, "importing").map_err(mail_error)?;
+        if store.receipt_head(id)?.is_none() {
+            store.save_receipt_head(id, None, &original)?;
+        }
         paths::write_atomic(&marker, "2").map_err(mail_error)?;
     }
-    paths::write_atomic(&state, &body).map_err(mail_error)?;
-    store.save_receipt_head(id, &body)
+    let body = serde_json::to_string(l).map_err(mail_error)?;
+    let intent = Preparing { before: digest_bytes(&original), after: digest_bytes(&body) };
+    paths::write_atomic(&state, &serde_json::to_string(&intent).map_err(mail_error)?).map_err(mail_error)?;
+    let committed = store.save_receipt_head_checked(id, Some(&original), &body, check);
+    if let Ok(Some(current)) = store.receipt_head(id)
+        && (current == original || current == body)
+    {
+        let _ = paths::write_atomic(&state, &current);
+    }
+    committed
 }
 
 fn stage(l: &Ledger, m: &Msg) -> Stage {
@@ -373,17 +941,62 @@ fn local_pending(id: &str) -> Res<Vec<Msg>> {
     if !matches!(agent::of(&crate::config::load(), &s)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
         return Ok(vec![]);
     }
-    eligible_with(&store, &s, None)
+    eligible_with(&store, &s, Target::Local)
 }
 
-fn eligible_with(store: &Store, s: &Session, queue: Option<&Run>) -> Res<Vec<Msg>> {
+fn current_conversation(s: &Session) -> String {
+    let r = runtime::load(&s.id);
+    if r.conv.is_empty() { s.conv.clone() } else { r.conv }
+}
+
+fn type_matches(m: &Msg, conv: &str, pane: &backend::Pane, first_conv: Option<&(String, u32, String)>) -> bool {
+    match &m.type_target {
+        Some(TypeTarget::Conversation(expected)) => !expected.is_empty() && expected == conv,
+        Some(TypeTarget::BlankPane(handle, pid)) => {
+            handle == &pane.pane
+                && *pid == pane.pid
+                && (conv.is_empty()
+                    || first_conv.is_some_and(|(fp, fpid, fc)| fp == handle && *fpid == *pid && !fc.is_empty() && fc == conv))
+        }
+        _ => false,
+    }
+}
+
+fn type_batch_current(s: &Session, pane: &backend::Pane, msgs: &[Msg]) -> bool {
+    let Ok(Some(latest)) = Store::open().and_then(|db| db.raw_get_exact(&s.id)) else { return false };
+    let r = runtime::load(&latest.id);
+    let conv = if r.conv.is_empty() { latest.conv.as_str() } else { r.conv.as_str() };
+    latest.id == s.id
+        && latest.created == s.created
+        && latest.tool == s.tool
+        && latest.history == 0
+        && latest.archived == 0
+        && backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid)
+        && msgs.iter().all(|m| type_matches(m, conv, pane, r.type_first_conv.as_ref()))
+}
+
+enum Target<'a> {
+    Local,
+    Queue(&'a Run),
+    Agy(&'a backend::Pane, String, Option<(String, u32, String)>),
+}
+
+fn eligible_with(store: &Store, s: &Session, target: Target<'_>) -> Res<Vec<Msg>> {
     let mut mail = pending_deliverable(store, s)?;
     mail.retain(|m| {
+        let local = m.target_thread.is_empty() && m.target_launch.is_empty();
         m.to == s.id
-            && match queue {
-                None => m.target_thread.is_empty() && m.target_launch.is_empty(),
-                Some(r) if !m.target_thread.is_empty() => m.target_thread == r.conv,
-                Some(r) => !m.target_launch.is_empty() && m.target_launch == r.queue_launch && r.queue_first_thread == r.conv,
+            && match &target {
+                Target::Local => local && m.type_target.is_none(),
+                Target::Agy(pane, conv, first_conv) => local && type_matches(m, conv, pane, first_conv.as_ref()),
+                Target::Queue(r) => {
+                    m.type_target.is_none()
+                        && if !m.target_thread.is_empty() {
+                            m.target_thread == r.conv
+                        } else {
+                            !m.target_launch.is_empty() && m.target_launch == r.queue_launch && r.queue_first_thread == r.conv
+                        }
+                }
             }
     });
     Ok(mail)
@@ -567,28 +1180,102 @@ fn tidy(id: &str, msgs: Vec<Msg>) -> Res<()> {
     paths::write_atomic(&file(id), &text).map_err(mail_error)?;
     l.got.retain(|x| kept.iter().any(|m| &m.id == x));
     l.queued.retain(|x| kept.iter().any(|m| &m.id == x));
+    l.preparing_ids.clear();
     // The message file is committed. A failed prune only leaves stale ids. Reporting a failed
     // post here would cause the sender to retry a message already in the inbox.
     if let Err(e) = save(id, &l) {
         eprintln!("{e}");
     }
+    prune_diag(id, &kept);
     Ok(())
+}
+
+fn prune_diag(id: &str, kept: &[Msg]) {
+    let Ok(Some(_dl)) = try_diag_lock(id) else { return };
+    let Ok(entries) = read_diag(id) else { return };
+    if entries.len() <= 2000 {
+        return;
+    }
+    let kept_ids: std::collections::HashSet<&str> = kept.iter().map(|m| m.id.as_str()).collect();
+    let keep_tail_from = entries.len().saturating_sub(500);
+    let mut text = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        if (i >= keep_tail_from || kept_ids.contains(e.msg_id.as_str()))
+            && let Ok(line) = serde_json::to_string(e)
+        {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    let _ = paths::write_atomic(&diag_file(id), &text);
+}
+
+fn record_receipt_diag(
+    id: &str,
+    fresh: &[String],
+    was_unconfirmed: &std::collections::HashSet<String>,
+    threads: &std::collections::HashMap<String, String>,
+    how: &str,
+) {
+    if fresh.is_empty() || !matches!(how, "queue" | "bell" | "handoff") {
+        return;
+    }
+    let ts = paths::now_ms();
+    let attempt_id = format!("r{}", paths::short_id());
+    let batch_size = Some(fresh.len());
+    let entries: Vec<DeliveryDiag> = fresh
+        .iter()
+        .map(|mid| DeliveryDiag {
+            ts,
+            msg_id: mid.clone(),
+            attempt_id: attempt_id.clone(),
+            channel: how.into(),
+            mode: None,
+            phase: if was_unconfirmed.contains(mid) { "late_receipt".into() } else { "receipt".into() },
+            outcome: "ok".into(),
+            effect: "received".into(),
+            error_class: None,
+            exit_code: None,
+            signal: None,
+            thread: threads.get(mid).cloned(),
+            batch_size,
+        })
+        .collect();
+    record_diag(id, &entries);
 }
 
 /// Marks as delivered (call under the lock), emitting a `message.delivered` for each; already marked ones aren't emitted
 /// again
 fn mark_locked(id: &str, ids: &[String], how: &str) -> Res<()> {
+    mark_locked_commit(id, ids, how, |_| Ok(()))
+}
+
+fn mark_locked_checked(target: &Session, expected_parent: Option<&str>, msgs: &[Msg], how: &str) -> Res<()> {
+    let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+    mark_locked_commit(&target.id, &ids, how, |tx_store| verify_batch_acl(tx_store, target, expected_parent, msgs))
+}
+
+fn mark_locked_commit<F>(id: &str, ids: &[String], how: &str, check: F) -> Res<()>
+where
+    F: FnOnce(&Store) -> Res<()>,
+{
     let mut l = ledger(id)?;
-    let fresh: Vec<&String> = ids.iter().filter(|x| !l.got.contains(x)).collect();
+    let fresh: Vec<String> = ids.iter().filter(|x| !l.got.contains(x)).cloned().collect();
     if fresh.is_empty() {
         return Ok(());
     }
-    l.got.extend(fresh.iter().map(|x| x.to_string()));
+    let was_unconfirmed: std::collections::HashSet<String> =
+        fresh.iter().filter(|x| l.unconfirmed.contains(x)).cloned().collect();
+    let threads: std::collections::HashMap<String, String> =
+        l.batches.iter().flat_map(|b| b.ids.iter().map(|mid| (mid.clone(), b.thread.clone()))).collect();
+    l.got.extend(fresh.iter().cloned());
     l.unconfirmed.retain(|x| !ids.contains(x));
     l.queued.retain(|x| !ids.contains(x));
+    l.preparing_ids.clear();
     l.batches.retain(|b| !b.ids.iter().any(|x| ids.contains(x)));
-    save(id, &l)?;
-    for x in fresh {
+    save_checked(id, &l, check)?;
+    record_receipt_diag(id, &fresh, &was_unconfirmed, &threads, how);
+    for x in &fresh {
         event::emit("message.delivered", id, json!({ "id": x, "how": how }));
     }
     Ok(())
@@ -596,45 +1283,134 @@ fn mark_locked(id: &str, ids: &[String], how: &str) -> Res<()> {
 
 pub fn mark(id: &str, ids: &[String], how: &str) -> Res<()> {
     let _l = lock(id)?;
-    let pending = local_pending(id)?;
-    let matching: Vec<_> = pending.into_iter().filter(|m| ids.contains(&m.id)).map(|m| m.id).collect();
-    mark_locked(id, &matching, how)
+    for attempt in 0..2 {
+        let store = Store::open()?;
+        let Some(me) = store.raw_get_exact(id)? else {
+            return Err(tr!("没有会话 {id}", "no session {id}"));
+        };
+        if me.history != 0 || me.archived != 0 {
+            return Ok(());
+        }
+        if !matches!(agent::of(&crate::config::load(), &me)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
+            return Ok(());
+        }
+        let matching: Vec<_> = eligible_with(&store, &me, Target::Local)?.into_iter().filter(|m| ids.contains(&m.id)).collect();
+        if matching.is_empty() {
+            return Ok(());
+        }
+        match mark_locked_checked(&me, None, &matching, how) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_acl_revoked(&e) && attempt == 0 => continue,
+            Err(e) if is_acl_revoked(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
-/// The doorbell rang: take every undelivered one out and mark them delivered. Only taken if there's one to wake for; if
-/// there are only non-waking ones, leave them to be carried along next time
+/// The doorbell rang: take every undelivered one out and mark them delivered in a single phase (no post-got rollback).
+/// Only taken if there's one to wake for; if there are only non-waking ones, leave them to be carried along next time
 pub fn take(id: &str) -> Res<Vec<Msg>> {
     let _l = lock(id)?;
-    if runtime::load(id).opening_mail.is_some() {
-        return Ok(vec![]);
+    for attempt in 0..2 {
+        if runtime::load(id).opening_mail.is_some() {
+            return Ok(vec![]);
+        }
+        let store = Store::open()?;
+        let Some(me) = store.raw_get_exact(id)? else {
+            return Err(tr!("没有会话 {id}", "no session {id}"));
+        };
+        if me.history != 0 || me.archived != 0 {
+            return Ok(vec![]);
+        }
+        if !matches!(agent::of(&crate::config::load(), &me)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
+            return Ok(vec![]);
+        }
+        let p = eligible_with(&store, &me, Target::Local)?;
+        if !p.iter().any(|m| m.wake) {
+            return Ok(vec![]);
+        }
+        let parent = visible_parent(&store, &me);
+        let ids: Vec<String> = p.iter().map(|m| m.id.clone()).collect();
+        match mark_locked_commit(&me.id, &ids, "bell", |tx_store| {
+            verify_batch_acl(tx_store, &me, Some(&parent), &p)
+        }) {
+            Ok(()) => return Ok(p),
+            Err(e) if is_acl_revoked(&e) => {
+                let attempt_id = format!("r{}", paths::short_id());
+                record_batch_diag(
+                    &me.id,
+                    &ids,
+                    &attempt_id,
+                    "bell",
+                    None,
+                    "rolled_back",
+                    "held",
+                    "none",
+                    Some("acl_revoked"),
+                    None,
+                    None,
+                    None,
+                );
+                if attempt == 0 {
+                    continue;
+                }
+                return Ok(vec![]);
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let p = local_pending(id)?;
-    if !p.iter().any(|m| m.wake) {
-        return Ok(vec![]);
-    }
-    mark_locked(id, &p.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), "bell")?;
-    Ok(p)
+    Ok(vec![])
 }
 
-fn queue_digest(input: &str) -> [u8; 32] {
+fn digest_bytes(input: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(input.as_bytes()).into()
 }
 
-/// Reserve before spawning. A crash, timeout or non-zero exit cannot prove non-delivery.
-fn reserve_queue(id: &str, thread: &str, msgs: &[Msg], input: &str) -> Res<(Vec<String>, String)> {
-    let mut l = ledger(id)?;
+/// Record a recoverable pre-emit reservation (`preparing_ids`, treated as `Pending`) while verifying target session,
+/// batch ACL, and `visible_parent` inside SQLite's write tx.
+fn reserve_queue_prepare(target: &Session, expected_parent: &str, msgs: &[Msg]) -> Res<Vec<String>> {
+    let mut l = ledger(&target.id)?;
+    let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
+    l.preparing_ids = ids.clone();
+    save_checked(&target.id, &l, |tx_store| verify_batch_acl(tx_store, target, Some(expected_parent), msgs))?;
+    Ok(ids)
+}
+
+/// Atomically promote a prepared queue batch into `unconfirmed` + `batches` right at the output boundary
+/// (immediately before releasing `_mail` and spawning `enqueue`), verifying target session, batch ACL, and
+/// `visible_parent` inside SQLite's `BEGIN IMMEDIATE` write tx.
+fn promote_queue_checked(
+    target: &Session,
+    expected_parent: &str,
+    thread: &str,
+    msgs: &[Msg],
+    input: &str,
+) -> Res<(Vec<String>, String)> {
+    let mut l = ledger(&target.id)?;
     let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
     let tag = format!("[aca queue {} {}]", paths::uuid4(), ids.join(","));
     let wire = format!("{input}\n{tag}");
-    l.unconfirmed.extend(ids.iter().cloned());
-    l.batches.push(QueueBatch { thread: thread.into(), ids: ids.clone(), tag, digest: queue_digest(&wire) });
-    save(id, &l)?;
+    l.preparing_ids.clear();
+    for id in &ids {
+        if !l.unconfirmed.contains(id) {
+            l.unconfirmed.push(id.clone());
+        }
+    }
+    l.batches.push(QueueBatch { thread: thread.into(), ids: ids.clone(), tag, digest: digest_bytes(&wire) });
+    save_checked(&target.id, &l, |tx_store| verify_batch_acl(tx_store, target, Some(expected_parent), msgs))?;
     Ok((ids, wire))
 }
 
 fn queued(id: &str, ids: &[String]) -> Res<Sent> {
+    if !session_or_inbox_alive(id) {
+        return Ok(Sent::Unconfirmed);
+    }
     let _mail = lock(id)?;
+    if !session_or_inbox_alive(id) {
+        return Ok(Sent::Unconfirmed);
+    }
     let mut l = ledger(id)?;
     if ids.iter().all(|x| l.got.contains(x)) {
         return Ok(Sent::Delivered);
@@ -642,6 +1418,7 @@ fn queued(id: &str, ids: &[String]) -> Res<Sent> {
     if !l.batches.iter().any(|b| b.ids == ids) {
         return Ok(Sent::Unconfirmed);
     }
+    l.preparing_ids.clear();
     l.unconfirmed.retain(|x| !ids.contains(x));
     l.queued.extend(ids.iter().filter(|x| !l.got.contains(x)).cloned());
     save(id, &l)?;
@@ -652,8 +1429,29 @@ pub fn remove(id: &str) {
     if let Ok(store) = Store::open() {
         let _ = store.forget_receipts(id);
     }
-    for ext in ["jsonl", "state", "receipts", "bell", "lock", "shift"] {
-        let _ = std::fs::remove_file(paths::inbox_dir().join(format!("{id}.{ext}")));
+    // Bounded serialization with mailbox and diagnostic locks before unlinking data files,
+    // then unlink the lock files while still holding them (combined with inode check in `try_lock_path_bounded`
+    // and liveness check in `session_or_inbox_alive`) so concurrent or late writers never resurrect orphaned files.
+    // Never recursively delete unexpected non-empty directories (`remove_dir_all` is forbidden).
+    let remove_entry = |p: PathBuf| {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { return };
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            if let Err(e) = std::fs::remove_dir(&p) {
+                eprintln!("aca: preserving unexpected non-empty inbox directory {}: {e}", p.display());
+            }
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    };
+    let mail_lock_path = paths::inbox_dir().join(format!("{id}.lock"));
+    let _mail = try_lock_path_bounded(&mail_lock_path, REMOVE_LOCK_TIMEOUT).ok().flatten();
+    let _diag = try_lock_path_bounded(&diag_lock_file(id), REMOVE_LOCK_TIMEOUT).ok().flatten();
+    for ext in ["jsonl", "state", "receipts", "bell", "shift", "diag.jsonl"] {
+        remove_entry(paths::inbox_dir().join(format!("{id}.{ext}")));
+    }
+    remove_entry(kick_file(id));
+    for ext in ["diag.lock", "lock"] {
+        remove_entry(paths::inbox_dir().join(format!("{id}.{ext}")));
     }
 }
 
@@ -731,8 +1529,8 @@ fn render_as_input(msgs: &[Msg], now: u64, parent: &str) -> String {
 }
 
 /// Whether the session that delegated it gets a notice when this turn finishes (see [`render`])
-fn hears_done(cfg: &Config, s: &Session) -> bool {
-    !s.parent.is_empty() && wanted(&runtime::load(&s.id).notify, &cfg.inbox.notify, "done")
+fn hears_done_with(cfg: &Config, s: &Session, notify: &str) -> bool {
+    !s.parent.is_empty() && wanted(notify, &cfg.inbox.notify, "done")
 }
 
 fn bound(r: &Run, pane: &backend::Pane) -> bool {
@@ -778,7 +1576,7 @@ fn queued_in(id: &str, thread: Option<&str>, prompt: &str) -> Vec<String> {
         .find(|b| {
             b.thread == thread
                 && tag == Some(&b.tag)
-                && b.digest == queue_digest(prompt)
+                && b.digest == digest_bytes(prompt)
                 && b.ids.iter().all(|x| l.queued.contains(x) || l.unconfirmed.contains(x))
         })
         .map(|b| b.ids)
@@ -882,7 +1680,7 @@ pub fn notify(id: &str, ev: &str, cfg: &Config) {
     let Ok(Some(s)) = store.raw_get_exact(id) else { return };
     for mut msg in notices(&store, &s, &runtime::load(id), ev, short, cfg) {
         let Ok(Some(to)) = store.raw_get_exact(&msg.to) else { continue };
-        if bind_target(cfg, &to, &mut msg).is_err() {
+        if bind_target(&store, cfg, &to, &mut msg).is_err() {
             continue;
         }
         match post(msg) {
@@ -1043,33 +1841,56 @@ pub(crate) fn deliver_soon(id: &str) {
 /// - a compaction is left for after its turn ([`Run::compact_after`]) and it's still running or asking: its turn's end puts the
 ///   compaction on its way. Not running any more on the screen: looked at again once after [`RETRY_SECS`], as the turn's end may
 ///   be on its way; still the same then, it was interrupted (Esc reports nothing) and they go, its next turn's end compacts it
-fn held_for_compaction(cfg: &Config, s: &Session, agent: &dyn Agent, r: &Run, pane: Option<&backend::Pane>, retry: bool) -> Option<String> {
+fn held_for_compaction(
+    cfg: &Config,
+    s: &Session,
+    agent: &dyn Agent,
+    r: &Run,
+    pane: Option<&backend::Pane>,
+    retry: bool,
+    sandbox_ro: bool,
+) -> Option<String> {
     let now = paths::now();
     if let Some((why, until)) = crate::session::compaction_hold(r, now) {
-        let (before, _) = runtime::update(&s.id, |x| x.compact_wake = until);
-        if before.compact_wake != until {
-            later_at(&s.id, until);
+        if sandbox_ro {
+            let _ = later_via_host_tmux(&s.id, 0, &["--at", &until.to_string()]);
+        } else {
+            let (before, _) = runtime::update(&s.id, |x| x.compact_wake = until);
+            if before.compact_wake != until {
+                later_at(&s.id, until);
+            }
         }
         return Some(why.into());
     }
     let pane = pane?;
     agent.compact()?;
     if agent.compacting(&backend::capture(&pane.pane)) {
-        later(&s.id, RETRY_SECS, &["--retry"]);
+        if sandbox_ro {
+            let _ = later_via_host_tmux(&s.id, RETRY_SECS, &["--retry"]);
+        } else {
+            later(&s.id, RETRY_SECS, &["--retry"]);
+        }
         return Some(crate::session::HELD_COMPACTING.get().into());
     }
     r.compact_after.as_ref()?;
     let why = crate::session::HELD_AFTER_TURN.get();
+    let schedule_retry = || {
+        if sandbox_ro {
+            let _ = later_via_host_tmux(&s.id, RETRY_SECS, &["--retry"]);
+        } else {
+            later(&s.id, RETRY_SECS, &["--retry"]);
+        }
+    };
     match status::one(cfg, s, true).state {
         State::Running | State::Ask => {
             // Hooks never said a turn is running: its end won't be reported either, look again (as `wait_turn` does)
             if !retry && !matches!(r.status.as_str(), "running" | "waiting") {
-                later(&s.id, RETRY_SECS, &["--retry"]);
+                schedule_retry();
             }
             Some(why.into())
         }
         _ if !retry => {
-            later(&s.id, RETRY_SECS, &["--retry"]);
+            schedule_retry();
             Some(why.into())
         }
         _ => None,
@@ -1094,8 +1915,12 @@ pub(crate) fn connected_bell(cfg: &Config, s: &Session) -> bool {
 /// like running but no hook said a turn is running (just started and loading, the startup gates), that hook never comes:
 /// look again by itself after a while
 fn wait_turn(id: &str, retry: bool, why: &str) -> Res<Sent> {
+    wait_turn_after(id, retry, why, RETRY_SECS)
+}
+
+fn wait_turn_after(id: &str, retry: bool, why: &str, secs: u64) -> Res<Sent> {
     if !retry && !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
-        later(id, RETRY_SECS, &["--retry"]);
+        later(id, secs, &["--retry"]);
     }
     Ok(Sent::Held(why.into()))
 }
@@ -1105,31 +1930,231 @@ fn later_at(id: &str, at: u64) {
     later(id, 0, &["--at", &at.to_string()]);
 }
 
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn later_tmux_shell_cmd(exe: &str, id: &str, secs: u64, more: &[&str]) -> String {
+    later_tmux_shell_cmd_with_backend(exe, id, secs, more, backend::get().kind())
+}
+
+fn later_tmux_shell_cmd_with_backend(exe: &str, id: &str, secs: u64, more: &[&str], current_backend: &str) -> String {
+    let mut exports = vec![format!("ACA_BACKEND={}", sh_quote(current_backend))];
+    for k in ["ACA_HOME", "ACA_TMUX_SOCKET", "TMUX_TMPDIR", "ACA_LANG", "PATH"] {
+        if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
+            exports.push(format!("{k}={}", sh_quote(&v)));
+        }
+    }
+    let mut argv = vec![
+        sh_quote(exe),
+        sh_quote("inbox"),
+        sh_quote("deliver"),
+        sh_quote(id),
+        sh_quote("--after"),
+        sh_quote(&secs.to_string()),
+    ];
+    for a in more {
+        argv.push(sh_quote(a));
+    }
+    let mut cmd = String::from(
+        "unset ACA_SESSION_ID ACA_INSTANCE_TOKEN ACA_ATTEMPT_ID ACA_RUN_GEN ACA_ROUTER_SHIFT CODEX_SANDBOX SANDBOX_RUNTIME; ",
+    );
+    cmd.push_str("export ");
+    cmd.push_str(&exports.join(" "));
+    cmd.push_str("; exec ");
+    cmd.push_str(&argv.join(" "));
+    cmd.push_str(" </dev/null >/dev/null 2>&1");
+    cmd
+}
+
+/// Attempts to schedule a host-side delivery via `tmux run-shell -b` ONLY (never falls back to
+/// in-process `proc::detach`, which would be SIGKILLed when a `bwrap --as-pid-1` sandbox exits).
+fn later_via_host_tmux(id: &str, secs: u64, more: &[&str]) -> bool {
+    let allow_tmux_host = backend::get().kind() == "tmux"
+        && (!cfg!(test) || std::env::var("ACA_TMUX_SOCKET").is_ok_and(|s| !s.is_empty()));
+    if !allow_tmux_host {
+        return false;
+    }
+    let exe = agent::self_exe();
+    let shell_cmd = later_tmux_shell_cmd(&exe, id, secs, more);
+    backend::tmux::run(&["run-shell", "-b", &shell_cmd]).is_ok()
+}
+
 /// Delivers once in the background after `secs` seconds (`aca inbox deliver`): not waited for, so hooks and commands
-/// return at once
+/// return at once. On tmux, prefers `tmux run-shell -b` so timers launched from inside a `bwrap --as-pid-1` sandbox
+/// survive sandbox exit on the host tmux server, falling back to `proc::detach`.
 fn later(id: &str, secs: u64, more: &[&str]) {
+    if later_via_host_tmux(id, secs, more) {
+        return;
+    }
+    let exe = agent::self_exe();
     let _ = crate::proc::detach(
-        Command::new(agent::self_exe())
+        Command::new(exe)
             .args(["inbox", "deliver", id, "--after", &secs.to_string()])
             .args(more)
+            .env("ACA_BACKEND", backend::get().kind())
+            .env_remove("ACA_SESSION_ID")
+            .env_remove("ACA_INSTANCE_TOKEN")
+            .env_remove("ACA_ATTEMPT_ID")
+            .env_remove("ACA_RUN_GEN")
+            .env_remove("ACA_ROUTER_SHIFT")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     );
 }
 
-fn ring(id: &str) {
-    let _ = std::fs::create_dir_all(paths::inbox_dir());
-    // Changed in place, not replaced: with a new file, the side watching it might lose track
-    let _ = std::fs::write(bell(id), paths::now_ms().to_string());
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct PendingKick {
+    target: String,
+    ts: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bell_check: Vec<String>,
+}
+
+fn kick_dir() -> PathBuf {
+    paths::inbox_dir().join("kick")
+}
+
+fn kick_file(id: &str) -> PathBuf {
+    kick_dir().join(format!("{id}.json"))
+}
+
+/// Whether `s` has observable signs of having been started and not stopped/archived
+/// (never-started `--hold`, `ended`, `idle_stopped`, history, or archived sessions strictly return `false`).
+fn target_likely_running(s: &Session, r: &Run) -> bool {
+    s.archived == 0
+        && s.history == 0
+        && r.status != "ended"
+        && r.idle_stopped == 0
+        && (r.started > 0 || !r.status.is_empty() || r.type_pane.is_some() || r.bell || !r.conv.is_empty())
+}
+
+fn is_sandbox_permission_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("eperm")
+        || lower.contains("eacces")
+}
+
+fn in_session_or_sandbox_env() -> bool {
+    ["ACA_SESSION_ID", "CODEX_SANDBOX", "SANDBOX_RUNTIME", "TMUX", "TMUX_PANE"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()))
+}
+
+/// Whether this process cannot observe live backend panes due to sandbox restrictions:
+/// (i) `backend.reachable()` failed with a permission/sandbox denial (`Operation not permitted` /
+///     `Permission denied` / `EPERM` / `EACCES`), OR
+/// (ii) caller is inside a session/sandbox environment (`ACA_SESSION_ID`, `CODEX_SANDBOX`,
+///      `SANDBOX_RUNTIME`, `TMUX`, or `TMUX_PANE` non-empty) AND (`reachable().is_err()` or `panes().is_empty()`).
+/// Ordinary host terminals with no tmux server running return `false`.
+fn backend_blind_from_sandbox() -> bool {
+    let in_env = in_session_or_sandbox_env();
+    match backend::get().reachable() {
+        Err(err) => is_sandbox_permission_error(&err) || in_env,
+        Ok(()) => in_env && backend::get().panes().is_empty(),
+    }
+}
+
+fn write_pending_kick(id: &str, bell_check: &[String]) -> bool {
+    let dir = kick_dir();
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return false;
+    }
+    let path = kick_file(id);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return false;
+    }
+    let mut kick = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PendingKick>(&raw).ok())
+        .filter(|k| k.target == id)
+        .unwrap_or_else(|| PendingKick { target: id.to_string(), ts: paths::now(), bell_check: Vec::new() });
+    if kick.ts == 0 {
+        kick.ts = paths::now();
+    }
+    for mid in bell_check {
+        if !kick.bell_check.contains(mid) {
+            kick.bell_check.push(mid.clone());
+        }
+    }
+    serde_json::to_string(&kick).is_ok_and(|text| paths::write_atomic(&path, &text).is_ok())
+}
+
+/// Atomically claims and dispatches sandbox-originated pending delivery kicks once running on the host
+/// (outside a restricted sandbox). Strictly idempotent: already-delivered mail is ignored.
+pub(crate) fn flush_pending_kicks() {
+    let dir = kick_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    if backend_blind_from_sandbox() {
+        return;
+    }
+    let Ok(store) = Store::open() else { return };
+    if store.is_readonly() {
+        return;
+    }
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let claimed = path.with_extension(format!("claimed-{}", paths::short_id()));
+        if std::fs::rename(&path, &claimed).is_err() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&claimed).unwrap_or_default();
+        let _ = std::fs::remove_file(&claimed);
+        let Ok(kick) = serde_json::from_str::<PendingKick>(&raw) else { continue };
+        if kick.target.is_empty() || !wants_wake(&kick.target) {
+            continue;
+        }
+        if !kick.bell_check.is_empty() {
+            let elapsed = paths::now().saturating_sub(kick.ts);
+            let wait_secs = BELL_CHECK_SECS.saturating_sub(elapsed);
+            let ids = kick.bell_check.join(",");
+            later(&kick.target, wait_secs, &["--check", &ids]);
+        } else {
+            later(&kick.target, 0, &[]);
+        }
+    }
+}
+
+fn ring(id: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(paths::inbox_dir())?;
+    // Changed in place, not replaced: with a new file, the side watching it might lose track.
+    // Open non-blocking with O_NOFOLLOW and verify regular-file fstat before truncating/writing.
+    let mut f = open_regular_write_nonblocking(&bell(id), true, false)?;
+    f.set_len(0)?;
+    f.write_all(paths::now_ms().to_string().as_bytes())
 }
 
 /// It isn't running: deliver once it starts
 const NOT_RUNNING: Tr = Tr::new("它未运行:启动后再送达", "it isn't running: delivered when it starts");
+/// Inside a restricted sandbox: mail is stored in the inbox and queued for host-side delivery
+const SANDBOX_DEFERRED: Tr = Tr::new(
+    "沙箱内无法直连后端,已入箱并排入宿主投递",
+    "sandboxed; inboxed and queued for host delivery",
+);
 
 /// One delivery attempt at the moment of sending (and each retry after): looks at which tool the other side is and what
 /// it's doing now, and picks a way to deliver. `retry` = this is already a retry after a while
 pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> {
+    deliver_inner(store, cfg, id, retry, &[])
+}
+
+fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check: &[String]) -> Res<Sent> {
     let mut s = store.get(id)?;
     let shift = crate::router::shift_lock(store, cfg, &s)?;
     if shift.is_some() {
@@ -1148,8 +2173,36 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
     if !msgs.iter().any(|m| m.wake) {
         return Ok(Sent::Nothing);
     }
+    if !bell_check.is_empty() && !msgs.iter().any(|m| bell_check.contains(&m.id)) {
+        return Ok(Sent::Nothing);
+    }
     let (agent, _) = agent::of(cfg, &s)?;
+    let sandbox_ro = store.is_readonly();
+    let sandbox_deferred = sandbox_ro || (pane.is_none() && backend_blind_from_sandbox());
+    let held = |why: &str| Ok(Sent::Held(why.to_string()));
     if shift.is_some() {
+        let r_shift = runtime::load(&s.id);
+        let shift_likely_running = target_likely_running(&s, &r_shift);
+        // Never call `session::wake_shift` inside a read-only sandbox, or when sandbox-blind for a live
+        // router or unreachable backend; still allow a host caller to wake a cold `--hold` router when
+        // the backend is reachable and no server is running yet.
+        if sandbox_ro
+            || (pane.is_none()
+                && backend_blind_from_sandbox()
+                && (shift_likely_running || backend::get().reachable().is_err()))
+        {
+            if !shift_likely_running {
+                return held(NOT_RUNNING.get());
+            }
+            if r_shift.opening_mail.is_some() {
+                return Ok(Sent::Held(t!("等新一班接收交接", "waiting for the new shift to receive its handoff").into()));
+            }
+            if write_pending_kick(&s.id, &[]) {
+                let _ = later_via_host_tmux(&s.id, 0, &[]);
+                return held(SANDBOX_DEFERRED.get());
+            }
+            return held(NOT_RUNNING.get());
+        }
         if crate::session::wake_shift(store, cfg, &s, slot.as_ref())? {
             return Ok(Sent::Starting);
         }
@@ -1164,47 +2217,236 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
         }
     }
     let r = runtime::load(&s.id);
-    let held = |why: &str| Ok(Sent::Held(why.to_string()));
+    let likely_running = target_likely_running(&s, &r);
     if agent.delivery() != Delivery::Keep
-        && let Some(why) = held_for_compaction(cfg, &s, &*agent, &r, pane, retry)
+        && let Some(why) = held_for_compaction(cfg, &s, &*agent, &r, pane, retry, sandbox_ro)
     {
         return held(&why);
     }
-    let parent = visible_parent(store, &s);
     match agent.delivery() {
         Delivery::Keep => {
             held(t!("它是 shell,不会输入到其中;可在 aca inbox 中查看", "it's a shell, nothing is typed into it; see aca inbox"))
         }
-        Delivery::Bell if pane.is_none() => held(NOT_RUNNING.get()),
+        Delivery::Bell if sandbox_ro || pane.is_none() => {
+            if likely_running && sandbox_deferred {
+                if r.bell && bell_check.is_empty() {
+                    let _mail = lock(&s.id)?;
+                    let ring_store = Store::open()?;
+                    let Some(ring_s) = ring_store.raw_get_exact(&s.id)? else {
+                        return Ok(Sent::Nothing);
+                    };
+                    if ring_s.id != s.id
+                        || ring_s.created != s.created
+                        || ring_s.tool != s.tool
+                        || ring_s.history != 0
+                        || ring_s.archived != 0
+                    {
+                        return Ok(Sent::Nothing);
+                    }
+                    let ring_msgs = eligible_with(&ring_store, &ring_s, Target::Local)?;
+                    let ring_ids: Vec<String> = ring_msgs.iter().filter(|m| m.wake).map(|m| m.id.clone()).collect();
+                    if ring_ids.is_empty() {
+                        return Ok(Sent::Nothing);
+                    }
+                    let attempt_id = format!("a{}", paths::short_id());
+                    return match ring(&s.id) {
+                        Ok(()) => {
+                            record_batch_diag(&s.id, &ring_ids, &attempt_id, "bell", None, "rung", "ok", "none", None, None, None, None);
+                            let _ = write_pending_kick(&s.id, &ring_ids);
+                            let _ = later_via_host_tmux(&s.id, BELL_CHECK_SECS, &["--check", &ring_ids.join(",")]);
+                            Ok(Sent::Bell)
+                        }
+                        Err(_) => {
+                            record_batch_diag(
+                                &s.id,
+                                &ring_ids,
+                                &attempt_id,
+                                "bell",
+                                None,
+                                "ring_failed",
+                                "failed",
+                                "none",
+                                Some("bell_io_error"),
+                                None,
+                                None,
+                                None,
+                            );
+                            if write_pending_kick(&s.id, &[]) {
+                                let _ = later_via_host_tmux(&s.id, 0, &[]);
+                                held(SANDBOX_DEFERRED.get())
+                            } else {
+                                held(NOT_RUNNING.get())
+                            }
+                        }
+                    };
+                }
+                if write_pending_kick(&s.id, &[]) {
+                    let _ = later_via_host_tmux(&s.id, 0, &[]);
+                    return held(SANDBOX_DEFERRED.get());
+                }
+            }
+            held(NOT_RUNNING.get())
+        }
+        Delivery::Bell if !bell_check.is_empty() => {
+            // Hold one continuous mailbox lock across pending re-check, compaction guard, `bell_timeout` diag,
+            // disabling `r.bell`, and `deliver_type_locked()` so `take_bell()` cannot race in between and leave
+            // `r.bell = false` after already taking the batch.
+            let _mail = lock(&s.id)?;
+            let fresh_store = Store::open()?;
+            let Some(latest_s) = fresh_store.raw_get_exact(&s.id)? else {
+                return Ok(Sent::Nothing);
+            };
+            if latest_s.id != s.id
+                || latest_s.created != s.created
+                || latest_s.tool != s.tool
+                || latest_s.history != 0
+                || latest_s.archived != 0
+            {
+                return Ok(Sent::Nothing);
+            }
+            let msgs = eligible_with(&fresh_store, &latest_s, Target::Local)?;
+            let timed_out: Vec<String> = msgs.iter().filter(|m| bell_check.contains(&m.id)).map(|m| m.id.clone()).collect();
+            if timed_out.is_empty() {
+                return Ok(Sent::Nothing);
+            }
+            if crate::session::compaction_hold(&runtime::load(&s.id), paths::now()).is_some() {
+                return Ok(Sent::Nothing);
+            }
+            if runtime::load(&s.id).bell {
+                let attempt_id = format!("a{}", paths::short_id());
+                record_batch_diag(
+                    &s.id,
+                    &timed_out,
+                    &attempt_id,
+                    "bell",
+                    None,
+                    "bell_timeout",
+                    "failed",
+                    "none",
+                    Some("bell_unanswered"),
+                    None,
+                    None,
+                    None,
+                );
+                runtime::update(&s.id, |r| r.bell = false);
+            }
+            if !msgs.iter().any(|m| m.wake) {
+                return Ok(Sent::Nothing);
+            }
+            deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), retry, |st, target| eligible_with(st, target, Target::Local))
+        }
         Delivery::Bell if r.bell => {
             // A concurrent sender or FileChanged hook may have taken the first snapshot.
             let _mail = lock(&s.id)?;
-            let mut msgs = eligible_with(store, &s, None)?;
-            let ids: Vec<String> = msgs.iter().filter(|m| m.wake).map(|m| m.id.clone()).collect();
+            let fresh_store = Store::open()?;
+            let Some(latest_s) = fresh_store.raw_get_exact(&s.id)? else {
+                return Ok(Sent::Nothing);
+            };
+            if latest_s.id != s.id
+                || latest_s.created != s.created
+                || latest_s.tool != s.tool
+                || latest_s.history != 0
+                || latest_s.archived != 0
+            {
+                return Ok(Sent::Nothing);
+            }
+            let all_local = eligible_with(&fresh_store, &latest_s, Target::Local)?;
+            let ids: Vec<String> = all_local.iter().filter(|m| m.wake).map(|m| m.id.clone()).collect();
             if ids.is_empty() {
                 return Ok(Sent::Nothing);
             }
-            msgs.retain(Msg::carries_user_words);
+            let has_user_words = all_local.iter().any(Msg::carries_user_words);
             // A connected bell may take over only before a paste is attempted.
-            if !msgs.is_empty()
-                && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) = type_in_locked(cfg, &s, &parent, &*agent, pane.unwrap(), &msgs, true)
+            if has_user_words
+                && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) =
+                    deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), true, |st, target| {
+                        let mut m = eligible_with(st, target, Target::Local)?;
+                        m.retain(Msg::carries_user_words);
+                        Ok(m)
+                    })
             {
                 return Ok(sent);
             }
-            ring(&s.id);
-            later(&s.id, BELL_CHECK_SECS, &["--check", &ids.join(",")]);
-            Ok(Sent::Bell)
+            // Re-verify live deliverable set right before ringing the doorbell.
+            let ring_store = Store::open()?;
+            let Some(ring_s) = ring_store.raw_get_exact(&s.id)? else {
+                return Ok(Sent::Nothing);
+            };
+            if ring_s.id != s.id
+                || ring_s.created != s.created
+                || ring_s.tool != s.tool
+                || ring_s.history != 0
+                || ring_s.archived != 0
+            {
+                return Ok(Sent::Nothing);
+            }
+            let ring_msgs = eligible_with(&ring_store, &ring_s, Target::Local)?;
+            let ring_ids: Vec<String> = ring_msgs.iter().filter(|m| m.wake).map(|m| m.id.clone()).collect();
+            if ring_ids.is_empty() {
+                return Ok(Sent::Nothing);
+            }
+            let attempt_id = format!("a{}", paths::short_id());
+            match ring(&s.id) {
+                Ok(()) => {
+                    record_batch_diag(&s.id, &ring_ids, &attempt_id, "bell", None, "rung", "ok", "none", None, None, None, None);
+                    later(&s.id, BELL_CHECK_SECS, &["--check", &ring_ids.join(",")]);
+                    Ok(Sent::Bell)
+                }
+                Err(_) => {
+                    record_batch_diag(
+                        &s.id,
+                        &ring_ids,
+                        &attempt_id,
+                        "bell",
+                        None,
+                        "ring_failed",
+                        "failed",
+                        "none",
+                        Some("bell_io_error"),
+                        None,
+                        None,
+                        None,
+                    );
+                    runtime::update(&s.id, |r| r.bell = false);
+                    deliver_type_locked(cfg, &ring_s, &*agent, pane.unwrap(), retry, |st, target| eligible_with(st, target, Target::Local))
+                }
+            }
         }
         // Not into a cage's queue: that's a Codex run here on its config directory, which the one inside has open too
         Delivery::Queue => {
-            if crate::sandbox::cage_of_session(cfg, &s).is_some() || !pane.is_some_and(|p| queue_target(&s, &r, &p.pane)) {
+            let pending_ids: Vec<String> = msgs.iter().filter(|m| m.to == s.id && m.wake).map(|m| m.id.clone()).collect();
+            let log_queue_hold = |ids: &[String], reason: &str, thread: Option<&str>| {
+                let attempt_id = format!("a{}", paths::short_id());
+                record_batch_diag(&s.id, ids, &attempt_id, "queue", None, "held", "held", "none", Some(reason), None, None, thread);
+            };
+            if crate::sandbox::cage_of_session(cfg, &s).is_some() {
+                log_queue_hold(&pending_ids, "unverified_target", (!r.conv.is_empty()).then_some(r.conv.as_str()));
+                return held(t!("无法确认目标对话,不输入", "unverified target thread, no input"));
+            }
+            if sandbox_deferred {
+                if !likely_running {
+                    log_queue_hold(&pending_ids, "unverified_target", (!r.conv.is_empty()).then_some(r.conv.as_str()));
+                    return held(NOT_RUNNING.get());
+                }
+                if write_pending_kick(&s.id, &[]) {
+                    let _ = later_via_host_tmux(&s.id, 0, &[]);
+                    log_queue_hold(&pending_ids, "sandbox_deferred", (!r.conv.is_empty()).then_some(r.conv.as_str()));
+                    return held(SANDBOX_DEFERRED.get());
+                }
+                log_queue_hold(&pending_ids, "unverified_target", (!r.conv.is_empty()).then_some(r.conv.as_str()));
+                return held(NOT_RUNNING.get());
+            }
+            if !pane.is_some_and(|p| queue_target(&s, &r, &p.pane)) {
+                log_queue_hold(&pending_ids, "unverified_target", (!r.conv.is_empty()).then_some(r.conv.as_str()));
                 return held(t!("无法确认目标对话,不输入", "unverified target thread, no input"));
             }
             match status::one(cfg, &s, true).state {
                 State::Running => {
+                    log_queue_hold(&pending_ids, "busy_running", Some(&r.conv));
                     return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
                 }
                 State::Ask => {
+                    log_queue_hold(&pending_ids, "busy_asking", Some(&r.conv));
                     return wait_turn(
                         &s.id,
                         retry,
@@ -1214,79 +2456,611 @@ pub fn deliver(store: &Store, cfg: &Config, id: &str, retry: bool) -> Res<Sent> 
                         ),
                     );
                 }
-                // In an interrupted conversation Codex doesn't start on queued messages by itself either (same after exiting and
-                // resuming; tested on 0.162): wait for the next turn to finish normally
                 _ if r.event == "Interrupt" => {
+                    log_queue_hold(&pending_ids, "interrupted", Some(&r.conv));
                     return held(t!(
                         "你刚按 Esc 中断了它:下一轮结束后再送达",
                         "you just interrupted it with Esc: delivered after your next turn ends"
                     ));
                 }
                 State::Idle | State::Unread => {}
-                _ => return held(t!("无法确认目标状态", "cannot verify target state")),
+                _ => {
+                    log_queue_hold(&pending_ids, "unknown_state", Some(&r.conv));
+                    return held(t!("无法确认目标状态", "cannot verify target state"));
+                }
             }
-            let (ids, wire) = {
-                let _mail = lock(&s.id)?;
-                let current = runtime::load(&s.id);
-                if current.conv != r.conv || !pane.is_some_and(|p| queue_target(&s, &current, &p.pane)) {
-                    return held(t!("目标对话已改变", "target thread changed"));
+            let pre_msgs = eligible_with(store, &s, Target::Queue(&r))?;
+            if !pre_msgs.iter().any(|m| m.wake) {
+                return held(t!("没有匹配此对话的消息", "no pending message for this thread"));
+            }
+            let pre_ids: Vec<String> = pre_msgs.iter().map(|m| m.id.clone()).collect();
+            let hold_preflight = |ids: &[String], reason: &str, thread: &str| {
+                log_queue_hold(ids, reason, Some(thread));
+                if !retry {
+                    later(&s.id, RETRY_SECS, &["--retry"]);
                 }
-                msgs = eligible_with(store, &s, Some(&current))?;
-                if !msgs.iter().any(|m| m.wake) {
-                    return held(t!("没有匹配此对话的消息", "no pending message for this thread"));
-                }
-                reserve_queue(&s.id, &r.conv, &msgs, &render_as_input(&msgs, paths::now(), &parent))?
+                let why = match reason {
+                    "daemon_transition" => {
+                        t!("Codex 常驻服务正在切换状态,暂不排队", "Codex daemon is starting or stopping; holding queue attempt")
+                    }
+                    "daemon_probe_timeout" => {
+                        t!("Codex 常驻服务控制通道无响应,暂不排队", "Codex daemon control socket timed out; holding queue attempt")
+                    }
+                    _ => t!("无法安全确认 Codex 队列模式,暂不排队", "cannot safely determine Codex queue mode; holding queue attempt"),
+                };
+                held(why)
             };
-            if enqueue(cfg, &s, &*agent, &r.conv, &wire).is_err() {
-                return Ok(Sent::Unconfirmed);
-            }
-            Ok(queued(&s.id, &ids).unwrap_or(Sent::Unconfirmed))
-        }
-        _ => match pane {
-            None => held(NOT_RUNNING.get()),
-            // Another delivery may be typing the same undelivered ones right now (a second sender, its own end of turn): take a
-            // fresh batch, type it and mark it under the lock, as the doorbell does, so each goes in once
-            Some(p) => {
-                let _mail = lock(&s.id)?;
-                let msgs = eligible_with(store, &s, None)?;
-                if !msgs.iter().any(|m| m.wake) {
-                    return Ok(Sent::Nothing);
+            let tool_home = agent::home(cfg, &s.tool, &s.account).ok().flatten().map(|p| {
+                if !p.as_os_str().is_empty() && p.is_relative() && std::path::Path::new(&s.dir).is_dir() {
+                    std::path::Path::new(&s.dir).join(p)
+                } else {
+                    p
                 }
-                type_in_locked(cfg, &s, &parent, &*agent, p, &msgs, retry)
+            });
+            // Run the bounded control-socket probe BEFORE acquiring the mailbox lock so a stalled daemon never blocks the inbox.
+            let pre_mode = match agent.queue_preflight(tool_home.as_deref()) {
+                QueuePreflight::Ready(m) => m,
+                QueuePreflight::Hold(reason) => return hold_preflight(&pre_ids, reason, &r.conv),
+            };
+            let (queue_session, ids, wire, mode, attempt_id, thread) = {
+                let _mail = lock(&s.id)?;
+                let mut reserved_batch = None;
+                for attempt in 0..2 {
+                    let fresh_store = Store::open()?;
+                    let Some(latest_s) = fresh_store.raw_get_exact(&s.id)? else {
+                        return Ok(Sent::Nothing);
+                    };
+                    if latest_s.id != s.id
+                        || latest_s.created != s.created
+                        || latest_s.tool != s.tool
+                        || latest_s.history != 0
+                        || latest_s.archived != 0
+                    {
+                        return Ok(Sent::Nothing);
+                    }
+                    let current = runtime::load(&s.id);
+                    if current.conv != r.conv || !pane.is_some_and(|p| queue_target(&latest_s, &current, &p.pane)) {
+                        log_queue_hold(&pending_ids, "target_changed", Some(&r.conv));
+                        return held(t!("目标对话已改变", "target thread changed"));
+                    }
+                    msgs = eligible_with(&fresh_store, &latest_s, Target::Queue(&current))?;
+                    if !msgs.iter().any(|m| m.wake) {
+                        return if attempt > 0 {
+                            Ok(Sent::Nothing)
+                        } else {
+                            held(t!("没有匹配此对话的消息", "no pending message for this thread"))
+                        };
+                    }
+                    let batch_ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+                    let latest_parent = visible_parent(&fresh_store, &latest_s);
+                    let mode = pre_mode;
+                    let attempt_id = format!("a{}", paths::short_id());
+                    let prep_ids = match reserve_queue_prepare(&latest_s, &latest_parent, &msgs) {
+                        Ok(prepared) => prepared,
+                        Err(e) if is_acl_revoked(&e) => {
+                            record_batch_diag(
+                                &s.id,
+                                &batch_ids,
+                                &attempt_id,
+                                "queue",
+                                Some(mode.as_str()),
+                                "held",
+                                "held",
+                                "none",
+                                Some("acl_revoked"),
+                                None,
+                                None,
+                                Some(&current.conv),
+                            );
+                            if attempt == 0 {
+                                continue;
+                            }
+                            if let Ok(st) = Store::open()
+                                && let Ok(Some(cur_s)) = st.raw_get_exact(&s.id)
+                                && cur_s.history == 0
+                                && cur_s.archived == 0
+                                && eligible_with(&st, &cur_s, Target::Queue(&runtime::load(&s.id)))
+                                    .is_ok_and(|rem| rem.iter().any(|m| m.wake))
+                                && !retry
+                            {
+                                later(&s.id, RETRY_SECS, &["--retry"]);
+                            }
+                            return Ok(Sent::Nothing);
+                        }
+                        Err(e) => {
+                            record_batch_diag(
+                                &s.id,
+                                &batch_ids,
+                                &attempt_id,
+                                "queue",
+                                Some(mode.as_str()),
+                                "reserve_failed",
+                                "failed",
+                                "none",
+                                Some("reserve_storage_error"),
+                                None,
+                                None,
+                                Some(&current.conv),
+                            );
+                            return Err(e);
+                        }
+                    };
+                    record_batch_diag(
+                        &s.id,
+                        &prep_ids,
+                        &attempt_id,
+                        "queue",
+                        Some(mode.as_str()),
+                        "reserved",
+                        "ok",
+                        "none",
+                        None,
+                        None,
+                        None,
+                        Some(&current.conv),
+                    );
+                    // Complete every potentially blocking external/backend/runtime check (`runtime::load`,
+                    // `queue_target`, `queue_preflight_nonblocking`) FIRST, then atomically promote
+                    // `preparing_ids -> unconfirmed + batches` via `promote_queue_checked` inside SQLite's
+                    // `BEGIN IMMEDIATE` write tx right before releasing `_mail` and spawning `enqueue`.
+                    let cur_after = runtime::load(&s.id);
+                    let target_ok = cur_after.conv == current.conv && pane.is_some_and(|p| queue_target(&latest_s, &cur_after, &p.pane));
+                    let preflight_reason = if target_ok {
+                        match agent.queue_preflight_nonblocking(tool_home.as_deref()) {
+                            QueuePreflight::Ready(m) if m == mode => None,
+                            QueuePreflight::Ready(_) => Some("daemon_transition"),
+                            QueuePreflight::Hold(reason) => Some(reason),
+                        }
+                    } else {
+                        None
+                    };
+                    if !target_ok || preflight_reason.is_some() {
+                        let _ = clear_preparing(&s.id);
+                        let reason = if !target_ok {
+                            "target_changed"
+                        } else {
+                            preflight_reason.unwrap_or("daemon_transition")
+                        };
+                        record_batch_diag(
+                            &s.id,
+                            &prep_ids,
+                            &attempt_id,
+                            "queue",
+                            Some(mode.as_str()),
+                            "rolled_back",
+                            "held",
+                            "none",
+                            Some(reason),
+                            None,
+                            None,
+                            Some(&current.conv),
+                        );
+                        if preflight_reason.is_some() && !retry {
+                            later(&s.id, RETRY_SECS, &["--retry"]);
+                        }
+                        return Ok(Sent::Nothing);
+                    }
+                    let rendered = render_as_input(&msgs, paths::now(), &latest_parent);
+                    let (ids, wire) = match promote_queue_checked(&latest_s, &latest_parent, &current.conv, &msgs, &rendered) {
+                        Ok(promoted) => promoted,
+                        Err(e) if is_acl_revoked(&e) => {
+                            let _ = clear_preparing(&s.id);
+                            record_batch_diag(
+                                &s.id,
+                                &prep_ids,
+                                &attempt_id,
+                                "queue",
+                                Some(mode.as_str()),
+                                "rolled_back",
+                                "held",
+                                "none",
+                                Some("acl_revoked"),
+                                None,
+                                None,
+                                Some(&current.conv),
+                            );
+                            if attempt == 0 {
+                                continue;
+                            }
+                            if let Ok(st) = Store::open()
+                                && let Ok(Some(cur_s)) = st.raw_get_exact(&s.id)
+                                && cur_s.history == 0
+                                && cur_s.archived == 0
+                                && eligible_with(&st, &cur_s, Target::Queue(&runtime::load(&s.id)))
+                                    .is_ok_and(|rem| rem.iter().any(|m| m.wake))
+                                && !retry
+                            {
+                                later(&s.id, RETRY_SECS, &["--retry"]);
+                            }
+                            return Ok(Sent::Nothing);
+                        }
+                        Err(e) => {
+                            let _ = clear_preparing(&s.id);
+                            record_batch_diag(
+                                &s.id,
+                                &prep_ids,
+                                &attempt_id,
+                                "queue",
+                                Some(mode.as_str()),
+                                "reserve_failed",
+                                "failed",
+                                "none",
+                                Some("reserve_storage_error"),
+                                None,
+                                None,
+                                Some(&current.conv),
+                            );
+                            return Err(e);
+                        }
+                    };
+                    reserved_batch = Some((latest_s, ids, wire, mode, attempt_id, current.conv));
+                    break;
+                }
+                let Some(batch) = reserved_batch else {
+                    return Ok(Sent::Nothing);
+                };
+                batch
+            };
+            match enqueue(cfg, &queue_session, &*agent, &thread, &wire, mode) {
+                EnqueueOutcome::SpawnFailed { error_class } => {
+                    record_batch_diag(
+                        &s.id,
+                        &ids,
+                        &attempt_id,
+                        "queue",
+                        Some(mode.as_str()),
+                        "spawn_failed",
+                        "failed",
+                        "none",
+                        Some(error_class),
+                        None,
+                        None,
+                        Some(&thread),
+                    );
+                    Ok(Sent::Unconfirmed)
+                }
+                EnqueueOutcome::Timeout => {
+                    record_batch_diag(
+                        &s.id,
+                        &ids,
+                        &attempt_id,
+                        "queue",
+                        Some(mode.as_str()),
+                        "timeout",
+                        "failed",
+                        "unknown",
+                        Some("timeout"),
+                        None,
+                        None,
+                        Some(&thread),
+                    );
+                    Ok(Sent::Unconfirmed)
+                }
+                EnqueueOutcome::Failed { phase, error_class, exit_code, signal } => {
+                    record_batch_diag(
+                        &s.id,
+                        &ids,
+                        &attempt_id,
+                        "queue",
+                        Some(mode.as_str()),
+                        phase,
+                        "failed",
+                        "unknown",
+                        Some(error_class),
+                        exit_code,
+                        signal,
+                        Some(&thread),
+                    );
+                    Ok(Sent::Unconfirmed)
+                }
+                EnqueueOutcome::Succeeded => match queued(&s.id, &ids) {
+                    Ok(Sent::Queued) => {
+                        record_batch_diag(
+                            &s.id,
+                            &ids,
+                            &attempt_id,
+                            "queue",
+                            Some(mode.as_str()),
+                            "queued",
+                            "ok",
+                            "queued",
+                            None,
+                            Some(0),
+                            None,
+                            Some(&thread),
+                        );
+                        Ok(Sent::Queued)
+                    }
+                    Ok(Sent::Delivered) => {
+                        record_batch_diag(
+                            &s.id,
+                            &ids,
+                            &attempt_id,
+                            "queue",
+                            Some(mode.as_str()),
+                            "queued",
+                            "ok",
+                            "received",
+                            None,
+                            Some(0),
+                            None,
+                            Some(&thread),
+                        );
+                        Ok(Sent::Delivered)
+                    }
+                    Ok(_) => {
+                        record_batch_diag(
+                            &s.id,
+                            &ids,
+                            &attempt_id,
+                            "queue",
+                            Some(mode.as_str()),
+                            "writeback_failed",
+                            "failed",
+                            "queued",
+                            Some("writeback_batch_missing"),
+                            Some(0),
+                            None,
+                            Some(&thread),
+                        );
+                        Ok(Sent::Unconfirmed)
+                    }
+                    Err(e) => {
+                        record_batch_diag(
+                            &s.id,
+                            &ids,
+                            &attempt_id,
+                            "queue",
+                            Some(mode.as_str()),
+                            "writeback_failed",
+                            "failed",
+                            "queued",
+                            Some(classify_storage_error(&e)),
+                            Some(0),
+                            None,
+                            Some(&thread),
+                        );
+                        Ok(Sent::Unconfirmed)
+                    }
+                },
             }
-        },
+        }
+        _ => {
+            if sandbox_deferred {
+                if likely_running && write_pending_kick(&s.id, &[]) {
+                    let _ = later_via_host_tmux(&s.id, 0, &[]);
+                    return held(SANDBOX_DEFERRED.get());
+                }
+                return held(NOT_RUNNING.get());
+            }
+            match pane {
+                None => held(NOT_RUNNING.get()),
+                Some(p) => {
+                    let _mail = lock(&s.id)?;
+                    deliver_type_locked(cfg, &s, &*agent, p, retry, |st, latest| {
+                        if agent.name() == "agy" {
+                            let latest_r = runtime::load(&latest.id);
+                            let conv = if latest_r.conv.is_empty() { latest.conv.clone() } else { latest_r.conv.clone() };
+                            eligible_with(st, latest, Target::Agy(p, conv, latest_r.type_first_conv))
+                        } else {
+                            eligible_with(st, latest, Target::Local)
+                        }
+                    })
+                }
+            }
+        }
     }
 }
 
-/// One attempt only. Even an error mentioning a daemon may follow acceptance.
-fn enqueue(cfg: &Config, s: &Session, agent: &dyn Agent, conv: &str, text: &str) -> Res<()> {
-    let l = agent::tool_cmd(cfg, s, &agent.queue_args(conv, text, false))?;
-    let mut c = Command::new(&l.argv[0]);
-    c.args(&l.argv[1..]).envs(l.env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // Wrapped in a script (changing colors per pane): don't let it think it was started inside some pane
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Succeeded,
+    SpawnFailed { error_class: &'static str },
+    Timeout,
+    Failed { phase: &'static str, error_class: &'static str, exit_code: Option<i32>, signal: Option<i32> },
+}
+
+fn classify_tool_cmd_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("isn't on path") || err.contains("PATH 中找不到") {
+        "command_not_found"
+    } else {
+        "config_error"
+    }
+}
+
+fn classify_spawn_io_error(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::NotFound => "command_not_found",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        _ => "spawn_error",
+    }
+}
+
+fn classify_storage_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("conflict") {
+        "writeback_conflict"
+    } else if lower.contains("busy") || lower.contains("locked") {
+        "writeback_db_locked"
+    } else {
+        "writeback_storage_error"
+    }
+}
+
+fn classify_bell_take_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("busy") || lower.contains("locked") {
+        "inbox_db_locked"
+    } else if lower.contains("not found") || lower.contains("找不到") || lower.contains("完整会话") || lower.contains("full session") {
+        "session_lookup_error"
+    } else {
+        "inbox_storage_error"
+    }
+}
+
+/// Map raw stderr (in-memory only, never persisted) and exit status to a sanitized failure class.
+fn classify_queue_failure(stderr: &str, exit_code: Option<i32>, signal: Option<i32>) -> (&'static str, &'static str) {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("while a local app-server daemon is running")
+        || lower.contains("cannot queue through an embedded app server")
+    {
+        return ("rejected", "daemon_conflict");
+    }
+    if lower.contains("no rollout found for thread") || lower.contains("thread not found") || lower.contains("unknown thread") {
+        return ("rejected", "thread_not_found");
+    }
+    if lower.contains("unrecognized subcommand")
+        || lower.contains("unexpected argument")
+        || lower.contains("invalid value")
+        || lower.contains("usage:")
+    {
+        return ("rejected", "invalid_args");
+    }
+    if lower.contains("unauthorized")
+        || lower.contains("not logged in")
+        || lower.contains("authentication")
+        || lower.contains("login required")
+    {
+        return ("rejected", "auth_required");
+    }
+    if lower.contains("failed to connect to")
+        || lower.contains("connection refused")
+        || lower.contains("broken pipe")
+        || lower.contains("websocket")
+    {
+        return ("exec_failed", "daemon_unreachable");
+    }
+    if lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || (lower.contains("sqlite") && lower.contains("busy"))
+    {
+        return ("exec_failed", "sqlite_locked");
+    }
+    if exit_code == Some(127) && (lower.contains("no such file") || lower.contains("not found")) {
+        return ("exec_failed", "command_not_found");
+    }
+    if lower.contains("permission denied") {
+        return ("exec_failed", "permission_denied");
+    }
+    if signal.is_some() && exit_code.is_none() {
+        return ("exec_failed", "signal_terminated");
+    }
+    ("exec_failed", "exit_nonzero")
+}
+
+/// Unwrap the outer `/usr/bin/env -u VAR ... <program> <args...>` prefix added by `agent::without`
+/// so `Command::spawn()` executes the target binary directly via `execve`, ensuring `SpawnFailed`
+/// (`effect = "none"`) is only reported when the OS provably refused to start the program.
+fn unwrap_env_cmd(argv: &[String]) -> Option<(Vec<&str>, &str, &[String])> {
+    if argv.first().map(String::as_str) != Some("/usr/bin/env") {
+        return Some((Vec::new(), argv.first()?.as_str(), &argv[1..]));
+    }
+    let mut unset = Vec::new();
+    let mut i = 1;
+    while i + 1 < argv.len() && argv[i] == "-u" {
+        unset.push(argv[i + 1].as_str());
+        i += 2;
+    }
+    let program = argv.get(i)?.as_str();
+    Some((unset, program, &argv[i + 1..]))
+}
+
+/// One attempt only. Never retries with another mode or falls back to terminal input.
+fn enqueue(cfg: &Config, s: &Session, agent: &dyn Agent, conv: &str, text: &str, mode: QueueMode) -> EnqueueOutcome {
+    let l = match agent::tool_cmd(cfg, s, &agent.queue_args(conv, text, mode.is_shared())) {
+        Ok(l) => l,
+        Err(e) => return EnqueueOutcome::SpawnFailed { error_class: classify_tool_cmd_error(&e) },
+    };
+    let Some((unset, program, args)) = unwrap_env_cmd(&l.argv) else {
+        return EnqueueOutcome::SpawnFailed { error_class: "config_error" };
+    };
+    let mut c = Command::new(program);
+    for var in unset {
+        c.env_remove(var);
+    }
+    c.args(args).envs(l.env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     c.env_remove("TMUX").env_remove("TMUX_PANE");
     if std::path::Path::new(&s.dir).is_dir() {
         c.current_dir(&s.dir);
     }
-    let mut child = c.spawn().map_err(|e| tr!("无法启动:{e}", "can't start: {e}"))?;
+    run_enqueue_cmd(c, Duration::from_secs(20))
+}
+
+fn run_enqueue_cmd(mut c: Command, timeout: Duration) -> EnqueueOutcome {
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return EnqueueOutcome::SpawnFailed { error_class: classify_spawn_io_error(e.kind()) },
+    };
+    // Drain stderr continuously in a bounded buffer to prevent pipe-buffer deadlock while never storing raw stderr.
+    let stderr_rx = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        std::thread::spawn(move || {
+            const MAX_CAPTURE: usize = 8 * 1024;
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_CAPTURE {
+                            let take = (MAX_CAPTURE - captured.len()).min(n);
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(captured);
+        });
+        rx
+    });
     let t = Instant::now();
     let status = loop {
-        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-            break st;
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return EnqueueOutcome::Failed { phase: "exec_failed", error_class: "wait_error", exit_code: None, signal: None };
+            }
         }
-        if t.elapsed() > Duration::from_secs(20) {
+        if t.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(t!("20 秒内无响应", "no answer within 20 seconds").into());
+            return EnqueueOutcome::Timeout;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     };
-    if status.success() { Ok(()) } else { Err(status.to_string()) }
+    if status.success() {
+        return EnqueueOutcome::Succeeded;
+    }
+    let raw = stderr_rx.and_then(|rx| rx.recv_timeout(Duration::from_millis(200)).ok()).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&raw);
+    let exit_code = status.code();
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    let (phase, error_class) = classify_queue_failure(&stderr, exit_code, signal);
+    EnqueueOutcome::Failed { phase, error_class, exit_code, signal }
+}
+
+pub(crate) struct InputBlock {
+    pub(crate) text: &'static str,
+    pub(crate) error_class: &'static str,
 }
 
 /// Shared final screen check for explicit send and inbox paste.
 pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, owner: &dyn backend::Backend, pane: &str) -> Option<&'static str> {
-    let unknown = t!("屏幕上找不到它的输入框", "cannot verify an empty input box");
+    input_block_detail(s, agent, owner, pane).map(|b| b.text)
+}
+
+fn input_block_detail(s: &Session, agent: &dyn Agent, owner: &dyn backend::Backend, pane: &str) -> Option<InputBlock> {
+    let unknown = InputBlock { text: t!("屏幕上找不到它的输入框", "cannot verify an empty input box"), error_class: "composer_not_found" };
     let panes = owner.panes();
     if !backend::agent_pane(&panes, &s.id).is_some_and(|p| !p.dead && p.pane == pane) {
         return Some(unknown);
@@ -1294,72 +3068,459 @@ pub(crate) fn input_blocked(s: &Session, agent: &dyn Agent, owner: &dyn backend:
     if agent.delivery() == Delivery::Queue {
         let r = runtime::load(&s.id);
         if (!s.conv.is_empty() && s.conv != r.conv) || verified_in(&panes, &s.id, &r).as_deref() != Some(pane) {
-            return Some(t!("无法确认目标对话", "cannot verify target thread"));
+            return Some(InputBlock { text: t!("无法确认目标对话", "cannot verify target thread"), error_class: "unverified_target" });
+        }
+    }
+    if agent.name() == "agy"
+        && let Some(agy) = runtime::load(&s.id).agy
+    {
+        if agy.tool_confirmation_pending == Some(true) {
+            return Some(InputBlock {
+                text: t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
+                error_class: "permission_prompt",
+            });
+        }
+        if !agy.agent_state.is_empty() && !matches!(agy.agent_state.as_str(), "idle" | "error") {
+            let (text, error_class) = match agy.agent_state.as_str() {
+                "authenticating" => (t!("它正在登录认证,不会输入", "it is authenticating: no input"), "auth_screen"),
+                "reviewing" => (
+                    t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
+                    "permission_prompt",
+                ),
+                "working" | "tool_use" => (t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn"), "busy_running"),
+                _ => (t!("无法确认输入状态", "cannot verify input state"), "unknown_state"),
+            };
+            return Some(InputBlock { text, error_class });
         }
     }
     if owner.typing(pane, TYPING_SECS) {
-        return Some(t!("你正在该窗格中输入", "you're typing in that pane"));
+        return Some(InputBlock { text: t!("你正在该窗格中输入", "you're typing in that pane"), error_class: "typing_active" });
     }
     let screen = owner.capture(pane, backend::Shot { ansi: true, ..Default::default() });
     let lines: Vec<String> = screen.lines().map(String::from).collect();
-    let plain_lines: Vec<_> = lines.iter().map(|l| plain(l)).collect();
-    if !agent.composer_visible(&plain_lines) {
-        return Some(unknown);
+    match agent.composer_check_ansi(&lines) {
+        ComposerCheck::Ready => None,
+        ComposerCheck::Draft => Some(InputBlock {
+            text: t!("输入框中有你未发送的内容", "its input box has text you haven't sent"),
+            error_class: "draft_present",
+        }),
+        ComposerCheck::Busy => Some(InputBlock {
+            text: t!("屏幕显示它正在忙碌,不会输入", "screen shows it is busy: no input"),
+            error_class: "busy_on_screen",
+        }),
+        ComposerCheck::Modal => Some(InputBlock {
+            text: t!("屏幕上存在菜单或确认框,不会输入", "a menu or dialog is visible on screen: no input"),
+            error_class: "modal_or_menu",
+        }),
+        ComposerCheck::Auth => Some(InputBlock {
+            text: t!("屏幕显示登录认证界面,不会输入", "a login or authentication screen is visible: no input"),
+            error_class: "auth_screen",
+        }),
+        ComposerCheck::Unknown => Some(unknown),
     }
-    match agent.composer_draft(&lines) {
-        Some(false) => None,
-        Some(true) => Some(t!("输入框中有你未发送的内容", "its input box has text you haven't sent")),
-        None => Some(unknown),
+}
+
+enum TypeResult {
+    Done(Sent),
+    AclRevoked,
+    /// Multi-message batch failed to stage into the terminal paste buffer before any bytes reached the PTY (`!promoted`).
+    SplitBatch,
+    /// Single message failed to stage before any bytes reached the PTY (`!promoted`) and was quarantined into `unconfirmed`.
+    QuarantinedOne,
+}
+
+fn deliver_type_locked<F>(
+    cfg: &Config,
+    s: &Session,
+    agent: &dyn Agent,
+    pane: &backend::Pane,
+    retry: bool,
+    select_msgs: F,
+) -> Res<Sent>
+where
+    F: Fn(&Store, &Session) -> Res<Vec<Msg>>,
+{
+    let mut split_first = false;
+    let mut quarantined_any = false;
+    let mut acl_retries = 0usize;
+    let mut max_steps: Option<usize> = None;
+    let mut steps = 0usize;
+    loop {
+        let fresh_store = Store::open()?;
+        let Some(latest_s) = fresh_store.raw_get_exact(&s.id)? else {
+            return Ok(if quarantined_any { Sent::Unconfirmed } else { Sent::Nothing });
+        };
+        if latest_s.id != s.id
+            || latest_s.created != s.created
+            || latest_s.tool != s.tool
+            || latest_s.history != 0
+            || latest_s.archived != 0
+        {
+            return Ok(if quarantined_any { Sent::Unconfirmed } else { Sent::Nothing });
+        }
+        let msgs = select_msgs(&fresh_store, &latest_s)?;
+        if !msgs.iter().any(|m| m.wake) {
+            return Ok(if quarantined_any { Sent::Unconfirmed } else { Sent::Nothing });
+        }
+        let limit = *max_steps.get_or_insert_with(|| msgs.len().saturating_mul(2).saturating_add(4));
+        if steps >= limit {
+            return Ok(if quarantined_any { Sent::Unconfirmed } else { Sent::Nothing });
+        }
+        steps += 1;
+        let parent = visible_parent(&fresh_store, &latest_s);
+        let batch = if split_first { &msgs[..1] } else { msgs.as_slice() };
+        match type_in_locked(cfg, &latest_s, &parent, agent, pane, batch, retry)? {
+            TypeResult::Done(sent) => return Ok(sent),
+            TypeResult::SplitBatch => {
+                split_first = true;
+            }
+            TypeResult::QuarantinedOne => {
+                quarantined_any = true;
+                split_first = false;
+            }
+            TypeResult::AclRevoked => {
+                if acl_retries == 0 {
+                    acl_retries += 1;
+                    continue;
+                }
+                if let Ok(st) = Store::open()
+                    && let Ok(Some(cur)) = st.raw_get_exact(&s.id)
+                    && cur.history == 0
+                    && cur.archived == 0
+                    && select_msgs(&st, &cur).is_ok_and(|rem| rem.iter().any(|m| m.wake))
+                    && !retry
+                {
+                    later(&s.id, RETRY_SECS, &["--retry"]);
+                }
+                return Ok(if quarantined_any { Sent::Unconfirmed } else { Sent::Nothing });
+            }
+        }
     }
 }
 
 /// Delivers by typing: only types when it's idle, you aren't typing in that pane, and the input box has no unsent text of
 /// yours; otherwise look again after a while
-fn type_in_locked(cfg: &Config, s: &Session, parent: &str, agent: &dyn Agent, pane: &backend::Pane, msgs: &[Msg], retry: bool) -> Res<Sent> {
-    let why = match status::one(cfg, s, true).state {
-        State::Running => return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn")),
-        State::Ask => {
-            return wait_turn(
-                &s.id,
-                retry,
-                t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
-            );
+fn type_in_locked(
+    cfg: &Config,
+    s: &Session,
+    parent: &str,
+    agent: &dyn Agent,
+    pane: &backend::Pane,
+    msgs: &[Msg],
+    retry: bool,
+) -> Res<TypeResult> {
+    let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+    let conv = current_conversation(s);
+    let thread = (!conv.is_empty()).then_some(conv.as_str());
+    let attempt_id = format!("a{}", paths::short_id());
+    let inflight_wait_secs = || -> Option<u64> {
+        let r_now = runtime::load(&s.id);
+        let inflight = r_now.type_inflight.as_ref()?;
+        if inflight.pane != pane.pane || inflight.pid != pane.pid {
+            return None;
         }
-        State::Idle | State::Unread => input_blocked(s, agent, backend::get(), &pane.pane),
-        _ => Some(t!("无法确认输入状态", "cannot verify input state")),
+        let cur_conv = if r_now.conv.is_empty() { s.conv.as_str() } else { r_now.conv.as_str() };
+        if !inflight.conv.is_empty() && !cur_conv.is_empty() && inflight.conv != cur_conv {
+            return None;
+        }
+        let now_ms = paths::now_ms();
+        if now_ms < inflight.ts_ms {
+            return None;
+        }
+        let elapsed_ms = now_ms.saturating_sub(inflight.ts_ms);
+        if elapsed_ms >= TYPE_INFLIGHT_GUARD_MS {
+            return None;
+        }
+        Some(TYPE_INFLIGHT_GUARD_MS.saturating_sub(elapsed_ms).div_ceil(1000).max(1))
     };
-    if let Some(why) = why {
-        // You're typing, or there's a draft: look again after a while; if it still can't, wait for its next hook
+    let check_type_ready = || -> Option<(InputBlock, Option<u64>)> {
+        if let Some(wait_secs) = inflight_wait_secs() {
+            return Some((
+                InputBlock {
+                    text: t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn"),
+                    error_class: "busy_running",
+                },
+                Some(wait_secs),
+            ));
+        }
+        let block = match status::one(cfg, s, true).state {
+            State::Running => Some(InputBlock {
+                text: t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn"),
+                error_class: "busy_running",
+            }),
+            State::Ask => Some(InputBlock {
+                text: t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
+                error_class: "busy_asking",
+            }),
+            State::Idle | State::Unread => input_block_detail(s, agent, backend::get(), &pane.pane),
+            _ => Some(InputBlock { text: t!("无法确认输入状态", "cannot verify input state"), error_class: "unknown_state" }),
+        };
+        block.map(|b| (b, None))
+    };
+    if let Some((block, wait_secs)) = check_type_ready() {
+        record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "held", "held", "none", Some(block.error_class), None, None, thread);
+        if matches!(block.error_class, "busy_running" | "busy_asking") {
+            return wait_turn_after(&s.id, retry, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+        }
         if !retry {
             later(&s.id, RETRY_SECS, &["--retry"]);
         }
-        return Ok(Sent::Held(why.into()));
+        return Ok(TypeResult::Done(Sent::Held(block.text.into())));
+    }
+    let still_current = || agent.name() != "agy" || type_batch_current(s, pane, msgs);
+    if !still_current() {
+        record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "held", "held", "none", Some("target_changed"), None, None, thread);
+        return Ok(TypeResult::Done(Sent::Nothing));
+    }
+    // Callers hold the inbox lock across this recoverable pre-reservation and the output-boundary promotion.
+    // `preparing_ids` stays `Stage::Pending` so a crash or SQLite timeout before `paste-buffer` never strands mail.
+    let mut prep = ledger(&s.id)?;
+    prep.preparing_ids = ids.clone();
+    if let Err(e) = save_checked(&s.id, &prep, |tx_store| verify_batch_acl(tx_store, s, Some(parent), msgs)) {
+        if is_acl_revoked(&e) {
+            record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "held", "held", "none", Some("acl_revoked"), None, None, thread);
+            return Ok(TypeResult::AclRevoked);
+        }
+        record_batch_diag(
+            &s.id,
+            &ids,
+            &attempt_id,
+            "type",
+            None,
+            "reserve_failed",
+            "failed",
+            "none",
+            Some("reserve_storage_error"),
+            None,
+            None,
+            thread,
+        );
+        return Err(e);
+    }
+    record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "reserved", "ok", "none", None, None, None, thread);
+    // Run every potentially blocking external/backend readiness check (`check_type_ready`, `still_current`) FIRST
+    // plus a fast pre-buffer ACL check so already-revoked payloads never even reach `tmux load-buffer`.
+    let post_block = check_type_ready();
+    let current_ok = if post_block.is_none() { still_current() } else { true };
+    let acl_ok = if post_block.is_none() && current_ok {
+        verify_batch_acl_fresh(s, Some(parent), msgs).is_ok()
+    } else {
+        true
+    };
+    if post_block.is_some() || !current_ok || !acl_ok {
+        let _ = clear_preparing(&s.id);
+        let reason = if let Some((block, _)) = &post_block {
+            block.error_class
+        } else if !current_ok {
+            "target_changed"
+        } else {
+            "acl_revoked"
+        };
+        record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some(reason), None, None, thread);
+        if !acl_ok {
+            return Ok(TypeResult::AclRevoked);
+        }
+        if let Some((block, wait_secs)) = post_block {
+            if matches!(block.error_class, "busy_running" | "busy_asking") {
+                return wait_turn_after(&s.id, retry, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+            }
+            if !retry {
+                later(&s.id, RETRY_SECS, &["--retry"]);
+            }
+            return Ok(TypeResult::Done(Sent::Held(block.text.into())));
+        }
+        return Ok(TypeResult::Done(Sent::Nothing));
     }
     let input = render_as_input(msgs, paths::now(), parent);
-    // Callers hold the inbox lock across this reservation and the terminal side effect.
-    // A backend error may follow a partial paste. Never try another transport.
-    let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
-    let mut claimed = ledger(&s.id)?;
-    claimed.unconfirmed.extend(ids.iter().cloned());
-    save(&s.id, &claimed)?;
-    if backend::paste(&pane.pane, backend::Paste::Text(&input)).is_err() {
-        return Ok(Sent::Unconfirmed);
+    // Output-boundary verification & atomic promotion: `Tmux::paste_with_guard` runs `pane_in_mode`
+    // and `load-buffer` FIRST (0 B to PTY), then executes `before_emit` right before `paste-buffer`. Inside
+    // `before_emit`, SQLite `BEGIN IMMEDIATE` re-verifies ACL, `visible_parent`, and `history == 0` and
+    // atomically promotes `preparing_ids -> unconfirmed`. Any abort deletes the tmux buffer and leaves 0 B on the PTY.
+    let mut promoted = false;
+    match backend::paste_with_guard(&pane.pane, backend::Paste::Text(&input), || {
+        let mut l = ledger(&s.id)?;
+        l.preparing_ids.clear();
+        for id in &ids {
+            if !l.unconfirmed.contains(id) {
+                l.unconfirmed.push(id.clone());
+            }
+        }
+        save_checked(&s.id, &l, |tx_store| verify_batch_acl(tx_store, s, Some(parent), msgs))?;
+        promoted = true;
+        Ok(())
+    }) {
+        Ok(()) => {}
+        Err(backend::GuardedPasteError::Aborted(e)) => {
+            let _ = clear_preparing(&s.id);
+            if is_acl_revoked(&e) {
+                record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("acl_revoked"), None, None, thread);
+                return Ok(TypeResult::AclRevoked);
+            }
+            record_batch_diag(
+                &s.id,
+                &ids,
+                &attempt_id,
+                "type",
+                None,
+                "reserve_failed",
+                "failed",
+                "none",
+                Some("reserve_storage_error"),
+                None,
+                None,
+                thread,
+            );
+            return Err(e);
+        }
+        Err(backend::GuardedPasteError::InMode) => {
+            let _ = clear_preparing(&s.id);
+            record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("pane_in_mode"), None, None, thread);
+            if !retry {
+                later(&s.id, RETRY_SECS, &["--retry"]);
+            }
+            return Ok(TypeResult::Done(Sent::Held(t!("窗格处于 tmux 模式", "the pane is in a tmux mode").into())));
+        }
+        Err(backend::GuardedPasteError::Failed(_)) if !promoted => {
+            if msgs.len() > 1 {
+                let _ = clear_preparing(&s.id);
+                record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("paste_failed"), None, None, thread);
+                return Ok(TypeResult::SplitBatch);
+            }
+            let mut l = ledger(&s.id)?;
+            l.preparing_ids.clear();
+            for id in &ids {
+                if !l.unconfirmed.contains(id) {
+                    l.unconfirmed.push(id.clone());
+                }
+            }
+            match save_checked(&s.id, &l, |tx_store| verify_batch_acl(tx_store, s, Some(parent), msgs)) {
+                Ok(()) => {
+                    record_batch_diag(
+                        &s.id,
+                        &ids,
+                        &attempt_id,
+                        "type",
+                        None,
+                        "paste_failed",
+                        "failed",
+                        "none",
+                        Some("paste_failed"),
+                        None,
+                        None,
+                        thread,
+                    );
+                    return Ok(TypeResult::QuarantinedOne);
+                }
+                Err(e) if is_acl_revoked(&e) => {
+                    let _ = clear_preparing(&s.id);
+                    record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("acl_revoked"), None, None, thread);
+                    return Ok(TypeResult::AclRevoked);
+                }
+                Err(e) => {
+                    let _ = clear_preparing(&s.id);
+                    record_batch_diag(
+                        &s.id,
+                        &ids,
+                        &attempt_id,
+                        "type",
+                        None,
+                        "reserve_failed",
+                        "failed",
+                        "none",
+                        Some("reserve_storage_error"),
+                        None,
+                        None,
+                        thread,
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        Err(backend::GuardedPasteError::Failed(_)) => {
+            record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "paste_failed", "failed", "unknown", Some("paste_failed"), None, None, thread);
+            return Ok(TypeResult::Done(Sent::Unconfirmed));
+        }
     }
     let words = opening_words(msgs);
     if words.as_ref().is_some_and(|w| !w.via.is_empty()) || Store::open().is_ok_and(|st| crate::task::is_router(&st, s)) {
         runtime::update(&s.id, |r| r.router_input = Some((pasted_input_hash(r, &input), words)));
     }
     std::thread::sleep(Duration::from_millis(150));
-    if backend::get().keys(&pane.pane, &[backend::Key::Enter]).is_err() {
-        return Ok(Sent::Unconfirmed);
+    let current_ok_before_enter = still_current();
+    let acl_ok_before_enter = if current_ok_before_enter {
+        verify_batch_acl_fresh(s, Some(parent), msgs).is_ok()
+    } else {
+        true
+    };
+    if !current_ok_before_enter || !acl_ok_before_enter {
+        let (phase, reason) = if !current_ok_before_enter {
+            ("target_changed_before_enter", "target_changed")
+        } else {
+            ("acl_revoked_before_enter", "acl_revoked")
+        };
+        record_batch_diag(
+            &s.id,
+            &ids,
+            &attempt_id,
+            "type",
+            None,
+            phase,
+            "failed",
+            "pasted_no_enter",
+            Some(reason),
+            None,
+            None,
+            thread,
+        );
+        return Ok(TypeResult::Done(Sent::Unconfirmed));
     }
-    Ok(Sent::Typed)
+    if backend::get().keys(&pane.pane, &[backend::Key::Enter]).is_err() {
+        record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "enter_failed", "failed", "unknown", Some("enter_failed"), None, None, thread);
+        return Ok(TypeResult::Done(Sent::Unconfirmed));
+    }
+    let enter_ts_ms = paths::now_ms();
+    let enter_conv = current_conversation(s);
+    let _ = runtime::try_update(&s.id, |r| {
+        r.type_inflight = Some(runtime::TypeInflight {
+            pane: pane.pane.clone(),
+            pid: pane.pid,
+            ts_ms: enter_ts_ms,
+            conv: enter_conv,
+        });
+    });
+    record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "typed", "unconfirmed", "enter_pressed", None, None, None, thread);
+    Ok(TypeResult::Done(Sent::Typed))
 }
 
-fn bind_target(cfg: &Config, to: &Session, msg: &mut Msg) -> Res<()> {
-    if agent::of(cfg, to)?.0.delivery() == Delivery::Queue {
+fn bind_target(store: &Store, cfg: &Config, to: &Session, msg: &mut Msg) -> Res<()> {
+    let (agent, _) = agent::of(cfg, to)?;
+    if agent.name() == "agy" && agent.delivery() == Delivery::Type {
+        let pinned = std::mem::take(&mut msg.target_thread);
+        let conv = if !pinned.is_empty() { pinned } else { current_conversation(to) };
+        msg.type_target = Some(if !conv.is_empty() {
+            TypeTarget::Conversation(conv)
+        } else if msg.what != "task.ref" {
+            if let Some(p) = backend::find(&to.id).filter(|p| !p.dead) {
+                TypeTarget::BlankPane(p.pane, p.pid)
+            } else if (store.is_readonly() || backend_blind_from_sandbox())
+                && let Some((pane, pid)) = runtime::load(&to.id).type_pane
+            {
+                TypeTarget::BlankPane(pane, pid)
+            } else {
+                TypeTarget::Unbound
+            }
+        } else {
+            TypeTarget::Unbound
+        });
+        return Ok(());
+    }
+    let pinned = (msg.what == "task.ref").then(|| std::mem::take(&mut msg.target_thread));
+    if agent.delivery() == Delivery::Queue {
         let r = runtime::load(&to.id);
         msg.target_thread = if r.conv.is_empty() { to.conv.clone() } else { r.conv };
+        if pinned.is_some_and(|t| !t.is_empty() && t != msg.target_thread) {
+            return Err("task reference conversation changed".into());
+        }
         if msg.target_thread.is_empty() {
             msg.target_launch = if r.queue_launch.is_empty() { "unbound".into() } else { r.queue_launch };
         }
@@ -1446,11 +3607,15 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
             msg.prepend_quote(&router_quote(store, me.as_ref(), &to.id));
         }
     }
-    bind_target(cfg, &to, &mut msg)?;
+    bind_target(store, cfg, &to, &mut msg)?;
     let what = if !msg.what.is_empty() && crate::task::is_router(store, &to) { msg.what } else { String::new() };
     let m = post(Msg { from, who, to: to.id.clone(), kind: "msg".into(), wake: true, what, ..msg })?;
     if m.wake && at > paths::now() {
-        later_at(&to.id, at);
+        if store.is_readonly() {
+            let _ = later_via_host_tmux(&to.id, 0, &["--at", &at.to_string()]);
+        } else {
+            later_at(&to.id, at);
+        }
         return Ok((m, Sent::Scheduled(at)));
     }
     if !m.wake {
@@ -1465,7 +3630,11 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
     // doesn't undo that. Saying it failed would have the sender send it again and the inbox hold it twice; instead it's
     // held, tried once more in a while, and otherwise waits for the receiver's own hooks like any held message
     let sent = deliver(store, cfg, &to.id, false).unwrap_or_else(|e| {
-        later(&to.id, RETRY_SECS, &["--retry"]);
+        if store.is_readonly() {
+            let _ = later_via_host_tmux(&to.id, RETRY_SECS, &["--retry"]);
+        } else {
+            later(&to.id, RETRY_SECS, &["--retry"]);
+        }
         let e = clip(e.trim(), 300);
         Sent::Held(tr!("无法送达({e}),{RETRY_SECS} 秒后重试一次", "couldn't deliver it ({e}); trying once more in {RETRY_SECS} seconds"))
     });
@@ -1482,6 +3651,7 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
 /// to wake it)
 fn taken_along(sent: Sent, st: Stage) -> Sent {
     match (sent, st) {
+        (Sent::Held(why), Stage::Unconfirmed) if why == SANDBOX_DEFERRED.get() => Sent::Held(why),
         (Sent::Typed, Stage::Unconfirmed) => Sent::Typed,
         (_, Stage::Unconfirmed) => Sent::Unconfirmed,
         (Sent::Nothing, Stage::Queued) => Sent::Queued,
@@ -1500,51 +3670,160 @@ pub fn take_cmd() -> i32 {
     if std::env::var_os("CLAUDE_JOB_DIR").is_some() {
         return 0;
     }
-    let text = match take_bell(&id) {
-        Ok(Some(text)) => text,
-        Ok(None) => return 0,
+    let mut stderr = std::io::stderr();
+    match take_bell_to_writer(&id, &mut stderr) {
+        Ok(true) => 2,
+        Ok(false) => 0,
         Err(e) => {
+            let err_class = classify_bell_take_error(&e);
+            let attempt_id = format!("a{}", paths::short_id());
+            let diag_res = match try_pending(&id) {
+                Ok(msgs) => {
+                    let pending_ids: Vec<String> = msgs.into_iter().filter(|m| m.wake).map(|m| m.id).collect();
+                    if pending_ids.is_empty() {
+                        try_record_session_diag(&id, &attempt_id, "bell", "take_failed", "failed", "none", Some(err_class))
+                    } else {
+                        try_record_batch_diag(
+                            &id,
+                            &pending_ids,
+                            &attempt_id,
+                            "bell",
+                            None,
+                            "take_failed",
+                            "failed",
+                            "none",
+                            Some(err_class),
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                }
+                Err(_) => try_record_session_diag(&id, &attempt_id, "bell", "take_failed", "failed", "none", Some(err_class)),
+            };
+            if let Err(diag_err) = diag_res {
+                eprintln!("aca: failed to record bell take_failed diag: {diag_err}");
+            }
             eprintln!("{e}");
-            return 1;
+            1
         }
-    };
-    eprint!("{text}");
-    2
+    }
 }
 
+#[cfg(test)]
 fn take_bell(id: &str) -> Res<Option<String>> {
+    let mut buf = Vec::new();
+    if take_bell_to_writer(id, &mut buf)? {
+        Ok(Some(String::from_utf8(buf).map_err(mail_error)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn take_bell_to_writer<W: std::io::Write>(id: &str, writer: &mut W) -> Res<bool> {
     let store = Store::open()?;
     let Some(me) = store.raw_get_exact(id)? else {
         return Err(t!("收件箱需要完整会话 id", "inbox requires the full session id").into());
     };
-    let _shift = crate::router::shift_lock(&store, &crate::config::load(), &me)?;
-    let r = runtime::load(id);
-    if !r.current_shift() {
-        return Ok(None);
-    }
-    // Compacting, or about to: they stay for its PostCompact to deliver (see `held_for_compaction`)
-    if crate::session::compaction_hold(&r, paths::now()).is_some() {
-        return Ok(None);
-    }
-    let got = take(id)?;
-    if got.is_empty() {
-        return Ok(None);
-    }
-    let router = crate::task::is_router(&store, &me);
-    let words = opening_words(&got);
-    runtime::update(id, |r| {
-        if !matches!(r.status.as_str(), "running" | "waiting") {
-            r.turn_via = words.as_ref().map(|w| w.via.clone()).unwrap_or_default();
+    let cfg = crate::config::load();
+    // Fixed lock order: `_shift` -> `_mail` (`inbox/<id>.lock`) -> `run_lock` (`run/<id>.lock`).
+    // Pre-acquiring `run/<id>.lock` BEFORE reading ACL or committing `got` eliminates every lock wait between
+    // SQLite COMMIT and flushing `writer`, and ensures any external holder of `run/<id>.lock` blocks before ACL
+    // evaluation so revoked mail is never committed or leaked.
+    let _shift = crate::router::shift_lock(&store, &cfg, &me)?;
+    let _mail = lock(id)?;
+    let run_lock = runtime::lock_run(id)?;
+    for attempt in 0..2 {
+        let cur_r = run_lock.load();
+        if !cur_r.current_shift()
+            || cur_r.opening_mail.is_some()
+            || crate::session::compaction_hold(&cur_r, paths::now()).is_some()
+        {
+            return Ok(false);
         }
-        if router {
-            r.router_input = None;
-            r.user_words = words;
-            r.bell_via = Some(r.turn_via.clone());
+        let fresh_store = Store::open()?;
+        let Some(latest_me) = fresh_store.raw_get_exact(id)? else {
+            return Err(tr!("没有会话 {id}", "no session {id}"));
+        };
+        if latest_me.history != 0 || latest_me.archived != 0 {
+            return Ok(false);
         }
-    });
-    let parent = visible_parent(&store, &me);
-    let hears = !parent.is_empty() && hears_done(&crate::config::load(), &me);
-    Ok(Some(render_bell(&got, paths::now(), &parent, hears, router)))
+        if !matches!(agent::of(&cfg, &latest_me)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
+            return Ok(false);
+        }
+        let got = eligible_with(&fresh_store, &latest_me, Target::Local)?;
+        if !got.iter().any(|m| m.wake) {
+            return Ok(false);
+        }
+        let parent = visible_parent(&fresh_store, &latest_me);
+        let router = crate::task::is_router(&fresh_store, &latest_me);
+        let hears = !parent.is_empty() && hears_done_with(&cfg, &latest_me, &cur_r.notify);
+        let ids: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
+        let rendered = render_bell(&got, paths::now(), &parent, hears, router);
+        let mut l = ledger(&latest_me.id)?;
+        let fresh: Vec<String> = ids.iter().filter(|x| !l.got.contains(x)).cloned().collect();
+        if fresh.is_empty() {
+            return Ok(false);
+        }
+        let was_unconfirmed: std::collections::HashSet<String> =
+            fresh.iter().filter(|x| l.unconfirmed.contains(x)).cloned().collect();
+        let threads: std::collections::HashMap<String, String> =
+            l.batches.iter().flat_map(|b| b.ids.iter().map(|mid| (mid.clone(), b.thread.clone()))).collect();
+        l.got.extend(fresh.iter().cloned());
+        l.unconfirmed.retain(|x| !ids.contains(x));
+        l.queued.retain(|x| !ids.contains(x));
+        l.preparing_ids.clear();
+        l.batches.retain(|b| !b.ids.iter().any(|x| ids.contains(x)));
+        match save_checked(&latest_me.id, &l, |tx_store| {
+            verify_batch_acl(tx_store, &latest_me, Some(&parent), &got)
+        }) {
+            Ok(()) => {}
+            Err(e) if is_acl_revoked(&e) => {
+                let attempt_id = format!("r{}", paths::short_id());
+                record_batch_diag(
+                    &latest_me.id,
+                    &fresh,
+                    &attempt_id,
+                    "bell",
+                    None,
+                    "rolled_back",
+                    "held",
+                    "none",
+                    Some("acl_revoked"),
+                    None,
+                    None,
+                    None,
+                );
+                if attempt == 0 {
+                    continue;
+                }
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        // Strictly ZERO file locks or subprocesses between `save_checked` COMMIT and flushing `writer` (stderr).
+        writer.write_all(rendered.as_bytes()).map_err(mail_error)?;
+        writer.flush().map_err(mail_error)?;
+        let words = opening_words(&got);
+        let _ = run_lock.update(|r| {
+            r.bell = true;
+            if !matches!(r.status.as_str(), "running" | "waiting") {
+                r.turn_via = words.as_ref().map(|w| w.via.clone()).unwrap_or_default();
+            }
+            if router {
+                r.router_input = None;
+                r.user_words = words;
+                r.bell_via = Some(r.turn_via.clone());
+            }
+        });
+        drop(run_lock);
+        record_receipt_diag(&latest_me.id, &fresh, &was_unconfirmed, &threads, "bell");
+        for x in &fresh {
+            event::emit("message.delivered", id, json!({ "id": x, "how": "bell" }));
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// `aca inbox watch`: the extra one run on Claude's SessionStart and CwdChanged. Replies with `watchPaths` so it watches
@@ -1570,8 +3849,19 @@ pub fn watch_cmd() -> i32 {
         return 0;
     }
     let b = bell(&id);
-    if !b.exists() {
-        ring(&id);
+    let bell_ready = match std::fs::symlink_metadata(&b) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ring(&id).is_ok(),
+        Err(_) => false,
+    };
+    if !bell_ready {
+        runtime::update(&id, |r| r.bell = false);
+        let attempt_id = format!("a{}", paths::short_id());
+        let _ = try_record_session_diag(&id, &attempt_id, "bell", "ring_failed", "failed", "none", Some("bell_io_error"));
+        if wants_wake(&id) {
+            later(&id, 2, &[]);
+        }
+        return 0;
     }
     runtime::update(&id, |r| r.bell = true);
     println!("{}", json!({ "hookSpecificOutput": { "hookEventName": event, "watchPaths": [b] } }));
@@ -1596,18 +3886,8 @@ pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String])
     if !paths::run_file(id).exists() {
         return 0;
     }
-    if !check.is_empty() {
-        if !pending(id).iter().any(|m| check.contains(&m.id)) {
-            return 0;
-        }
-        // Not taken because it's compacting (`take_bell` holds them for that): the doorbell works, they go after it
-        if crate::session::compaction_hold(&runtime::load(id), paths::now()).is_some() {
-            return 0;
-        }
-        runtime::update(id, |r| r.bell = false);
-    }
     let Ok(store) = Store::open() else { return 0 };
-    let _ = deliver(&store, &crate::config::load(), id, retry);
+    let _ = deliver_inner(&store, &crate::config::load(), id, retry, check);
     0
 }
 
@@ -1677,6 +3957,7 @@ fn outcome(store: &Store, cfg: &Config, s: &Session, since: u64, now: u64) -> Op
 /// as one does. Called from inside a session: notices from the ones waited for are marked delivered, so the doorbell
 /// won't wake it for them again
 pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Option<Duration>) -> Res<Vec<(Session, Outcome)>> {
+    flush_pending_kicks();
     let sessions: Vec<Session> = keys.iter().map(|k| store.get(k)).collect::<Res<_>>()?;
     if sessions.is_empty() {
         return Err(t!("需要会话", "needs a session").into());
@@ -1725,7 +4006,8 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             return Ok(out);
         };
         let _mail = lock(&me.id)?;
-        let mail = if agent::of(cfg, &me)?.0.delivery() == Delivery::Queue {
+        let (me_agent, _) = agent::of(cfg, &me)?;
+        let mail = if me_agent.delivery() == Delivery::Queue {
             let r = runtime::load(&me.id);
             if r.run_gen != before.run_gen
                 || r.queue_launch != before.queue_launch
@@ -1736,11 +4018,24 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             {
                 return Ok(out);
             }
-            eligible_with(store, &me, Some(&r))?
+            eligible_with(store, &me, Target::Queue(&r))?
+        } else if me_agent.name() == "agy" && me_agent.delivery() == Delivery::Type {
+            let r = runtime::load(&me.id);
+            let before_conv = if before.conv.is_empty() { me.conv.as_str() } else { before.conv.as_str() };
+            let now_conv = if r.conv.is_empty() { me.conv.clone() } else { r.conv.clone() };
+            let Some(pane) = backend::find(&me.id).filter(|p| {
+                !p.dead && backend::get().self_pane().as_ref().is_none_or(|sp| sp == &p.pane)
+            }) else {
+                return Ok(out);
+            };
+            if r.run_gen != before.run_gen || now_conv != before_conv || !runtime::SourceGen::from_env_for(&me.id).matches(r.run_gen) {
+                return Ok(out);
+            }
+            eligible_with(store, &me, Target::Agy(&pane, now_conv, r.type_first_conv))?
         } else {
-            eligible_with(store, &me, None)?
+            eligible_with(store, &me, Target::Local)?
         };
-        let mut ids = vec![];
+        let mut matched: Vec<Msg> = vec![];
         for (worker, outcome) in &out {
             let event = match outcome {
                 Outcome::Done => "turn.done",
@@ -1751,13 +4046,17 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             };
             if let Some(m) = mail.iter().rev().find(|m| {
                 m.kind == "notice" && m.from == worker.id && m.what == event && m.ts.saturating_add(2) >= since
-            }) && !ids.contains(&m.id)
+            }) && !matched.iter().any(|x| x.id == m.id)
             {
-                ids.push(m.id.clone());
+                matched.push(m.clone());
             }
         }
-        if !ids.is_empty() {
-            mark_locked(&me.id, &ids, "wait")?;
+        if !matched.is_empty() {
+            match mark_locked_checked(&me, None, &matched, "wait") {
+                Ok(()) => {}
+                Err(e) if is_acl_revoked(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(out)
@@ -1834,6 +4133,7 @@ mod tests {
             quoted: false,
             target_thread: String::new(),
             target_launch: String::new(),
+            type_target: None,
         }
     }
 
@@ -2236,5 +4536,678 @@ mod tests {
         assert!(is_deliverable(&store, &policy, &b1, &self_sched));
         assert!(is_deliverable(&store, &policy, &b1, &intra));
         assert!(is_deliverable(&store, &policy, &a1, &one_way));
+    }
+
+    #[test]
+    fn queue_failure_classifier_maps_known_errors_to_sanitized_classes_without_raw_text() {
+        assert_eq!(
+            classify_queue_failure(
+                "Error: cannot queue through an embedded app server while a local app-server daemon is running; secret=TOKEN123",
+                Some(1),
+                None,
+            ),
+            ("rejected", "daemon_conflict")
+        );
+        assert_eq!(
+            classify_queue_failure("Error: no rollout found for thread id 1234", Some(1), None),
+            ("rejected", "thread_not_found")
+        );
+        assert_eq!(classify_queue_failure("error: unrecognized subcommand 'foo'", Some(2), None), ("rejected", "invalid_args"));
+        assert_eq!(classify_queue_failure("Error: failed to connect to /tmp/x.sock", Some(1), None), ("exec_failed", "daemon_unreachable"));
+        assert_eq!(classify_queue_failure("sqlite error: database is locked", Some(1), None), ("exec_failed", "sqlite_locked"));
+        assert_eq!(classify_queue_failure("Authentication required", Some(1), None), ("rejected", "auth_required"));
+        assert_eq!(classify_queue_failure("something unexpected", Some(7), None), ("exec_failed", "exit_nonzero"));
+        assert_eq!(classify_queue_failure("", None, Some(9)), ("exec_failed", "signal_terminated"));
+    }
+
+    #[test]
+    fn enqueue_runner_handles_spawn_failure_timeout_large_stderr_and_exit_codes() {
+        let missing = Command::new("/nonexistent/aca-missing-codex-bin");
+        assert_eq!(
+            run_enqueue_cmd(missing, Duration::from_secs(1)),
+            EnqueueOutcome::SpawnFailed { error_class: "command_not_found" }
+        );
+
+        let mut slow = Command::new("/bin/sh");
+        slow.args(["-c", "sleep 5"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        assert_eq!(run_enqueue_cmd(slow, Duration::from_millis(120)), EnqueueOutcome::Timeout);
+
+        let mut flood = Command::new("/bin/sh");
+        flood
+            .args([
+                "-c",
+                "echo 'Error: cannot queue through an embedded app server while a local app-server daemon is running' >&2; \
+                 dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'x' >&2; exit 1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        assert_eq!(
+            run_enqueue_cmd(flood, Duration::from_secs(5)),
+            EnqueueOutcome::Failed { phase: "rejected", error_class: "daemon_conflict", exit_code: Some(1), signal: None }
+        );
+
+        let mut ok = Command::new("/bin/sh");
+        ok.args(["-c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        assert_eq!(run_enqueue_cmd(ok, Duration::from_secs(2)), EnqueueOutcome::Succeeded);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let nonexec = std::env::temp_dir().join(format!("aca-nonexec-{}.sh", paths::short_id()));
+            std::fs::write(&nonexec, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                run_enqueue_cmd(Command::new(&nonexec), Duration::from_secs(1)),
+                EnqueueOutcome::SpawnFailed { error_class: "permission_denied" }
+            );
+            let _ = std::fs::remove_file(&nonexec);
+        }
+
+        let marker = std::env::temp_dir().join(format!("aca-exec-eff-{}.txt", paths::short_id()));
+        let _ = std::fs::remove_file(&marker);
+
+        let mut e127 = Command::new("/usr/bin/env");
+        e127.args([
+            "-u",
+            "TMUX",
+            "/bin/sh",
+            "-c",
+            &format!("echo synthetic-effect-127 >> '{}'; echo 'not found' >&2; exit 127", marker.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        assert_eq!(
+            run_enqueue_cmd(e127, Duration::from_secs(2)),
+            EnqueueOutcome::Failed {
+                phase: "exec_failed",
+                error_class: "command_not_found",
+                exit_code: Some(127),
+                signal: None,
+            }
+        );
+
+        let mut e126 = Command::new("/usr/bin/env");
+        e126.args([
+            "-u",
+            "TMUX",
+            "/bin/sh",
+            "-c",
+            &format!("echo synthetic-effect-126 >> '{}'; echo 'permission denied' >&2; exit 126", marker.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        assert_eq!(
+            run_enqueue_cmd(e126, Duration::from_secs(2)),
+            EnqueueOutcome::Failed {
+                phase: "exec_failed",
+                error_class: "permission_denied",
+                exit_code: Some(126),
+                signal: None,
+            }
+        );
+
+        let mut e1 = Command::new("/usr/bin/env");
+        e1.args([
+            "-u",
+            "TMUX",
+            "/bin/sh",
+            "-c",
+            &format!("echo synthetic-effect-1 >> '{}'; echo 'broken pipe' >&2; exit 1", marker.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        assert_eq!(
+            run_enqueue_cmd(e1, Duration::from_secs(2)),
+            EnqueueOutcome::Failed {
+                phase: "exec_failed",
+                error_class: "daemon_unreachable",
+                exit_code: Some(1),
+                signal: None,
+            }
+        );
+
+        let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert!(recorded.contains("synthetic-effect-127"), "{recorded}");
+        assert!(recorded.contains("synthetic-effect-126"), "{recorded}");
+        assert!(recorded.contains("synthetic-effect-1"), "{recorded}");
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn diag_lock_serializes_concurrent_record_diag_and_prune_diag_without_losing_tail_entries() {
+        let name = "inbox::tests::diag_lock_serializes_concurrent_record_diag_and_prune_diag_without_losing_tail_entries";
+        if std::env::var_os("ACA_UNIT_DIAG_LOCK").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-diag-lock-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_DIAG_LOCK", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "sdiaglock";
+        let seed: Vec<DeliveryDiag> = (0..2100)
+            .map(|i| DeliveryDiag {
+                ts: i as u64,
+                msg_id: format!("mold{i:04}"),
+                attempt_id: format!("a{i:04}"),
+                channel: "queue".into(),
+                mode: Some("standalone".into()),
+                phase: "queued".into(),
+                outcome: "ok".into(),
+                effect: "queued".into(),
+                error_class: None,
+                exit_code: Some(0),
+                signal: None,
+                thread: None,
+                batch_size: Some(1),
+            })
+            .collect();
+        try_record_diag(sid, &seed).unwrap();
+
+        let kept: Vec<Msg> = (0..20).map(|i| msg(&format!("mkeep{i:02}"), "msg", "keep")).collect();
+        let writer = std::thread::spawn(move || {
+            let mut accepted = Vec::new();
+            for i in 0..40 {
+                let mid = format!("mkeep{:02}", i % 20);
+                let aid = format!("aw{i:02}");
+                if try_record_batch_diag(sid, &[mid], &aid, "bell", None, "rung", "ok", "none", None, None, None, None).is_ok() {
+                    accepted.push(aid);
+                }
+            }
+            accepted
+        });
+        for _ in 0..10 {
+            prune_diag(sid, &kept);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let accepted = writer.join().unwrap();
+        assert!(!accepted.is_empty(), "expected concurrent diagnostic writes to succeed alongside prune_diag");
+
+        let all_after = read_diag(sid).unwrap();
+        let kept_written: std::collections::HashSet<String> =
+            all_after.iter().filter(|e| e.msg_id.starts_with("mkeep")).map(|e| e.attempt_id.clone()).collect();
+        for aid in &accepted {
+            assert!(kept_written.contains(aid), "lost acknowledged diagnostic write {aid} during concurrent prune");
+        }
+    }
+
+    #[test]
+    fn diagnostics_surfaces_session_take_failed_even_when_inbox_storage_is_corrupted() {
+        let name = "inbox::tests::diagnostics_surfaces_session_take_failed_even_when_inbox_storage_is_corrupted";
+        if std::env::var_os("ACA_UNIT_SESSION_DIAG").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-sess-diag-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_SESSION_DIAG", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "scorrupt";
+        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+        try_record_batch_diag(sid, &["m0000001".into()], "am1", "bell", None, "rung", "ok", "none", None, None, None, None).unwrap();
+        try_record_batch_diag(
+            sid,
+            &["m0000002".into()],
+            "am2",
+            "queue",
+            Some("standalone"),
+            "queued",
+            "ok",
+            "queued",
+            None,
+            Some(0),
+            None,
+            Some("th-1"),
+        )
+        .unwrap();
+        std::fs::write(file(sid), "{not valid json\n").unwrap();
+        try_record_session_diag(sid, "asess1", "bell", "take_failed", "failed", "none", Some("inbox_storage_error")).unwrap();
+
+        let rows = diagnostics(sid, None).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0].message_id, SESSION_DIAG_ID);
+        assert_eq!(rows[0].stage, "session");
+        let latest = rows[0].latest.as_ref().unwrap();
+        assert_eq!(
+            (latest.channel.as_str(), latest.phase.as_str(), latest.error_class.as_deref()),
+            ("bell", "take_failed", Some("inbox_storage_error"))
+        );
+        assert_eq!((rows[1].message_id.as_str(), rows[1].stage.as_str()), ("m0000001", "storage_error"));
+        assert_eq!(
+            (rows[2].message_id.as_str(), rows[2].stage.as_str(), rows[2].target_thread.as_str()),
+            ("m0000002", "storage_error", "th-1")
+        );
+        let single = diagnostics(sid, Some("m0000001")).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].stage, "storage_error");
+    }
+
+    #[test]
+    fn diag_lock_bounded_timeout_never_blocks_and_remove_cleans_without_resurrection() {
+        let name = "inbox::tests::diag_lock_bounded_timeout_never_blocks_and_remove_cleans_without_resurrection";
+        if std::env::var_os("ACA_UNIT_DIAG_BOUNDED").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-diag-bnd-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_DIAG_BOUNDED", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "sbounded";
+        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+        let lock_path = diag_lock_file(sid);
+        let holder = std::fs::OpenOptions::new().create(true).append(true).open(&lock_path).unwrap();
+        holder.lock().unwrap();
+        let start = Instant::now();
+        let res = try_record_session_diag(sid, "abnd", "bell", "rung", "ok", "none", None);
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "expected bounded timeout error when diag.lock is held");
+        assert!(elapsed < Duration::from_millis(150), "try_record_diag blocked too long: {elapsed:?}");
+        drop(holder);
+
+        try_record_session_diag(sid, "abnd2", "bell", "rung", "ok", "none", None).unwrap();
+        assert!(diag_file(sid).exists());
+        remove(sid);
+        assert!(!diag_file(sid).exists());
+        assert!(!lock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_regular_io_rejects_fifo_dir_and_symlinks_on_diag_and_bell_paths() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = "inbox::tests::nonblocking_regular_io_rejects_fifo_dir_and_symlinks_on_diag_and_bell_paths";
+        if std::env::var_os("ACA_UNIT_DIAG_NONBLOCK").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-diag-nb-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_DIAG_NONBLOCK", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "snbio";
+        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+        let mk_fifo = |p: &std::path::Path| {
+            let cpath = CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        };
+        let real_target = paths::inbox_dir().join("real-target.txt");
+        std::fs::write(&real_target, "target").unwrap();
+        let missing_target = paths::inbox_dir().join("dangling-target.txt");
+
+        for target_path in [diag_lock_file(sid), diag_file(sid), bell(sid)] {
+            for kind in ["fifo", "dir", "symlink", "dangling"] {
+                let _ = std::fs::remove_file(diag_lock_file(sid));
+                let _ = std::fs::remove_file(diag_file(sid));
+                let _ = std::fs::remove_file(bell(sid));
+                let _ = std::fs::remove_dir_all(&target_path);
+                match kind {
+                    "fifo" => mk_fifo(&target_path),
+                    "dir" => std::fs::create_dir_all(&target_path).unwrap(),
+                    "symlink" => std::os::unix::fs::symlink(&real_target, &target_path).unwrap(),
+                    "dangling" => std::os::unix::fs::symlink(&missing_target, &target_path).unwrap(),
+                    _ => unreachable!(),
+                }
+                let t0 = Instant::now();
+                if target_path == bell(sid) {
+                    assert!(ring(sid).is_err(), "{kind} on .bell must fail immediately");
+                } else {
+                    assert!(
+                        try_record_session_diag(sid, "anb", "bell", "rung", "ok", "none", None).is_err(),
+                        "{kind} on {} must fail immediately",
+                        target_path.display()
+                    );
+                    if target_path == diag_file(sid) {
+                        assert!(read_diag(sid).is_err(), "{kind} on .diag.jsonl read must fail immediately");
+                    }
+                }
+                assert!(t0.elapsed() < Duration::from_millis(80), "{kind} on {} took {:?}", target_path.display(), t0.elapsed());
+                assert!(!missing_target.exists(), "dangling symlink target must never be created");
+            }
+            remove(sid);
+            assert!(!target_path.exists() && std::fs::symlink_metadata(&target_path).is_err());
+        }
+    }
+
+    #[test]
+    fn remove_preserves_nonempty_directories_and_sentinel_files() {
+        let name = "inbox::tests::remove_preserves_nonempty_directories_and_sentinel_files";
+        if std::env::var_os("ACA_UNIT_REMOVE_NONEMPTY").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-rm-nonempty-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_REMOVE_NONEMPTY", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "skeepdir";
+        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+        let non_empty_paths = [diag_file(sid), bell(sid), diag_lock_file(sid)];
+        for p in &non_empty_paths {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join("sentinel.txt"), "do-not-delete").unwrap();
+        }
+        let empty_dir = paths::inbox_dir().join(format!("{sid}.shift"));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let regular_jsonl = file(sid);
+        std::fs::write(&regular_jsonl, "{}\n").unwrap();
+
+        remove(sid);
+
+        for p in &non_empty_paths {
+            assert!(p.is_dir(), "non-empty dir {} must be preserved", p.display());
+            assert_eq!(
+                std::fs::read_to_string(p.join("sentinel.txt")).unwrap(),
+                "do-not-delete",
+                "sentinel file inside {} must be preserved",
+                p.display()
+            );
+        }
+        assert!(!empty_dir.exists(), "empty inbox directory should still be removed");
+        assert!(!regular_jsonl.exists(), "regular inbox file should still be removed");
+    }
+
+    #[test]
+    fn save_checked_aborts_and_restores_mirror_when_acl_check_fails() {
+        let name = "inbox::tests::save_checked_aborts_and_restores_mirror_when_acl_check_fails";
+        if std::env::var_os("ACA_UNIT_SAVE_CHECKED").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-save-chk-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_SAVE_CHECKED", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "ssavechk";
+        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+        let initial = Ledger { got: vec!["m0000001".into()], ..Default::default() };
+        save(sid, &initial).unwrap();
+        let state_before = std::fs::read_to_string(ledger_file(sid)).unwrap();
+
+        let mut next = initial.clone();
+        next.unconfirmed.push("m0000002".into());
+        let err = save_checked(sid, &next, |_| Err(ACL_REVOKED_ERR.into())).unwrap_err();
+        assert!(is_acl_revoked(&err), "unexpected error: {err}");
+
+        let store = Store::open().unwrap();
+        let head_after = store.receipt_head(sid).unwrap().unwrap();
+        assert_eq!(head_after, state_before, "SQLite receipt head must remain unchanged on abort");
+        assert_eq!(
+            std::fs::read_to_string(ledger_file(sid)).unwrap(),
+            state_before,
+            ".state mirror must be restored to original snapshot on abort"
+        );
+        let parsed = ledger(sid).unwrap();
+        assert_eq!(parsed.got, vec!["m0000001"]);
+        assert!(parsed.unconfirmed.is_empty());
+    }
+
+    #[test]
+    fn preparing_ids_stay_pending_omit_when_empty_and_auto_clear_on_next_write() {
+        let name = "inbox::tests::preparing_ids_stay_pending_omit_when_empty_and_auto_clear_on_next_write";
+        if std::env::var_os("ACA_UNIT_PREP_IDS").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-prep-ids-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_PREP_IDS", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "sprepids";
+        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+        let empty = Ledger::default();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), r#"{"got":[],"queued":[]}"#);
+        let prepared = Ledger {
+            got: vec!["m0000001".into()],
+            preparing_ids: vec!["m0000002".into(), "m0000003".into()],
+            ..Default::default()
+        };
+        save(sid, &prepared).unwrap();
+        let loaded = ledger(sid).unwrap();
+        assert_eq!(loaded.preparing_ids, vec!["m0000002", "m0000003"]);
+        assert_eq!(stage(&loaded, &msg("m0000001", "msg", "a")), Stage::Got);
+        assert_eq!(stage(&loaded, &msg("m0000002", "msg", "b")), Stage::Pending);
+        assert_eq!(stage(&loaded, &msg("m0000003", "msg", "c")), Stage::Pending);
+
+        {
+            let _l = lock(sid).unwrap();
+            mark_locked(sid, &["m0000002".to_string()], "bell").unwrap();
+        }
+        let after_mark = ledger(sid).unwrap();
+        assert_eq!(after_mark.got, vec!["m0000001", "m0000002"]);
+        assert!(after_mark.preparing_ids.is_empty());
+        assert!(!std::fs::read_to_string(ledger_file(sid)).unwrap().contains("preparing_ids"));
+
+        let mut with_prep = after_mark.clone();
+        with_prep.preparing_ids.push("m0000003".into());
+        save(sid, &with_prep).unwrap();
+        clear_preparing(sid).unwrap();
+        assert!(ledger(sid).unwrap().preparing_ids.is_empty());
+
+        let overlap = Ledger {
+            got: vec!["m0000001".into()],
+            preparing_ids: vec!["m0000001".into()],
+            ..Default::default()
+        };
+        save(sid, &overlap).unwrap();
+        assert!(ledger(sid).is_err(), "overlapping preparing_ids/got must fail ledger consistency check");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_runtime_and_event_io_reject_fifo_dir_and_symlinks() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = "inbox::tests::nonblocking_runtime_and_event_io_reject_fifo_dir_and_symlinks";
+        if std::env::var_os("ACA_UNIT_RUN_EVENT_NB").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-re-nb-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_RUN_EVENT_NB", "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let sid = "srunnb";
+        let run_lock_path = paths::run_file(sid).with_extension("lock");
+        let events_log = paths::state_dir().join("events.jsonl");
+        let events_lock = paths::state_dir().join("events.lock");
+        std::fs::create_dir_all(run_lock_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(events_log.parent().unwrap()).unwrap();
+
+        let mk_fifo = |p: &std::path::Path| {
+            let cpath = CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        };
+        let real_target = paths::state_dir().join("real-target.txt");
+        std::fs::write(&real_target, "target").unwrap();
+        let missing_target = paths::state_dir().join("dangling-target.txt");
+
+        for target_path in [run_lock_path.clone(), events_lock.clone(), events_log.clone()] {
+            for kind in ["fifo", "dir", "symlink", "dangling"] {
+                let _ = std::fs::remove_file(&run_lock_path);
+                let _ = std::fs::remove_file(&events_lock);
+                let _ = std::fs::remove_file(&events_log);
+                let _ = std::fs::remove_dir_all(&target_path);
+                match kind {
+                    "fifo" => mk_fifo(&target_path),
+                    "dir" => std::fs::create_dir_all(&target_path).unwrap(),
+                    "symlink" => std::os::unix::fs::symlink(&real_target, &target_path).unwrap(),
+                    "dangling" => std::os::unix::fs::symlink(&missing_target, &target_path).unwrap(),
+                    _ => unreachable!(),
+                }
+                let t0 = Instant::now();
+                if target_path == run_lock_path {
+                    assert!(runtime::lock_run(sid).is_err(), "{kind} on run.lock must fail immediately");
+                    assert!(runtime::try_update(sid, |r| r.bell = true).is_err(), "{kind} on run.lock update must fail immediately");
+                } else {
+                    event::emit("message.delivered", sid, json!({ "id": "m1", "how": "bell" }));
+                }
+                assert!(t0.elapsed() < Duration::from_millis(80), "{kind} on {} took {:?}", target_path.display(), t0.elapsed());
+                assert!(!missing_target.exists(), "dangling symlink target must never be created");
+            }
+            let _ = std::fs::remove_file(&target_path);
+            let _ = std::fs::remove_dir_all(&target_path);
+        }
+    }
+
+    #[test]
+    fn blank_pane_inherits_only_first_conversation_on_same_pane_and_pid() {
+        let pane = backend::Pane { pane: "%7".into(), pid: 4242, ..Default::default() };
+        let other_pid = backend::Pane { pane: "%7".into(), pid: 9999, ..Default::default() };
+        let other_pane = backend::Pane { pane: "%8".into(), pid: 4242, ..Default::default() };
+        let blank_msg = Msg {
+            id: "m1".into(),
+            type_target: Some(TypeTarget::BlankPane("%7".into(), 4242)),
+            ..Default::default()
+        };
+        let first = ("%7".to_string(), 4242u32, "conv-1".to_string());
+
+        assert!(type_matches(&blank_msg, "", &pane, None));
+        assert!(!type_matches(&blank_msg, "", &other_pid, None));
+        assert!(!type_matches(&blank_msg, "", &other_pane, None));
+
+        assert!(type_matches(&blank_msg, "conv-1", &pane, Some(&first)));
+
+        assert!(!type_matches(&blank_msg, "conv-2", &pane, Some(&first)));
+        assert!(!type_matches(&blank_msg, "conv-1", &other_pid, Some(&first)));
+        assert!(!type_matches(&blank_msg, "conv-1", &other_pane, Some(&first)));
+        assert!(!type_matches(&blank_msg, "conv-1", &pane, None));
+
+        let conv_msg = Msg {
+            id: "m2".into(),
+            type_target: Some(TypeTarget::Conversation("conv-1".into())),
+            ..Default::default()
+        };
+        assert!(type_matches(&conv_msg, "conv-1", &pane, Some(&first)));
+        assert!(!type_matches(&conv_msg, "conv-2", &pane, Some(&first)));
+    }
+
+    #[test]
+    fn later_tmux_shell_cmd_quotes_args_and_clears_caller_session_vars() {
+        let cmd = later_tmux_shell_cmd_with_backend("/opt/a'b/aca", "sid1", 10, &["--check", "m1,m2"], "tmux");
+        assert!(
+            cmd.starts_with(
+                "unset ACA_SESSION_ID ACA_INSTANCE_TOKEN ACA_ATTEMPT_ID ACA_RUN_GEN ACA_ROUTER_SHIFT CODEX_SANDBOX SANDBOX_RUNTIME; export ACA_BACKEND='tmux'"
+            ),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("exec '/opt/a'\\''b/aca' 'inbox' 'deliver' 'sid1' '--after' '10' '--check' 'm1,m2' </dev/null >/dev/null 2>&1"),
+            "{cmd}"
+        );
+        let rex_cmd = later_tmux_shell_cmd_with_backend("/bin/aca", "sid2", 5, &["--retry"], "rex");
+        assert!(rex_cmd.contains("export ACA_BACKEND='rex'"), "{rex_cmd}");
+        let live_cmd = later_tmux_shell_cmd("/bin/aca", "sid3", 1, &[]);
+        assert!(live_cmd.contains(&format!("ACA_BACKEND='{}'", backend::get().kind())), "{live_cmd}");
+    }
+
+    #[test]
+    fn target_likely_running_and_sandbox_error_boundaries() {
+        let base_s = Session { id: "s1".into(), archived: 0, ..Default::default() };
+        let empty_r = Run::default();
+        assert!(!target_likely_running(&base_s, &empty_r));
+
+        let active_r = Run { started: 100, status: "idle".into(), bell: true, conv: "c1".into(), ..Default::default() };
+        assert!(target_likely_running(&base_s, &active_r));
+        assert!(!target_likely_running(&Session { archived: 1, ..base_s.clone() }, &active_r));
+        assert!(!target_likely_running(&Session { history: 1, ..base_s.clone() }, &active_r));
+        assert!(!target_likely_running(&base_s, &Run { status: "ended".into(), ..active_r.clone() }));
+        assert!(!target_likely_running(&base_s, &Run { idle_stopped: 100, ..active_r.clone() }));
+
+        assert!(target_likely_running(&base_s, &Run { started: 1, ..Default::default() }));
+        assert!(target_likely_running(&base_s, &Run { status: "idle".into(), ..Default::default() }));
+        assert!(target_likely_running(&base_s, &Run { type_pane: Some(("%1".into(), 42)), ..Default::default() }));
+        assert!(target_likely_running(&base_s, &Run { bell: true, ..Default::default() }));
+        assert!(target_likely_running(&base_s, &Run { conv: "conv-1".into(), ..Default::default() }));
+
+        assert!(is_sandbox_permission_error("error connecting to /tmp/tmux/sock (Operation not permitted)"));
+        assert!(is_sandbox_permission_error("Permission denied"));
+        assert!(is_sandbox_permission_error("connect failed: EPERM"));
+        assert!(is_sandbox_permission_error("connect failed: EACCES"));
+        assert!(!is_sandbox_permission_error("no server running on /tmp/tmux-1000/default"));
+        assert!(!is_sandbox_permission_error("can't run tmux: No such file or directory"));
+
+        let deferred = Sent::Held(SANDBOX_DEFERRED.get().into());
+        assert_eq!(taken_along(deferred.clone(), Stage::Unconfirmed), deferred);
+        assert_eq!(taken_along(deferred.clone(), Stage::Pending), deferred);
     }
 }

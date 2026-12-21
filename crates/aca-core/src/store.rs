@@ -1063,7 +1063,7 @@ impl Store {
         Ok(())
     }
 
-    // Independent committed copy: a well-formed older JSON file is not a valid receipt.
+    // The SQLite commit is the only delivery boundary. Mailbox files cannot advance it.
     pub(crate) fn receipt_head(&self, id: &str) -> Res<Option<String>> {
         if !self.conn.table_exists(None, "inbox_heads").map_err(e)? {
             return Ok(None);
@@ -1071,12 +1071,31 @@ impl Store {
         self.conn.query_row("select ledger from inbox_heads where session=?1", [id], |row| row.get(0)).optional().map_err(e)
     }
 
-    pub(crate) fn save_receipt_head(&self, id: &str, body: &str) -> Res<()> {
-        self.conn.execute_batch("create table if not exists inbox_heads(session text primary key, ledger text not null)").map_err(e)?;
-        self.conn
-            .execute("insert into inbox_heads values(?1,?2) on conflict(session) do update set ledger=excluded.ledger", [id, body])
+    pub(crate) fn save_receipt_head(&self, id: &str, expected: Option<&str>, body: &str) -> Res<()> {
+        self.save_receipt_head_checked(id, expected, body, |_| Ok(()))
+    }
+
+    pub(crate) fn save_receipt_head_checked<F>(&self, id: &str, expected: Option<&str>, body: &str, check: F) -> Res<()>
+    where
+        F: FnOnce(&Store) -> Res<()>,
+    {
+        let commit_head = || {
+            check(self)?;
+            let changed = if let Some(previous) = expected {
+                self.conn.execute("update inbox_heads set ledger=?2 where session=?1 and ledger=?3", [id, body, previous])
+            } else {
+                self.conn
+                    .execute_batch("create table if not exists inbox_heads(session text primary key, ledger text not null)")
+                    .map_err(e)?;
+                self.conn.execute("insert into inbox_heads(session,ledger) values(?1,?2)", [id, body])
+            }
             .map_err(e)?;
-        Ok(())
+            if changed != 1 || self.receipt_head(id)?.as_deref() != Some(body) {
+                return Err("receipt commit conflict".into());
+            }
+            Ok(())
+        };
+        if self.conn.is_autocommit() { self.edit(commit_head) } else { commit_head() }
     }
 
     pub(crate) fn forget_receipts(&self, id: &str) -> Res<()> {

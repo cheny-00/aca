@@ -202,6 +202,16 @@ pub enum PasteError {
     Failed(String),
 }
 
+/// Why [`Backend::paste_with_guard`] didn't paste
+#[derive(Debug, PartialEq)]
+pub enum GuardedPasteError {
+    /// The pane is in a mode of the backend's own (scrolling back) and won't leave it
+    InMode,
+    /// The caller's `before_emit` guard aborted the paste before any bytes reached the pane.
+    Aborted(String),
+    Failed(String),
+}
+
 /// Where this process is being looked at from
 #[derive(Clone, Debug, PartialEq)]
 pub enum Here {
@@ -379,6 +389,21 @@ pub trait Backend: Send + Sync {
     // Typing
     /// Pastes into the pane's input box as one paste (several lines aren't taken as sending), without pressing Enter
     fn paste(&self, pane: &str, what: Paste) -> Result<(), PasteError>;
+    /// Pastes into the pane's input box, running `before_emit` right at the output boundary before any bytes reach the
+    /// pane (after backend mode checks and buffer staging). If `before_emit` returns `Err(e)`, any staged buffer is
+    /// discarded and `Err(GuardedPasteError::Aborted(e))` is returned with zero bytes written to the pane.
+    fn paste_with_guard(
+        &self,
+        pane: &str,
+        what: Paste,
+        before_emit: &mut dyn FnMut() -> Res<()>,
+    ) -> Result<(), GuardedPasteError> {
+        before_emit().map_err(GuardedPasteError::Aborted)?;
+        self.paste(pane, what).map_err(|e| match e {
+            PasteError::InMode => GuardedPasteError::InMode,
+            PasteError::Failed(s) => GuardedPasteError::Failed(s),
+        })
+    }
     fn keys(&self, pane: &str, keys: &[Key]) -> Res<()>;
     /// Pastes into the pane's input box and presses Enter. Default: [`Backend::paste`], 150ms, then Enter as a key: Claude
     /// swallows an Enter right after a bracketed paste as part of the paste
@@ -722,6 +747,16 @@ pub fn paste(pane: &str, what: Paste) -> Res<()> {
     get().paste(pane, what).map_err(said)
 }
 
+/// [`Backend::paste_with_guard`], returning [`GuardedPasteError`] so callers can distinguish
+/// pre-emit aborts / mode blocks (0 B reached the pane) from post-emit paste failures.
+pub(crate) fn paste_with_guard(
+    pane: &str,
+    what: Paste,
+    mut before_emit: impl FnMut() -> Res<()>,
+) -> Result<(), GuardedPasteError> {
+    get().paste_with_guard(pane, what, &mut before_emit)
+}
+
 /// Why it didn't paste, in words
 fn said(e: PasteError) -> String {
     match e {
@@ -782,5 +817,91 @@ mod tests {
         // A backend that binds no keys refuses none
         assert_eq!(rex::Rex.hotkey_ok("C-q"), Ok(()));
         assert!(tmux::Tmux.hotkey_ok("C-q").is_err());
+    }
+
+    #[test]
+    fn a_guard_that_aborts_writes_nothing_on_a_backend_without_staging() {
+        #[derive(Default)]
+        struct DirectBackend {
+            written: std::sync::Mutex<Vec<String>>,
+            next_err: std::sync::Mutex<Option<PasteError>>,
+        }
+
+        impl Backend for DirectBackend {
+            fn kind(&self) -> &'static str {
+                "direct"
+            }
+            fn panes(&self) -> Vec<Pane> {
+                vec![]
+            }
+            fn pane(&self, at: &str) -> Res<Pane> {
+                Err(format!("no pane {at}"))
+            }
+            fn sessions(&self) -> Vec<SessionInfo> {
+                vec![]
+            }
+            fn capture(&self, _pane: &str, _how: Shot) -> String {
+                String::new()
+            }
+            fn capture_many(&self, panes: &[&str], _how: Shot) -> Vec<String> {
+                vec![String::new(); panes.len()]
+            }
+            fn create(&self, _new: &New) -> Res<String> {
+                Err("unsupported".into())
+            }
+            fn kill_pane(&self, _pane: &str) -> Res<()> {
+                Ok(())
+            }
+            fn kill_session(&self, _session: &str) -> Res<()> {
+                Ok(())
+            }
+            fn paste(&self, _pane: &str, what: Paste) -> Result<(), PasteError> {
+                if let Some(err) = self.next_err.lock().unwrap().take() {
+                    return Err(err);
+                }
+                let text = match what {
+                    Paste::Text(s) => s.to_string(),
+                    Paste::File(p) => std::fs::read_to_string(p).unwrap_or_default(),
+                };
+                self.written.lock().unwrap().push(text);
+                Ok(())
+            }
+            fn keys(&self, _pane: &str, _keys: &[Key]) -> Res<()> {
+                Ok(())
+            }
+            fn here(&self) -> Here {
+                Here::Outside
+            }
+            fn self_pane(&self) -> Option<String> {
+                None
+            }
+            fn session_pane(&self, session: &str) -> String {
+                session.to_string()
+            }
+            fn session_named(&self, name: &str) -> String {
+                name.to_string()
+            }
+            fn look_command(&self, pane: &str) -> String {
+                pane.to_string()
+            }
+        }
+
+        let backend = DirectBackend::default();
+        let aborted = backend.paste_with_guard("%1", Paste::Text("SECRET-NEVER-WRITTEN"), &mut || Err("acl_revoked".into()));
+        assert_eq!(aborted, Err(GuardedPasteError::Aborted("acl_revoked".into())));
+        assert!(backend.written.lock().unwrap().is_empty(), "aborted guard must write 0 bytes");
+
+        assert_eq!(backend.paste_with_guard("%1", Paste::Text("ALLOWED-PAYLOAD"), &mut || Ok(())), Ok(()));
+        assert_eq!(backend.written.lock().unwrap().as_slice(), ["ALLOWED-PAYLOAD"]);
+
+        *backend.next_err.lock().unwrap() = Some(PasteError::InMode);
+        assert_eq!(backend.paste_with_guard("%1", Paste::Text("BLOCKED"), &mut || Ok(())), Err(GuardedPasteError::InMode));
+
+        *backend.next_err.lock().unwrap() = Some(PasteError::Failed("io failure".into()));
+        assert_eq!(
+            backend.paste_with_guard("%1", Paste::Text("FAILED"), &mut || Ok(())),
+            Err(GuardedPasteError::Failed("io failure".into()))
+        );
+        assert_eq!(backend.written.lock().unwrap().as_slice(), ["ALLOWED-PAYLOAD"]);
     }
 }
