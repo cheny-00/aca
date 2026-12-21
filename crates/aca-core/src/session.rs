@@ -1110,6 +1110,9 @@ fn stage_run(r: &mut Run, s: &Session, rendered: &crate::launch::Rendered, reset
     r.queue_launch = rendered.launch.env.iter().rev().find(|(k, _)| k == "ACA_QUEUE_LAUNCH").map(|(_, v)| v.clone()).unwrap_or_default();
     r.queue_first_thread.clear();
     r.queue_binding = None;
+    r.type_inflight = None;
+    r.type_first_conv = None;
+    r.type_pane = None;
     if let Some(text) = &rendered.launch.handoff {
         r.user_words = None;
         r.turn_via.clear();
@@ -1369,6 +1372,11 @@ pub(crate) fn run_prepared(
 /// The bookkeeping of a start: the state of this run, messages waiting, the trust question, the event
 fn started_on(store: &Store, cfg: &Config, s: &Session, how: &How, target: backend::Kind, generation: u64) -> Res<()> {
     let now = paths::now();
+    let launched_type_pane = if agent::of(cfg, s).is_ok_and(|(a, _)| a.delivery() == agent::Delivery::Type) {
+        backend::find_in(target, &s.id).filter(|p| !p.dead).map(|p| (p.pane, p.pid))
+    } else {
+        None
+    };
     let (_, current) = runtime::try_update(&s.id, |r| {
         if r.run_gen != generation {
             return;
@@ -1377,6 +1385,9 @@ fn started_on(store: &Store, cfg: &Config, s: &Session, how: &How, target: backe
         // tmux tracks sessions via native marks; drop any stale record left by a previous backend.
         if target == backend::Kind::Tmux {
             r.backend = None;
+        }
+        if let Some(tp) = &launched_type_pane {
+            r.type_pane = Some(tp.clone());
         }
         // A fast router may already have connected its bell or reported a question.
         if r.shift == s.conv && !r.shift.is_empty() {
@@ -3444,5 +3455,182 @@ mod tests {
         assert!(stirred(&p, &hooked, 500, now + 120) >= now);
         assert_eq!(written(&Run::default()), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_start_keeps_typing_fields_a_hook_already_took_over() {
+        let store = Store::memory();
+        let id = format!("typing-takeover-{}", paths::short_id());
+        let sess = Session {
+            id: id.clone(),
+            title: "typing".into(),
+            tool: "agy".into(),
+            conv: "conv-before".into(),
+            ..Default::default()
+        };
+        store.insert(&sess).unwrap();
+
+        let old_inflight = runtime::TypeInflight {
+            pane: "%3".into(),
+            pid: 310,
+            ts_ms: 1_700_000_123,
+            conv: "conv-before".into(),
+        };
+        let old_first = ("%3".to_string(), 310, "conv-first-old".to_string());
+        let old_pane = ("%3".to_string(), 310);
+        runtime::try_update(&id, |run| {
+            run.run_gen = 1;
+            run.status = "done".into();
+            run.conv = "conv-before".into();
+            run.type_inflight = Some(old_inflight.clone());
+            run.type_first_conv = Some(old_first.clone());
+            run.type_pane = Some(old_pane.clone());
+        })
+        .unwrap();
+
+        let rendered = crate::launch::Rendered {
+            launch: agent::Launch::default(),
+            receipt: runtime::MountReceipt { version: 1, state: runtime::MountState::Committed, ..Default::default() },
+            signature: "sig-next".into(),
+            mail: vec![],
+        };
+
+        let first_try = Attempt::next(&id).unwrap();
+        assert_eq!(first_try.run_gen, 2);
+        let staged = prepare_start(&store, &sess, None, &first_try, &rendered, false, backend::Kind::Tmux).unwrap();
+        assert_eq!(staged.run_gen, 2);
+        assert_eq!((staged.type_inflight, staged.type_first_conv, staged.type_pane), (None, None, None));
+
+        // A hook arriving mid-spawn takes over `type_first_conv`; the untouched typing fields must roll back.
+        let hook_first = ("%4".to_string(), 420, "conv-from-hook".to_string());
+        runtime::try_update(&id, |run| {
+            run.type_first_conv = Some(hook_first.clone());
+        })
+        .unwrap();
+        rollback_start(&first_try, &id, &store).unwrap();
+        let after_first = runtime::try_load(&id).unwrap();
+        assert_eq!(after_first.run_gen, 1);
+        assert_eq!(after_first.type_inflight.as_ref(), Some(&old_inflight));
+        assert_eq!(after_first.type_pane.as_ref(), Some(&old_pane));
+        assert_eq!(after_first.type_first_conv.as_ref(), Some(&hook_first));
+
+        // Second failed attempt: hook takes over `type_inflight` and `type_pane`, while `type_first_conv` rolls back.
+        let second_try = Attempt::next(&id).unwrap();
+        assert_eq!(second_try.run_gen, 2);
+        prepare_start(&store, &sess, None, &second_try, &rendered, false, backend::Kind::Tmux).unwrap();
+        let hook_inflight = runtime::TypeInflight {
+            pane: "%5".into(),
+            pid: 530,
+            ts_ms: 1_700_000_999,
+            conv: "conv-from-hook".into(),
+        };
+        let hook_pane = ("%5".to_string(), 530);
+        runtime::try_update(&id, |run| {
+            run.type_inflight = Some(hook_inflight.clone());
+            run.type_pane = Some(hook_pane.clone());
+        })
+        .unwrap();
+        rollback_start(&second_try, &id, &store).unwrap();
+        let after_second = runtime::try_load(&id).unwrap();
+        assert_eq!(after_second.type_inflight.as_ref(), Some(&hook_inflight));
+        assert_eq!(after_second.type_pane.as_ref(), Some(&hook_pane));
+        assert_eq!(after_second.type_first_conv.as_ref(), Some(&hook_first));
+
+        // Once a newer generation commits, a late rollback from an older attempt must never overwrite the new generation.
+        let third_try = Attempt::next(&id).unwrap();
+        prepare_start(&store, &sess, None, &third_try, &rendered, false, backend::Kind::Tmux).unwrap();
+        assert_eq!(commit_start(&third_try, &id, backend::Kind::Tmux).unwrap(), Confirmation::Committed);
+        let live_pane = ("%8".to_string(), 880);
+        runtime::try_update(&id, |run| {
+            run.type_pane = Some(live_pane.clone());
+        })
+        .unwrap();
+        assert_eq!(second_try.rollback_start(&id, &store).unwrap(), Confirmation::Ignored);
+        let after_commit = runtime::try_load(&id).unwrap();
+        assert_eq!(after_commit.run_gen, third_try.run_gen);
+        assert_eq!(after_commit.type_inflight, None);
+        assert_eq!(after_commit.type_first_conv, None);
+        assert_eq!(after_commit.type_pane.as_ref(), Some(&live_pane));
+
+        runtime::remove(&id);
+        let _ = runtime::remove_mount_record(&id);
+    }
+
+    #[test]
+    fn an_old_pending_record_without_typing_fields_still_loads_and_rolls_back() {
+        let store = Store::memory();
+        let id = format!("legacy-pending-{}", paths::short_id());
+        let before_sess = Session {
+            id: id.clone(),
+            title: "legacy".into(),
+            tool: "agy".into(),
+            conv: "conv-before".into(),
+            ..Default::default()
+        };
+        store.insert(&before_sess).unwrap();
+        runtime::try_update(&id, |run| {
+            run.run_gen = 4;
+            run.status = "done".into();
+            run.conv = "conv-before".into();
+        })
+        .unwrap();
+
+        let next_sess = Session { conv: "conv-next".into(), ..before_sess.clone() };
+        let rendered = crate::launch::Rendered {
+            launch: agent::Launch::default(),
+            receipt: runtime::MountReceipt { version: 1, state: runtime::MountState::Committed, ..Default::default() },
+            signature: "sig-legacy".into(),
+            mail: vec![],
+        };
+        let attempt = Attempt::next(&id).unwrap();
+        assert_eq!(attempt.run_gen, 5);
+        prepare_start(&store, &next_sess, None, &attempt, &rendered, true, backend::Kind::Tmux).unwrap();
+        assert_eq!(store.get(&id).unwrap().conv, "conv-next");
+
+        // Strip the three newer typing fields from the serialized sidecar to simulate an older pending record.
+        let sidecar = paths::state_dir().join("mounts").join(format!("{id}.json"));
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        let fields = raw["pending"]["pre_start_fields"].as_object_mut().unwrap();
+        for key in ["type_inflight", "type_first_conv", "type_pane"] {
+            assert!(fields.remove(key).is_some(), "missing {key} in PreStartSnapshot JSON");
+        }
+        let stripped = serde_json::to_vec(&raw).unwrap();
+        let stripped_text = String::from_utf8_lossy(&stripped);
+        assert!(
+            !stripped_text.contains("type_inflight")
+                && !stripped_text.contains("type_first_conv")
+                && !stripped_text.contains("type_pane")
+        );
+        std::fs::write(&sidecar, stripped).unwrap();
+
+        let loaded = runtime::load_mount_record(&id).unwrap().expect("older pending record should load");
+        let pending = loaded.pending.expect("pending mount present");
+        assert_eq!(
+            (
+                &pending.pre_start_fields.type_inflight,
+                &pending.pre_start_fields.type_first_conv,
+                &pending.pre_start_fields.type_pane,
+            ),
+            (&(None, None), &(None, None), &(None, None))
+        );
+
+        let hook_pane = ("%7".to_string(), 770);
+        runtime::try_update(&id, |run| {
+            run.type_pane = Some(hook_pane.clone());
+        })
+        .unwrap();
+        assert_eq!(attempt.rollback_start(&id, &store).unwrap(), Confirmation::RolledBack);
+        assert!(runtime::load_mount_record(&id).unwrap().unwrap().pending.is_none());
+        assert_eq!(store.get(&id).unwrap().conv, "conv-before");
+        let rolled_back = runtime::try_load(&id).unwrap();
+        assert_eq!(rolled_back.run_gen, 4);
+        assert_eq!(rolled_back.status, "done");
+        assert_eq!(rolled_back.conv, "conv-before");
+        assert_eq!(rolled_back.type_inflight, None);
+        assert_eq!(rolled_back.type_first_conv, None);
+        assert_eq!(rolled_back.type_pane.as_ref(), Some(&hook_pane));
+
+        runtime::remove(&id);
+        let _ = runtime::remove_mount_record(&id);
     }
 }

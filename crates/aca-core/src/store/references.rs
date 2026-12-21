@@ -636,7 +636,7 @@ mod tests {
             include_str!("ref_history.sql")
         ))
         .unwrap();
-        let db = Store { conn, viewer: crate::acl::Actor::Owner, disk: false };
+        let db = Store { conn, viewer: crate::acl::Actor::Owner, disk: false, readonly: false, _snapshot_dir: None };
         revision(&db, 1, "submitted");
         let db = Store::at(db.conn).unwrap();
         let t = db.task(1).unwrap();
