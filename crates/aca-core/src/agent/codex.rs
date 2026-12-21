@@ -63,6 +63,82 @@ fn hook_flag(event: &str, matcher: Option<&str>, aca: &str) -> String {
 
 const TERN_VARS: [&str; 5] = ["TERN_PANE", "TERN_PANE_SOCKET", "TERN_WINDOW_KEY", "TERN_WINDOW_SOCKET", "TERN_DAEMON_SOCKET"];
 
+fn selected_profile(args: &[String], table: &toml::Table) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "--profile" || a == "-p" {
+            if let Some(v) = iter.next().filter(|v| !v.is_empty()) {
+                return Some(v.clone());
+            }
+        } else if let Some(v) = a.strip_prefix("--profile=").or_else(|| a.strip_prefix("-p=")).filter(|v| !v.is_empty()) {
+            return Some(v.to_string());
+        }
+    }
+    table.get("profile").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(String::from)
+}
+
+fn config_writable_roots(home: &Path, args: &[String]) -> Vec<String> {
+    let t: toml::Table = std::fs::read_to_string(home.join("config.toml")).ok().and_then(|s| s.parse().ok()).unwrap_or_default();
+    let extract = |tbl: &toml::Table| -> Option<Vec<String>> {
+        let arr = tbl.get("sandbox_workspace_write")?.get("writable_roots")?.as_array()?;
+        Some(arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).collect())
+    };
+    if let Some(profile) = selected_profile(args, &t)
+        && let Some(section) = t.get("profiles").and_then(|p| p.get(&profile)).and_then(|v| v.as_table())
+        && let Some(roots) = extract(section)
+    {
+        return roots;
+    }
+    extract(&t).unwrap_or_default()
+}
+
+fn merged_writable_roots(tool: &Tool, extra_args: &[String]) -> Vec<String> {
+    let home = tool
+        .codex_home
+        .clone()
+        .or_else(|| std::env::var("CODEX_HOME").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| crate::paths::home().join(".codex"));
+    let tmux_tmpdir = std::env::var("TMUX_TMPDIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
+    merged_writable_roots_with(&home, extra_args, crate::paths::inbox_dir(), tmux_tmpdir)
+}
+
+fn merged_writable_roots_with(
+    home: &Path,
+    extra_args: &[String],
+    inbox_dir: PathBuf,
+    tmux_tmpdir: Option<PathBuf>,
+) -> Vec<String> {
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for existing in config_writable_roots(home, extra_args) {
+        let key = crate::paths::real(&existing);
+        if seen.insert(key) {
+            roots.push(existing);
+        }
+    }
+    let mut push_existing_dir = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        let s = canon.to_string_lossy().into_owned();
+        if s.is_empty() {
+            return;
+        }
+        let key = if s.len() > 1 { s.trim_end_matches('/').to_string() } else { s.clone() };
+        if seen.insert(key) {
+            roots.push(s);
+        }
+    };
+    // Least-privilege writable roots: ONLY `<ACA_HOME>/state/inbox` and existing `TMUX_TMPDIR`.
+    // Never grant write access to `data/`, whole `state/` (hooks/run), `cache/`, or `CODEX_HOME`.
+    push_existing_dir(inbox_dir);
+    if let Some(dir) = tmux_tmpdir {
+        push_existing_dir(dir);
+    }
+    roots
+}
+
 fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
     let base = super::base(tool, "codex");
     let mode = match how {
@@ -85,13 +161,14 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
                 env.push((k.into(), v.clone()));
             }
         }
-        for k in ["ACA_HOME", "ACA_TMUX_SOCKET"] {
+        for k in ["ACA_HOME", "ACA_TMUX_SOCKET", "TMUX_TMPDIR"] {
             if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
                 env.push((k.to_string(), v));
             }
         }
         env
     };
+    let writable_roots = if tool.bare { vec![] } else { merged_writable_roots(tool, &extra_args) };
     let hook_cmd = if tool.bare { String::new() } else { hook_command(aca) };
     aca_harness::codex::launch_argv(&aca_harness::codex::LaunchPlan {
         base: &base,
@@ -103,6 +180,7 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
         env: &env,
         mcp: &tool.bindings.mcp,
         plugins: &tool.bindings.codex_plugins,
+        writable_roots: &writable_roots,
         extra_args: &extra_args,
     })
 }
@@ -117,7 +195,10 @@ fn ours(v: &str) -> bool {
         || v.starts_with("mcp_servers.aca")
         || (v.starts_with("mcp_servers.") && v.contains("ACA_INSTANCE_TOKEN") && v.contains(r#"["mcp", "exec","#))
         || v.starts_with("shell_environment_policy.set.ACA_")
-        || v.strip_prefix("shell_environment_policy.set.").and_then(|s| s.split_once('=')).is_some_and(|(k, _)| TERN_VARS.contains(&k))
+        || v.starts_with("sandbox_workspace_write.writable_roots=")
+        || v.strip_prefix("shell_environment_policy.set.")
+            .and_then(|s| s.split_once('='))
+            .is_some_and(|(k, _)| k == "TMUX_TMPDIR" || TERN_VARS.contains(&k))
 }
 
 /// Not carried over when adopting: a leading subcommand saying which conversation to resume (`resume <id>` / `fork <id>`),
@@ -963,6 +1044,96 @@ mod tests {
         assert_eq!(live_in(&d, 1), None);
         std::fs::write(d.join("config.toml"), format!("sqlite_home = \"{}\"\n", moved.display())).unwrap();
         assert_eq!(live_in(&d, 1).map(|l| l.2).as_deref(), Some("别的"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn writable_roots_merges_profile_and_existing_dirs_and_ours_strips_them() {
+        let d = std::env::temp_dir().join(format!("aca-cx-wroots-{}", crate::paths::short_id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let codex_home = d.join("codex-home");
+        let aca_home = d.join("aca-home");
+        let data_dir = aca_home.join("data");
+        let state_dir = aca_home.join("state");
+        let inbox_dir = state_dir.join("inbox");
+        let cache_dir = aca_home.join("cache");
+        let tmux_dir = d.join("tmux-tmp");
+        let missing_tmux = d.join("missing-tmux");
+        let existing_custom = d.join("custom-profile-root");
+        for p in [&codex_home, &data_dir, &inbox_dir, &cache_dir, &tmux_dir, &existing_custom] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "profile = \"work\"\n\
+                 [sandbox_workspace_write]\n\
+                 writable_roots = [\"/top/only\"]\n\
+                 [profiles.work.sandbox_workspace_write]\n\
+                 writable_roots = [\"{}\", \"{}\"]\n\
+                 [profiles.other.sandbox_workspace_write]\n\
+                 writable_roots = [\"/other/root\"]\n",
+                existing_custom.display(),
+                inbox_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        // Default profile from config.toml ("work") is honored, duplicates with `inbox_dir` collapsed,
+        // existing `TMUX_TMPDIR` appended, and sensitive dirs (`data`, `state`, `cache`, `codex_home`) excluded.
+        let roots = merged_writable_roots_with(&codex_home, &[], inbox_dir.clone(), Some(tmux_dir.clone()));
+        assert!(roots.iter().any(|r| r == &existing_custom.to_string_lossy()), "{roots:?}");
+        assert_eq!(
+            roots.iter().filter(|r| crate::paths::real(r) == crate::paths::real(&inbox_dir.to_string_lossy())).count(),
+            1,
+            "duplicate inbox_dir must be deduplicated: {roots:?}"
+        );
+        assert!(
+            roots.iter().any(|r| crate::paths::real(r) == crate::paths::real(&tmux_dir.to_string_lossy())),
+            "existing TMUX_TMPDIR must be included: {roots:?}"
+        );
+        for forbidden in [&data_dir, &state_dir, &cache_dir, &codex_home] {
+            assert!(
+                !roots.iter().any(|r| crate::paths::real(r) == crate::paths::real(&forbidden.to_string_lossy())),
+                "sensitive dir {} must NOT be injected into writable_roots: {roots:?}",
+                forbidden.display()
+            );
+        }
+        assert!(!roots.iter().any(|r| r == "/top/only"), "profile writable_roots takes precedence over top-level: {roots:?}");
+
+        // Explicit --profile overrides config.toml's default profile, and missing TMUX_TMPDIR is skipped.
+        let other_roots = merged_writable_roots_with(
+            &codex_home,
+            &["--profile".into(), "other".into()],
+            inbox_dir.clone(),
+            Some(missing_tmux),
+        );
+        assert!(other_roots.iter().any(|r| r == "/other/root"), "{other_roots:?}");
+        assert!(
+            other_roots.iter().any(|r| crate::paths::real(r) == crate::paths::real(&inbox_dir.to_string_lossy())),
+            "{other_roots:?}"
+        );
+        assert!(!other_roots.iter().any(|r| r.contains("missing-tmux")), "{other_roots:?}");
+
+        // `ours` / `not_carried` recognize ACA_BACKEND, TMUX_TMPDIR, and writable_roots so adopt/restart won't duplicate them.
+        assert!(ours("shell_environment_policy.set.ACA_BACKEND=\"tmux\""));
+        assert!(ours("shell_environment_policy.set.TMUX_TMPDIR=\"/tmp/tmux-custom\""));
+        assert!(ours("sandbox_workspace_write.writable_roots=[\"/a\", \"/b\"]"));
+        let carried = super::super::carry(
+            &[
+                "codex".into(),
+                "-c".into(),
+                "shell_environment_policy.set.TMUX_TMPDIR=\"/tmp/t\"".into(),
+                "-c".into(),
+                "shell_environment_policy.set.ACA_BACKEND=\"tmux\"".into(),
+                "-c".into(),
+                "sandbox_workspace_write.writable_roots=[\"/a\"]".into(),
+                "--search".into(),
+            ],
+            |rest| not_carried(rest, rest.len() + 1 == 8),
+        );
+        assert_eq!(carried, Some(vec!["--search".to_string()]));
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

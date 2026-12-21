@@ -45,6 +45,8 @@ pub struct LaunchPlan<'a> {
     pub mcp: &'a [(String, Vec<String>)],
     /// Enabled Codex plugin names (`plugins.<p>@aca.enabled=true`).
     pub plugins: &'a [String],
+    /// Merged `sandbox_workspace_write.writable_roots` injected via `-c` so sandboxed commands can reach ACA dirs.
+    pub writable_roots: &'a [String],
     /// Already merged tool, account, and session arguments.
     pub extra_args: &'a [String],
 }
@@ -106,6 +108,10 @@ pub fn launch_argv(plan: &LaunchPlan<'_>) -> Vec<String> {
     for p in plan.plugins {
         argv.extend(["-c".to_string(), format!("plugins.{p}@aca.enabled=true")]);
     }
+    if !plan.writable_roots.is_empty() {
+        let arr = toml::Value::Array(plan.writable_roots.iter().map(|r| toml::Value::String(r.clone())).collect());
+        argv.extend(["-c".to_string(), format!("sandbox_workspace_write.writable_roots={arr}")]);
+    }
     argv.extend(plan.extra_args.iter().cloned());
     argv
 }
@@ -145,6 +151,7 @@ mod tests {
         let env = vec![("ACA_SESSION_ID".to_string(), "s1".to_string())];
         let mcp = vec![("aca".to_string(), vec!["plugin".to_string(), "tools".to_string()])];
         let plugins = vec!["demo".to_string()];
+        let roots = vec!["/tmp/aca-data".to_string(), "/tmp/aca-state".to_string()];
         let extra = vec!["--search".to_string()];
 
         let argv = launch_argv(&LaunchPlan {
@@ -157,6 +164,7 @@ mod tests {
             env: &env,
             mcp: &mcp,
             plugins: &plugins,
+            writable_roots: &roots,
             extra_args: &extra,
         });
         assert_eq!(argv[..3], ["codex", "resume", "th-1"]);
@@ -165,6 +173,10 @@ mod tests {
         assert!(argv.iter().any(|a| a == "shell_environment_policy.set.ACA_SESSION_ID=\"s1\""));
         assert!(argv.iter().any(|a| a.starts_with("mcp_servers.aca=")));
         assert!(argv.iter().any(|a| a == "plugins.demo@aca.enabled=true"));
+        assert!(
+            argv.iter().any(|a| a == "sandbox_workspace_write.writable_roots=[\"/tmp/aca-data\", \"/tmp/aca-state\"]"),
+            "{argv:?}"
+        );
         assert_eq!(argv.last().unwrap(), "--search");
 
         let bare = launch_argv(&LaunchPlan {
@@ -177,6 +189,7 @@ mod tests {
             env: &env,
             mcp: &mcp,
             plugins: &plugins,
+            writable_roots: &roots,
             extra_args: &extra,
         });
         assert_eq!(bare, ["codex", "fork", "th-2", "--search"]);
