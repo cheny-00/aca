@@ -163,7 +163,9 @@ pub(crate) fn render(cfg: &Config, s: &Session, how: &How, say: Option<&str>, ba
         // Ensure ONLY `state/inbox` exists before merging into Codex's bwrap `writable_roots`
         // (bwrap fails with ENOENT if a writable root does not exist on disk). Keep `data/`,
         // `state/hooks/`, `state/run/`, `cache/`, and `CODEX_HOME` strictly out of writable_roots.
-        let _ = std::fs::create_dir_all(paths::inbox_dir());
+        let inbox = paths::inbox_dir();
+        std::fs::create_dir_all(&inbox)
+            .map_err(|e| tr!("无法创建收件箱目录 {}:{e}", "can't create inbox directory {}: {e}", inbox.display()))?;
         tool.codex_home = codex_home.clone();
     }
     let aca = self_exe();
@@ -796,7 +798,12 @@ mod tests {
         std::fs::create_dir_all(&app_dir).unwrap();
         std::fs::write(
             codex_home.join("config.toml"),
-            format!("[sandbox_workspace_write]\nwritable_roots = [{:?}]\n", custom_root.display().to_string()),
+            format!(
+                "[sandbox_workspace_write]\nwritable_roots = [{:?}, {:?}, {:?}]\n",
+                custom_root.display().to_string(),
+                codex_home.display().to_string(),
+                paths::data_dir().display().to_string()
+            ),
         )
         .unwrap();
 
@@ -856,8 +863,24 @@ mod tests {
             .unwrap();
         assert_eq!(raw_bare_argv, ["/bin/true"]);
 
-        // (2) Normal plugin-copy mode first, then block `.codex/plugins/cache/aca` to exercise fallback `-c mcp_servers.*`.
+        // (2) Failure to create `state/inbox` must abort non-bare Codex launch with an explicit error,
+        // while bare Codex launch stays unaffected.
         let sess = Session { id: "c0de5566".into(), tool: "codex".into(), ..Default::default() };
+        let inbox_path = paths::inbox_dir();
+        if inbox_path.is_dir() {
+            std::fs::remove_dir_all(&inbox_path).unwrap();
+        }
+        std::fs::create_dir_all(inbox_path.parent().unwrap()).unwrap();
+        std::fs::write(&inbox_path, "not-a-directory").unwrap();
+        let inbox_err = launch_on(&cfg, &sess, &How::Fresh, None, "tmux").unwrap_err();
+        assert!(
+            inbox_err.contains("inbox") || inbox_err.contains("收件箱"),
+            "expected explicit inbox creation error, got: {inbox_err}"
+        );
+        assert!(launch_on(&cfg, &bare_sess, &How::Fresh, None, "tmux").is_ok());
+        std::fs::remove_file(&inbox_path).unwrap();
+
+        // (3) Normal plugin-copy mode first, then block `.codex/plugins/cache/aca` to exercise fallback `-c mcp_servers.*`.
         let normal = launch_on(&cfg, &sess, &How::Fresh, None, "tmux").unwrap();
         let normal_token = env_val(&normal.env, "ACA_INSTANCE_TOKEN").unwrap();
         assert_eq!(normal_token.len(), 32);

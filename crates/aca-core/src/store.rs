@@ -316,6 +316,38 @@ fn is_regular_nofollow(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev_ino_ctime: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev_ino_ctime: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+fn ensure_regular_or_absent(path: &std::path::Path, is_wal: bool) -> Res<Option<FileStamp>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(FileStamp::from_meta(&meta))),
+        Ok(_) if is_wal => Err(tr!("登记表 WAL 不是常规文件:{}", "registry WAL is not a regular file: {}", path.display())),
+        Ok(_) => Err(tr!("登记表不是常规文件:{}", "registry is not a regular file: {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if is_wal => Err(tr!("无法检查登记表 WAL {}:{err}", "can't inspect registry WAL {}: {err}", path.display())),
+        Err(err) => Err(tr!("无法检查登记表 {}:{err}", "can't inspect registry {}: {err}", path.display())),
+    }
+}
+
 #[cfg(unix)]
 fn copy_regular_nofollow(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -452,6 +484,8 @@ impl Store {
     }
 
     fn open_at(path: &std::path::Path) -> Res<Store> {
+        let _ = ensure_regular_or_absent(path, false)?;
+        let _ = ensure_regular_or_absent(&wal_sidecar_path(path), true)?;
         if let Some(parent) = path.parent()
             && !parent.is_dir()
             && let Err(err) = std::fs::create_dir_all(parent)
@@ -484,41 +518,64 @@ impl Store {
         }
     }
 
-    /// Copies a read-only on-disk SQLite database (plus its `-wal` sidecar if present) into a private
-    /// `0700` temp directory without following symlinks, opens it via [`Store::at`] to replay uncheckpointed
-    /// WAL frames cleanly, locks it with `PRAGMA query_only = ON`, and marks [`Store::is_readonly`].
     fn open_readonly_snapshot(src_db: &std::path::Path) -> Res<Store> {
-        if !is_regular_nofollow(src_db) {
-            return Err(tr!("只读登记表不是常规文件:{}", "read-only registry is not a regular file: {}", src_db.display()));
+        Self::open_readonly_snapshot_with_hook(src_db, |_| {})
+    }
+
+    /// Copies a read-only on-disk SQLite database (plus its `-wal` sidecar if present) into a private
+    /// `0700` temp directory without following symlinks, verifying pre/post `symlink_metadata` stamps on
+    /// both `.db` and `-wal` so a concurrent host checkpoint or WAL removal triggers a clean recopy
+    /// (failing closed if retries still observe changes), opens it via [`Store::at`], locks it with
+    /// `PRAGMA query_only = ON`, and marks [`Store::is_readonly`].
+    fn open_readonly_snapshot_with_hook(src_db: &std::path::Path, mut after_db_copy: impl FnMut(usize)) -> Res<Store> {
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 3;
+        if ensure_regular_or_absent(src_db, false)?.is_none() {
+            return Err(tr!("只读登记表不存在:{}", "read-only registry does not exist: {}", src_db.display()));
         }
         let snap_dir = create_private_snapshot_dir()
             .map_err(|err| tr!("无法创建只读快照目录:{err}", "can't create read-only snapshot dir: {err}"))?;
         let snap_db = snap_dir.0.join("aca.db");
         let snap_wal = snap_dir.0.join("aca.db-wal");
         let src_wal = wal_sidecar_path(src_db);
-        // Copy `.db` and optional `-wal`. If `-wal` vanishes mid-copy (concurrent host checkpoint/close),
-        // retry once so `.db` reflects the checkpointed state. Never accept non-regular `-wal` sidecars.
-        for attempt in 0..2 {
+        let mut consistent = false;
+        for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
             let _ = std::fs::remove_file(&snap_db);
             let _ = std::fs::remove_file(&snap_wal);
+            let Some(pre_db) = ensure_regular_or_absent(src_db, false)? else {
+                return Err(tr!("只读登记表不存在:{}", "read-only registry does not exist: {}", src_db.display()));
+            };
+            let pre_wal = ensure_regular_or_absent(&src_wal, true)?;
             copy_regular_nofollow(src_db, &snap_db)
                 .map_err(|err| tr!("无法复制只读数据库快照:{err}", "can't copy read-only database snapshot: {err}"))?;
-            match std::fs::symlink_metadata(&src_wal) {
-                Ok(meta) if meta.file_type().is_file() => match copy_regular_nofollow(&src_wal, &snap_wal) {
-                    Ok(()) => break,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempt == 0 => continue,
+            after_db_copy(attempt);
+            let mid_wal = ensure_regular_or_absent(&src_wal, true)?;
+            if pre_wal.is_some() != mid_wal.is_some() {
+                continue;
+            }
+            if mid_wal.is_some() {
+                match copy_regular_nofollow(&src_wal, &snap_wal) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(err) => {
                         return Err(tr!("无法复制只读 WAL 快照:{err}", "can't copy read-only WAL snapshot: {err}"));
                     }
-                },
-                Ok(_) => {
-                    return Err(tr!("只读 WAL 不是常规文件:{}", "read-only WAL is not a regular file: {}", src_wal.display()));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                Err(err) => {
-                    return Err(tr!("无法检查只读 WAL:{err}", "can't inspect read-only WAL: {err}"));
                 }
             }
+            let Some(post_db) = ensure_regular_or_absent(src_db, false)? else {
+                return Err(tr!("只读登记表不存在:{}", "read-only registry does not exist: {}", src_db.display()));
+            };
+            let post_wal = ensure_regular_or_absent(&src_wal, true)?;
+            if post_db == pre_db && post_wal == pre_wal {
+                consistent = true;
+                break;
+            }
+        }
+        if !consistent {
+            return Err(tr!(
+                "只读数据库快照在复制期间发生变动,无法取得一致视图:{}",
+                "read-only database snapshot changed during copy; couldn't capture a consistent view: {}",
+                src_db.display()
+            ));
         }
         let conn = Connection::open(&snap_db).map_err(e)?;
         let mut store = Store::at(conn)?;
@@ -3748,29 +3805,129 @@ create table if not exists tasks(
         // Snapshot temp directory must be removed automatically on Drop.
         assert!(!snap_path.exists(), "snapshot temp dir leaked after Drop: {}", snap_path.display());
 
-        // Restore perms and verify symlink at db or `-wal` is rejected without following.
+        // Restore perms and verify symlink, FIFO, and directory at db or `-wal` are rejected via `Store::open_at`
+        // (both for writable and read-only databases) without following or blocking.
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         if shm_path.exists() {
             std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
+        let pre_ckpt_db_bytes = std::fs::read(&db_path).unwrap();
+        let pre_ckpt_wal_bytes = std::fs::read(&wal_path).unwrap();
         drop(host);
+        let post_ckpt_db_bytes = std::fs::read(&db_path).unwrap();
+
+        let make_fifo = |p: &std::path::Path| {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let cpath = CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        };
 
         let sym_dir = root.join("sym");
         std::fs::create_dir_all(&sym_dir).unwrap();
         let sym_db = sym_dir.join("aca.db");
         std::os::unix::fs::symlink(&db_path, &sym_db).unwrap();
-        assert!(Store::open_readonly_snapshot(&sym_db).is_err(), "symlink db must be rejected");
+        assert!(Store::open_at(&sym_db).is_err(), "writable symlink db must be rejected by open_at");
+        let dangling_db = sym_dir.join("dangling.db");
+        std::os::unix::fs::symlink(sym_dir.join("nonexistent-target.db"), &dangling_db).unwrap();
+        assert!(Store::open_at(&dangling_db).is_err(), "dangling symlink db must be rejected by open_at");
+
+        let fifo_db = sym_dir.join("fifo.db");
+        make_fifo(&fifo_db);
+        let t_fifo = std::time::Instant::now();
+        assert!(Store::open_at(&fifo_db).is_err(), "FIFO db must be rejected by open_at");
+        assert!(t_fifo.elapsed() < std::time::Duration::from_millis(200), "FIFO db check must not block");
+
+        let dir_db = sym_dir.join("dir.db");
+        std::fs::create_dir_all(&dir_db).unwrap();
+        assert!(Store::open_at(&dir_db).is_err(), "directory db must be rejected by open_at");
 
         let bad_wal_dir = root.join("bad-wal");
         std::fs::create_dir_all(&bad_wal_dir).unwrap();
         let copy_db = bad_wal_dir.join("aca.db");
         std::fs::copy(&db_path, &copy_db).unwrap();
+        let copy_wal = wal_sidecar_path(&copy_db);
         let dummy = root.join("dummy-wal");
         std::fs::write(&dummy, b"not-a-wal").unwrap();
-        std::os::unix::fs::symlink(&dummy, wal_sidecar_path(&copy_db)).unwrap();
-        assert!(Store::open_readonly_snapshot(&copy_db).is_err(), "symlink -wal must be rejected");
+
+        std::os::unix::fs::symlink(&dummy, &copy_wal).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "writable db with symlink -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "read-only db with symlink -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&copy_wal).unwrap();
+
+        make_fifo(&copy_wal);
+        let t_wal_fifo = std::time::Instant::now();
+        assert!(Store::open_at(&copy_db).is_err(), "writable db with FIFO -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "read-only db with FIFO -wal must be rejected by open_at");
+        assert!(t_wal_fifo.elapsed() < std::time::Duration::from_millis(200), "FIFO -wal check must not block");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&copy_wal).unwrap();
+
+        std::fs::create_dir_all(&copy_wal).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "writable db with directory -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "read-only db with directory -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir(&copy_wal).unwrap();
+
+        // Verify concurrent checkpoint / WAL removal mid-copy triggers recopy of the main db
+        // rather than accepting the stale pre-checkpoint copy, and fails closed if churn persists.
+        let race_dir = root.join("ckpt-race");
+        std::fs::create_dir_all(&race_dir).unwrap();
+        let race_db = race_dir.join("aca.db");
+        let race_wal = wal_sidecar_path(&race_db);
+
+        std::fs::write(&race_db, &pre_ckpt_db_bytes).unwrap();
+        std::fs::write(&race_wal, &pre_ckpt_wal_bytes).unwrap();
+        let mut attempts_seen = 0usize;
+        let recovered = Store::open_readonly_snapshot_with_hook(&race_db, |attempt| {
+            attempts_seen += 1;
+            if attempt == 0 {
+                // Simulate host finishing checkpoint + removing `-wal` right after `snap_db` copied the stale pre-checkpoint file.
+                std::fs::write(&race_db, &post_ckpt_db_bytes).unwrap();
+                std::fs::remove_file(&race_wal).unwrap();
+            }
+        })
+        .expect("mid-copy WAL checkpoint/removal must retry and succeed on clean recopy");
+        assert_eq!(attempts_seen, 2, "must discard stale first copy and retry once");
+        assert!(recovered.is_readonly());
+        assert_eq!(recovered.get("s2222222").unwrap().title, "only-in-wal");
+        assert_eq!(recovered.group_visibility("ro-grp").unwrap(), Visibility::Private);
+        drop(recovered);
+
+        // Also verify mid-copy main-db metadata mutation (even while `-wal` remains absent) triggers retry,
+        // and continuous churn across all retry attempts fails closed.
+        let mut meta_attempts = 0usize;
+        std::fs::write(&race_db, &pre_ckpt_db_bytes).unwrap();
+        let recovered_meta = Store::open_readonly_snapshot_with_hook(&race_db, |attempt| {
+            meta_attempts += 1;
+            if attempt == 0 {
+                // Advance past the kernel's coarse timestamp tick so in-place same-size page writes update mtime/ctime.
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::fs::write(&race_db, &post_ckpt_db_bytes).unwrap();
+            }
+        })
+        .expect("mid-copy main-db metadata change must retry and succeed");
+        assert_eq!(meta_attempts, 2);
+        assert_eq!(recovered_meta.get("s2222222").unwrap().title, "only-in-wal");
+        drop(recovered_meta);
+
+        let mut churn_attempts = 0usize;
+        let churn_res = Store::open_readonly_snapshot_with_hook(&race_db, |attempt| {
+            churn_attempts += 1;
+            if attempt % 2 == 0 {
+                std::fs::write(&race_wal, &pre_ckpt_wal_bytes).unwrap();
+            } else {
+                let _ = std::fs::remove_file(&race_wal);
+            }
+        });
+        assert!(churn_res.is_err(), "exhausted snapshot retries under continuous churn must fail closed");
+        assert_eq!(churn_attempts, 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -92,6 +92,163 @@ fn config_writable_roots(home: &Path, args: &[String]) -> Vec<String> {
     extract(&t).unwrap_or_default()
 }
 
+fn resolve_path_for_policy(raw: &Path) -> PathBuf {
+    use std::path::Component;
+    let expanded = raw.to_str().map(crate::paths::expand).map_or_else(|| raw.to_path_buf(), PathBuf::from);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().map_or(expanded.clone(), |cwd| cwd.join(expanded))
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    // Canonicalize the deepest existing ancestor so non-existent leaf paths (e.g. `state/hooks` before
+    // any hook runs) resolve platform symlinks such as `/tmp -> /private/tmp` identically to live paths.
+    let mut probe = cleaned.as_path();
+    let mut tail = Vec::new();
+    while !probe.as_os_str().is_empty() {
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = probe.file_name() else { break };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else { break };
+        if parent == probe {
+            break;
+        }
+        probe = parent;
+    }
+    cleaned
+}
+
+fn is_shared_temp_root(cand: &Path) -> bool {
+    let mut roots = vec![
+        resolve_path_for_policy(Path::new("/tmp")),
+        resolve_path_for_policy(Path::new("/var/tmp")),
+        resolve_path_for_policy(&std::env::temp_dir()),
+    ];
+    roots.dedup();
+    roots.iter().any(|r| cand == r)
+}
+
+struct SensitiveRoots {
+    inbox: PathBuf,
+    state_dirs: Vec<PathBuf>,
+    forbidden_trees: Vec<PathBuf>,
+    explicit_roots: Vec<PathBuf>,
+}
+
+impl SensitiveRoots {
+    fn collect(codex_home: &Path, inbox_dir: &Path, include_process_paths: bool) -> Self {
+        let inbox = resolve_path_for_policy(inbox_dir);
+        let codex = resolve_path_for_policy(codex_home);
+        let mut state_dirs = Vec::new();
+        let mut forbidden_trees = vec![codex.clone()];
+        let mut explicit_roots = vec![codex];
+
+        let add_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
+            if !p.as_os_str().is_empty() && !vec.contains(&p) {
+                vec.push(p);
+            }
+        };
+
+        if let Some(state) = inbox.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let state_buf = state.to_path_buf();
+            add_unique(&mut state_dirs, state_buf.clone());
+            add_unique(&mut explicit_roots, state_buf);
+            if state.file_name().and_then(|n| n.to_str()) == Some("state")
+                && let Some(aca_root) = state.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                add_unique(&mut explicit_roots, aca_root.to_path_buf());
+                for sub in ["data", "cache", "config"] {
+                    let p = aca_root.join(sub);
+                    add_unique(&mut forbidden_trees, p.clone());
+                    add_unique(&mut explicit_roots, p);
+                }
+            } else if state.file_name().and_then(|n| n.to_str()) == Some("aca")
+                && let Some(xdg_state) = state.parent()
+                && xdg_state.file_name().and_then(|n| n.to_str()) == Some("state")
+                && let Some(dot_local) = xdg_state.parent()
+            {
+                let share_aca = dot_local.join("share").join("aca");
+                add_unique(&mut forbidden_trees, share_aca.clone());
+                add_unique(&mut explicit_roots, share_aca);
+                if let Some(user_home) = dot_local.parent() {
+                    for rel in [".config/aca", ".cache/aca"] {
+                        let p = user_home.join(rel);
+                        add_unique(&mut forbidden_trees, p.clone());
+                        add_unique(&mut explicit_roots, p);
+                    }
+                }
+            }
+        }
+
+        if include_process_paths {
+            let proc_state = resolve_path_for_policy(&crate::paths::state_dir());
+            add_unique(&mut state_dirs, proc_state.clone());
+            add_unique(&mut explicit_roots, proc_state);
+            for p in [
+                crate::paths::data_dir(),
+                crate::paths::config_dir(),
+                crate::paths::home().join(".cache").join("aca"),
+            ] {
+                let resolved = resolve_path_for_policy(&p);
+                add_unique(&mut forbidden_trees, resolved.clone());
+                add_unique(&mut explicit_roots, resolved);
+            }
+            if let Some(aca_env) = std::env::var_os("ACA_HOME").filter(|v| !v.is_empty()) {
+                let aca_root = resolve_path_for_policy(Path::new(&aca_env));
+                let cache_sub = aca_root.join("cache");
+                add_unique(&mut forbidden_trees, cache_sub.clone());
+                add_unique(&mut explicit_roots, cache_sub);
+                add_unique(&mut explicit_roots, aca_root);
+            }
+        }
+
+        Self { inbox, state_dirs, forbidden_trees, explicit_roots }
+    }
+
+    fn is_forbidden(&self, raw_candidate: &Path) -> bool {
+        let cand = resolve_path_for_policy(raw_candidate);
+        if cand.as_os_str().is_empty() {
+            return true;
+        }
+        if self.forbidden_trees.iter().any(|sens| cand.starts_with(sens)) {
+            return true;
+        }
+        if !self.inbox.as_os_str().is_empty() && cand.starts_with(&self.inbox) {
+            return false;
+        }
+        if self.state_dirs.iter().any(|st| cand.starts_with(st)) {
+            return true;
+        }
+        if self.explicit_roots.contains(&cand) {
+            return true;
+        }
+        // Reject ancestor directories encompassing sensitive subtrees (`ACA_HOME`, `$HOME`, etc.),
+        // while allowing standard shared temp roots (`/tmp`, `std::env::temp_dir()`) when a temporary
+        // `ACA_HOME` / `CODEX_HOME` lives inside a subdirectory of `/tmp`.
+        let encompasses_sensitive = self.state_dirs.iter().any(|st| st.starts_with(&cand))
+            || self.forbidden_trees.iter().any(|sens| sens.starts_with(&cand));
+        if encompasses_sensitive && !is_shared_temp_root(&cand) {
+            return true;
+        }
+        false
+    }
+}
+
 fn merged_writable_roots(tool: &Tool, extra_args: &[String]) -> Vec<String> {
     let home = tool
         .codex_home
@@ -99,39 +256,54 @@ fn merged_writable_roots(tool: &Tool, extra_args: &[String]) -> Vec<String> {
         .or_else(|| std::env::var("CODEX_HOME").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| crate::paths::home().join(".codex"));
     let tmux_tmpdir = std::env::var("TMUX_TMPDIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
-    merged_writable_roots_with(&home, extra_args, crate::paths::inbox_dir(), tmux_tmpdir)
+    merged_writable_roots_inner(&home, extra_args, crate::paths::inbox_dir(), tmux_tmpdir, true)
 }
 
+#[cfg(test)]
 fn merged_writable_roots_with(
     home: &Path,
     extra_args: &[String],
     inbox_dir: PathBuf,
     tmux_tmpdir: Option<PathBuf>,
 ) -> Vec<String> {
+    merged_writable_roots_inner(home, extra_args, inbox_dir, tmux_tmpdir, false)
+}
+
+fn merged_writable_roots_inner(
+    home: &Path,
+    extra_args: &[String],
+    inbox_dir: PathBuf,
+    tmux_tmpdir: Option<PathBuf>,
+    include_process_paths: bool,
+) -> Vec<String> {
+    let policy = SensitiveRoots::collect(home, &inbox_dir, include_process_paths);
     let mut roots = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for existing in config_writable_roots(home, extra_args) {
-        let key = crate::paths::real(&existing);
-        if seen.insert(key) {
+        let expanded = crate::paths::expand(&existing);
+        if policy.is_forbidden(Path::new(&expanded)) {
+            continue;
+        }
+        let key = resolve_path_for_policy(Path::new(&expanded)).to_string_lossy().into_owned();
+        if !key.is_empty() && seen.insert(key) {
             roots.push(existing);
         }
     }
     let mut push_existing_dir = |p: PathBuf| {
-        if !p.is_dir() {
+        if !p.is_dir() || policy.is_forbidden(&p) {
             return;
         }
-        let canon = std::fs::canonicalize(&p).unwrap_or(p);
-        let s = canon.to_string_lossy().into_owned();
+        let resolved = resolve_path_for_policy(&p);
+        let s = resolved.to_string_lossy().into_owned();
         if s.is_empty() {
             return;
         }
-        let key = if s.len() > 1 { s.trim_end_matches('/').to_string() } else { s.clone() };
-        if seen.insert(key) {
+        if seen.insert(s.clone()) {
             roots.push(s);
         }
     };
-    // Least-privilege writable roots: ONLY `<ACA_HOME>/state/inbox` and existing `TMUX_TMPDIR`.
-    // Never grant write access to `data/`, whole `state/` (hooks/run), `cache/`, or `CODEX_HOME`.
+    // Least-privilege writable roots: ONLY `<ACA_HOME>/state/inbox` and existing non-sensitive `TMUX_TMPDIR`.
+    // Never grant write access to `data/`, whole `state/` (hooks/run), `cache/`, `config/`, `ACA_HOME`, or `CODEX_HOME`.
     push_existing_dir(inbox_dir);
     if let Some(dir) = tmux_tmpdir {
         push_existing_dir(dir);
@@ -1114,6 +1286,102 @@ mod tests {
             "{other_roots:?}"
         );
         assert!(!other_roots.iter().any(|r| r.contains("missing-tmux")), "{other_roots:?}");
+
+        // Conflicting sensitive inputs in BOTH profile `writable_roots` and `TMUX_TMPDIR` must be actively rejected:
+        // `CODEX_HOME` (+ subdirs), `ACA_HOME`, `state/`, `state/hooks` (even before creation), `state/run`,
+        // `data/`, `cache/`, `config/`, and symlinks pointing to sensitive directories.
+        let hooks_dir = state_dir.join("hooks");
+        let run_dir = state_dir.join("run");
+        let config_dir = aca_home.join("config");
+        let codex_sessions = codex_home.join("sessions");
+        for p in [&run_dir, &config_dir, &codex_sessions] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        // Leave `hooks_dir` uncreated on disk first to verify non-existent sensitive subpaths are also filtered.
+        assert!(!hooks_dir.exists());
+        #[cfg(unix)]
+        let sym_to_data = {
+            let link = d.join("sneaky-data-link");
+            std::os::unix::fs::symlink(&data_dir, &link).unwrap();
+            link
+        };
+        let mut hostile_profile_entries = vec![
+            existing_custom.display().to_string(),
+            codex_home.display().to_string(),
+            codex_sessions.display().to_string(),
+            aca_home.display().to_string(),
+            state_dir.display().to_string(),
+            hooks_dir.display().to_string(),
+            run_dir.display().to_string(),
+            data_dir.display().to_string(),
+            cache_dir.display().to_string(),
+            config_dir.display().to_string(),
+            d.display().to_string(),
+        ];
+        #[cfg(unix)]
+        hostile_profile_entries.push(sym_to_data.display().to_string());
+        let hostile_toml_list: Vec<String> = hostile_profile_entries.iter().map(|s| format!("{s:?}")).collect();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[profiles.hostile.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                hostile_toml_list.join(", ")
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+
+        let mut hostile_tmux_candidates = vec![
+            codex_home.clone(),
+            codex_sessions.clone(),
+            aca_home.clone(),
+            state_dir.clone(),
+            hooks_dir.clone(),
+            run_dir.clone(),
+            data_dir.clone(),
+            cache_dir.clone(),
+            config_dir.clone(),
+            d.clone(),
+        ];
+        #[cfg(unix)]
+        hostile_tmux_candidates.push(sym_to_data.clone());
+
+        for bad_tmux in &hostile_tmux_candidates {
+            let filtered = merged_writable_roots_with(
+                &codex_home,
+                &["--profile".into(), "hostile".into()],
+                inbox_dir.clone(),
+                Some(bad_tmux.clone()),
+            );
+            let canonical_filtered: Vec<String> = filtered.iter().map(|r| crate::paths::real(r)).collect();
+            assert_eq!(
+                canonical_filtered,
+                vec![
+                    crate::paths::real(&existing_custom.to_string_lossy()),
+                    crate::paths::real(&inbox_dir.to_string_lossy()),
+                ],
+                "sensitive profile roots and TMUX_TMPDIR={} must be stripped, got: {filtered:?}",
+                bad_tmux.display()
+            );
+        }
+
+        // Standard shared temp roots (`/tmp` and `std::env::temp_dir()`) must NOT be falsely rejected
+        // when temporary `ACA_HOME` / `CODEX_HOME` directories live underneath them.
+        for shared_tmp in [PathBuf::from("/tmp"), std::env::temp_dir()] {
+            if shared_tmp.is_dir() {
+                let with_shared_tmp = merged_writable_roots_with(
+                    &codex_home,
+                    &["--profile".into(), "hostile".into()],
+                    inbox_dir.clone(),
+                    Some(shared_tmp.clone()),
+                );
+                assert!(
+                    with_shared_tmp.iter().any(|r| crate::paths::real(r) == crate::paths::real(&shared_tmp.to_string_lossy())),
+                    "shared temp root {} must remain allowed: {with_shared_tmp:?}",
+                    shared_tmp.display()
+                );
+            }
+        }
 
         // `ours` / `not_carried` recognize ACA_BACKEND, TMUX_TMPDIR, and writable_roots so adopt/restart won't duplicate them.
         assert!(ours("shell_environment_policy.set.ACA_BACKEND=\"tmux\""));
