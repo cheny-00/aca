@@ -159,6 +159,7 @@ const FREE: &[&str] = &[
     "话…",
     "条数",
     "轮数",
+    "关键词",
     "选项号",
     "git 地址",
     "owner/repo",
@@ -571,7 +572,7 @@ fn tool_note(cfg: &config::Config, name: &str) -> String {
 fn sessions(cmd: &str) -> Vec<Cand> {
     let Ok(st) = Store::open_scoped() else { return vec![] };
     let sessions = match cmd {
-        "start" | "show" | "output" => st.main_and_history_sessions(),
+        "start" | "show" | "output" | "ref" | "handoff" => st.main_and_history_sessions(),
         "history restore" => st.history_sessions(),
         "unarchive" => st.sessions(true).map(|mut all| {
             all.retain(|s| s.archived > 0);
@@ -937,7 +938,7 @@ mod tests {
                 ids.sort();
                 ids
             };
-            for cmd in ["start", "show", "output"] {
+            for cmd in ["start", "show", "output", "ref", "handoff"] {
                 assert_eq!(ids(cmd), ["main", "past"], "{cmd}");
             }
             for cmd in ["history add", "stop", "send", "msg", "answer", "interrupt", "compact"] {

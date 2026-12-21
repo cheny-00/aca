@@ -164,7 +164,7 @@ impl App {
         }
         if self.filtering {
             match k.code {
-                KeyCode::Tab if self.insert_to.is_none() => {
+                KeyCode::Tab => {
                     self.filtering = false;
                     return self.search_finder(None);
                 }
@@ -243,6 +243,18 @@ impl App {
         if self.picking() && self.on_pick_key(k) {
             return;
         }
+        // These shortcuts belong to the reference picker even when the group rail has focus.
+        if self.insert_to.is_some() && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            match k.code {
+                KeyCode::Tab => return self.search_finder(None),
+                KeyCode::Char('F') => return self.search_finder(Some('F')),
+                // A repeated lowercase b from the popup shortcut must remain harmless.
+                KeyCode::Char('B') => return self.open_history(),
+                KeyCode::Char('w') => return self.open_recent(),
+                KeyCode::Up | KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => return,
+                _ => {}
+            }
+        }
         if self.on_rail() && self.on_rail_key(k) {
             return;
         }
@@ -293,8 +305,7 @@ impl App {
                     | KeyCode::Home
                     | KeyCode::End
                     | KeyCode::Esc
-                    | KeyCode::Tab
-                    | KeyCode::Char('j' | 'k' | 'h' | 'l' | 'J' | 'K' | 'g' | 'G' | '/' | ' ' | 'a' | 'w' | 'F' | 'W' | 'i' | 'q')
+                    | KeyCode::Char('j' | 'k' | 'h' | 'l' | 'J' | 'K' | 'g' | 'G' | '/' | ' ' | 'a' | 'W' | 'i' | 'q')
             );
             match k.code {
                 KeyCode::Enter => return self.enter(),
@@ -373,7 +384,7 @@ impl App {
                 }
                 self.filtering = true
             }
-            KeyCode::Char('w') if ctrl || self.insert_to.is_some() => self.cycle_scope(),
+            KeyCode::Char('w') if ctrl => self.cycle_scope(),
             KeyCode::Char('w') => self.open_recent(),
             KeyCode::Char('-') => self.fold_all(true),
             KeyCode::Char('+') => self.fold_all(false),

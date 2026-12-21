@@ -376,8 +376,6 @@ struct Pass {
     t: Target,
     from: Box<Source>,
     draft: Draft,
-    /// Its note was brought along: the note's key (removed once the new session is created)
-    note: Option<String>,
     /// It's still running / waiting for your choice: the menu mentions it, since both sides would touch the same place at once
     busy: bool,
 }
@@ -630,8 +628,6 @@ pub struct App {
     tool_quotas: Vec<aca_records::usage::Quota>,
     /// The tool menu opened by `H` is for picking where to hand off
     handoff: Option<Pass>,
-    /// Where `H` recognizes the conversation to hand off (`with_handoff`); recognizes nothing by default, unit tests don't touch real files
-    source_loader: fn(&Session) -> Result<Source, String>,
     /// The `X` switch-account box: each account's quota, asking whether it's logged in (`with_rehome`); nothing and no asking by default,
     /// unit tests don't touch real files
     rehome_quotas: fn(Agent) -> Vec<aca_records::usage::Quota>,
@@ -849,7 +845,6 @@ impl App {
             tool_back: None,
             tool_quotas: vec![],
             handoff: None,
-            source_loader: |_| Err(t!("找不到对话记录", "can't find its conversation record").into()),
             rehome_quotas: |_| vec![],
             rehome_ask: |_, _| crate::accounts::Login::Unknown(String::new()),
             rehome_background: false,
@@ -954,11 +949,6 @@ impl App {
 
     pub fn with_groups(mut self, f: fn() -> Vec<groups::Row>) -> Self {
         self.groups_loader = f;
-        self
-    }
-
-    pub fn with_handoff(mut self, f: fn(&Session) -> Result<Source, String>) -> Self {
-        self.source_loader = f;
         self
     }
 
@@ -1958,6 +1948,13 @@ impl App {
         Some(if self.head.is_some() { Jump::Head(p) } else { Jump::Row(p) })
     }
 
+    /// A finder row is independent of the main tree cursor. The receiving pane stays pinned.
+    fn insert_reference(&mut self, id: &str, title: &str) {
+        if self.insert_to.is_some() {
+            self.put = Some((crate::data::reference_text(id, title, false), title.to_owned()));
+        }
+    }
+
     /// Enter: go into the session; on a group's header, into that group
     fn enter(&mut self) {
         self.digits.clear();
@@ -1973,7 +1970,14 @@ impl App {
         }
         // Picking (`aca ui --ref`, or the reference key here): what `B` would copy goes where you were typing
         if self.insert_to.is_some() {
-            self.put = self.current().map(|s| (crate::data::reference(s).unwrap_or_else(|| crate::data::copy_text(s)), s.title.clone()));
+            if let Some(s) = self.current() {
+                if s.profile == crate::data::REGISTERED && !s.deck_id.is_empty() && s.agent != Agent::None {
+                    let (id, title) = (s.deck_id.clone(), s.title.clone());
+                    self.insert_reference(&id, &title);
+                } else {
+                    self.put = Some((crate::data::copy_text(s), s.title.clone()));
+                }
+            }
             return;
         }
         if let Some(i) = self.list.selected().and_then(|p| self.view.get(p).copied()) {
@@ -2051,7 +2055,10 @@ impl App {
     /// Stop picking started in the list, and highlight the row it was for again
     pub fn end_insert(&mut self) {
         self.insert_to = None;
+        self.history.page = None;
         if let Some((name, _)) = self.insert_back.take() {
+            self.filter.clear();
+            self.history.filter("");
             self.selected = Some(name);
             let all = std::mem::take(&mut self.all);
             self.set_sessions(all);
@@ -2367,22 +2374,6 @@ mod tests {
         assert!(app.msg.is_none());
     }
 
-    pub(super) fn fake_source(s: &Session) -> Result<Source, String> {
-        Ok(Source {
-            title: s.title.clone(),
-            label: s.agent_label(),
-            agent: s.agent,
-            dir: s.dir.clone(),
-            info: s.info.clone(),
-            sid: format!("sid-{}", s.title),
-            log: std::path::PathBuf::from(format!("/c/{}.jsonl", s.title)),
-            pane: String::new(),
-            note: None,
-            w: Where::default(),
-            conf: String::new(),
-        })
-    }
-
     /// A menu item: the name is the account name, the description is its config directory
     pub(super) fn tool(name: &str, tool: &str, account: &str, agent: Agent) -> Tool {
         Tool {
@@ -2407,7 +2398,7 @@ mod tests {
 
     #[test]
     fn shift_h_hands_off_to_a_new_session_picked_from_the_tool_menu() {
-        let mut app = fixture().with_tools(handoff_tools).with_handoff(fake_source).with_group_hints(hints);
+        let mut app = fixture().with_tools(handoff_tools).with_group_hints(hints);
         app.notes.set("id-跑", "顺便补测试").unwrap();
         app.set_sessions(sessions());
         select(&mut app, "跑");
@@ -2433,13 +2424,12 @@ mod tests {
         press(&mut app, KeyCode::Char('H'));
         press(&mut app, KeyCode::Char('2'));
         assert!(app.tool_menu.is_none() && app.new_draft.is_none() && app.create.is_none());
-        let Some(Job::Handoff { t, from, req, to, note }) = app.job.clone() else { panic!("{:?}", app.job) };
+        let Some(Job::Handoff { t, from, req }) = app.job.clone() else { panic!("{:?}", app.job) };
         assert_eq!(t, target("跑"));
-        assert_eq!((from.sid.as_str(), from.note.as_deref()), ("sid-跑", Some("顺便补测试")));
+        assert_eq!((from.id.as_str(), from.note.as_deref()), ("id-跑", Some("顺便补测试")));
         // The new session opens in its directory and group, with the tool / account picked in the menu
         assert_eq!((req.dir.as_str(), req.group.as_str(), req.spec().as_str()), ("/p/work", "work", "codex:cx"));
         assert_eq!(req.backend, None);
-        assert_eq!((to, note.as_deref()), (Agent::Codex, Some("id-跑")));
 
         // H ignores a source session's other backend by default and toggles target backend via ^B.
         let def = crate::data::default_new_backend();
@@ -2447,7 +2437,7 @@ mod tests {
         let mut mixed = sessions();
         mixed[2].backend = Some(other);
         mixed[2].last_backend = Some(other);
-        let mut app_h = fixture().with_tools(handoff_tools).with_handoff(fake_source).with_group_hints(hints);
+        let mut app_h = fixture().with_tools(handoff_tools).with_group_hints(hints);
         app_h.set_sessions(mixed);
         select(&mut app_h, "跑");
         press(&mut app_h, KeyCode::Char('H'));
@@ -2475,8 +2465,8 @@ mod tests {
         press(&mut app, KeyCode::Char('H'));
         press(&mut app, KeyCode::Enter);
         let job = app.take_job().unwrap();
-        let Job::Handoff { note, to, .. } = &job else { panic!() };
-        assert_eq!((note, *to), (&None, Agent::Claude));
+        let Job::Handoff { from, req, .. } = &job else { panic!() };
+        assert_eq!((from.note.as_deref(), req.tool.as_str()), (None, "claude"));
         app.job_done(&job, Outcome::Handed { msg: "没发出去(超时)".into(), id: "id-接手".into(), note: "接手「闲」…".into() }, fresh);
         assert_eq!(app.current().unwrap().title, "接手");
         assert_eq!(app.notes.get("id-接手"), Some("接手「闲」…"));
@@ -2540,27 +2530,26 @@ mod tests {
     }
 
     #[test]
-    fn shift_h_only_hands_off_claude_or_codex_with_a_conversation() {
+    fn shift_h_uses_the_registered_id_even_without_a_native_transcript() {
         let mut v = sessions();
-        v[3].agent = Agent::None; // 「闲」: a shell session
+        v[3].agent = Agent::None;
+        v[2].agent = Agent::Pi;
         let mut app = App::new(String::new(), v).with_tools(handoff_tools);
         select(&mut app, "闲");
         press(&mut app, KeyCode::Char('H'));
         assert!(app.tool_menu.is_none());
-        assert_eq!(app.msg.as_ref().unwrap().0, "只能交接 Claude / Codex 会话");
-        // Transcript not found (the default loader is like this)
+        assert_eq!(app.msg.as_ref().unwrap().0, "只能交接已登记的 agent 会话");
         select(&mut app, "跑");
-        press(&mut app, KeyCode::Char('H'));
-        assert!(app.tool_menu.is_none());
-        assert_eq!(app.msg.as_ref().unwrap().0, "找不到对话记录");
+        keys(&mut app, "He补测试⏎2");
+        assert!(matches!(app.job, Some(Job::Handoff { ref from, .. }) if from.goal == "补测试" && from.id == "id-跑"));
         // Only shell in the menu
-        let mut app = fixture().with_handoff(fake_source).with_tools(|| Ok(vec![tool("shell", "shell", "", Agent::None)]));
+        let mut app = fixture().with_tools(|| Ok(vec![tool("shell", "shell", "", Agent::None)]));
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('H'));
         assert!(app.tool_menu.is_none() && app.handoff.is_none());
         assert!(app.msg.as_ref().unwrap().0.starts_with("工具菜单中没有可接手的工具"), "{:?}", app.msg);
         // Busy: wait until it's done
-        let mut app = fixture().with_handoff(fake_source).with_tools(handoff_tools);
+        let mut app = fixture().with_tools(handoff_tools);
         app.busy = Some("正在重启「闲」…".into());
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('H'));
@@ -3291,7 +3280,6 @@ mod tests {
             .with_tools(sandbox_tools)
             .with_rehome(|_| vec![], env_logins, false)
             .with_login_links(dir.clone())
-            .with_handoff(fake_source)
             .with_group_hints(hints);
         app.set_sessions(on_ding());
         let run = |app: &mut App| app.term_req.take().and_then(|r| r.run);
@@ -5007,7 +4995,7 @@ mod tests {
         assert_ne!(picked, "跑");
         press(&mut app, KeyCode::Enter);
         let (text, of) = app.put.take().unwrap();
-        assert!(text.starts_with(&format!("aca 会话 id-{picked}「{picked}」")) && of == picked, "{text}");
+        assert!(text.starts_with(&format!("[aca:id-{picked} {picked}]")) && of == picked, "{text}");
         // Pasted (the run loop): back on the row it went into, picking over
         app.end_insert();
         assert_eq!((at(&app), app.insert_to.is_none()), ("跑".to_string(), true));

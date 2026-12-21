@@ -1,5 +1,5 @@
 //! `aca ui --ref` (what the `[keys] ref` hotkey runs, the prefix key then b by default): pops up the list on the terminal the key was
-//! pressed in; ⏎ puts the highlighted session's reference — the two lines `B` copies (see `data::reference`) — into the pane
+//! pressed in; ⏎ puts the highlighted session's one-line reference into the pane
 //! you were typing in: pasted, no Enter, so you go on writing around it (see `App::insert_to`). Laid out like Ctrl+\: on the
 //! right, the pane stays in sight; full screen on a window under 120 columns
 

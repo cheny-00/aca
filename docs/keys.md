@@ -64,7 +64,7 @@ is watched or the group has another ticket to assign.
 |---|---|
 | `Ctrl+Q` | Back to the list. The agent keeps working |
 | `Ctrl+Alt+N` | Go straight to the next session waiting for you |
-| prefix, then `b` | Pick a session and put its reference (the two lines `c` `b` copies) into the input box, without Enter. Works in the list too: into the highlighted session |
+| prefix, then `b` | Pick a session. `w` recent, `B` history, `Tab` global search, `F` groups. Enter pastes into the original input box without sending |
 
 These only apply in sessions that aca started; anywhere else they go to the program as usual (prefix + `b` does
 nothing there). In other tmux

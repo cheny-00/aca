@@ -770,6 +770,7 @@ impl History {
 #[derive(Default)]
 pub struct Page {
     pub(crate) finder: Finder,
+    pub(crate) referencing: bool,
     pub typing: bool,
     pub filter_menu: Option<FilterMenu>,
     pub filter: Filter,
@@ -1382,7 +1383,7 @@ fn preview_with(
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if !live && !c.resumable {
+    if !live && !c.resumable && !page.is_some_and(|p| p.referencing) {
         for l in wrap_width(
             t!("无原对话可续，按 ⏎ 将按原目录新开", "No conversation to resume. Enter starts fresh in the original directory."),
             w,
@@ -1495,8 +1496,21 @@ fn preview_with(
     max
 }
 
-pub fn keys() -> Vec<crate::sheet::Key> {
+pub fn keys(referencing: bool) -> Vec<crate::sheet::Key> {
     use crate::sheet::key;
+    if referencing {
+        return vec![
+            key("⏎", t!("插入引用，不发送", "paste a reference without sending")),
+            key("w", t!("最近访问", "recent visits")),
+            key("b", t!("历史", "history")),
+            key("/", t!("多词搜索会话和卡片", "search all terms")),
+            key("F", t!("按分组路径筛选", "find group by path")),
+            key("f", t!("工具、账号、分组、主机筛选", "all filters including host")),
+            key("0", t!("清空筛选和搜索", "reset filters and query")),
+            key("Pg↑↓", t!("滚动预览", "scroll preview")),
+            key("Esc", t!("清除或返回", "clear or return")),
+        ];
+    }
     vec![
         key("⏎", t!("进入，已停止的会先启动", "open, starting first if stopped")),
         key("w", t!("最近访问", "recent visits")),
@@ -1667,6 +1681,18 @@ pub fn draw(f: &mut Frame, h: &mut History, message: Option<String>, copy_hint: 
             esc_hint(t!("清除", "clear")),
             fw,
         )
+    } else if page.referencing {
+        keys_line(
+            &[
+                ("⏎", t!("插入引用", "insert ref")),
+                ("/", t!("搜索", "search")),
+                ("F", t!("分组", "group")),
+                ("w", t!("最近", "recent")),
+                ("b", t!("历史", "history")),
+            ],
+            esc_hint(t!("返回", "back")),
+            fw,
+        )
     } else if page.picking() {
         let n = chosen.len();
         let count = tr!("已选 {n}", "{n} selected");
@@ -1808,29 +1834,5 @@ pub fn copy_info(c: &Card) -> String {
 }
 
 pub fn reference_for(c: &Card, agent: Agent) -> Option<String> {
-    if c.id.is_empty() || agent == Agent::None {
-        return None;
-    }
-    let dir = words::tilde(&c.dir);
-    let vendor = words::agent_label(agent, "");
-    let vendor = if vendor.is_empty() { c.tool.as_str() } else { vendor.as_str() };
-    let id = &c.id;
-    let title = &c.title;
-    let head = tr!("aca 会话 {id}「{title}」({vendor},{dir})", "aca session {id} “{title}” ({vendor}, {dir})");
-    let readable = matches!(agent, Agent::Claude | Agent::Codex | Agent::Agy);
-    let read = if readable {
-        tr!("aca output {id} --turns 5(整段:--file)", "aca output {id} --turns 5 (all of it: --file)")
-    } else {
-        format!("aca output {id}")
-    };
-    let tell = format!("aca msg {id} \"…\"");
-    let mut text = format!("{head}\n{}", tr!("看它:{read}　给它传话:{tell}", "Read it: {read} · Message it: {tell}"));
-    if readable && !c.conv.is_empty() {
-        let q = aca_core::agent::sh_quote(id);
-        text.push_str(&tr!(
-            "　接近期进度: aca output {q} --turns 5 --fold-summaries",
-            " · For recent progress: aca output {q} --turns 5 --fold-summaries"
-        ));
-    }
-    Some(text)
+    (!c.id.is_empty() && agent != Agent::None).then(|| crate::data::reference_text(&c.id, &c.title, false))
 }

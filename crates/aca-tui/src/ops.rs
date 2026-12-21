@@ -8,7 +8,6 @@ use aca_core::answer::Unanswered;
 use aca_core::session::{self, HistoryMode, ToHistoryOutcome, Unsent};
 use aca_core::store::{GroupMounts, Store};
 use aca_core::{t, tr};
-use aca_records::agent::Agent;
 
 use crate::create::{NewReq, fzf_with};
 use crate::handoff::Source;
@@ -65,9 +64,8 @@ pub enum Job {
     Order { t: Target, by: String, after: bool },
     /// ⇧↑ ⇧↓ on a group: move the group (with its subgroups) to just before / after its sibling by. Not aimed at any session
     GroupOrder { group: String, by: String, after: bool },
-    /// H: create a new session per req (to is its agent), send it from's handoff note (see `handoff`).
-    /// note: from's note was carried over; delete it once the new session is created (its key)
-    Handoff { t: Target, from: Box<Source>, req: NewReq, to: Agent, note: Option<String> },
+    /// H: create a new session per req, send it from's handoff note (see `handoff`).
+    Handoff { t: Target, from: Box<Source>, req: NewReq },
     /// An account picked in X's box: switch to it, restart in place, resume this conversation (see `session::rehome`).
     /// to is "tool:account", label is the name shown in the menu
     Rehome { t: Target, to: String, label: String },
@@ -499,7 +497,7 @@ pub fn run(job: &Job) -> Outcome {
         },
         Job::Order { t, by, after } => order(&store, t, by, *after),
         Job::GroupOrder { group, by, after } => group_order(&store, group, by, *after),
-        Job::Handoff { from, req, to, .. } => crate::handoff::run(from, req, *to),
+        Job::Handoff { from, req, .. } => crate::handoff::run_within(from, req, None),
         Job::Rehome { t, to, label } => match session::rehome(&store, &cfg, &t.id, to) {
             Ok(r) => {
                 let mut msg = match r.copied {

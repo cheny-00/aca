@@ -8,6 +8,7 @@ pub(in crate::ui) struct Dialog {
     account: String,
     live: bool,
     action: Action,
+    pub(in crate::ui) goal: String,
 }
 
 enum Action {
@@ -131,7 +132,7 @@ impl App {
                 Action::Launch { choices, family: usize::from(key == 'H'), account: usize::from(key == 'X'), unchecked }
             }
         };
-        self.recall.dialog = Some(Dialog { id: c.id, tool: c.tool, account: c.account, live, action });
+        self.recall.dialog = Some(Dialog { id: c.id, tool: c.tool, account: c.account, live, action, goal: String::new() });
     }
 
     pub(super) fn dialog_key(&mut self, mut d: Dialog, key: KeyEvent) {
@@ -181,6 +182,9 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            Action::Launch { family, .. } if *family != 0 && key.code == KeyCode::Char('e') => {
+                self.prompt = Some(Prompt { ask: Ask::HandoffGoal, text: d.goal.clone(), hint: String::new() });
             }
             Action::Launch { choices, family, account, unchecked } => {
                 let count = choices[*family].len();
@@ -245,10 +249,11 @@ impl App {
         let t = Target { id: id.clone(), name: id.clone(), title: title.clone(), profile: crate::data::REGISTERED.into() };
         let job = match d.key() {
             'H' => {
-                let Some(text) = history::reference_for(c, self.history.agent_of(&c.tool)) else {
+                if self.history.agent_of(&c.tool) == Agent::None || id.is_empty() {
                     return self.flash(t!("无法引用此会话", "No reference available"));
-                };
-                self.recall.draft = Some((id, text));
+                }
+                let source = crate::handoff::Source { id: id.clone(), title, goal: d.goal.clone(), note: None };
+                self.recall.draft = Some((id, source.prompt()));
                 self.create = Some(NewReq {
                     dir: c.dir.clone(),
                     group: c.group.clone(),
@@ -336,6 +341,10 @@ impl App {
                 out.extend(wrap_width(d.effect(), w).into_iter().map(|s| Line::styled(s, theme::warn())));
                 if !c.resumable && !d.live && d.key() != 'H' {
                     out.push(Line::styled(t!("没有可续对话，将从原目录新开", "No conversation to resume. Starts fresh."), theme::warn()))
+                }
+                if d.key() == 'H' {
+                    let goal = tr!("e 交代下一步  {}", "e Next step  {}", d.goal);
+                    out.push(Line::styled(clip(&goal, w), theme::accent()));
                 }
                 out.push(Line::styled(t!("←→ 工具   ↑↓ 账号   ⏎ 确认", "←→ harness   ↑↓ account   Enter confirm"), dim()));
             }

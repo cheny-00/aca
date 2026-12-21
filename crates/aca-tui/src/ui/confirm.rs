@@ -115,6 +115,8 @@ pub(super) struct Prompt {
 }
 
 pub(super) enum Ask {
+    /// Optional instruction for this handoff only.
+    HandoffGoal,
     /// `r`: new title
     Rename(Target),
     /// `^N`: new group name; after Enter, go on to fill in the path (backend toggled via `^B`)
@@ -611,7 +613,7 @@ impl App {
     }
 
     /// H: hand off to a new session — first pick the new session's tool / account (`n`'s menu, without shell), create it in the
-    /// same directory and group, send the handoff note, and have the new session read its conversation and carry on
+    /// same directory and group, and have the new session read the reference as needed
     /// (see `handoff`). Its note goes along too
     pub(super) fn ask_handoff(&mut self) {
         self.digits.clear();
@@ -627,13 +629,10 @@ impl App {
             let m = tr!("{} 是窗口,只能按 ⏎ / d / D", "{} is a window: only ⏎ / d / D", x.loc());
             return self.flash(&m);
         }
-        if !matches!(s.agent, Agent::Claude | Agent::Codex) {
-            return self.flash(t!("只能交接 Claude / Codex 会话", "only Claude / Codex sessions can be handed off"));
+        if s.profile != crate::data::REGISTERED || s.deck_id.is_empty() || s.agent == Agent::None {
+            return self.flash(t!("只能交接已登记的 agent 会话", "choose a registered agent session"));
         }
-        let mut from = match (self.source_loader)(&s) {
-            Ok(f) => f,
-            Err(e) => return self.flash(&e),
-        };
+        let mut from = Source { id: s.deck_id.clone(), title: s.title.clone(), ..Default::default() };
         let key = notes::key(&s);
         from.note = self.notes.get(&key).map(String::from);
         let draft = Draft::from(Some(&s), self.group_hints);
@@ -645,9 +644,8 @@ impl App {
             return self.flash(t!("工具菜单中没有可接手的工具(只有 shell)", "nothing in the tool menu can take over (only shell)"));
         }
         let t = Target { name: s.name.clone(), title: s.title.clone(), profile: s.profile.clone(), id: s.deck_id.clone() };
-        let note = from.note.is_some().then_some(key);
         let busy = matches!(s.state, State::Running | State::Ask);
-        self.handoff = Some(Pass { t, from: Box::new(from), draft, note, busy });
+        self.handoff = Some(Pass { t, from: Box::new(from), draft, busy });
         self.load_tool_quotas();
         self.show_tools(menu);
     }
@@ -1121,6 +1119,14 @@ impl App {
     fn finish_prompt(&mut self) {
         let Some(Prompt { ask, text, .. }) = self.prompt.take() else { return };
         match ask {
+            Ask::HandoffGoal => {
+                let goal = text.trim().to_string();
+                if let Some(pass) = &mut self.handoff {
+                    pass.from.goal = goal;
+                } else if let Some(d) = &mut self.recall.dialog {
+                    d.goal = goal;
+                }
+            }
             Ask::Rename(t) => {
                 let to = text.trim().to_string();
                 if to.is_empty() {
@@ -1617,6 +1623,7 @@ pub(super) fn reply_keys() -> [(&'static str, &'static str); 4] {
 pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
     let reply = reply_keys();
     let (title, keys): (String, &[(&str, &str)]) = match &p.ask {
+        Ask::HandoffGoal => (t!("接下来做什么（可选）", "Next step (optional)").into(), &[("⏎", t!("确定", "apply"))]),
         Ask::Rename(_) => (t!("重命名", "Rename").into(), &[("⏎", t!("确定", "ok"))]),
         Ask::NewGroup { .. } => (t!("新建分组", "New group").into(), &[("⏎", t!("下一步", "next"))]),
         // A note's Esc means done (not cancel): like the bottom bar when writing a note in the preview, first in the key line

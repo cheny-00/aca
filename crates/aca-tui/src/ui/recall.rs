@@ -55,9 +55,8 @@ impl App {
     }
 
     pub(super) fn refresh_finder(&mut self) {
-        if self.history.page.is_none() {
-            return;
-        }
+        let Some(page) = self.history.page.as_mut() else { return };
+        page.referencing = self.insert_to.is_some();
         let mut catalog = history::Catalog::default();
         for s in self.all.iter().filter(|s| s.space == self.space && s.sub.is_none() && !s.blank && !s.deck_id.is_empty()) {
             let id = &s.deck_id;
@@ -142,6 +141,16 @@ impl App {
         {
             return false;
         }
+        if self.insert_to.is_some() {
+            match k.code {
+                KeyCode::Enter => {
+                    self.insert_history_reference();
+                    return true;
+                }
+                KeyCode::Char(';' | 'c' | 'R' | 'X' | 'H' | 'W' | 'v' | 'V' | 'd' | 'r' | 'Z') => return true,
+                _ => {}
+            }
+        }
         match k.code {
             KeyCode::Char('w') if p.finder.mode != Source::Recent => self.switch_source(Source::Recent),
             KeyCode::Char('b') if p.finder.mode != Source::History => self.switch_source(Source::History),
@@ -170,6 +179,15 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    pub(super) fn insert_history_reference(&mut self) {
+        let Some(c) = self.history.current().map(|e| &e.card) else { return };
+        if c.id.is_empty() || self.history.agent_of(&c.tool) == Agent::None {
+            return self.flash(t!("无法引用此会话", "No reference available"));
+        }
+        let (id, title) = (c.id.clone(), c.title.clone());
+        self.insert_reference(&id, &title);
     }
 
     fn main_pos(&self, id: &str) -> Option<usize> {

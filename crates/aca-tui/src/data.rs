@@ -669,42 +669,26 @@ fn copy_info(path: &str, conv: &str) -> String {
     v.join("\n")
 }
 
-/// What `B` copies for a registered agent session: a reference another agent can act on, two lines that don't go stale —
-/// which session, the vendor and the directory it works in, then the command to read it and the one to message it. State,
-/// last reply, record path, conversation id, account are left out: they change, or the reader has no use for them (`aca
-/// output` prints where it is now when run). Recorded sessions also offer the folded read for recent progress.
-/// None for an unregistered or a shell session: `B` copies [`copy_text`] then
+/// One line, safe to paste in the middle of a sentence. Never resolve a transcript to make a reference.
 pub fn reference(s: &Session) -> Option<String> {
     if s.profile != REGISTERED || s.deck_id.is_empty() || s.agent == Agent::None {
         return None;
     }
-    let location = where_of(s);
-    let work = aca_records::workdir::find(&location).dir;
-    let dir = aca_records::words::tilde(if work.is_empty() { &s.dir } else { &work });
-    let readable = matches!(s.agent, Agent::Claude | Agent::Codex | Agent::Agy);
-    let mut text = reference_text(&s.deck_id, &s.title, &agent_label(s.agent, ""), &s.who, &dir, readable);
-    if readable && (!location.id.is_empty() || !aca_core::runtime::load(&s.deck_id).transcript.is_empty()) {
-        let id = aca_core::agent::sh_quote(&s.deck_id);
-        text.push_str(&tr!(
-            "　接近期进度: aca output {id} --turns 5 --fold-summaries",
-            " · For recent progress: aca output {id} --turns 5 --fold-summaries"
-        ));
-    }
-    Some(text)
+    Some(reference_text(&s.deck_id, &s.title, false))
 }
 
-/// The two lines of a reference. vendor empty (a declared tool) = named by `who`; `readable` = aca can read its conversation
-/// record (Claude, Codex, Antigravity), so `--turns` / `--file` work
-fn reference_text(id: &str, title: &str, vendor: &str, who: &str, dir: &str, readable: bool) -> String {
-    let vendor = if vendor.is_empty() { who } else { vendor };
-    let head = tr!("aca 会话 {id}「{title}」({vendor},{dir})", "aca session {id} “{title}” ({vendor}, {dir})");
-    let read = if readable {
-        tr!("aca output {id} --turns 5(整段:--file)", "aca output {id} --turns 5 (all of it: --file)")
-    } else {
-        format!("aca output {id}")
-    };
-    let tell = format!("aca msg {id} \"…\"");
-    format!("{head}\n{}", tr!("看它:{read}　给它传话:{tell}", "Read it: {read} · Message it: {tell}"))
+/// A copy can land in any harness. Only an explicit --short omits the CLI hint.
+pub(crate) fn reference_text(id: &str, title: &str, short: bool) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title = title.replace(['[', ']'], " ").chars().filter(|c| !c.is_control()).take(60).collect::<String>();
+    if !title.is_empty() {
+        title.insert(0, ' ');
+    }
+    let mut text = format!("[aca:{id}{title}]");
+    if !short {
+        text.push_str(&format!(" (aca output {} --recent)", aca_core::agent::sh_quote(id)));
+    }
+    text
 }
 
 /// What `B` copies (and `C` picks from), worked out when pressed: `info` with `Path:` turned into the directory it's really
@@ -2189,17 +2173,14 @@ account = \"alt\"
         assert_eq!(with_work_home("", "", None), "");
     }
 
-    /// B's reference: who and where, then how to read it and how to message it; only Claude and Codex get --turns / --file
     #[test]
-    fn a_reference_names_the_session_and_the_two_commands() {
-        assert_eq!(
-            reference_text("3f2a9c1e", "修登录", "Codex", "work", "~/code/app", true),
-            "aca 会话 3f2a9c1e「修登录」(Codex,~/code/app)\n看它:aca output 3f2a9c1e --turns 5(整段:--file)　给它传话:aca msg 3f2a9c1e \"…\""
-        );
-        // A tool declared in config is named by its name; pi's record isn't read, so only its last reply
-        assert!(reference_text("1", "t", "", "aider", "/w", false).starts_with("aca 会话 1「t」(aider,/w)\n看它:aca output 1　给它传话:"));
-        let en = aca_core::i18n::with(aca_core::i18n::Lang::En, || reference_text("1", "t", "Pi", "pi", "/w", false));
-        assert_eq!(en, "aca session 1 “t” (Pi, /w)\nRead it: aca output 1 · Message it: aca msg 1 \"…\"");
+    fn references_are_single_line_and_short_omits_only_the_cli_hint() {
+        assert_eq!(reference_text("abc", "修登录", true), "[aca:abc 修登录]");
+        assert_eq!(reference_text("abc", "修\n登录", false), "[aca:abc 修 登录] (aca output 'abc' --recent)");
+        assert_eq!(reference_text("abc", "", true), "[aca:abc]");
+        let untrusted = reference_text("abc", "tab\t] [aca:other\u{1b}\n", false);
+        assert_eq!(untrusted.matches('[').count(), 1);
+        assert!(!untrusted.chars().any(char::is_control));
     }
 
     #[test]

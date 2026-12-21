@@ -846,6 +846,12 @@ pub struct Created {
 pub(crate) fn from_reference(req: &NewReq, id: &str) -> Result<Created, String> {
     let store = Store::open_scoped()?;
     let source = store.get(id)?;
+    let cfg = aca_core::config::load();
+    if aca_records::agent::agent_of_tool(&cfg, &source.tool) == aca_records::agent::Agent::None
+        || aca_core::agent::pick(&cfg, &req.spec())?.agent.name() == "shell"
+    {
+        return Err(t!("交接需要两个 agent 会话", "a handoff needs two agent sessions").into());
+    }
     if !store.can_see_session_live(id)? || source.id != id || source.archived != 0 || source.dir != req.dir || source.group != req.group {
         return Err(t!("原会话已变化，请重新选择", "Source session changed. Select it again.").into());
     }
