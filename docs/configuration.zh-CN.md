@@ -76,3 +76,8 @@ busy = ['Working\.\.\.']
 - 插件的设置单独放在 `~/.config/aca/plugins.toml` 里,在插件页(`P`)里改。见 [docs/plugins.zh-CN.md](plugins.zh-CN.md)。
 - 环境变量在当前终端里优先于配置文件:`ACA_LANG`(`en` / `zh`)、`ACA_THEME`、`ACA_IME`。
   `ACA_HOME` 把 aca 的所有文件放到另一个目录,适合用来测试。
+
+## Codex 沙箱可写目录与宿主 tmux 边界
+
+- 非 bare 模式启动 Codex 时,aca 会保留用户原有的 `sandbox_workspace_write.writable_roots`,并加入 `<ACA_HOME>/state/inbox`(同时过滤 `CODEX_HOME`、`data/`、`cache/`、`state/hooks`、`state/run` 等敏感目录),便于沙箱内写收件箱并向宿主发起投递。
+- 若环境中设置了有效的 `TMUX_TMPDIR`,aca 会将其传入启动环境并加入 `writable_roots`,使沙箱内程序可以连接该目录下的宿主 tmux socket(相当于能请求宿主执行投递命令);挂载副本 `.mcp.json` 的 `MCP_ENV` 仍仅包含 8 个 `ACA_*` 键,不包含 `TMUX_TMPDIR`。

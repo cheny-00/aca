@@ -77,9 +77,11 @@ aca wait "$id" && aca output "$id"
 - `aca group ls --json`:每个分组的 `path`、`order`、`default_path`,指定了 router 的还有 `router`。随手问那组
   (不属于项目的会话在这里开,由 `[scratch] dir` 定)另有 `"scratch": true`,别的分组没有这个字段。它的 router
   就是 `aca msg desk` 送到的总台。
-- `aca inbox <id> --json`:它收到的消息,是一个 JSON 数组,每条带发件人、内容和 `stage`(是否已送达)。
+- `aca inbox <id> --json`:它收到的消息,是一个 JSON 数组,每条带发件人、内容、`stage`(是否已送达),有诊断记录时附带 `last_attempt` 字段。
   标为 `unconfirmed` 的消息可能已进入终端,请先用 `aca screen <id>` 核对。aca 不会自动重发。
   收件箱保留完整正文,事件和终端预览可能缩短。
+- `aca inbox <id> --id <消息 id>` 按消息 ID 只读筛选单条消息;`aca inbox <id> --diag` 查看投递诊断记录(可组合 `--id <消息 id>` 与 `--json`,输出结构化事件与 `last_attempt`)。
+- 投递诊断保存在 `<ACA_HOME>/state/inbox/<id>.diag.jsonl`,已去敏不含消息正文与原始 stderr,超过 2,000 条时自动修剪。
 - `aca note ls --json`、`aca note show <笔记 id> --json`:分组的笔记(一个分组一本,你和组里的会话都能往里写),
   每条带全文 `text`、谁写的(`by`:会话 id,空 = 你)、是否置顶 `pinned`。在会话里运行时,就是那个会话的分组;
   `aca note add '…'` 写一条并打印它的 id。
@@ -96,8 +98,8 @@ aca wait "$id" && aca output "$id"
 ## 等合适的时机再送达的消息
 
 两个命令都会在输入前检查目标。草稿、无法识别的输入框、忙碌或等待确认都会阻止输入。
-没有已知提示符的工具也会拒绝输入。agy 支持 `? for shortcuts` 上方单独的 `>`，
-也支持带上下横线和状态栏的单行输入框。框内可以为空或只显示能识别的彩色模式提示。
+没有已知提示符的工具也会拒绝输入。agy 使用单一输入框判定规则,接受空 `>` 或带样式的模式提示(含窄窗折行与边框卡片),
+同时拦截草稿、弹窗、登录页与忙碌界面。按回车后 5 秒内若没有回合 hook,对同一窗格的下一次输入投递会延后重试。
 
 `aca send` 成功只表示按键已发出。`aca msg` 先保存消息。粘贴后即使回车成功仍是 `unconfirmed`。
 连上门铃的 Claude 还可以主动取件。Codex 需要由 SessionStart 核实的窗格和对话。
@@ -109,6 +111,8 @@ aca wait "$id" && aca output "$id"
 aca msg 3f2a 'API 文档改了,看 docs/api.md'
 aca msg --in 1h30m 3f2a '看看 CI 过了没有'   # 过一段时间再送(最长 7 天)
 aca inbox 3f2a                              # 收到了什么,送达了没有
+aca inbox 3f2a --id m1234567                # 按消息 ID 查看单条消息
+aca inbox 3f2a --diag --id m1234567 --json  # 查看去敏后的投递诊断记录
 ```
 
 定时的消息在 `aca inbox` 里显示为 `[定时 12:27]`,在列表里标题后面显示 `◷ 12:27`;送达之前,
