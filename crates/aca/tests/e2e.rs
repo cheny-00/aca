@@ -13359,7 +13359,9 @@ fn mail_revoked_after_reservation_is_never_delivered() {
                if [ -f \"$ACA_POSTRES_DIAG_FILE\" ] && tail -n +\"$ACA_POSTRES_DIAG_START\" \"$ACA_POSTRES_DIAG_FILE\" 2>/dev/null | grep -q '\"phase\":\"reserved\"'; then\n\
                  rm -f \"$ACA_POSTRES_PAUSE_ARM\"\n\
                  printf 'PAUSED\\n' > \"$ACA_POSTRES_PAUSE_HIT\"\n\
-                 while [ ! -f \"$ACA_POSTRES_PAUSE_GO\" ]; do sleep 0.005; done\n\
+                 w=0\n\
+                 while [ ! -f \"$ACA_POSTRES_PAUSE_GO\" ] && [ \"$w\" -lt 750 ]; do sleep 0.02; w=$((w + 1)); done\n\
+                 [ -f \"$ACA_POSTRES_PAUSE_GO\" ] || exit 1\n\
                fi\n\
                break\n\
              fi\n\
@@ -13413,6 +13415,19 @@ fn mail_revoked_after_reservation_is_never_delivered() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
     let run_deliver_paused_on_post_reserved_list_panes = |sid: &str, revoke_group: &str| {
+        struct PausedPostresGuard {
+            child: Option<std::process::Child>,
+            go: PathBuf,
+        }
+        impl Drop for PausedPostresGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.go, "1");
+                if let Some(mut c) = self.child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
         let diag_file = sb.home.join(format!("state/inbox/{sid}.diag.jsonl"));
         let start_line = std::fs::read_to_string(&diag_file).map(|s| s.lines().count() + 1).unwrap_or(1);
         let arm = sb.home.join(format!("arm-{sid}"));
@@ -13436,6 +13451,7 @@ fn mail_revoked_after_reservation_is_never_delivered() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let mut guard = PausedPostresGuard { child: Some(child), go: go.clone() };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !hit.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -13443,7 +13459,7 @@ fn mail_revoked_after_reservation_is_never_delivered() {
         assert!(hit.exists(), "post-reserved list-panes pause did not trigger for {sid}");
         set_vis(revoke_group, "private");
         write(&go, "1");
-        let out = child.wait_with_output().unwrap();
+        let out = guard.child.take().unwrap().wait_with_output().unwrap();
         assert!(out.status.success(), "deliver failed: {}", String::from_utf8_lossy(&out.stderr));
     };
 
@@ -13867,12 +13883,16 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
            rc=$?\n\
            rm -f \"$ACA_OUTB_PAUSE_ARM\"\n\
            printf 'PAUSED\\n' > \"$ACA_OUTB_PAUSE_HIT\"\n\
-           while [ ! -f \"$ACA_OUTB_PAUSE_GO\" ]; do sleep 0.005; done\n\
+           w=0\n\
+           while [ ! -f \"$ACA_OUTB_PAUSE_GO\" ] && [ \"$w\" -lt 750 ]; do sleep 0.02; w=$((w + 1)); done\n\
+           [ -f \"$ACA_OUTB_PAUSE_GO\" ] || exit 1\n\
            exit $rc\n\
          elif [ \"$match\" = 1 ]; then\n\
            rm -f \"$ACA_OUTB_PAUSE_ARM\"\n\
            printf 'PAUSED\\n' > \"$ACA_OUTB_PAUSE_HIT\"\n\
-           while [ ! -f \"$ACA_OUTB_PAUSE_GO\" ]; do sleep 0.005; done\n\
+           w=0\n\
+           while [ ! -f \"$ACA_OUTB_PAUSE_GO\" ] && [ \"$w\" -lt 750 ]; do sleep 0.02; w=$((w + 1)); done\n\
+           [ -f \"$ACA_OUTB_PAUSE_GO\" ] || exit 1\n\
          fi\n\
          exec \"$ACA_OUTB_REAL_TMUX\" \"$@\"\n",
     );
@@ -13922,6 +13942,19 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
     let run_deliver_paused_at = |sid: &str, subcmd: &str, after: bool, on_pause: &dyn Fn()| {
+        struct PausedDeliverGuard {
+            child: Option<std::process::Child>,
+            go: PathBuf,
+        }
+        impl Drop for PausedDeliverGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.go, "1");
+                if let Some(mut c) = self.child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
         let diag_file = sb.home.join(format!("state/inbox/{sid}.diag.jsonl"));
         let start_line = std::fs::read_to_string(&diag_file).map(|s| s.lines().count() + 1).unwrap_or(1);
         let tag = if after { "after" } else { "before" };
@@ -13948,6 +13981,7 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let mut guard = PausedDeliverGuard { child: Some(child), go: go.clone() };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !hit.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -13955,7 +13989,7 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
         assert!(hit.exists(), "outb pause at {subcmd} did not trigger for {sid}");
         on_pause();
         write(&go, "1");
-        let out = child.wait_with_output().unwrap();
+        let out = guard.child.take().unwrap().wait_with_output().unwrap();
         assert!(out.status.success(), "deliver failed: {}", String::from_utf8_lossy(&out.stderr));
     };
 
@@ -14162,6 +14196,147 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
             "pidswap/{label} must abort before paste rather than misclassifying or skipping only Enter: {diag}"
         );
         sb.aca(&["rm", &ag]);
+    }
+
+    // 1c. Post-SQLite-lock live pane PID re-check inside `save_checked` (`BEGIN IMMEDIATE` callback):
+    //     For BOTH non-agy (`claude`) and `mockagy` (`conv`), hold a SQLite write lock so `before_emit` passes
+    //     its initial `still_current()` check and blocks waiting for `BEGIN IMMEDIATE`; then respawn the same
+    //     `%N` pane with a new PID BEFORE releasing the SQLite write lock. Once `save_checked` acquires the
+    //     write lock, its closure must re-verify `backend::find` live PID, roll back the transaction, delete
+    //     the staged tmux buffer, write 0 B to the respawned PTY, and keep the message `pending`.
+    for tool in ["claude", "mockagy"] {
+        reset_groups();
+        let sid = sb.aca(&["new", tool, &sb.proj(), "-g", "g_target", "-t", &format!("txlock-pidswap-{tool}")]);
+        let pane_id = sb.pane(&sid);
+        let old_typed = if tool == "claude" {
+            sb.home.join(format!("cc-typed-{sid}"))
+        } else {
+            sb.home.join(format!("agy-typed-{sid}"))
+        };
+        assert!(sb.until(|| old_typed.exists()));
+        std::thread::sleep(Duration::from_millis(120));
+        let orig_pid: u32 = sb
+            .tmux(&["display-message", "-p", "-t", &pane_id, "#{pane_pid}"])
+            .trim()
+            .parse()
+            .unwrap();
+        if tool == "claude" {
+            sb.hook_as("claude", &sid, &pane_id, &format!(r#"{{"hook_event_name":"SessionStart","session_id":"conv-tx-{sid}","source":"startup"}}"#));
+            set_cc_mode(&sid, "draft", &pane_id);
+        } else {
+            db.execute("update sessions set conv=?1 where id=?2", [&format!("conv-tx-{sid}"), &sid]).unwrap();
+            set_agy_mode(&sid, "draft", &pane_id);
+        }
+        let secret = format!("OUTB-TXLOCK-PIDSWAP-{tool}");
+        assert!(sb.as_session(&sender, &["msg", &sid, &secret], "").status.success());
+        let mid = sb.json(&["inbox", &sid, "--json"])[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(sb.json(&["inbox", &sid, "--json"])[0]["stage"], "pending");
+        if tool == "claude" {
+            set_cc_mode(&sid, "clean", &pane_id);
+        } else {
+            set_agy_mode(&sid, "clean", &pane_id);
+        }
+
+        let respawn_typed = sb.home.join(format!("{tool}-txrespawn-typed-{sid}"));
+        let respawn_script = sb.home.join(format!("fake_{tool}_txrespawn_{sid}.sh"));
+        let prompt_line = if tool == "claude" {
+            "❯ \\r\\n"
+        } else {
+            "ready\\r\\n> \\r\\n? for shortcuts\\r\\n"
+        };
+        write(
+            &respawn_script,
+            &format!(
+                "#!/bin/sh\nstty raw -echo\nprintf '{prompt_line}'\nexec /bin/cat > '{}'\n",
+                respawn_typed.display()
+            ),
+        );
+        std::fs::set_permissions(&respawn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let respawn_cmd = format!("/bin/sh '{}'", respawn_script.display());
+
+        let db_path = sb.home.join("data/aca.db");
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel::<()>();
+        let (tx_unlock, rx_unlock) = std::sync::mpsc::channel::<()>();
+        let rx_unlock_slot = std::sync::Mutex::new(Some(rx_unlock));
+        let locker_holder: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+        let swapper_holder: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+        let socket_for_swap = sb.socket.clone();
+        let pane_for_swap = pane_id.clone();
+        let cmd_for_swap = respawn_cmd.clone();
+        let typed_for_swap = respawn_typed.clone();
+
+        run_deliver_paused_at(&sid, "buffer-stage", true, &|| {
+            assert!(sb.tmux(&["list-buffers"]).contains("aca-"));
+            let db_p = db_path.clone();
+            let tx_l = tx_locked.clone();
+            let rx_u = rx_unlock_slot.lock().unwrap().take().unwrap();
+            let h_lock = std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&db_p).unwrap();
+                conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                let _ = tx_l.send(());
+                let _ = rx_u.recv_timeout(Duration::from_secs(3));
+                conn.execute_batch("ROLLBACK;").unwrap();
+            });
+            rx_locked.recv_timeout(Duration::from_secs(2)).unwrap();
+            *locker_holder.lock().unwrap() = Some(h_lock);
+
+            // Once `run_deliver_paused_at` writes `go`, `deliver` enters `before_emit`, passes the initial
+            // `still_current()` while `orig_pid` is still alive, and blocks inside `save_checked` waiting on
+            // `BEGIN IMMEDIATE`. Wait 150ms for it to reach `BEGIN IMMEDIATE`, then swap PID and release SQLite.
+            let tx_u = tx_unlock.clone();
+            let sock = socket_for_swap.clone();
+            let p_id = pane_for_swap.clone();
+            let r_cmd = cmd_for_swap.clone();
+            let r_typed = typed_for_swap.clone();
+            let h_swap = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                let out = Command::new("tmux")
+                    .args(["-u", "-L", &sock, "respawn-pane", "-k", "-t", &p_id, &r_cmd])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !r_typed.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(r_typed.exists(), "respawned process did not start while SQLite lock held");
+                let pid_out = Command::new("tmux")
+                    .args(["-u", "-L", &sock, "display-message", "-p", "-t", &p_id, "#{pane_pid}"])
+                    .output()
+                    .unwrap();
+                let new_pid: u32 = String::from_utf8_lossy(&pid_out.stdout).trim().parse().unwrap();
+                assert_ne!(new_pid, orig_pid);
+                let _ = tx_u.send(());
+            });
+            *swapper_holder.lock().unwrap() = Some(h_swap);
+        });
+        swapper_holder.lock().unwrap().take().unwrap().join().unwrap();
+        locker_holder.lock().unwrap().take().unwrap().join().unwrap();
+
+        let bufs_after = sb.tmux(&["list-buffers"]);
+        assert!(
+            !bufs_after.contains(&secret) && !bufs_after.contains("aca-"),
+            "txlock/{tool} leaked staged tmux buffer: {bufs_after}"
+        );
+        assert!(std::fs::read(&old_typed).unwrap_or_default().is_empty(), "txlock/{tool} wrote to old PTY");
+        assert!(
+            std::fs::read(&respawn_typed).unwrap_or_default().is_empty(),
+            "txlock/{tool} pasted old mail into newly respawned PID after SQLite write lock!"
+        );
+        assert_eq!(sb.json(&["inbox", &sid, "--json"])[0]["stage"], "pending", "txlock/{tool} must remain pending");
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        let evs = diag[0]["events"].as_array().unwrap();
+        assert!(
+            evs.iter().any(|e| {
+                e["phase"] == "rolled_back"
+                    && e["outcome"] == "held"
+                    && e["effect"] == "none"
+                    && e["error_class"] == "target_changed"
+            }),
+            "txlock/{tool} missing rolled_back/target_changed diag: {diag}"
+        );
+        sb.aca(&["rm", &sid]);
     }
 
     // 2. Unwrapped native tmux + SQLite BEGIN IMMEDIATE race right after `"reserved"` diag
@@ -14646,31 +14821,46 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
     let cap_runshell_log = sb.home.join("cap-runshell.log");
     write(
         &cap_tmux,
-        "#!/bin/sh\n\
-         is_load=0\n\
-         prev=''\n\
-         for a in \"$@\"; do\n\
-           if [ \"$a\" = \"load-buffer\" ]; then is_load=1; fi\n\
-           if [ \"$prev\" = \"-b\" ] && [ -n \"$ACA_CAP_RUNSHELL_LOG\" ]; then\n\
-             printf '%s\\n' \"$a\" >> \"$ACA_CAP_RUNSHELL_LOG\"\n\
-           fi\n\
-           prev=\"$a\"\n\
-         done\n\
-         if [ \"$is_load\" = 1 ] && [ -n \"$ACA_CAP_MAX_BYTES\" ]; then\n\
-           tmp=\"${ACA_CAP_TMP_DIR}/buf-$$\"\n\
-           cat > \"$tmp\"\n\
-           sz=$(wc -c < \"$tmp\")\n\
-           if [ \"$sz\" -gt \"$ACA_CAP_MAX_BYTES\" ]; then\n\
-             rm -f \"$tmp\"\n\
-             echo 'simulated load-buffer size limit exceeded' >&2\n\
-             exit 1\n\
-           fi\n\
-           \"$ACA_CAP_REAL_TMUX\" \"$@\" < \"$tmp\"\n\
-           rc=$?\n\
-           rm -f \"$tmp\"\n\
-           exit $rc\n\
-         fi\n\
-         exec \"$ACA_CAP_REAL_TMUX\" \"$@\"\n",
+        &format!(
+            "#!/bin/sh\n\
+             real_tmux='{real_tmux}'\n\
+             is_load=0\n\
+             is_runshell=0\n\
+             prev=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"load-buffer\" ]; then is_load=1; fi\n\
+               if [ \"$a\" = \"run-shell\" ]; then is_runshell=1; fi\n\
+               if [ \"$prev\" = \"-b\" ] && [ -n \"$ACA_CAP_RUNSHELL_LOG\" ]; then\n\
+                 printf '%s\\n' \"$a\" >> \"$ACA_CAP_RUNSHELL_LOG\"\n\
+               fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ \"$is_runshell\" = 1 ] && [ \"$ACA_CAP_FAST_RETRY\" = \"1\" ]; then\n\
+               if [ \"$1\" = \"-u\" ] && [ \"$3\" = \"run-shell\" ] && [ \"$4\" = \"-b\" ]; then\n\
+                 fast_cmd=$(printf '%s' \"$5\" | sed \"s/'--after' '20'/'--after' '1'/g\")\n\
+                 exec \"$real_tmux\" \"$1\" \"$2\" \"$3\" \"$4\" \"$fast_cmd\"\n\
+               elif [ \"$1\" = \"-u\" ] && [ \"$2\" = \"-L\" ] && [ \"$4\" = \"run-shell\" ] && [ \"$5\" = \"-b\" ]; then\n\
+                 fast_cmd=$(printf '%s' \"$6\" | sed \"s/'--after' '20'/'--after' '1'/g\")\n\
+                 exec \"$real_tmux\" \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$fast_cmd\"\n\
+               fi\n\
+             fi\n\
+             if [ \"$is_load\" = 1 ] && [ -n \"$ACA_CAP_MAX_BYTES\" ]; then\n\
+               tmp=\"${{ACA_CAP_TMP_DIR}}/buf-$$\"\n\
+               cat > \"$tmp\"\n\
+               sz=$(wc -c < \"$tmp\")\n\
+               if [ \"$sz\" -gt \"$ACA_CAP_MAX_BYTES\" ]; then\n\
+                 rm -f \"$tmp\"\n\
+                 echo 'simulated load-buffer size limit exceeded' >&2\n\
+                 exit 1\n\
+               fi\n\
+               \"$real_tmux\" \"$@\" < \"$tmp\"\n\
+               rc=$?\n\
+               rm -f \"$tmp\"\n\
+               exit $rc\n\
+             fi\n\
+             exec \"$real_tmux\" \"$@\"\n",
+            real_tmux = real_tmux.display(),
+        ),
     );
     std::fs::set_permissions(&cap_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cap_path = format!("{}:{orig_path}", cap_dir.display());
@@ -14840,6 +15030,85 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
             );
         }
         sb.aca(&["rm", &sid]);
+    }
+
+    // (c) Doorbell connected (`r.bell == true`) + multiple user messages triggering SplitBatch:
+    //     First user message is Typed (`unconfirmed`), second user message is honestly reported as Held (`pending`),
+    //     a background `--retry` is scheduled via `tmux run-shell -b`, and that scheduled retry subsequently delivers
+    //     the remaining user message without manual intervention.
+    {
+        let cc_bell = sb.aca(&["new", "claude", &sb.proj(), "-t", "bell-split-user"]);
+        let pane = sb.pane(&cc_bell);
+        let typed_path = sb.home.join(format!("cc-typed-{cc_bell}"));
+        assert!(sb.until(|| typed_path.exists()));
+        std::thread::sleep(Duration::from_millis(120));
+        let start_json = format!(r#"{{"hook_event_name":"SessionStart","session_id":"conv-{cc_bell}","source":"startup"}}"#);
+        sb.hook_as("claude", &cc_bell, &pane, &start_json);
+        let w = sb.as_session(&cc_bell, &["inbox", "watch"], &start_json);
+        assert!(w.status.success());
+        assert_eq!(sb.json(&["show", &cc_bell, "--json"])["run"]["bell"], true);
+
+        let user1 = format!("BELL-USER-SPLIT-1-{}-UEND1", "u".repeat(4500));
+        let user2 = format!("BELL-USER-SPLIT-2-{}-UEND2", "u".repeat(4500));
+
+        // Hold `user1` in `pending` by ringing the bell while a draft is on screen (without taking the bell).
+        set_cc_mode(&cc_bell, "draft", &pane);
+        let send_user_with_cap = |text: &str, fast_retry: bool| -> String {
+            let out = sb
+                .cmd()
+                .args(["msg", &cc_bell, text])
+                .env("PATH", &cap_path)
+                .env("ACA_CAP_REAL_TMUX", &real_tmux)
+                .env("ACA_CAP_MAX_BYTES", "8192")
+                .env("ACA_CAP_TMP_DIR", &cap_tmp)
+                .env("ACA_CAP_RUNSHELL_LOG", &cap_runshell_log)
+                .env("ACA_CAP_FAST_RETRY", if fast_retry { "1" } else { "0" })
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "bell capped user msg failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let u_out1 = send_user_with_cap(&user1, false);
+        assert!(u_out1.contains("已按门铃"), "expected doorbell ring while draft present: {u_out1}");
+        assert_eq!(sb.json(&["inbox", &cc_bell, "--json"])[0]["stage"], "pending");
+
+        // Clear the draft and send `user2` (> 8 KB combined with `user1`):
+        // SplitBatch types `user1`, leaves `user2` pending, returns Held to sender, and schedules `--retry`.
+        set_cc_mode(&cc_bell, "clean", &pane);
+        let _ = std::fs::remove_file(&cap_runshell_log);
+        let u_out2 = send_user_with_cap(&user2, true);
+        assert!(
+            sb.until(|| std::fs::read_to_string(&typed_path).is_ok_and(|t| t.contains("BELL-USER-SPLIT-1-") && t.contains("-UEND1"))),
+            "first user message in connected-bell SplitBatch was not typed"
+        );
+        let inbox_mid = sb.json(&["inbox", &cc_bell, "--json"]);
+        assert_eq!(inbox_mid[0]["stage"], "unconfirmed", "first user msg must be typed (unconfirmed)");
+        assert_eq!(inbox_mid[1]["stage"], "pending", "second user msg must still be pending right after SplitBatch");
+        assert!(
+            u_out2.contains("暂存:") && u_out2.contains("前序消息先行处理") && !u_out2.contains("已按回车"),
+            "second user msg in connected-bell SplitBatch must report Held rather than Typed: {u_out2}"
+        );
+        let retry_cmd = std::fs::read_to_string(&cap_runshell_log).unwrap_or_default();
+        assert!(
+            retry_cmd.contains(&cc_bell) && retry_cmd.contains("'--retry'"),
+            "connected-bell SplitBatch failed to schedule background --retry: {retry_cmd}"
+        );
+
+        // Age out the 5s `type_inflight` timestamp without calling any hook or manual `deliver` so the
+        // already-scheduled 1s background `--retry` child delivers `user2` on its own!
+        let mut run_val: Value = serde_json::from_slice(&std::fs::read(sb.run_path(&cc_bell)).unwrap()).unwrap();
+        if let Some(inf) = run_val.get_mut("type_inflight").and_then(|v| v.as_object_mut()) {
+            inf.insert("ts_ms".into(), serde_json::json!(0));
+            std::fs::write(sb.run_path(&cc_bell), serde_json::to_vec(&run_val).unwrap()).unwrap();
+        }
+        assert!(
+            sb.until(|| std::fs::read_to_string(&typed_path).is_ok_and(|t| t.contains("BELL-USER-SPLIT-2-") && t.contains("-UEND2"))),
+            "scheduled background --retry did not deliver remaining user message after connected-bell SplitBatch"
+        );
+        let inbox_end = sb.json(&["inbox", &cc_bell, "--json"]);
+        assert_eq!(inbox_end[0]["stage"], "unconfirmed");
+        assert_eq!(inbox_end[1]["stage"], "unconfirmed");
+        sb.aca(&["rm", &cc_bell]);
     }
     sb.aca(&["rm", &sender]);
 }
@@ -15875,7 +16144,9 @@ fn mail_to_a_session_moved_to_history_mid_delivery_is_not_typed() {
              rc=$?\n\
              rm -f \"$ACA_HIST_PAUSE_ARM\"\n\
              printf 'PAUSED\\n' > \"$ACA_HIST_PAUSE_HIT\"\n\
-             while [ ! -f \"$ACA_HIST_PAUSE_GO\" ]; do sleep 0.005; done\n\
+             w=0\n\
+             while [ ! -f \"$ACA_HIST_PAUSE_GO\" ] && [ \"$w\" -lt 750 ]; do sleep 0.02; w=$((w + 1)); done\n\
+             [ -f \"$ACA_HIST_PAUSE_GO\" ] || exit 1\n\
              exit $rc\n\
            fi\n\
          fi\n\
@@ -15930,6 +16201,19 @@ fn mail_to_a_session_moved_to_history_mid_delivery_is_not_typed() {
     let hit = sb.home.join("hist-hit");
     let go = sb.home.join("hist-go");
     write(&arm, "1");
+    struct PausedHistGuard {
+        child: Option<std::process::Child>,
+        go: PathBuf,
+    }
+    impl Drop for PausedHistGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.go, "1");
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
     let child = sb
         .cmd()
         .args(["inbox", "deliver", &cc])
@@ -15945,6 +16229,7 @@ fn mail_to_a_session_moved_to_history_mid_delivery_is_not_typed() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let mut hist_guard = PausedHistGuard { child: Some(child), go: go.clone() };
     let deadline = Instant::now() + Duration::from_secs(5);
     while !hit.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -15953,7 +16238,7 @@ fn mail_to_a_session_moved_to_history_mid_delivery_is_not_typed() {
     assert!(sb.tmux(&["list-buffers"]).contains("aca-"), "expected staged tmux buffer before abort");
     db.execute("update sessions set history_at = 1700000500 where id = ?1", [&cc]).unwrap();
     write(&go, "1");
-    let out = child.wait_with_output().unwrap();
+    let out = hist_guard.child.take().unwrap().wait_with_output().unwrap();
     assert!(out.status.success(), "deliver failed: {}", String::from_utf8_lossy(&out.stderr));
 
     let bufs_after = sb.tmux(&["list-buffers"]);

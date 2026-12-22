@@ -2342,7 +2342,9 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             if !msgs.iter().any(|m| m.wake) {
                 return Ok(Sent::Nothing);
             }
-            deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), retry, |st, target| eligible_with(st, target, Target::Local))
+            deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), retry, !retry, |st, target| {
+                eligible_with(st, target, Target::Local)
+            })
         }
         Delivery::Bell if r.bell => {
             // A concurrent sender or FileChanged hook may have taken the first snapshot.
@@ -2368,7 +2370,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             // A connected bell may take over only before a paste is attempted.
             if has_user_words
                 && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) =
-                    deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), true, |st, target| {
+                    deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), retry, false, |st, target| {
                         let mut m = eligible_with(st, target, Target::Local)?;
                         m.retain(Msg::carries_user_words);
                         Ok(m)
@@ -2417,7 +2419,9 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                         None,
                     );
                     runtime::update(&s.id, |r| r.bell = false);
-                    deliver_type_locked(cfg, &ring_s, &*agent, pane.unwrap(), retry, |st, target| eligible_with(st, target, Target::Local))
+                    deliver_type_locked(cfg, &ring_s, &*agent, pane.unwrap(), retry, !retry, |st, target| {
+                        eligible_with(st, target, Target::Local)
+                    })
                 }
             }
         }
@@ -2846,7 +2850,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                 None => held(NOT_RUNNING.get()),
                 Some(p) => {
                     let _mail = lock(&s.id)?;
-                    deliver_type_locked(cfg, &s, &*agent, p, retry, |st, latest| {
+                    deliver_type_locked(cfg, &s, &*agent, p, retry, !retry, |st, latest| {
                         if agent.name() == "agy" {
                             let latest_r = runtime::load(&latest.id);
                             let conv = if latest_r.conv.is_empty() { latest.conv.clone() } else { latest_r.conv.clone() };
@@ -3144,6 +3148,7 @@ fn deliver_type_locked<F>(
     agent: &dyn Agent,
     pane: &backend::Pane,
     retry: bool,
+    schedule_on_hold: bool,
     select_msgs: F,
 ) -> Res<Sent>
 where
@@ -3178,7 +3183,7 @@ where
         steps += 1;
         let parent = visible_parent(&fresh_store, &latest_s);
         let batch = if split_first { &msgs[..1] } else { msgs.as_slice() };
-        match type_in_locked(cfg, &latest_s, &parent, agent, pane, batch, retry)? {
+        match type_in_locked(cfg, &latest_s, &parent, agent, pane, batch, schedule_on_hold)? {
             TypeResult::Done(sent) => {
                 if split_first
                     && matches!(sent, Sent::Typed | Sent::Unconfirmed)
@@ -3187,7 +3192,9 @@ where
                     && let Ok(Some(cur)) = st.raw_get_exact(&s.id)
                     && cur.history == 0
                     && cur.archived == 0
-                    && select_msgs(&st, &cur).is_ok_and(|rem| rem.iter().any(|m| m.wake))
+                    && (select_msgs(&st, &cur).is_ok_and(|rem| rem.iter().any(|m| m.wake))
+                        || (agent.name() != "agy"
+                            && eligible_with(&st, &cur, Target::Local).is_ok_and(|rem| rem.iter().any(|m| m.wake))))
                 {
                     later(&s.id, RETRY_SECS, &["--retry"]);
                 }
@@ -3205,12 +3212,12 @@ where
                     acl_retries += 1;
                     continue;
                 }
-                if let Ok(st) = Store::open()
+                if schedule_on_hold
+                    && let Ok(st) = Store::open()
                     && let Ok(Some(cur)) = st.raw_get_exact(&s.id)
                     && cur.history == 0
                     && cur.archived == 0
                     && select_msgs(&st, &cur).is_ok_and(|rem| rem.iter().any(|m| m.wake))
-                    && !retry
                 {
                     later(&s.id, RETRY_SECS, &["--retry"]);
                 }
@@ -3229,7 +3236,7 @@ fn type_in_locked(
     agent: &dyn Agent,
     pane: &backend::Pane,
     msgs: &[Msg],
-    retry: bool,
+    schedule_on_hold: bool,
 ) -> Res<TypeResult> {
     let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
     let conv = current_conversation(s);
@@ -3282,9 +3289,9 @@ fn type_in_locked(
     if let Some((block, wait_secs)) = check_type_ready() {
         record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "held", "held", "none", Some(block.error_class), None, None, thread);
         if matches!(block.error_class, "busy_running" | "busy_asking") {
-            return wait_turn_after(&s.id, retry, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+            return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
         }
-        if !retry {
+        if schedule_on_hold {
             later(&s.id, RETRY_SECS, &["--retry"]);
         }
         return Ok(TypeResult::Done(Sent::Held(block.text.into())));
@@ -3350,9 +3357,9 @@ fn type_in_locked(
         }
         if let Some((block, wait_secs)) = post_block {
             if matches!(block.error_class, "busy_running" | "busy_asking") {
-                return wait_turn_after(&s.id, retry, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+                return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
             }
-            if !retry {
+            if schedule_on_hold {
                 later(&s.id, RETRY_SECS, &["--retry"]);
             }
             return Ok(TypeResult::Done(Sent::Held(block.text.into())));
@@ -3362,8 +3369,9 @@ fn type_in_locked(
     let input = render_as_input(msgs, paths::now(), parent);
     // Output-boundary verification & atomic promotion: `Tmux::paste_with_guard` runs `pane_in_mode`
     // and `load-buffer` FIRST (0 B to PTY), then executes `before_emit` right before `paste-buffer`. Inside
-    // `before_emit`, SQLite `BEGIN IMMEDIATE` re-verifies ACL, `visible_parent`, and `history == 0` and
-    // atomically promotes `preparing_ids -> unconfirmed`. Any abort deletes the tmux buffer and leaves 0 B on the PTY.
+    // `before_emit`, SQLite `BEGIN IMMEDIATE` re-verifies ACL, `visible_parent`, `history == 0`, and live
+    // pane PID identity, and atomically promotes `preparing_ids -> unconfirmed`. Any abort deletes the tmux
+    // buffer and leaves 0 B on the PTY.
     let mut promoted = false;
     match backend::paste_with_guard(&pane.pane, backend::Paste::Text(&input), || {
         if !still_current() {
@@ -3378,6 +3386,9 @@ fn type_in_locked(
         }
         save_checked(&s.id, &l, |tx_store| {
             verify_batch_acl(tx_store, s, Some(parent), msgs)?;
+            if !backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid) {
+                return Err(TARGET_CHANGED_ERR.into());
+            }
             if agent.name() == "agy" && !type_batch_current_in_store(tx_store, s, pane, msgs) {
                 return Err(TARGET_CHANGED_ERR.into());
             }
@@ -3429,7 +3440,7 @@ fn type_in_locked(
         Err(backend::GuardedPasteError::InMode) => {
             let _ = clear_preparing(&s.id);
             record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("pane_in_mode"), None, None, thread);
-            if !retry {
+            if schedule_on_hold {
                 later(&s.id, RETRY_SECS, &["--retry"]);
             }
             return Ok(TypeResult::Done(Sent::Held(t!("窗格处于 tmux 模式", "the pane is in a tmux mode").into())));
