@@ -80,7 +80,7 @@ aca wait "$id" && aca output "$id"
 - `aca inbox <id> --json`:它收到的消息,是一个 JSON 数组,每条带发件人、内容、`stage`(是否已送达),有诊断记录时附带 `last_attempt` 字段。
   标为 `unconfirmed` 的消息可能已进入终端,请先用 `aca screen <id>` 核对。aca 不会自动重发。
   收件箱保留完整正文,事件和终端预览可能缩短。
-- `aca inbox <id> --id <消息 id>` 按消息 ID 只读筛选单条消息;`aca inbox <id> --diag` 查看投递诊断记录(可组合 `--id <消息 id>` 与 `--json`,输出结构化事件与 `last_attempt`)。
+- `aca inbox <id> --id <消息 id>` 按消息 ID 只读筛选单条消息;`aca inbox <id> --diag` 查看投递诊断记录(可组合 `--id <消息 id>` 与 `--json`,输出包含 `latest` 与 `events` 的结构化诊断)。
 - 投递诊断保存在 `<ACA_HOME>/state/inbox/<id>.diag.jsonl`,已去敏不含消息正文与原始 stderr,超过 2,000 条时自动修剪。
 - `aca note ls --json`、`aca note show <笔记 id> --json`:分组的笔记(一个分组一本,你和组里的会话都能往里写),
   每条带全文 `text`、谁写的(`by`:会话 id,空 = 你)、是否置顶 `pinned`。在会话里运行时,就是那个会话的分组;

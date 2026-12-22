@@ -759,6 +759,12 @@ fn agy_composer_draft(lines: &[String]) -> Option<bool> {
         cur -= 1;
         let p = crate::screen::plain(&lines[cur]);
         let trimmed = p.trim();
+        if is_non_strict_horizontal_divider(trimmed) {
+            if is_flush_history_rule(&p, trimmed) {
+                break;
+            }
+            continue;
+        }
         if crate::screen::is_history_boundary(trimmed) {
             break;
         }
@@ -768,7 +774,7 @@ fn agy_composer_draft(lines: &[String]) -> Option<bool> {
     }
     let mut non_empty_between: Vec<(usize, &str, String)> = Vec::new();
     let mut saw_footer = false;
-    for (offset, line) in lines.iter().enumerate().skip(prompt_idx + 1).take(10) {
+    for (offset, line) in lines.iter().enumerate().skip(prompt_idx + 1) {
         let p = crate::screen::plain(line);
         let trimmed = p.trim();
         if !p.starts_with(char::is_whitespace) && trimmed.starts_with(FOOTER_PREFIX) {
@@ -968,6 +974,14 @@ fn is_non_strict_horizontal_divider(trimmed: &str) -> bool {
                 '─' | '━' | '═' | '┄' | '┈' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '┬' | '┴' | '┼' | '├' | '┤'
             )
         })
+}
+
+/// Flush-left single/heavy Unicode horizontal rule (`─` or `━`, len >= 16) that separates
+/// prior conversation history prompts from the live composer without blocking menu checks above it.
+fn is_flush_history_rule(raw_line: &str, trimmed: &str) -> bool {
+    !raw_line.starts_with(char::is_whitespace)
+        && trimmed.chars().count() >= 16
+        && trimmed.chars().all(|c| matches!(c, '─' | '━'))
 }
 
 fn is_non_strict_divider_line(raw_line: &str, trimmed: &str) -> bool {
@@ -1219,8 +1233,7 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
         if let Some(ui) = classify_ui_lines(&non_empty[ctx_start..=prompt_pos]) {
             return ui;
         }
-        let draft_window = &non_empty[prompt_pos.saturating_sub(6)..=prompt_pos];
-        if prompt_line.starts_with('>') || draft_window.iter().any(|(_, l)| l.starts_with('>')) {
+        if prompt_line.starts_with('>') || non_empty[ctx_start..=prompt_pos].iter().any(|(_, l)| l.starts_with('>')) {
             return ComposerCheck::Draft;
         }
         return ComposerCheck::Unknown;
@@ -1296,6 +1309,7 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
     let mut saw_numbered_item = false;
     let mut consecutive_numbered = 0usize;
     let mut crossed_non_strict_divider = false;
+    let mut crossed_flush_history_rule = false;
     let mut just_crossed_divider = false;
     while cur > 0 {
         cur -= 1;
@@ -1316,10 +1330,13 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
         }
         if is_non_strict_divider_line(raw, trimmed) {
             crossed_non_strict_divider = true;
+            if is_flush_history_rule(raw, trimmed) {
+                crossed_flush_history_rule = true;
+            }
             just_crossed_divider = true;
             continue;
         }
-        if trimmed.starts_with('>') {
+        if trimmed.starts_with('>') && !crossed_flush_history_rule {
             return ComposerCheck::Draft;
         }
         contiguous_lines += 1;
@@ -1337,7 +1354,12 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
             return ComposerCheck::Modal;
         }
         if contiguous_lines >= 9 {
-            return if saw_numbered_item { ComposerCheck::Modal } else { ComposerCheck::Unknown };
+            if saw_numbered_item {
+                return ComposerCheck::Modal;
+            }
+            if !crossed_flush_history_rule {
+                return ComposerCheck::Unknown;
+            }
         }
     }
     ComposerCheck::Ready
@@ -2463,5 +2485,66 @@ mod tests {
             Some(true)
         );
         assert_eq!(Agy.composer_draft(&l(&["Loading…"])), None);
+
+        // Dual-path consistency: flush-left 16-char horizontal history rule isolates a prior `> previous prompt`
+        // in both `composer_draft` and `composer_check_ansi`, while a menu above that rule is still Modal,
+        // and an indented box-drawing rule inside a multi-line draft is caught as Draft in both paths.
+        let flush16_short = l(&["> previous prompt", "────────────────", "> ", "? for shortcuts"]);
+        assert_eq!(Agy.composer_draft(&flush16_short), Some(false));
+        assert_eq!(Agy.composer_check_ansi(&flush16_short), ComposerCheck::Ready);
+
+        let flush16_status = l(&[
+            "> previous prompt",
+            "────────────────",
+            "> ",
+            "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%",
+        ]);
+        assert_eq!(Agy.composer_draft(&flush16_status), Some(false));
+        assert_eq!(Agy.composer_check_ansi(&flush16_status), ComposerCheck::Ready);
+
+        let flush16_menu = l(&[
+            "1. Model A",
+            "2. Model B",
+            "────────────────",
+            "> ",
+            "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%",
+        ]);
+        assert_eq!(Agy.composer_check_ansi(&flush16_menu), ComposerCheck::Modal);
+
+        for indented_rule_draft in [
+            l(&["> draft line 1", "  ────", ">", "? for shortcuts"]),
+            l(&[
+                "> draft line 1",
+                "  ────────────────",
+                ">",
+                "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%",
+            ]),
+            l(&["> line 1", "────────", ">", "? for shortcuts"]),
+        ] {
+            assert_eq!(Agy.composer_draft(&indented_rule_draft), Some(true), "{indented_rule_draft:?}");
+            assert_eq!(Agy.composer_check_ansi(&indented_rule_draft), ComposerCheck::Draft, "{indented_rule_draft:?}");
+        }
+
+        // Long multi-line draft (>10 blank rows after empty `>` before indented draft text + bottom border + footer)
+        // must be blocked as Draft in both `composer_draft` and `composer_check_ansi`.
+        let top = "\x1b[90m────────────────────────────────────────────────────────────────────────────────";
+        let ctx0 = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx 0% \x1b[0m\x1b[90m──";
+        let footer = "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 80%(5d)";
+        let mut long_blank_draft = vec![top.to_string(), "\x1b[94m>\x1b[39m".to_string()];
+        long_blank_draft.extend(std::iter::repeat_n(String::new(), 11));
+        long_blank_draft.push("  indented draft on line 12".to_string());
+        long_blank_draft.push(ctx0.to_string());
+        long_blank_draft.push(footer.to_string());
+        assert_eq!(Agy.composer_draft(&long_blank_draft), Some(true));
+        assert_eq!(Agy.composer_check_ansi(&long_blank_draft), ComposerCheck::Draft);
+
+        let mut long_nonempty_draft = vec![top.to_string(), "\x1b[94m>\x1b[39m".to_string()];
+        for i in 1..=12 {
+            long_nonempty_draft.push(format!("  draft line {i}"));
+        }
+        long_nonempty_draft.push(ctx0.to_string());
+        long_nonempty_draft.push(footer.to_string());
+        assert_eq!(Agy.composer_draft(&long_nonempty_draft), Some(true));
+        assert_eq!(Agy.composer_check_ansi(&long_nonempty_draft), ComposerCheck::Draft);
     }
 }

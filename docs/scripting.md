@@ -81,12 +81,11 @@ For programs:
 - `aca group ls --json`: each group's `path`, `order` and `default_path`, and `router` when it names one. The
   scratch group (where sessions that belong to no project start, set by `[scratch] dir`) also has
   `"scratch": true`; no other group has the field. Its router is the desk that `aca msg desk` reaches.
-- `aca inbox <id> --json`: its messages as a JSON array, each with its sender, text, `stage` (whether
-  it was delivered), and `last_attempt` when delivery diagnostics exist. A message marked `unconfirmed` may
-  already be in the terminal. Check the target with `aca screen <id>` before acting. ACA will not replay
-  that message automatically. The inbox keeps the full message body, even if an event or terminal preview
-  is shortened.
-- `aca inbox <id> --id <msg-id>` filters to one message ID (read-only), and `aca inbox <id> --diag` prints delivery diagnostics (add `--id <msg-id>` and `--json` for structured output including `last_attempt`).
+- `aca inbox <id> --json`: its messages as a JSON array with sender, text, `stage`, and `last_attempt`
+  (when delivery diagnostics exist). A message marked `unconfirmed` may already be in the terminal. Check
+  the target with `aca screen <id>` before acting. ACA will not replay that message automatically. The
+  inbox keeps the full message body, even if an event or terminal preview is shortened.
+- `aca inbox <id> --id <msg-id>` filters to one message ID (read-only), and `aca inbox <id> --diag` prints delivery diagnostics (add `--id <msg-id>` and `--json` for structured `latest` and `events` output).
 - Delivery diagnostics are stored in `<ACA_HOME>/state/inbox/<id>.diag.jsonl` as sanitized JSON lines without message bodies or raw stderr, pruned once the file exceeds 2,000 entries.
 - `aca note ls --json`, `aca note show <NOTE-ID> --json`: a group's notes (one notebook per group; you and
   the sessions in it write there), each with its `text`, who wrote it (`by`: a session id, empty = you)
