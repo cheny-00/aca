@@ -1611,6 +1611,25 @@ pub fn stop(store: &Store, key: &str) -> Res<()> {
     record_stop(store, &s, None)
 }
 
+fn has_unsent_draft(agent: &dyn agent::Agent, ansi_lines: &[String]) -> bool {
+    agent.prompt_mark().is_some() && agent.composer_draft(ansi_lines) == Some(true)
+}
+
+fn composer_is_empty(agent: &dyn agent::Agent, ansi_lines: &[String]) -> bool {
+    agent.prompt_mark().is_none_or(|_| agent.composer_draft(ansi_lines) == Some(false))
+}
+
+fn check_compact_composer(agent: &dyn agent::Agent, ansi_lines: &[String]) -> Res<()> {
+    if agent.prompt_mark().is_some() {
+        match agent.composer_draft(ansi_lines) {
+            Some(false) => {}
+            Some(true) => return Err(t!("输入框中有未发送的内容,未压缩", "its input box has text not sent yet; not compacted").into()),
+            None => return Err(t!("屏幕上找不到它的输入框,未压缩", "can't find its input box on screen; not compacted").into()),
+        }
+    }
+    Ok(())
+}
+
 /// Why session `s`, whose agent runs in pane `p` on `kind`, can't be handed to another backend right now; None when it can.
 fn unsettled_on(store: &Store, cfg: &Config, s: &Session, kind: backend::Kind, p: &Pane) -> Option<String> {
     let b = backend::of(kind);
@@ -1630,8 +1649,9 @@ fn unsettled_on(store: &Store, cfg: &Config, s: &Session, kind: backend::Kind, p
     if let Some(why) = why {
         return Some(why.into());
     }
-    let mark = agent::of(cfg, s).ok().and_then(|(a, _)| a.prompt_mark());
-    if mark.and_then(|m| crate::inbox::draft(m, &backend::capture_ansi_in(kind, &p.pane))) == Some(true) {
+    if let Ok((agent, _)) = agent::of(cfg, s)
+        && has_unsent_draft(&*agent, &backend::capture_ansi_in(kind, &p.pane))
+    {
         return Some(t!("输入框里有没发出去的字", "there's unsent text in its input box").into());
     }
     let panes = b.panes();
@@ -1843,9 +1863,7 @@ fn idle_for(cfg: &Config, s: &Session, after: u64, router: bool) -> Option<u64> 
         return None;
     }
     let (agent, _) = agent::of(cfg, s).ok()?;
-    if let Some(m) = agent.prompt_mark()
-        && crate::inbox::draft(m, &backend::capture_ansi(&p.pane)) != Some(false)
-    {
+    if !composer_is_empty(&*agent, &backend::capture_ansi(&p.pane)) {
         return None;
     }
     let now = paths::now();
@@ -2697,13 +2715,7 @@ fn compact_in(
     if backend::typing(&pane, crate::inbox::TYPING_SECS) {
         return Err(t!("你正在该窗格中输入,未压缩", "you're typing in that pane; not compacted").into());
     }
-    if let Some(mark) = agent.prompt_mark() {
-        match crate::inbox::draft(mark, &backend::capture_ansi(&pane)) {
-            Some(false) => {}
-            Some(true) => return Err(t!("输入框中有未发送的内容,未压缩", "its input box has text not sent yet; not compacted").into()),
-            None => return Err(t!("屏幕上找不到它的输入框,未压缩", "can't find its input box on screen; not compacted").into()),
-        }
-    }
+    check_compact_composer(&*agent, &backend::capture_ansi(&pane))?;
     let text = if hint.is_empty() { how.command.to_string() } else { format!("{} {hint}", how.command) };
     let (before, since) = (r.compacted, paths::now());
     // From here until its PreCompact, nothing else is typed in ahead of it
@@ -2757,7 +2769,7 @@ fn start_to_compact(store: &Store, cfg: &Config, s: &Session, agent: &dyn agent:
         let now = backend::capture(&p.pane);
         let settled = now.iter().any(|l| !l.trim().is_empty()) && now == last;
         let idle = !matches!(status::one(cfg, s, true).state, State::Running | State::Ask);
-        let empty = agent.prompt_mark().is_none_or(|m| crate::inbox::draft(m, &backend::capture_ansi(&p.pane)) == Some(false));
+        let empty = composer_is_empty(agent, &backend::capture_ansi(&p.pane));
         if settled && idle && empty {
             return Ok(());
         }
@@ -3017,7 +3029,7 @@ fn send_when_ready_on(cfg: &Config, s: &Session, source: backend::Paste<'_>, wai
     // one, once the screen has changed since the first look
     let b = backend::of(target);
     let before = b.screen_before_agent();
-    let mark = agent::of(cfg, s).ok().and_then(|(a, _)| a.prompt_mark());
+    let agent = agent::of(cfg, s).ok().map(|(a, _)| a);
     let mut first: Option<Vec<String>> = None;
     let pane = loop {
         let p = match target {
@@ -3032,9 +3044,9 @@ fn send_when_ready_on(cfg: &Config, s: &Session, source: backend::Paste<'_>, wai
         };
         let now = backend::capture_in(target, &p.pane);
         let drawn = !before
-            || match mark {
-                Some(m) => crate::inbox::draft(m, &backend::capture_ansi_in(target, &p.pane)) == Some(false),
-                None => *first.get_or_insert_with(|| now.clone()) != now,
+            || match &agent {
+                Some(a) if a.prompt_mark().is_some() => a.composer_draft(&backend::capture_ansi_in(target, &p.pane)) == Some(false),
+                _ => *first.get_or_insert_with(|| now.clone()) != now,
             };
         let settled = now.iter().any(|l| !l.trim().is_empty()) && now == last && drawn;
         let busy = matches!(status::state_on_screen(cfg, s, &p, &now), State::Running | State::Ask);
@@ -3632,5 +3644,67 @@ mod tests {
 
         runtime::remove(&id);
         let _ = runtime::remove_mount_record(&id);
+    }
+
+    #[test]
+    fn a_multiline_agy_draft_also_blocks_stopping_and_compacting() {
+        let l = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let agy = agent::builtin("agy").expect("builtin agy");
+        let claude = agent::builtin("claude").expect("builtin claude");
+        let top = "\x1b[90m────────────────────────────────────────────────────────────────────────────────";
+        let ctx0 = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx 0% \x1b[0m\x1b[90m──";
+        let footer = "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 80%(5d)";
+
+        // Multi-line agy drafts (with trailing `>`, indented second line, or unpainted hint text)
+        // must block transfer/stop (`has_unsent_draft`), idle-stop (`composer_is_empty`), and compacting (`check_compact_composer`).
+        for draft_screen in [
+            l(&[top, "> first line", "second line", ">", footer]),
+            l(&[top, "\x1b[94m>\x1b[39m", "  second line only", ctx0, footer]),
+            l(&[top, "> line 1", "---", "line 3", ">", "? for shortcuts"]),
+            l(&[top, "\x1b[94m>\x1b[39m Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", ctx0, footer]),
+            l(&[top, "\x1b[94m>\x1b[39m \x1b[90mcustom gray draft\x1b[39m", ctx0, footer]),
+        ] {
+            assert!(has_unsent_draft(agy, &draft_screen), "must block stop/transfer: {draft_screen:?}");
+            assert!(!composer_is_empty(agy, &draft_screen), "must block idle-stop: {draft_screen:?}");
+            assert!(check_compact_composer(agy, &draft_screen).is_err(), "must block compact: {draft_screen:?}");
+        }
+
+        // Unrecognized screen without composer blocks idle-stop and compacting cleanly.
+        let loading = l(&["Loading…"]);
+        assert!(!has_unsent_draft(agy, &loading));
+        assert!(!composer_is_empty(agy, &loading));
+        assert!(check_compact_composer(agy, &loading).is_err());
+
+        // Empty prompt and styled (SGR 90, 24-bit, wrapped) mode hints allow stopping and compacting.
+        for ready_screen in [
+            l(&[top, "\x1b[94m>\x1b[39m", ctx0, footer]),
+            l(&[
+                top,
+                "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m",
+                ctx0,
+                footer,
+            ]),
+            l(&[
+                top,
+                "\x1b[0;38;2;126;86;12m>\x1b[m \x1b[0;38;2;78;101;86mPlan mode: research & plan only (shift+tab to cycle)\x1b[m",
+                ctx0,
+                "? for shortcuts        plan · Gemini",
+            ]),
+            l(&[
+                top,
+                "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-",
+                "approved (shift+tab to cycle)\x1b[39m",
+                ctx0,
+                footer,
+            ]),
+        ] {
+            assert!(!has_unsent_draft(agy, &ready_screen), "must allow stop/transfer: {ready_screen:?}");
+            assert!(composer_is_empty(agy, &ready_screen), "must allow idle-stop: {ready_screen:?}");
+            assert!(check_compact_composer(agy, &ready_screen).is_ok(), "must allow compact: {ready_screen:?}");
+        }
+
+        // Other tools (e.g. Claude) retain the dim-only single-line draft rule through `agent.composer_draft`.
+        assert!(composer_is_empty(claude, &l(&["❯ previous", "❯ \x1b[2mTry \"fix\"\x1b[0m"])));
+        assert!(has_unsent_draft(claude, &l(&["❯ \x1b[90mgray text not dim\x1b[39m"])));
     }
 }

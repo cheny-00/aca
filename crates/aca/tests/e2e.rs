@@ -16485,3 +16485,944 @@ fn delayed_retries_pin_the_backend_and_drop_the_instance_token() {
     assert!(to_rex.contains("它未运行:启动后再送达"), "expected NOT_RUNNING for target recorded on rex: {to_rex}");
     assert_eq!(sb.json(&["inbox", &rex_only, "--json"])[0]["stage"], "pending");
 }
+
+#[test]
+fn agy_composer_footer_wrap_and_negative_matrix_in_a_real_pane() {
+    let Some(_) = Sandbox::new("agy-probe-check") else { return };
+    const SHORT: &str = "? for shortcuts";
+    const LONG: &str = "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%";
+    const BODY: &str = "SYNTHETIC-ACA-AGY-PTY-BODY";
+
+    let run_pty_case = |label: &str, cols: u16, screen_text: &str, agent_state: &str, confirm: Option<bool>, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("agy-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        let cfg = sb.home.join("config/config.toml");
+        write(&cfg, &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "fixture"]);
+        let pane = sb.pane(&sid);
+        if cols > 0 {
+            sb.tmux(&["resize-window", "-x", &cols.to_string(), "-y", "20", "-t", &pane]);
+        }
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut title = serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": agent_state});
+        if let Some(c) = confirm {
+            title["tool_confirmation_pending"] = serde_json::json!(c);
+        }
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin.take().unwrap().write_all(title.to_string().as_bytes()).unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let text_count = raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count();
+        let ended_enter = raw.ends_with(b"\r") || raw.ends_with(b"\n");
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item}");
+            assert_eq!(text_count, 1, "{label}: raw={raw:?}");
+            assert!(ended_enter, "{label}: missing Enter raw={raw:?}");
+            assert_eq!(diag[0]["latest"]["phase"], "typed", "{label}: {diag}");
+            assert_eq!(diag[0]["latest"]["effect"], "enter_pressed", "{label}: {diag}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert_eq!(raw.len(), 0, "{label}: expected 0 bytes, got raw={raw:?}");
+            assert_eq!(diag[0]["latest"]["phase"], "held", "{label}: {diag}");
+            assert_eq!(diag[0]["latest"]["effect"], "none", "{label}: {diag}");
+            if let Some(want_err) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"], want_err, "{label}: {diag}");
+            }
+        }
+    };
+
+    run_pty_case("pos-short", 80, &format!("ready\n> \n{SHORT}\n"), "idle", None, true, None);
+    run_pty_case("pos-status", 80, &format!("ready\n> \n{LONG}\n"), "idle", None, true, None);
+    run_pty_case("pos-wrap40", 40, &format!("ready\n> \n{LONG}\n"), "idle", None, true, None);
+    run_pty_case("pos-wrap30", 30, &format!("ready\n> \n{LONG}\n"), "idle", None, true, None);
+
+    run_pty_case("neg-draft-s", 80, &format!("ready\n> unfinished\n{SHORT}\n"), "idle", None, false, Some("draft_present"));
+    run_pty_case("neg-draft-l", 80, &format!("ready\n> unfinished\n{LONG}\n"), "idle", None, false, Some("draft_present"));
+    run_pty_case("neg-multiline", 80, &format!("ready\n> line 1\n  line 2\n{LONG}\n"), "idle", None, false, Some("draft_present"));
+    run_pty_case("neg-multiquote", 80, &format!("ready\n> line 1\n> \n{LONG}\n"), "idle", None, false, Some("draft_present"));
+    run_pty_case("neg-menu", 80, &format!("Select a model\n↑/↓ Navigate · Enter to select\n> \n{LONG}\n"), "idle", None, false, Some("modal_or_menu"));
+    run_pty_case("neg-shortcuts", 80, &format!("ready\n> \n{SHORT}\nctrl+c exit · ctrl+l clear\n"), "idle", None, false, Some("modal_or_menu"));
+    run_pty_case("neg-login-scr", 80, &format!("Sign in to Antigravity\n> \n{LONG}\n"), "idle", None, false, Some("auth_screen"));
+    run_pty_case("neg-auth-hook", 80, &format!("ready\n> \n{LONG}\n"), "authenticating", None, false, Some("auth_screen"));
+    run_pty_case("neg-perm", 80, "Requesting permission for:\npwd\nRun this command?\n> 1. Yes, run command\n4. No, cancel\n↑/↓ Navigate\n", "idle", None, false, Some("busy_asking"));
+    run_pty_case("neg-perm-file", 80, "Allow creation of this file?\n> 1. Yes\n  2. Always allow\n", "idle", None, false, Some("modal_or_menu"));
+    run_pty_case("neg-perm-hook", 80, &format!("ready\n> \n{LONG}\n"), "idle", Some(true), false, Some("busy_asking"));
+    run_pty_case("neg-busy", 80, &format!("○ Running (sleep 30)\nesc to cancel\n> \n{LONG}\n"), "idle", None, false, Some("busy_on_screen"));
+    run_pty_case("neg-unknown", 80, "unknown screen\n", "idle", None, false, Some("composer_not_found"));
+
+    // Conversation generation change: pending mail bound to conv-A must not be typed into conv-B.
+    let sb = Sandbox::new("agy-conv-gen").expect("tmux");
+    write(&sb.home.join("screen"), &format!("ready\n> draft\n{LONG}\n"));
+    write(
+        &sb.home.join("fixture.sh"),
+        &format!(
+            "#!/bin/sh\nset -e\nstty raw -echo\nppid=$$\n\
+             (while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do \
+             if [ -f '{home}/redraw' ]; then rm -f '{home}/redraw'; printf '\\033[H\\033[2J'; \
+             while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'; fi; sleep 0.02; done) &\n\
+             while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+             exec /bin/cat > '{home}/typed'\n",
+            home = sb.home.display()
+        ),
+    );
+    write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+    let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "convgen"]);
+    let pane = sb.pane(&sid);
+    assert!(sb.until(|| sb.home.join("typed").exists()));
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let send_title = |conv: &str| {
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": conv, "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+    };
+    send_title("conv-gen-A");
+    sb.aca(&["msg", &sid, "ONLY-FOR-CONV-A"]);
+    assert_eq!(sb.json(&["inbox", &sid, "--json"])[0]["stage"], "pending");
+    assert!(std::fs::read(sb.home.join("typed")).unwrap().is_empty());
+    write(&sb.home.join("screen"), &format!("convB-ready\n> \n{LONG}\n"));
+    write(&sb.home.join("redraw"), "1");
+    assert!(sb.wait_screen(&pane, "convB-ready").contains("convB-ready"));
+    send_title("conv-gen-B");
+    sb.aca(&["inbox", "deliver", &sid]);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(sb.json(&["inbox", &sid, "--json"])[0]["stage"], "pending");
+    assert!(std::fs::read(sb.home.join("typed")).unwrap().is_empty());
+    sb.aca(&["msg", &sid, "DELIVER-CONV-B"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let inbox = sb.json(&["inbox", &sid, "--json"]);
+    assert_eq!(inbox[0]["stage"], "pending");
+    assert_eq!(inbox[1]["stage"], "unconfirmed");
+    let raw = std::fs::read(sb.home.join("typed")).unwrap();
+    assert!(!raw.windows("ONLY-FOR-CONV-A".len()).any(|w| w == b"ONLY-FOR-CONV-A"), "{raw:?}");
+    assert_eq!(raw.windows("DELIVER-CONV-B".len()).filter(|w| *w == b"DELIVER-CONV-B").count(), 1, "{raw:?}");
+    assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{raw:?}");
+}
+
+#[test]
+fn agy_multiline_drafts_footers_and_history_in_a_real_pane() {
+    let Some(_) = Sandbox::new("agy-ml-probe") else { return };
+    const SHORT: &str = "? for shortcuts";
+    const LONG: &str = "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%";
+    const BODY: &str = "SYNTHETIC-ML-AGY-PTY";
+
+    let run_pty_case = |label: &str, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("ml-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "ml"]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-x", "80", "-y", "20", "-t", &pane]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert_eq!(raw.len(), 0, "{label}: expected 0 bytes, got raw={raw:?}");
+            assert_eq!(diag[0]["latest"]["phase"], "held", "{label}: {diag}");
+            assert_eq!(diag[0]["latest"]["effect"], "none", "{label}: {diag}");
+            if let Some(want) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"], want, "{label}: {diag}");
+            }
+        }
+    };
+
+    run_pty_case("ce-a-ml", &format!("> first line\nsecond line\n>\n{SHORT}\n"), false, Some("draft_present"));
+    run_pty_case("ce-b-wrap", &format!("> draft\n  continuation\n>\n{LONG}\n"), false, Some("draft_present"));
+    run_pty_case("ce-c-unk", &format!(">\n{SHORT}   UNKNOWN_UI_STATE\n"), false, Some("composer_not_found"));
+    run_pty_case("ce-d-dlg", &format!(">\n{SHORT}   [OK/Cancel]\n"), false, Some("modal_or_menu"));
+    run_pty_case("ce-md-hr", &format!("> line 1\n---\nline 3\n>\n{SHORT}\n"), false, Some("draft_present"));
+    run_pty_case("ce-trail", &format!(">\n{LONG}\nPress any key\n"), false, Some("composer_not_found"));
+
+    run_pty_case("hist-blk", &format!("> previous user prompt\n\nAssistant reply text\n\n> \n{LONG}\n"), true, None);
+    run_pty_case("hist-bul", &format!("> previous user prompt\n• Assistant reply line\n> \n{LONG}\n"), true, None);
+}
+
+#[test]
+fn agy_footer_grammar_and_draft_boundaries_in_a_real_pane() {
+    let Some(_) = Sandbox::new("agy-gram-probe") else { return };
+    const SHORT: &str = "? for shortcuts";
+    const LONG: &str = "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%";
+    const BODY: &str = "SYNTHETIC-GRAM-AGY-PTY";
+
+    let run_pty_case = |label: &str, cols: u16, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("gram-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "gram"]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-x", &cols.to_string(), "-y", "20", "-t", &pane]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert_eq!(raw.len(), 0, "{label}: expected 0 bytes, got raw={raw:?}");
+            assert_eq!(diag[0]["latest"]["phase"], "held", "{label}: {diag}");
+            assert_eq!(diag[0]["latest"]["effect"], "none", "{label}: {diag}");
+            if let Some(want) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"], want, "{label}: {diag}");
+            }
+        }
+    };
+
+    run_pty_case("unk-pct-in", 80, &format!(">\n{SHORT}   UNKNOWN · 84%\n"), false, Some("composer_not_found"));
+    run_pty_case("unk-pct-wr", 80, &format!(">\n{SHORT}\nUNKNOWN · 84%\n"), false, Some("composer_not_found"));
+    run_pty_case("q-notlast-in", 80, &format!(">\n{SHORT}   84% · auto · high\n"), false, Some("composer_not_found"));
+    run_pty_case("q-notlast-wr", 80, &format!(">\n{SHORT}\n84% · auto · high\n"), false, Some("composer_not_found"));
+    run_pty_case("auto-unk-pct", 80, &format!(">\n{SHORT}   auto · UNKNOWN · 84%\n"), false, Some("composer_not_found"));
+    run_pty_case("nomodel-pct", 80, &format!(">\n{SHORT}   auto · high · 84%\n"), false, Some("composer_not_found"));
+    run_pty_case("eff-before-m", 80, &format!(">\n{SHORT}   auto · xhigh · Gemini 4 Neon · 84%\n"), false, Some("composer_not_found"));
+    run_pty_case("mode-after-m", 80, &format!(">\n{SHORT}   Gemini 4 Neon · auto · 84%\n"), false, Some("composer_not_found"));
+
+    run_pty_case("dr-empty", 80, &format!("> para1\n\npara2\n{SHORT}\n"), false, Some("draft_present"));
+    run_pty_case("dr-bullet", 80, &format!("> draft\n• list item\n{LONG}\n"), false, Some("draft_present"));
+    run_pty_case("dr-border", 80, &format!("> draft\n─────\n{LONG}\n"), false, Some("draft_present"));
+
+    run_pty_case("pos-claude", 80, &format!(">\n{SHORT}      plan · Claude Opus 4.6 · 92%\n"), true, None);
+    run_pty_case("pos-wrap40", 40, &format!(">\n{LONG}\n"), true, None);
+    run_pty_case("pos-wrap30", 30, &format!(">\n{LONG}\n"), true, None);
+}
+
+#[test]
+fn agy_captured_cards_narrow_wrap_and_literal_placeholder_in_a_real_pane() {
+    let Some(_) = Sandbox::new("agy-cards-probe") else { return };
+    const BODY: &str = "SYNTHETIC-CARDS-AGY-1531";
+    const TOP: &str = "\x1b[90m────────────────────────────────────────────────────────────────────────────────";
+    const SEP_CTX6: &str = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m6%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+    const SEP_CTX0: &str = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx 0% \x1b[0m\x1b[90m──";
+    const PROMPT_EMPTY: &str = "\x1b[94m>\x1b[39m";
+    const PROMPT_HINT: &str = "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m";
+    const PROMPT_LITERAL: &str = "\x1b[94m>\x1b[39m Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    const FOOT_5D: &str = "? for shortcuts\x1b[39m \t\t\t\x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 81%(5d)";
+    const FOOT_4D: &str = "? for shortcuts\x1b[39m\t\t\t\t\x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 78%(4d)";
+    const FOOT_BARE: &str = "? for shortcuts\x1b[39m                         \x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 81%";
+    const FOOT_NO_HINT: &str = "\x1b[39m                                        \x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 80%(5d)";
+
+    let run_pty_case = |label: &str, cols: u16, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("card-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "card"]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-x", &cols.to_string(), "-y", "24", "-t", &pane]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item} diag={diag}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert_eq!(raw.len(), 0, "{label}: expected 0 bytes, got raw={raw:?}");
+            assert_eq!(diag[0]["latest"]["phase"], "held", "{label}: {diag}");
+            assert_eq!(diag[0]["latest"]["effect"], "none", "{label}: {diag}");
+            if let Some(want) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"], want, "{label}: {diag}");
+            }
+        }
+    };
+
+    run_pty_case("empty-real", 80, &format!("{TOP}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), true, None);
+    run_pty_case("empty-4d", 80, &format!("{TOP}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_4D}\n"), true, None);
+    run_pty_case("empty-start", 80, &format!("{TOP}\n{PROMPT_HINT}\n{SEP_CTX0}\n{FOOT_5D}\n"), true, None);
+    run_pty_case("day-only", 80, &format!("{PROMPT_EMPTY}\n{FOOT_5D}\n"), true, None);
+    run_pty_case("sep-only", 80, &format!("{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_BARE}\n"), true, None);
+    run_pty_case("hint-only", 80, &format!("{PROMPT_HINT}\n{FOOT_BARE}\n"), true, None);
+    run_pty_case("wrap40-5d", 40, &format!("────────────────────────────────────────\n{PROMPT_EMPTY}\n────────────────────────────── ctx 6% ──\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%(5d)\n"), true, None);
+    run_pty_case("wrap30-5d", 30, &format!("──────────────────────────────\n{PROMPT_EMPTY}\n──────────────────── ctx 6% ──\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%(5d)\n"), true, None);
+    run_pty_case("wrap40-hint", 40, &format!("────────────────────────────────────────\n{PROMPT_HINT}\n────────────────────────────── ctx 0% ──\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 80%(5d)\n"), true, None);
+
+    run_pty_case("lit-draft", 80, &format!("{TOP}\n{PROMPT_LITERAL}\n{SEP_CTX0}\n{FOOT_5D}\n"), false, Some("draft_present"));
+    run_pty_case("gray-draft", 80, &format!("{TOP}\n\x1b[94m>\x1b[39m \x1b[90muser gray text\x1b[39m\n{SEP_CTX0}\n{FOOT_5D}\n"), false, Some("draft_present"));
+    run_pty_case("bad-tag", 80, &format!("{PROMPT_EMPTY}\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%(bad)\n"), false, Some("composer_not_found"));
+    run_pty_case("dlg-tag", 80, &format!("{PROMPT_EMPTY}\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%(OK/Cancel)\n"), false, Some("modal_or_menu"));
+    run_pty_case("real-empty-ln", 80, &format!("{TOP}\n\x1b[94m>\x1b[39m draft para1\n\n  para2\n{SEP_CTX0}\n{FOOT_NO_HINT}\n"), false, Some("composer_not_found"));
+    run_pty_case("real-bullet", 80, &format!("{TOP}\n\x1b[94m>\x1b[39m draft body\n  • list item\n{SEP_CTX0}\n{FOOT_NO_HINT}\n"), false, Some("composer_not_found"));
+    run_pty_case("real-border", 80, &format!("{TOP}\n\x1b[94m>\x1b[39m draft body\n  ─────\n{SEP_CTX0}\n{FOOT_NO_HINT}\n"), false, Some("composer_not_found"));
+    run_pty_case("real-lit-gt", 80, &format!("{TOP}\n\x1b[94m>\x1b[39m draft items\n  • list item\n  >\n{SEP_CTX0}\n{FOOT_NO_HINT}\n"), false, Some("composer_not_found"));
+    run_pty_case("indent-gt-f", 80, &format!("{TOP}\n\x1b[94m>\x1b[39m draft items\n  • list item\n  >\n{SEP_CTX0}\n{FOOT_5D}\n"), false, Some("draft_present"));
+}
+
+#[test]
+fn agy_top_border_isolates_history_and_other_tools_keep_their_draft_rule() {
+    let Some(_) = Sandbox::new("agy-top-probe") else { return };
+    const BODY: &str = "SYNTHETIC-TOPBORDER-AGY";
+    const TOP: &str = "\x1b[90m────────────────────────────────────────────────────────────────────────────────";
+    const SEP_CTX6: &str = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m6%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+    const SEP_CTX0: &str = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx 0% \x1b[0m\x1b[90m──";
+    const FOOT_5D: &str = "? for shortcuts\x1b[39m\t\t\t\t\x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 81%(5d)";
+    const PROMPT_EMPTY: &str = "\x1b[94m>\x1b[39m";
+    const PROMPT_HINT: &str = "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m";
+
+    let run_pty_case = |label: &str, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("agytop-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "fixture"]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-x", "80", "-y", "20", "-t", &pane]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item} diag={diag}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert!(raw.is_empty(), "{label}: expected 0 B written, got {} B ({raw:?})", raw.len());
+            if let Some(ec) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"].as_str(), Some(ec), "{label}: {diag}");
+            }
+        }
+    };
+
+    run_pty_case("hist-yn", &format!("Confirm with [y/n] when prompted.\n{TOP}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), true, None);
+    run_pty_case("hist-menu", &format!("Run select model if needed.\n> 1. Yes, allow once\n{TOP}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), true, None);
+    run_pty_case("hist-auth", &format!("If login required appears, refresh.\n{TOP}\n{PROMPT_HINT}\n{SEP_CTX0}\n{FOOT_5D}\n"), true, None);
+    run_pty_case("hist-busy", &format!("Press esc to cancel slow jobs.\n{TOP}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), true, None);
+
+    run_pty_case("card-modal", &format!("{TOP}\nAllow command? [y/n]\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("card-menu", &format!("{TOP}\nSelect model\n> 1. Gemini 4 Neon\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("card-auth", &format!("{TOP}\nLogin required\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("auth_screen"));
+    run_pty_case("card-busy", &format!("{TOP}\n○ Running (esc to cancel)\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("busy_on_screen"));
+    run_pty_case("notop-modal", &format!("Allow command? [y/n]\n{PROMPT_EMPTY}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("notop-auth", &format!("Login required\n{PROMPT_EMPTY}\n{FOOT_5D}\n"), false, Some("auth_screen"));
+    run_pty_case("indent-rule", &format!("Allow command? [y/n]\n  ────────────────\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("gray-nonhint", &format!("{TOP}\n\x1b[94m>\x1b[39m \x1b[90mmy custom gray draft\x1b[39m\n{SEP_CTX0}\n{FOOT_5D}\n"), false, Some("draft_present"));
+}
+
+#[test]
+fn agy_indented_footer_text_is_a_draft_and_bordered_dialogs_block() {
+    let Some(_) = Sandbox::new("agy-inv-probe") else { return };
+    const BODY: &str = "SYNTHETIC-INVARIANT-AGY";
+    const TOP: &str = "\x1b[90m────────────────────────────────────────────────────────────────────────────────";
+    const LONG_RULE: &str = "────────────────────────────";
+    const SHORT_RULE: &str = "────────";
+    const DBL_RULE: &str = "════════════════════════════════════════";
+    const SEP_CTX6: &str = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m6%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+    const FOOT_5D: &str = "? for shortcuts\x1b[39m\t\t\t\t\x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 81%(5d)";
+    const PROMPT_EMPTY: &str = "\x1b[94m>\x1b[39m";
+
+    let run_pty_case = |label: &str, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("agyinv-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "fixture"]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-x", "80", "-y", "24", "-t", &pane]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item} diag={diag}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert!(raw.is_empty(), "{label}: expected 0 B written, got {} B ({raw:?})", raw.len());
+            if let Some(ec) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"].as_str(), Some(ec), "{label}: {diag}");
+            }
+        }
+    };
+
+    run_pty_case("indent-foot", &format!("{TOP}\n{PROMPT_EMPTY}\n  ? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%(5d)\n"), false, Some("composer_not_found"));
+    run_pty_case("short-rule", &format!("Allow command? [y/n]\n{SHORT_RULE}\n{PROMPT_EMPTY}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("dbl-rule", &format!("Allow command? [y/n]\n{DBL_RULE}\n{PROMPT_EMPTY}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("sand-modal", &format!("{LONG_RULE}\nRun this command?\n{LONG_RULE}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("sand-yn", &format!("{LONG_RULE}\nAllow execution? [y/n]\n{LONG_RULE}\n{PROMPT_EMPTY}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("sand-auth", &format!("{DBL_RULE}\nLogin required\n{LONG_RULE}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("auth_screen"));
+    run_pty_case("card-menu8", &format!("{TOP}\nSelect model\n1. A\n2. B\n3. C\n4. D\n5. E\n6. F\n7. G\n8. H\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("card-noise", &format!("{TOP}\nUnrecognized card banner\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), false, Some("composer_not_found"));
+    run_pty_case("scroll-menu", &format!("Select a model\n1. A\n2. B\n3. C\n4. D\n5. E\n6. F\n7. G\n8. H\n9. I\n10. J\n{PROMPT_EMPTY}\n{FOOT_5D}\n"), false, Some("modal_or_menu"));
+    run_pty_case("nofoot-drf", &format!("{TOP}\n{PROMPT_EMPTY}\n  DRAFT\n{SEP_CTX6}\n                                        auto · Gemini 4 Neon · xhigh · ▇ 81%(5d)\n"), false, Some("composer_not_found"));
+    run_pty_case("ok-hist", &format!("Confirm with [y/n] when prompted.\n{TOP}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), true, None);
+    run_pty_case("ok-summary", &format!("{LONG_RULE}\nAll checks passed.\n{LONG_RULE}\n{PROMPT_EMPTY}\n{SEP_CTX6}\n{FOOT_5D}\n"), true, None);
+}
+
+#[test]
+fn agy_long_bordered_dialogs_and_menus_block_input() {
+    let Some(_) = Sandbox::new("agy-longdlg-probe") else { return };
+    const BODY: &str = "SYNTHETIC-LONGDLG-AGY";
+    const TOP: &str = "\x1b[90m────────────────────────────────────────────────────────────────────────────────";
+    const LONG_RULE: &str = "────────────────────────────";
+    const SHORT_RULE: &str = "────────";
+    const SEP_CTX6: &str = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m6%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+    const FOOT_5D: &str = "? for shortcuts\x1b[39m\t\t\t\t\x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 81%(5d)";
+    const PROMPT_EMPTY: &str = "\x1b[94m>\x1b[39m";
+
+    let run_pty_case = |label: &str, rows: u16, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("agylong-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "fixture"]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-x", "80", "-y", &rows.to_string(), "-t", &pane]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item} diag={diag}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert!(raw.is_empty(), "{label}: expected 0 B written, got {} B ({raw:?})", raw.len());
+            if let Some(ec) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"].as_str(), Some(ec), "{label}: {diag}");
+            }
+        }
+    };
+
+    for n in [9usize, 15, 25, 60] {
+        let mut cmd_box = vec![LONG_RULE.to_string(), "Requesting permission for:".to_string(), "Run this command?".to_string()];
+        while cmd_box.len() - 1 < n {
+            if cmd_box.len() == 6 {
+                cmd_box.push(SHORT_RULE.to_string());
+            } else {
+                cmd_box.push(format!("  arg-line-{}", cmd_box.len()));
+            }
+        }
+        cmd_box.extend([LONG_RULE.to_string(), PROMPT_EMPTY.to_string(), SEP_CTX6.to_string(), FOOT_5D.to_string()]);
+        run_pty_case(&format!("runcmd-{n}"), 75, &(cmd_box.join("\n") + "\n"), false, Some("modal_or_menu"));
+
+        let mut model_box = vec![LONG_RULE.to_string(), "Select model".to_string()];
+        let mut idx = 1usize;
+        while model_box.len() - 1 < n {
+            model_box.push(format!("{idx}. Gemini Model Option {idx}"));
+            idx += 1;
+        }
+        model_box.extend([LONG_RULE.to_string(), PROMPT_EMPTY.to_string(), SEP_CTX6.to_string(), FOOT_5D.to_string()]);
+        run_pty_case(&format!("selmod-{n}"), 75, &(model_box.join("\n") + "\n"), false, Some("modal_or_menu"));
+    }
+
+    for n in [25usize, 60] {
+        let mut hist = vec![
+            "Confirm with [y/n] if prompted.".to_string(),
+            "Run select model when switching.".to_string(),
+            "> 1. Earlier quoted choice".to_string(),
+        ];
+        while hist.len() < n {
+            hist.push(format!("Normal reply paragraph line {}", hist.len()));
+        }
+        hist.extend([TOP.to_string(), PROMPT_EMPTY.to_string(), SEP_CTX6.to_string(), FOOT_5D.to_string()]);
+        run_pty_case(&format!("histok-{n}"), 75, &(hist.join("\n") + "\n"), true, None);
+    }
+
+    for count in [10usize, 15] {
+        let items = (1..=count).map(|i| format!("{i}. Model Choice {i}")).collect::<Vec<_>>().join("\n");
+        let with_hdr = format!("Select model\n{items}\n{SHORT_RULE}\n{PROMPT_EMPTY}\n{FOOT_5D}\n");
+        run_pty_case(&format!("short-hdr-{count}"), 40, &with_hdr, false, Some("modal_or_menu"));
+        let no_hdr = format!("{items}\n{SHORT_RULE}\n{PROMPT_EMPTY}\n{FOOT_5D}\n");
+        run_pty_case(&format!("short-nohdr-{count}"), 40, &no_hdr, false, Some("modal_or_menu"));
+    }
+}
+
+#[test]
+fn agy_menus_above_a_short_divider_block_input() {
+    let Some(_) = Sandbox::new("agy-div-probe") else { return };
+    const BODY: &str = "SYNTHETIC-DIVIDER-AGY";
+    const TOP: &str = "\x1b[90m────────────────────────────────────────────────────────────────────────────────";
+    const SHORT_RULE: &str = "────────";
+    const DBL_RULE: &str = "════════════════════════════════════════";
+    const SEP_CTX6: &str = "\x1b[90m──────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m6%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+    const FOOT_5D: &str = "? for shortcuts\x1b[39m\t\t\t\t\x1b[33mauto\x1b[2m\x1b[39m · Gemini 4 Neon · xhigh · \x1b[0m\x1b[32m▇ 81%(5d)";
+    const PROMPT_EMPTY: &str = "\x1b[94m>\x1b[39m";
+
+    let run_pty_case = |label: &str, rows: u16, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("agydiv-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 while IFS= read -r line; do printf '%s\\r\\n' \"$line\"; done < '{home}/screen'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        write(&sb.home.join("config/config.toml"), &format!("[tools.agy]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "agy", &sb.proj(), "-t", "fixture"]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-x", "80", "-y", &rows.to_string(), "-t", &pane]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("typed").exists()), "{label}: fixture did not start");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        use std::io::Write;
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item} diag={diag}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert!(raw.is_empty(), "{label}: expected 0 B written, got {} B ({raw:?})", raw.len());
+            if let Some(ec) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"].as_str(), Some(ec), "{label}: {diag}");
+            }
+        }
+    };
+
+    let items_12 = (1..=12).map(|i| format!("{i}. Model {i}")).collect::<Vec<_>>().join("\n");
+    for (label, screen) in [
+        ("noblank", format!("{items_12}\n{SHORT_RULE}\n{PROMPT_EMPTY}\n{FOOT_5D}\n")),
+        ("above1", format!("{items_12}\n\n{SHORT_RULE}\n{PROMPT_EMPTY}\n{FOOT_5D}\n")),
+        ("below1", format!("{items_12}\n{SHORT_RULE}\n\n{PROMPT_EMPTY}\n{FOOT_5D}\n")),
+        ("both2", format!("{items_12}\n\n\n{SHORT_RULE}\n\n\n{PROMPT_EMPTY}\n{FOOT_5D}\n")),
+        ("hdrblk", format!("Select model\n\n{items_12}\n\n{SHORT_RULE}\n\n{PROMPT_EMPTY}\n{FOOT_5D}\n")),
+        ("dblblk", format!("{items_12}\n\n{DBL_RULE}\n\n{PROMPT_EMPTY}\n{FOOT_5D}\n")),
+    ] {
+        run_pty_case(label, 40, &screen, false, Some("modal_or_menu"));
+    }
+
+    let mut hist = vec!["Confirm [y/n] or select model:".to_string(), items_12];
+    for i in 1..=20 {
+        hist.push(format!("Normal reply output line {i}"));
+    }
+    hist.extend([TOP.to_string(), PROMPT_EMPTY.to_string(), SEP_CTX6.to_string(), FOOT_5D.to_string()]);
+    run_pty_case("pos-top", 50, &(hist.join("\n") + "\n"), true, None);
+
+    run_pty_case(
+        "pos-legacy",
+        30,
+        "1. First item\n2. Second item\n\n> \n? for shortcuts      plan · Claude Opus 4.6 · 92%\n",
+        true,
+        None,
+    );
+}
+
+#[test]
+fn agy_digitless_models_and_truncated_hints_are_recognized() {
+    use std::io::Write;
+    let Some(_) = Sandbox::new("agy-models-probe") else { return };
+    const BODY: &str = "SYNTHETIC-MODELS-AGY-160-BODY";
+
+    let run_pty_case = |label: &str, cols: u16, screen_text: &str, expect_deliver: bool, expected_err_class: Option<&str>| {
+        let sb = Sandbox::new(&format!("mod-{label}")).expect("tmux");
+        write(&sb.home.join("screen"), screen_text);
+        write(
+            &sb.home.join("fixture.sh"),
+            &format!(
+                "#!/bin/sh\nset -e\n\
+                 while [ -d '{home}' ] && [ ! -f '{home}/go' ]; do sleep 0.02; done\n\
+                 [ -d '{home}' ] || exit 0\n\
+                 stty raw -echo\n\
+                 cat '{home}/screen'\n\
+                 touch '{home}/drawn'\n\
+                 exec /bin/cat > '{home}/typed'\n",
+                home = sb.home.display()
+            ),
+        );
+        add_config(&sb, &format!("[tools.mockagy]\nkind = \"agy\"\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fixture.sh").display()));
+        let sid = sb.aca(&["new", "mockagy", &sb.proj(), "-t", &format!("mod-{label}")]);
+        let pane = sb.pane(&sid);
+        sb.tmux(&["resize-window", "-t", &pane, "-x", &cols.to_string(), "-y", "24"]);
+        write(&sb.home.join("go"), "1");
+        assert!(sb.until(|| sb.home.join("drawn").exists()), "{label}: screen not drawn");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        let mut h = sb
+            .cmd()
+            .args(["hook-title", "agy"])
+            .env("ACA_SESSION_ID", &sid)
+            .env("ACA_TOOL", "agy")
+            .env("TMUX_PANE", &pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        h.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"conversation_id": format!("conv-{sid}"), "agent_state": "idle"}).to_string().as_bytes())
+            .unwrap();
+        assert!(h.wait().unwrap().success());
+
+        sb.aca(&["msg", &sid, BODY]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let item = &sb.json(&["inbox", &sid, "--json"])[0];
+        let mid = item["id"].as_str().unwrap().to_string();
+        let raw = std::fs::read(sb.home.join("typed")).unwrap_or_default();
+        let diag = sb.json(&["inbox", &sid, "--diag", "--id", &mid, "--json"]);
+        if expect_deliver {
+            assert_eq!(item["stage"], "unconfirmed", "{label}: {item} diag={diag}");
+            assert_eq!(raw.windows(BODY.len()).filter(|w| *w == BODY.as_bytes()).count(), 1, "{label}: raw={raw:?}");
+            assert!(raw.ends_with(b"\r") || raw.ends_with(b"\n"), "{label}: raw={raw:?}");
+        } else {
+            assert_eq!(item["stage"], "pending", "{label}: {item}");
+            assert!(raw.is_empty(), "{label}: expected 0 B written, got {} B ({raw:?})", raw.len());
+            if let Some(ec) = expected_err_class {
+                assert_eq!(diag[0]["latest"]["error_class"].as_str(), Some(ec), "{label}: {diag}");
+            }
+        }
+    };
+
+    let top130 = "\x1b[90m──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
+    let hint130 = "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m";
+    let empty_p = "\x1b[94m>\x1b[39m";
+    let ctx0 = "\x1b[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx 0% \x1b[0m\x1b[90m──";
+    let ctx3 = "\x1b[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m3%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+    let neon15 = "? for shortcuts\x1b[39m                                                                             \x1b[33mauto\x1b[2m\x1b[39m · Gemini Neon · xhigh · \x1b[0;1m\x1b[31m▂ 15%(1d)";
+    let neon14 = "? for shortcuts\x1b[39m                                                                             \x1b[33mauto\x1b[2m\x1b[39m · Gemini Neon · xhigh · \x1b[0;1m\x1b[31m▂ 14%(1d)";
+
+    run_pty_case("g3-ready", 132, &format!("{top130}\r\n{hint130}\r\n{ctx0}\r\n{neon15}"), true, None);
+    run_pty_case("g4-hist", 132, &format!("  Select model [y/n]\r\n\r\n{top130}\r\n{hint130}\r\n{ctx3}\r\n{neon14}"), true, None);
+    run_pty_case("g1-final", 132, &format!("{top130}\r\n{empty_p}\r\n{ctx3}\r\n{neon14}"), true, None);
+    run_pty_case("g6-full", 132, &format!("{top130}\r\n{empty_p}\r\n{ctx3}\r\n{neon15}"), true, None);
+    run_pty_case(
+        "g120w-40",
+        40,
+        "\x1b[90m────────────────────────────────────────\r\n\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands a...\x1b[39m\r\n\x1b[90m──────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m3%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──\r\n? for shortcuts\x1b[39m",
+        true,
+        None,
+    );
+    run_pty_case(
+        "acc-none",
+        132,
+        &format!("{top130}\r\n{empty_p}\r\n{ctx0}\r\n? for shortcuts\x1b[39m      accept-edits · Gemini Flash · none · ▇ 90%(5h)"),
+        true,
+        None,
+    );
+
+    // Framed composer with an unlisted future model name is accepted as Ready under the unified rule.
+    run_pty_case(
+        "unk-mod",
+        132,
+        &format!("{top130}\r\n{empty_p}\r\n{ctx0}\r\n? for shortcuts\x1b[39m      auto · Mystery Model · xhigh · ▂ 15%(1d)"),
+        true,
+        None,
+    );
+
+    // Negative controls: real draft card, short `foo...` user draft, and borderless unknown model -> 0 B blocked.
+    run_pty_case(
+        "g120n-dr",
+        132,
+        &format!(
+            "\x1b[1m\x1b[34m  END SAMPLE-TOKEN-ALPHA\x1b[0m\r\n\r\n  LONG SAMPLE-TOKEN-ALPHA\r\n\r\n{top130}\r\n\
+             \x1b[94m>\x1b[39m No tools. Reply only SHORT SAMPLE-TOKEN-BETA\r\n\
+             \x1b[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m7%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──\r\n\
+             \x1b[39m                                                                                           \x1b[33mauto\x1b[2m\x1b[39m · Claude Sonnet 5.5 · low · \x1b[0m\x1b[32m█ 100%"
+        ),
+        false,
+        None,
+    );
+    run_pty_case(
+        "foo-dots",
+        80,
+        "\x1b[90m────────────────────────────────────────\r\n\x1b[94m>\x1b[39m \x1b[90mfoo...\x1b[39m\r\n\x1b[90m────────────────────────────── ctx 3% ──\r\n? for shortcuts\x1b[39m",
+        false,
+        Some("draft_present"),
+    );
+    run_pty_case(
+        "unk-mod-noborder",
+        132,
+        &format!("{empty_p}\r\n? for shortcuts\x1b[39m      auto · Mystery Model · xhigh · ▂ 15%(1d)"),
+        false,
+        Some("composer_not_found"),
+    );
+}

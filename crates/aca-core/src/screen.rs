@@ -106,6 +106,143 @@ fn sgr_dim(seq: &str, mut dim: bool) -> bool {
     dim
 }
 
+/// Tracks ANSI SGR styling across a single or wrapped terminal prompt block.
+/// Distinguishes SGR 2 (dim), SGR 90 (bright black / gray foreground), and extended
+/// 256-color / 24-bit foreground (`38;5;n` / `38;2;r;g;b`) including combinations like `2;38;...`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SgrMuted {
+    dim: bool,
+    gray_fg: bool,
+    extended_fg: bool,
+}
+
+impl SgrMuted {
+    pub(crate) fn is_muted(self, accept_styled: bool) -> bool {
+        self.dim || (accept_styled && (self.gray_fg || self.extended_fg))
+    }
+
+    pub(crate) fn apply(&mut self, seq: &str) {
+        let ps: Vec<&str> = seq.split(';').collect();
+        let mut i = 0;
+        while i < ps.len() {
+            match ps[i] {
+                "" | "0" => {
+                    self.dim = false;
+                    self.gray_fg = false;
+                    self.extended_fg = false;
+                }
+                "2" => self.dim = true,
+                "22" => self.dim = false,
+                "90" => {
+                    self.gray_fg = true;
+                    self.extended_fg = false;
+                }
+                "39" | "30" | "31" | "32" | "33" | "34" | "35" | "36" | "37" | "91" | "92" | "93" | "94" | "95" | "96" | "97" => {
+                    self.gray_fg = false;
+                    self.extended_fg = false;
+                }
+                "38" => {
+                    self.gray_fg = false;
+                    self.extended_fg = true;
+                    i += if ps.get(i + 1) == Some(&"5") { 2 } else { 4 };
+                }
+                "48" | "58" => i += if ps.get(i + 1) == Some(&"5") { 2 } else { 4 },
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Scan a single line (optionally requiring `mark` first) while updating `style` in place.
+/// Returns `(has_non_muted_text, seen_any_text)`.
+pub(crate) fn scan_muted_line(line: &str, mark: Option<char>, accept_styled: bool, style: &mut SgrMuted) -> (bool, bool) {
+    let mut seen_mark = mark.is_none();
+    let mut has_non_muted = false;
+    let mut seen_text = false;
+    let mut cs = line.chars().peekable();
+    while let Some(c) = cs.next() {
+        if c == '\x1b' {
+            if cs.peek() == Some(&'[') {
+                cs.next();
+                let mut seq = String::new();
+                for d in cs.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        if d == 'm' {
+                            style.apply(&seq);
+                        }
+                        break;
+                    }
+                    seq.push(d);
+                }
+            }
+            continue;
+        }
+        if !seen_mark {
+            seen_mark = Some(c) == mark;
+            continue;
+        }
+        if !c.is_whitespace() {
+            seen_text = true;
+            if !style.is_muted(accept_styled) {
+                has_non_muted = true;
+            }
+        }
+    }
+    (has_non_muted, seen_mark && seen_text)
+}
+
+/// Whether every non-whitespace character after `mark` across a 1..N-line wrapped block is rendered in styled
+/// placeholder ANSI (SGR 2, SGR 90, 256-color `38;5;n`, 24-bit `38;2;r;g;b`, or combined `2;38;...`),
+/// carrying SGR state across wrapped terminal rows.
+pub(crate) fn block_after_mark_is_all_styled(mark: char, block: &[String]) -> bool {
+    let Some((first, rest)) = block.split_first() else { return false };
+    let mut style = SgrMuted::default();
+    let (bad, mut seen_text) = scan_muted_line(first, Some(mark), true, &mut style);
+    if bad {
+        return false;
+    }
+    for line in rest {
+        let (bad_cont, seen_cont) = scan_muted_line(line, None, true, &mut style);
+        if bad_cont {
+            return false;
+        }
+        seen_text |= seen_cont;
+    }
+    seen_text
+}
+
+/// Whether a trimmed screen line cleanly separates prior conversation output from a live input box.
+pub(crate) fn is_history_boundary(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Only Unicode TUI box-drawing borders separate history from the composer; ASCII `---` / `___` can appear inside
+    // Markdown or YAML multi-line drafts and must not terminate the draft walk.
+    if trimmed.chars().count() >= 3
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━' | '═' | '┄' | '┈' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '┬' | '┴' | '┼'
+            )
+        })
+    {
+        return true;
+    }
+    if let Some(first) = trimmed.chars().next() {
+        if matches!(first, '•' | '●' | '⎿' | '⏺') {
+            return true;
+        }
+        if matches!(first, '✓' | '✗' | '✕' | '✔' | '✖') {
+            let rest = &trimmed[first.len_utf8()..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A prompt recognized only from the screen (the gates at startup)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gate {
@@ -169,5 +306,21 @@ mod tests {
     #[test]
     fn a_spinner_at_the_start_of_the_pane_title_means_working() {
         assert!(spinning("⠋ 修登录") && spinning("⠸ | api") && !spinning("✳ 修登录") && !spinning(""));
+    }
+
+    #[test]
+    fn adjacent_prompts_of_other_tools_keep_the_dim_only_rule() {
+        let l = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Codex adjacent prompts (no blank separator) preserve the dim-only rule.
+        assert_eq!(draft('›', &l(&["› previous", "›"])), Some(false));
+        assert_eq!(draft('›', &l(&["› previous", "› \x1b[2mAsk Codex to do anything\x1b[22m"])), Some(false));
+        assert_eq!(draft('›', &l(&["› previous", "› \x1b[90mgray text not dim\x1b[39m"])), Some(true));
+        assert_eq!(draft('›', &l(&["› previous", "› \x1b[38;2;78;101;86mpainted not dim\x1b[0m"])), Some(true));
+        // Claude adjacent prompts (no blank separator) preserve the dim-only rule.
+        assert_eq!(draft('❯', &l(&["❯ previous", "❯"])), Some(false));
+        assert_eq!(draft('❯', &l(&["❯ previous", "❯ \x1b[2mTry \"fix\"\x1b[0m"])), Some(false));
+        assert_eq!(draft('❯', &l(&["❯ previous", "❯ \x1b[90mgray text not dim\x1b[39m"])), Some(true));
+        assert_eq!(draft('❯', &l(&["❯ previous", "❯ \x1b[38;5;42mpainted not dim\x1b[0m"])), Some(true));
+        assert_eq!(draft('❯', &l(&["Loading…"])), None);
     }
 }
