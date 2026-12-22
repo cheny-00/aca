@@ -11643,6 +11643,7 @@ fn ledger_kill_between_prepare_and_commit_recovers_only_the_committed_version() 
         .cmd()
         .args(["inbox", "take"])
         .env("ACA_SESSION_ID", &id)
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .stdin(std::process::Stdio::null())
         .spawn()
@@ -11941,6 +11942,25 @@ fn inbox_queries_by_id_and_diag_are_read_only() {
     let seen_after = sb.json(&["show", &cx2, "--json"])["run"]["seen"].as_u64().unwrap();
     assert_eq!(seen_before, seen_after);
     assert_eq!(sb.queued().matches("----\n").count(), spawns_before);
+
+    // Human-readable `--diag` output must honor bilingual localization (`ACA_LANG=zh` vs `ACA_LANG=en`),
+    // covering both non-empty event counts and messages with zero recorded attempts.
+    let zh_events = sb.aca(&["inbox", &id, "--diag", "--id", &mid]);
+    assert!(zh_events.contains("(2 条事件)"), "expected Chinese event count: {zh_events}");
+    let en_events_out = sb.cmd().env("ACA_LANG", "en").args(["inbox", &id, "--diag", "--id", &mid]).output().unwrap();
+    assert!(en_events_out.status.success());
+    let en_events = String::from_utf8_lossy(&en_events_out.stdout);
+    assert!(en_events.contains("(2 events)"), "expected English event count: {en_events}");
+
+    sb.aca(&["msg", "--in", "1h", &cx2, "scheduled-zero-attempts"]);
+    let sched_items = sb.json(&["inbox", &cx2, "-n", "50", "--json"]);
+    let sched_id = sched_items.as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    let zh_none = sb.aca(&["inbox", &cx2, "--diag", "--id", &sched_id]);
+    assert!(zh_none.contains("(尚无投递记录)"), "expected Chinese no-attempts text: {zh_none}");
+    let en_none_out = sb.cmd().env("ACA_LANG", "en").args(["inbox", &cx2, "--diag", "--id", &sched_id]).output().unwrap();
+    assert!(en_none_out.status.success());
+    let en_none = String::from_utf8_lossy(&en_none_out.stdout);
+    assert!(en_none.contains("(no attempts)"), "expected English no-attempts text: {en_none}");
 }
 
 #[test]
@@ -12008,16 +12028,25 @@ if line.strip() == "DRAIN":
 srv.close()
 "#;
     use std::io::{BufRead, BufReader, Write};
-    let mut helper = Command::new("python3")
-        .args(["-u", "-c", py])
-        .arg(&short_sock)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut helper_in = helper.stdin.take().unwrap();
-    let mut helper_out = BufReader::new(helper.stdout.take().unwrap());
+    struct KillChild(std::process::Child);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut helper = KillChild(
+        Command::new("python3")
+            .args(["-u", "-c", py])
+            .arg(&short_sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut helper_in = helper.0.stdin.take().unwrap();
+    let mut helper_out = BufReader::new(helper.0.stdout.take().unwrap());
     let mut ready = String::new();
     helper_out.read_line(&mut ready).unwrap();
     assert_eq!(ready.trim(), "READY", "helper failed to start");
@@ -12083,7 +12112,7 @@ srv.close()
     }
 
     drop(helper_in);
-    let _ = helper.wait();
+    let _ = helper.0.wait();
 }
 
 #[test]
@@ -12356,10 +12385,10 @@ fn a_draft_appearing_before_paste_holds_mail_and_bell_failures_fall_back() {
     write(
         &sb.home.join("fake_cc.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\n(\n  \
-             while [ ! -f '{home}/draw_draft' ]; do sleep 0.01; done\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
+             while [ ! -f '{home}/draw_draft' ]; do [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null || exit 0; sleep 0.02; done\n  \
              printf '\\033[2J\\033[H❯ UNSENT-DRAFT\\r\\n'\n  \
-             while [ ! -f '{home}/draw_empty' ]; do sleep 0.01; done\n  \
+             while [ ! -f '{home}/draw_empty' ]; do [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null || exit 0; sleep 0.02; done\n  \
              printf '\\033[2J\\033[H❯ \\r\\n'\n\
              ) &\nexec /bin/cat > '{home}/cc-typed'\n",
             home = sb.home.display()
@@ -12470,12 +12499,18 @@ fn a_draft_appearing_before_paste_holds_mail_and_bell_failures_fall_back() {
     sb_cx.hook_as("codex", &cx_id, &cx_pane, r#"{"hook_event_name":"SessionStart","session_id":"th-rel","source":"startup"}"#);
     let rel_ctrl = PathBuf::from(sb_cx.proj()).join("rel-cx-home/app-server-control");
     std::fs::create_dir_all(&rel_ctrl).unwrap();
-    let short_sock = PathBuf::from(format!("/tmp/acx-rel-{}.sock", std::process::id()));
+    let short_sock = PathBuf::from(format!("/tmp/acx-rel-{}-{}.sock", std::process::id(), aca_core::paths::short_id()));
     let _ = std::fs::remove_file(&short_sock);
+    struct RmRelSock(PathBuf);
+    impl Drop for RmRelSock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _rel_guard = RmRelSock(short_sock.clone());
     let _listener = UnixListener::bind(&short_sock).unwrap();
     std::os::unix::fs::symlink(&short_sock, rel_ctrl.join("app-server-control.sock")).unwrap();
     let out_rel = sb_cx.cmd().current_dir("/tmp").args(["msg", &cx_id, "MSG-REL-CODEX"]).output().unwrap();
-    let _ = std::fs::remove_file(&short_sock);
     assert!(out_rel.status.success(), "stderr={}", String::from_utf8_lossy(&out_rel.stderr));
     let m_rel = sb_cx.json(&["inbox", &cx_id, "--json"])[0]["id"].as_str().unwrap().to_string();
     let d_rel = sb_cx.json(&["inbox", &cx_id, "--diag", "--id", &m_rel, "--json"]);
@@ -12536,7 +12571,7 @@ fn special_files_in_the_inbox_never_block_delivery() {
     let stage_nonregular = |p: &Path, kind: &str| {
         remove_any(p);
         match kind {
-            "fifo" => assert!(Command::new("mkfifo").arg(p).status().unwrap().success()),
+            "fifo" => assert!(Command::new("mkfifo").arg(p).output().unwrap().status.success()),
             "dir" => std::fs::create_dir_all(p).unwrap(),
             "symlink" => std::os::unix::fs::symlink(&sym_target, p).unwrap(),
             "dangling" => std::os::unix::fs::symlink(sb.home.join("no-such-target"), p).unwrap(),
@@ -12678,9 +12713,9 @@ fn mail_revoked_while_waiting_to_commit_is_never_delivered() {
     write(
         &sb.home.join("fake_cc.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
              mf='{home}/cc-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -12690,7 +12725,7 @@ fn mail_revoked_while_waiting_to_commit_is_never_delivered() {
                    printf '\\033[2J\\033[H❯ \\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/cc-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -12699,9 +12734,9 @@ fn mail_revoked_while_waiting_to_commit_is_never_delivered() {
     write(
         &sb.home.join("fake_agy.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\nppid=$$\n(\n  \
              mf='{home}/agy-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -12711,7 +12746,7 @@ fn mail_revoked_while_waiting_to_commit_is_never_delivered() {
                    printf '\\033[2J\\033[Hclean\\r\\n> \\r\\n? for shortcuts\\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/agy-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -13254,9 +13289,9 @@ fn mail_revoked_after_reservation_is_never_delivered() {
     write(
         &sb.home.join("fake_cc.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
              mf='{home}/cc-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -13266,7 +13301,7 @@ fn mail_revoked_after_reservation_is_never_delivered() {
                    printf '\\033[2J\\033[H❯ \\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/cc-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -13275,9 +13310,9 @@ fn mail_revoked_after_reservation_is_never_delivered() {
     write(
         &sb.home.join("fake_agy.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\nppid=$$\n(\n  \
              mf='{home}/agy-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -13287,7 +13322,7 @@ fn mail_revoked_after_reservation_is_never_delivered() {
                    printf '\\033[2J\\033[Hclean\\r\\n> \\r\\n? for shortcuts\\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/agy-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -13745,9 +13780,9 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
     write(
         &sb.home.join("fake_cc.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
              mf='{home}/cc-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -13757,7 +13792,7 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
                    printf '\\033[2J\\033[H❯ \\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/cc-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -13766,9 +13801,9 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
     write(
         &sb.home.join("fake_agy.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\nppid=$$\n(\n  \
              mf='{home}/agy-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -13778,7 +13813,7 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
                    printf '\\033[2J\\033[Hclean\\r\\n> \\r\\n? for shortcuts\\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/agy-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -14039,6 +14074,96 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
         }
     }
 
+    // 1b. Output-boundary target identity re-check inside `before_emit`:
+    //     When the same pane respawns in-place (new PID on the same `%N` pane handle) AFTER `tmux load-buffer`
+    //     stages the payload and BEFORE `paste-buffer` runs, `before_emit` must detect the PID/target change,
+    //     abort and delete the staged tmux buffer, write 0 B to the replacement process PTY, keep the message
+    //     in `pending` (never promoting to `unconfirmed`), and record `rolled_back` (`target_changed`).
+    for with_conv in [false, true] {
+        reset_groups();
+        let label = if with_conv { "conv" } else { "blank" };
+        let ag = sb.aca(&["new", "mockagy", &sb.proj(), "-g", "g_target", "-t", &format!("ag-pidswap-{label}")]);
+        let ag_pane = sb.pane(&ag);
+        let ag_typed = sb.home.join(format!("agy-typed-{ag}"));
+        assert!(sb.until(|| ag_typed.exists()));
+        std::thread::sleep(Duration::from_millis(120));
+        let orig_pid: u32 = sb
+            .tmux(&["display-message", "-p", "-t", &ag_pane, "#{pane_pid}"])
+            .trim()
+            .parse()
+            .unwrap();
+        if with_conv {
+            db.execute("update sessions set conv=?1 where id=?2", [&format!("conv-pidswap-{ag}"), &ag]).unwrap();
+        }
+        set_agy_mode(&ag, "draft", &ag_pane);
+        let secret = format!("OUTB-PIDSWAP-SECRET-{label}");
+        assert!(sb.as_session(&sender, &["msg", &ag, &secret], "").status.success());
+        let mid = sb.json(&["inbox", &ag, "--json"])[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(sb.json(&["inbox", &ag, "--json"])[0]["stage"], "pending");
+        set_agy_mode(&ag, "clean", &ag_pane);
+
+        let respawn_typed = sb.home.join(format!("agy-respawn-typed-{ag}"));
+        let respawn_script = sb.home.join(format!("fake_agy_respawn_{ag}.sh"));
+        write(
+            &respawn_script,
+            &format!(
+                "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\n\
+                 exec /bin/cat > '{}'\n",
+                respawn_typed.display()
+            ),
+        );
+        std::fs::set_permissions(&respawn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let respawn_cmd = format!("/bin/sh '{}'", respawn_script.display());
+
+        run_deliver_paused_at(&ag, "buffer-stage", true, &|| {
+            let bufs = sb.tmux(&["list-buffers"]);
+            assert!(bufs.contains("aca-"), "expected staged aca buffer before PID swap: {bufs}");
+            sb.tmux(&["respawn-pane", "-k", "-t", &ag_pane, &respawn_cmd]);
+            assert!(sb.until(|| respawn_typed.exists()), "respawned pane process did not start");
+            let new_pid: u32 = sb
+                .tmux(&["display-message", "-p", "-t", &ag_pane, "#{pane_pid}"])
+                .trim()
+                .parse()
+                .unwrap();
+            assert_ne!(new_pid, orig_pid, "respawn-pane must assign a new PID on the same pane");
+        });
+
+        let bufs_after = sb.tmux(&["list-buffers"]);
+        assert!(
+            !bufs_after.contains(&secret) && !bufs_after.contains("aca-"),
+            "pidswap/{label} leaked staged tmux buffer: {bufs_after}"
+        );
+        assert!(
+            std::fs::read(&ag_typed).unwrap_or_default().is_empty(),
+            "pidswap/{label} wrote bytes to old process capture"
+        );
+        assert!(
+            std::fs::read(&respawn_typed).unwrap_or_default().is_empty(),
+            "pidswap/{label} pasted old mail into newly respawned PID PTY!"
+        );
+        assert_eq!(
+            sb.json(&["inbox", &ag, "--json"])[0]["stage"],
+            "pending",
+            "pidswap/{label} must stay pending (not unconfirmed)"
+        );
+        let diag = sb.json(&["inbox", &ag, "--diag", "--id", &mid, "--json"]);
+        let evs = diag[0]["events"].as_array().unwrap();
+        assert!(
+            evs.iter().any(|e| {
+                e["phase"] == "rolled_back"
+                    && e["outcome"] == "held"
+                    && e["effect"] == "none"
+                    && e["error_class"] == "target_changed"
+            }),
+            "pidswap/{label} missing rolled_back/target_changed diag: {diag}"
+        );
+        assert!(
+            !evs.iter().any(|e| e["phase"] == "reserve_failed" || e["phase"] == "target_changed_before_enter"),
+            "pidswap/{label} must abort before paste rather than misclassifying or skipping only Enter: {diag}"
+        );
+        sb.aca(&["rm", &ag]);
+    }
+
     // 2. Unwrapped native tmux + SQLite BEGIN IMMEDIATE race right after `"reserved"` diag
     //    (intercepts `before_emit` promotion).
     {
@@ -14220,7 +14345,7 @@ fn mail_revoked_at_the_output_boundary_is_never_delivered() {
         // (b) FIFO hardening on `run/<id>.lock`, `events.lock`, and `events.jsonl`.
         let mkfifo = |p: &std::path::Path| {
             let _ = std::fs::remove_file(p);
-            assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+            assert!(std::process::Command::new("mkfifo").arg(p).output().unwrap().status.success());
         };
         let run_lock_path = sb.home.join(format!("state/run/{bl}.lock"));
         assert!(sb.as_session(&sender, &["msg", &bl, "OUTB-BELL-FIFO-RUNLOCK"], "").status.success());
@@ -14358,9 +14483,9 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
     write(
         &sb.home.join("fake_cc.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
              mf='{home}/cc-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -14370,7 +14495,7 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
                    printf '\\033[2J\\033[H❯ \\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/cc-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -14379,9 +14504,9 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
     write(
         &sb.home.join("fake_agy.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\nppid=$$\n(\n  \
              mf='{home}/agy-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -14391,7 +14516,7 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
                    printf '\\033[2J\\033[Hclean\\r\\n> \\r\\n? for shortcuts\\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/agy-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -14518,12 +14643,18 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
     let cap_dir = sb.home.join("tmux-cap-bin");
     std::fs::create_dir_all(&cap_dir).unwrap();
     let cap_tmux = cap_dir.join("tmux");
+    let cap_runshell_log = sb.home.join("cap-runshell.log");
     write(
         &cap_tmux,
         "#!/bin/sh\n\
          is_load=0\n\
+         prev=''\n\
          for a in \"$@\"; do\n\
            if [ \"$a\" = \"load-buffer\" ]; then is_load=1; fi\n\
+           if [ \"$prev\" = \"-b\" ] && [ -n \"$ACA_CAP_RUNSHELL_LOG\" ]; then\n\
+             printf '%s\\n' \"$a\" >> \"$ACA_CAP_RUNSHELL_LOG\"\n\
+           fi\n\
+           prev=\"$a\"\n\
          done\n\
          if [ \"$is_load\" = 1 ] && [ -n \"$ACA_CAP_MAX_BYTES\" ]; then\n\
            tmp=\"${ACA_CAP_TMP_DIR}/buf-$$\"\n\
@@ -14554,12 +14685,30 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
             .env("ACA_CAP_REAL_TMUX", &real_tmux)
             .env("ACA_CAP_MAX_BYTES", "8192")
             .env("ACA_CAP_TMP_DIR", &cap_tmp)
+            .env("ACA_CAP_RUNSHELL_LOG", &cap_runshell_log)
             .output()
             .unwrap();
         assert!(out.status.success(), "capped deliver failed: {}", String::from_utf8_lossy(&out.stderr));
     };
+    let send_with_cap = |sid: &str, text: &str| -> String {
+        let out = sb
+            .cmd()
+            .args(["msg", sid, text])
+            .env("ACA_SESSION_ID", &sender)
+            .env("PATH", &cap_path)
+            .env("ACA_CAP_REAL_TMUX", &real_tmux)
+            .env("ACA_CAP_MAX_BYTES", "8192")
+            .env("ACA_CAP_TMP_DIR", &cap_tmp)
+            .env("ACA_CAP_RUNSHELL_LOG", &cap_runshell_log)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "capped msg failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
 
-    // (a) 3 x 4 KB messages: combined > 8 KB triggers SplitBatch -> 3 rounds deliver all 3 with 0 loss.
+    // (a) 3 x 4 KB messages: combined > 8 KB triggers SplitBatch -> 3 rounds deliver all 3 with 0 loss,
+    //     sender CLI output never falsely reports "已按回车" for a trailing message still in `pending`,
+    //     and SplitBatch schedules a background `--retry` for remaining wake messages.
     {
         let cc = sb.aca(&["new", "claude", &sb.proj(), "-t", "split-three-fourk"]);
         let pane = sb.pane(&cc);
@@ -14567,32 +14716,58 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
         assert!(sb.until(|| typed_path.exists()));
         std::thread::sleep(Duration::from_millis(120));
         sb.hook_as("claude", &cc, &pane, &format!(r#"{{"hook_event_name":"SessionStart","session_id":"conv-{cc}","source":"startup"}}"#));
-        set_cc_mode(&cc, "draft", &pane);
-        for i in 1..=3 {
-            let msg = format!("BIG-SPLIT-{i}-{}-TAIL{i}", "s".repeat(4 * 1024));
-            assert!(sb.as_session(&sender, &["msg", &cc, &msg], "").status.success());
-        }
-        set_cc_mode(&cc, "clean", &pane);
 
-        deliver_with_cap(&cc);
+        let msg1 = format!("BIG-SPLIT-1-{}-TAIL1", "s".repeat(4 * 1024));
+        let msg2 = format!("BIG-SPLIT-2-{}-TAIL2", "s".repeat(4 * 1024));
+        let msg3 = format!("BIG-SPLIT-3-{}-TAIL3", "s".repeat(4 * 1024));
+        let msg4 = format!("BIG-SPLIT-4-{}-TAIL4", "s".repeat(4 * 1024));
+
+        // Hold msg1 on draft, then clear draft and send msg2 via `aca msg`:
+        // `[msg1, msg2]` (> 8 KB) splits so msg1 types (`unconfirmed`) while msg2 stays `pending`!
+        set_cc_mode(&cc, "draft", &pane);
+        let out1 = send_with_cap(&cc, &msg1);
+        assert!(out1.contains("暂存:") && !out1.contains("已按回车"), "draft hold out1={out1}");
+        assert_eq!(sb.json(&["inbox", &cc, "--json"])[0]["stage"], "pending");
+
+        set_cc_mode(&cc, "clean", &pane);
+        let _ = std::fs::remove_file(&cap_runshell_log);
+        let out2 = send_with_cap(&cc, &msg2);
         assert!(sb.until(|| std::fs::read_to_string(&typed_path).is_ok_and(|t| t.contains("BIG-SPLIT-1-") && t.contains("-TAIL1"))));
         let after1 = sb.json(&["inbox", &cc, "--json"]);
         assert_eq!(after1[0]["stage"], "unconfirmed", "first 4KB msg should be typed");
-        assert_eq!(after1[1]["stage"], "pending", "second 4KB msg waits for next round");
-        assert_eq!(after1[2]["stage"], "pending", "third 4KB msg waits for next round");
-        sb.hook_as("claude", &cc, &pane, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{cc}","last_assistant_message":"turn-one"}}"#));
+        assert_eq!(after1[1]["stage"], "pending", "second 4KB msg must remain pending");
+        assert!(
+            out2.contains("暂存:") && out2.contains("前序消息先行处理") && !out2.contains("已按回车"),
+            "trailing pending msg2 must NOT falsely report Enter pressed: {out2}"
+        );
+        let retry_logged = std::fs::read_to_string(&cap_runshell_log).unwrap_or_default();
+        assert!(
+            retry_logged.contains(&cc) && retry_logged.contains("'--retry'"),
+            "SplitBatch must schedule a background --retry for remaining wake mail: {retry_logged}"
+        );
 
-        deliver_with_cap(&cc);
+        sb.hook_as("claude", &cc, &pane, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{cc}","last_assistant_message":"turn-one"}}"#));
+        let out3 = send_with_cap(&cc, &msg3);
         assert!(sb.until(|| std::fs::read_to_string(&typed_path).is_ok_and(|t| t.contains("BIG-SPLIT-2-") && t.contains("-TAIL2"))));
         let after2 = sb.json(&["inbox", &cc, "--json"]);
         assert_eq!(after2[1]["stage"], "unconfirmed");
         assert_eq!(after2[2]["stage"], "pending");
-        sb.hook_as("claude", &cc, &pane, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{cc}","last_assistant_message":"turn-two"}}"#));
+        assert!(
+            out3.contains("暂存:") && out3.contains("前序消息先行处理") && !out3.contains("已按回车"),
+            "trailing pending msg3 must NOT falsely report Enter pressed: {out3}"
+        );
 
+        sb.hook_as("claude", &cc, &pane, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{cc}","last_assistant_message":"turn-two"}}"#));
         deliver_with_cap(&cc);
         assert!(sb.until(|| std::fs::read_to_string(&typed_path).is_ok_and(|t| t.contains("BIG-SPLIT-3-") && t.contains("-TAIL3"))));
         let after3 = sb.json(&["inbox", &cc, "--json"]);
         assert!(after3.as_array().unwrap().iter().all(|m| m["stage"] == "unconfirmed"), "{after3}");
+
+        // Direct single 4 KB message (< 8 KB cap) with no backlog ahead types immediately and reports Enter pressed.
+        sb.hook_as("claude", &cc, &pane, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{cc}","last_assistant_message":"turn-three"}}"#));
+        let out4 = send_with_cap(&cc, &msg4);
+        assert!(out4.contains("已按回车,收件未确认"), "single typed msg4 must report Enter pressed: {out4}");
+        assert_eq!(sb.json(&["inbox", &cc, "--json"])[3]["stage"], "unconfirmed");
         sb.aca(&["rm", &cc]);
     }
 
@@ -14678,7 +14853,7 @@ fn first_conversation_mail_is_typed_once_and_sandboxed_senders_reach_the_host() 
     sb.screen_tools();
 
     // Explicitly create and manage our own TMUX_TMPDIR rather than assuming the outer environment provides one.
-    let tmux_tmp = std::env::temp_dir().join(format!("aca-e2e-tmuxdir-{}", std::process::id()));
+    let tmux_tmp = std::env::temp_dir().join(format!("aca-e2e-tmuxdir-{}-{}", std::process::id(), aca_core::paths::short_id()));
     let _ = std::fs::remove_dir_all(&tmux_tmp);
     std::fs::create_dir_all(&tmux_tmp).unwrap();
     struct CleanTmuxDir {
@@ -14720,6 +14895,8 @@ fn first_conversation_mail_is_typed_once_and_sandboxed_senders_reach_the_host() 
             .env("ACA_SESSION_ID", id)
             .env("TMUX_PANE", pane)
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
@@ -15651,9 +15828,9 @@ fn mail_to_a_session_moved_to_history_mid_delivery_is_not_typed() {
     write(
         &sb.home.join("fake_cc_hist.sh"),
         &format!(
-            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\n(\n  \
+            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
              mf='{home}/cc-mode-'\"$ACA_SESSION_ID\"\n  \
-             while true; do\n    \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
                if [ -f \"$mf\" ]; then\n      \
                  m=$(cat \"$mf\")\n      \
                  rm -f \"$mf\"\n      \
@@ -15663,7 +15840,7 @@ fn mail_to_a_session_moved_to_history_mid_delivery_is_not_typed() {
                    printf '\\033[2J\\033[H❯ \\r\\n'\n      \
                  fi\n    \
                fi\n    \
-               sleep 0.01\n  \
+               sleep 0.02\n  \
              done\n\
              ) &\nexec /bin/cat > '{home}/cc-typed-'\"$ACA_SESSION_ID\"\n",
             home = sb.home.display()
@@ -15976,6 +16153,8 @@ fn delayed_retries_pin_the_backend_and_drop_the_instance_token() {
         .env("ACA_INSTANCE_TOKEN", "caller-hook-poison-token")
         .env("PATH", &logged_path)
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map(|mut ch| {
             use std::io::Write;

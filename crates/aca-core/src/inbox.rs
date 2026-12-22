@@ -773,9 +773,14 @@ fn clear_preparing(id: &str) -> Res<()> {
 }
 
 const ACL_REVOKED_ERR: &str = "delivery acl revoked";
+const TARGET_CHANGED_ERR: &str = "delivery target changed";
 
 fn is_acl_revoked(err: &str) -> bool {
     err == ACL_REVOKED_ERR
+}
+
+fn is_target_changed(err: &str) -> bool {
+    err == TARGET_CHANGED_ERR
 }
 
 fn verify_batch_acl(store: &Store, expected_target: &Session, expected_parent: Option<&str>, msgs: &[Msg]) -> Res<()> {
@@ -962,8 +967,8 @@ fn type_matches(m: &Msg, conv: &str, pane: &backend::Pane, first_conv: Option<&(
     }
 }
 
-fn type_batch_current(s: &Session, pane: &backend::Pane, msgs: &[Msg]) -> bool {
-    let Ok(Some(latest)) = Store::open().and_then(|db| db.raw_get_exact(&s.id)) else { return false };
+fn type_batch_current_in_store(store: &Store, s: &Session, pane: &backend::Pane, msgs: &[Msg]) -> bool {
+    let Ok(Some(latest)) = store.raw_get_exact(&s.id) else { return false };
     let r = runtime::load(&latest.id);
     let conv = if r.conv.is_empty() { latest.conv.as_str() } else { r.conv.as_str() };
     latest.id == s.id
@@ -971,8 +976,12 @@ fn type_batch_current(s: &Session, pane: &backend::Pane, msgs: &[Msg]) -> bool {
         && latest.tool == s.tool
         && latest.history == 0
         && latest.archived == 0
-        && backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid)
         && msgs.iter().all(|m| type_matches(m, conv, pane, r.type_first_conv.as_ref()))
+}
+
+fn type_batch_current(s: &Session, pane: &backend::Pane, msgs: &[Msg]) -> bool {
+    backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid)
+        && Store::open().is_ok_and(|db| type_batch_current_in_store(&db, s, pane, msgs))
 }
 
 enum Target<'a> {
@@ -3170,7 +3179,20 @@ where
         let parent = visible_parent(&fresh_store, &latest_s);
         let batch = if split_first { &msgs[..1] } else { msgs.as_slice() };
         match type_in_locked(cfg, &latest_s, &parent, agent, pane, batch, retry)? {
-            TypeResult::Done(sent) => return Ok(sent),
+            TypeResult::Done(sent) => {
+                if split_first
+                    && matches!(sent, Sent::Typed | Sent::Unconfirmed)
+                    && !retry
+                    && let Ok(st) = Store::open()
+                    && let Ok(Some(cur)) = st.raw_get_exact(&s.id)
+                    && cur.history == 0
+                    && cur.archived == 0
+                    && select_msgs(&st, &cur).is_ok_and(|rem| rem.iter().any(|m| m.wake))
+                {
+                    later(&s.id, RETRY_SECS, &["--retry"]);
+                }
+                return Ok(sent);
+            }
             TypeResult::SplitBatch => {
                 split_first = true;
             }
@@ -3267,7 +3289,13 @@ fn type_in_locked(
         }
         return Ok(TypeResult::Done(Sent::Held(block.text.into())));
     }
-    let still_current = || agent.name() != "agy" || type_batch_current(s, pane, msgs);
+    let still_current = || {
+        if agent.name() == "agy" {
+            type_batch_current(s, pane, msgs)
+        } else {
+            backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid)
+        }
+    };
     if !still_current() {
         record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "held", "held", "none", Some("target_changed"), None, None, thread);
         return Ok(TypeResult::Done(Sent::Nothing));
@@ -3338,6 +3366,9 @@ fn type_in_locked(
     // atomically promotes `preparing_ids -> unconfirmed`. Any abort deletes the tmux buffer and leaves 0 B on the PTY.
     let mut promoted = false;
     match backend::paste_with_guard(&pane.pane, backend::Paste::Text(&input), || {
+        if !still_current() {
+            return Err(TARGET_CHANGED_ERR.into());
+        }
         let mut l = ledger(&s.id)?;
         l.preparing_ids.clear();
         for id in &ids {
@@ -3345,13 +3376,36 @@ fn type_in_locked(
                 l.unconfirmed.push(id.clone());
             }
         }
-        save_checked(&s.id, &l, |tx_store| verify_batch_acl(tx_store, s, Some(parent), msgs))?;
+        save_checked(&s.id, &l, |tx_store| {
+            verify_batch_acl(tx_store, s, Some(parent), msgs)?;
+            if agent.name() == "agy" && !type_batch_current_in_store(tx_store, s, pane, msgs) {
+                return Err(TARGET_CHANGED_ERR.into());
+            }
+            Ok(())
+        })?;
         promoted = true;
         Ok(())
     }) {
         Ok(()) => {}
         Err(backend::GuardedPasteError::Aborted(e)) => {
             let _ = clear_preparing(&s.id);
+            if is_target_changed(&e) {
+                record_batch_diag(
+                    &s.id,
+                    &ids,
+                    &attempt_id,
+                    "type",
+                    None,
+                    "rolled_back",
+                    "held",
+                    "none",
+                    Some("target_changed"),
+                    None,
+                    None,
+                    thread,
+                );
+                return Ok(TypeResult::Done(Sent::Nothing));
+            }
             if is_acl_revoked(&e) {
                 record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("acl_revoked"), None, None, thread);
                 return Ok(TypeResult::AclRevoked);
@@ -3646,6 +3700,11 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
     Ok((m, sent))
 }
 
+const QUEUED_BEHIND_BATCH: Tr = Tr::new(
+    "前序消息先行处理,此条暂存于收件箱待后续送达",
+    "earlier mail went first; kept in the inbox for the next delivery",
+);
+
 /// This message wakes its receiver, so a delivery that found nothing to do means another one running at the same moment (a
 /// second sender, the receiver's own end of turn) already took it along: say where it got to rather than 「无需唤醒」(no need
 /// to wake it)
@@ -3656,6 +3715,9 @@ fn taken_along(sent: Sent, st: Stage) -> Sent {
         (_, Stage::Unconfirmed) => Sent::Unconfirmed,
         (Sent::Nothing, Stage::Queued) => Sent::Queued,
         (Sent::Nothing, Stage::Got) => Sent::Delivered,
+        (Sent::Typed | Sent::Queued | Sent::Delivered | Sent::Unconfirmed, Stage::Pending) => {
+            Sent::Held(QUEUED_BEHIND_BATCH.get().into())
+        }
         (sent, _) => sent,
     }
 }
@@ -3875,7 +3937,15 @@ pub fn watch_cmd() -> i32 {
 /// delivering once after a while. `--at`: a scheduled one is delivered at this moment. `--check`: the doorbell was rung and
 /// these still weren't taken = this run of Claude didn't connect the doorbell, so use typing from now on
 pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String]) -> i32 {
-    std::thread::sleep(Duration::from_secs(after));
+    let mut rem = after;
+    while rem > 0 {
+        if !paths::run_file(id).exists() {
+            return 0;
+        }
+        let step = rem.min(1);
+        std::thread::sleep(Duration::from_secs(step));
+        rem -= step;
+    }
     // The due moment goes by the wall clock: time asleep with the lid closed counts as passed, so it's delivered on waking.
     // A session deleted meanwhile has nothing left to wait for (a look set for when a compaction's hold runs out is half an
     // hour away)
@@ -5209,5 +5279,13 @@ mod tests {
         let deferred = Sent::Held(SANDBOX_DEFERRED.get().into());
         assert_eq!(taken_along(deferred.clone(), Stage::Unconfirmed), deferred);
         assert_eq!(taken_along(deferred.clone(), Stage::Pending), deferred);
+
+        let behind = Sent::Held(QUEUED_BEHIND_BATCH.get().into());
+        assert_eq!(taken_along(Sent::Typed, Stage::Pending), behind);
+        assert_eq!(taken_along(Sent::Queued, Stage::Pending), behind);
+        assert_eq!(taken_along(Sent::Delivered, Stage::Pending), behind);
+        assert_eq!(taken_along(Sent::Unconfirmed, Stage::Pending), behind);
+        assert_eq!(taken_along(Sent::Typed, Stage::Unconfirmed), Sent::Typed);
+        assert_eq!(taken_along(Sent::Bell, Stage::Pending), Sent::Bell);
     }
 }

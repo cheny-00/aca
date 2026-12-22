@@ -1914,18 +1914,18 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                     let mode = ev.mode.as_deref().map(|m| format!(" mode={m}")).unwrap_or_default();
                     let err = ev.error_class.as_deref().map(|c| format!(" err={c}")).unwrap_or_default();
                     let rc = ev.exit_code.map(|c| format!(" rc={c}")).unwrap_or_default();
+                    let count = tr!("({} 条事件)", "({} events)", row.events.len());
                     println!(
-                        "{}  [{}]  {} {}/{}/{} ({} events){mode}{err}{rc}",
+                        "{}  [{}]  {} {}/{}/{} {count}{mode}{err}{rc}",
                         row.message_id,
                         row.stage,
                         ev.channel,
                         ev.phase,
                         ev.outcome,
                         ev.effect,
-                        row.events.len()
                     );
                 }
-                None => println!("{}  [{}]  (no attempts)", row.message_id, row.stage),
+                None => println!("{}  [{}]  {}", row.message_id, row.stage, t!("(尚无投递记录)", "(no attempts)")),
             }
         }
         return Ok(0);
