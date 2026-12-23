@@ -372,10 +372,7 @@ impl SensitiveRoots {
         // `ACA_HOME` / `CODEX_HOME` lives inside a subdirectory of `/tmp`.
         let encompasses_sensitive = self.state_dirs.iter().any(|st| cands.iter().any(|c| st.starts_with(c)))
             || self.forbidden_trees.iter().any(|sens| cands.iter().any(|c| sens.starts_with(c)));
-        if encompasses_sensitive && !(is_shared_temp_root(&cand_lit) && is_shared_temp_root(&cand_res)) {
-            return true;
-        }
-        false
+        encompasses_sensitive && !(is_shared_temp_root(&cand_lit) && is_shared_temp_root(&cand_res))
     }
 }
 
