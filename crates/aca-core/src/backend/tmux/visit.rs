@@ -14,23 +14,42 @@ use crate::paths::Res;
 use crate::runtime::{self, Run};
 use crate::{t, tr};
 
-pub(super) fn go(to: &Target, v: &Viewer) -> Res<Going> {
-    let inside = std::env::var_os("TMUX").is_some();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoPlan<'a> {
+    Switch(Option<&'a str>),
+    Foreground,
+}
+
+fn plan_go<'a>(v: &Viewer<'a>, tmux_env: Option<&str>, server: Option<&str>) -> Res<GoPlan<'a>> {
     if v.stay {
         // Without a target client, never fall back to a bare switch-client that could move another terminal.
         let Some(cl) = v.client else {
             return Err(t!("未指定目标客户端", "no target client specified").into());
         };
-        return switch_client(Some(cl), to);
+        return Ok(GoPlan::Switch(Some(cl)));
     }
-    if v.client.is_some() || inside {
-        return switch_client(v.client, to);
+    if v.client.is_some() {
+        return Ok(GoPlan::Switch(v.client));
     }
-    if v.exec {
-        return Ok(Going::Foreground(Box::new(Attach { name: to.session.into(), trail: None })));
+    if same_server(tmux_env, server) {
+        return Ok(GoPlan::Switch(None));
     }
-    let trail = v.trail.then(|| trail_to(to.session));
-    Ok(Going::Foreground(Box::new(Attach { name: to.session.into(), trail })))
+    Ok(GoPlan::Foreground)
+}
+
+pub(super) fn go(to: &Target, v: &Viewer) -> Res<Going> {
+    let tmux_env = if v.stay || v.client.is_some() { None } else { std::env::var("TMUX").ok() };
+    let server = if tmux_env_pid(tmux_env.as_deref()).is_some() { try_server().ok() } else { None };
+    match plan_go(v, tmux_env.as_deref(), server.as_deref())? {
+        GoPlan::Switch(client) => switch_client(client, to),
+        GoPlan::Foreground => {
+            if v.exec {
+                return Ok(Going::Foreground(Box::new(Attach { name: to.session.into(), trail: None })));
+            }
+            let trail = v.trail.then(|| trail_to(to.session));
+            Ok(Going::Foreground(Box::new(Attach { name: to.session.into(), trail })))
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,16 +149,25 @@ fn resolve_explicit_client<'a>(clients: &'a [Client], name: &str) -> Res<&'a Cli
     }
 }
 
-fn tmux_env_pid(tmux_env: Option<&str>) -> Option<&str> {
+pub(super) fn tmux_env_pid(tmux_env: Option<&str>) -> Option<&str> {
     let raw = tmux_env?.trim();
     let (_, rest) = raw.split_once(',')?;
     let pid = rest.split(',').next()?.trim();
     (!pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit())).then_some(pid)
 }
 
+pub(super) fn same_server(tmux_env: Option<&str>, server: Option<&str>) -> bool {
+    let Some(env_pid) = tmux_env_pid(tmux_env) else {
+        return false;
+    };
+    let Some(server_pid) = server.and_then(|s| s.split(':').next()).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    env_pid == server_pid
+}
+
 fn resolve_implicit_client<'a>(clients: &'a [Client], server: &str, tmux_env: Option<&str>, tmux_pane: Option<&str>) -> Res<&'a Client> {
-    let server_pid = server.split(':').next().unwrap_or_default();
-    if tmux_env_pid(tmux_env) != Some(server_pid) {
+    if !same_server(tmux_env, Some(server)) {
         return Err(
             t!("当前终端不在该 tmux 服务内,请用 --client 指定客户端", "this terminal isn't on this tmux server; specify --client").into()
         );
@@ -327,12 +355,19 @@ struct Trail {
     been: Vec<String>,
 }
 
+/// Builds a tmux attach command that can attach across distinct tmux servers without nested-session refusal.
+fn attach_cmd() -> Command {
+    let mut c = cmd();
+    c.env_remove("TMUX").env_remove("TMUX_PANE");
+    c
+}
+
 impl Visit for Attach {
     fn run(&self) -> Result<String, Unvisited> {
         match &self.trail {
             Some(t) => go_in(&self.name, t.back.as_deref()).ok_or(Unvisited::Refused),
             // The client draws on the terminal it's given as stdin: it has to be this one, not the null `cmd` sets
-            None => match cmd().args(["attach-session", "-t", &self.name]).stdin(Stdio::inherit()).status() {
+            None => match attach_cmd().args(["attach-session", "-t", &self.name]).stdin(Stdio::inherit()).status() {
                 Ok(st) if st.success() => Ok(String::new()),
                 Ok(_) => Err(Unvisited::Refused),
                 Err(e) => Err(Unvisited::Failed(e.to_string())),
@@ -341,7 +376,7 @@ impl Visit for Attach {
     }
 
     fn exec(&self) -> std::io::Error {
-        cmd().args(["attach-session", "-t", &self.name]).stdin(Stdio::inherit()).exec()
+        attach_cmd().args(["attach-session", "-t", &self.name]).stdin(Stdio::inherit()).exec()
     }
 
     fn back(&self, left: &str) {
@@ -373,7 +408,7 @@ fn trail_to(name: &str) -> Trail {
 /// to stderr, kept as is
 fn go_in(name: &str, back: Option<&str>) -> Option<String> {
     let run = |back: Option<&str>| {
-        let mut c = cmd();
+        let mut c = attach_cmd();
         match back {
             Some(b) => c.args(attach_via(b, name)),
             None => c.args(["attach-session", "-t", name]),
@@ -579,5 +614,44 @@ mod tests {
 
         // Same server, same client, still stuck on failed target B: restore to origin pane A.
         assert_eq!(compensation_target(&origin, &expected, "/dev/ttys001", &obs_b), Some("%1"));
+    }
+
+    #[test]
+    fn go_plans_foreground_attach_across_distinct_tmux_servers_and_keeps_explicit_or_stay_strict() {
+        assert!(same_server(Some("/tmp/tmux-501/inner,1234,0"), Some("1234:1700")));
+        assert!(!same_server(Some("/tmp/tmux-501/outer,9999,0"), Some("1234:1700")));
+        assert!(!same_server(None, Some("1234:1700")));
+        assert!(!same_server(Some("/tmp/tmux-501/inner,1234,0"), None));
+        assert!(!same_server(Some("malformed"), Some("1234:1700")));
+        assert!(!same_server(Some("/tmp/tmux-501/inner,1234,0"), Some(":1700")));
+
+        let inner_env = Some("/tmp/tmux-501/inner,1234,0");
+        let outer_env = Some("/tmp/tmux-501/outer,9999,0");
+        let server = Some("1234:1700");
+
+        // Implicit viewer: switch only on the same server; fall back to foreground attach across distinct servers or outside tmux.
+        let implicit = Viewer::default();
+        assert_eq!(plan_go(&implicit, inner_env, server).unwrap(), GoPlan::Switch(None));
+        assert_eq!(plan_go(&implicit, outer_env, server).unwrap(), GoPlan::Foreground);
+        assert_eq!(plan_go(&implicit, None, server).unwrap(), GoPlan::Foreground);
+        assert_eq!(plan_go(&implicit, inner_env, None).unwrap(), GoPlan::Foreground);
+
+        // Explicit --client and stay keep strict switch-client semantics regardless of outer $TMUX.
+        let explicit = Viewer { client: Some("/dev/ttys001"), ..Viewer::default() };
+        assert_eq!(plan_go(&explicit, outer_env, server).unwrap(), GoPlan::Switch(Some("/dev/ttys001")));
+        let stay_with_client = Viewer { client: Some("/dev/ttys001"), stay: true, ..Viewer::default() };
+        assert_eq!(plan_go(&stay_with_client, outer_env, server).unwrap(), GoPlan::Switch(Some("/dev/ttys001")));
+        let stay_without_client = Viewer { stay: true, ..Viewer::default() };
+        assert!(plan_go(&stay_without_client, inner_env, server).is_err());
+        assert!(plan_go(&stay_without_client, outer_env, server).is_err());
+    }
+
+    #[test]
+    fn attach_cmd_strips_outer_tmux_env_vars() {
+        use std::ffi::OsStr;
+        let cmd = attach_cmd();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("TMUX"), None)), "{envs:?}");
+        assert!(envs.contains(&(OsStr::new("TMUX_PANE"), None)), "{envs:?}");
     }
 }
