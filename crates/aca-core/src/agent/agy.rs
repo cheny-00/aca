@@ -341,7 +341,11 @@ impl Agent for Agy {
     }
 
     fn composer_draft(&self, lines: &[String]) -> Option<bool> {
-        agy_composer_draft(lines)
+        match check_composer_ansi(lines) {
+            ComposerCheck::Ready => Some(false),
+            ComposerCheck::Draft => Some(true),
+            _ => agy_composer_draft(lines),
+        }
     }
 
     fn composer_check_ansi(&self, ansi_lines: &[String]) -> ComposerCheck {
@@ -946,10 +950,10 @@ fn is_card_top_border(raw_line: &str, trimmed: &str) -> bool {
         && trimmed.chars().all(|c| matches!(c, '─' | '━'))
 }
 
-/// Framed top border width accepted for compact bordered composers (e.g. 18-col or 22-col frames).
+/// Framed top border width accepted for compact bordered composers (len >= 8, matching `is_card_bottom_border`).
 fn is_framed_top_border(raw_line: &str, trimmed: &str) -> bool {
     !raw_line.starts_with(char::is_whitespace)
-        && trimmed.chars().count() >= 18
+        && trimmed.chars().count() >= 8
         && trimmed.chars().all(|c| matches!(c, '─' | '━'))
 }
 
@@ -985,8 +989,29 @@ fn is_flush_history_rule(raw_line: &str, trimmed: &str) -> bool {
 }
 
 fn is_non_strict_divider_line(raw_line: &str, trimmed: &str) -> bool {
-    !is_card_top_border(raw_line, trimmed)
+    !raw_line.starts_with(char::is_whitespace)
+        && !is_card_top_border(raw_line, trimmed)
         && (is_non_strict_horizontal_divider(trimmed) || is_horizontal_border_line(raw_line, trimmed))
+}
+
+/// Menu-only guard for blank rows below an indented horizontal rule (`len >= 8`): detects numbered menu
+/// items above the rule without treating indented box-drawing text as a UI divider for draft walks.
+fn has_menu_above_indented_rule(lines: &[String], blank_idx: usize) -> bool {
+    let Some(rule_idx) = (0..blank_idx).rev().find(|&i| !lines[i].trim().is_empty()) else {
+        return false;
+    };
+    let rule_raw = &lines[rule_idx];
+    let rule_trimmed = rule_raw.trim();
+    if !rule_raw.starts_with(char::is_whitespace)
+        || rule_trimmed.chars().count() < 8
+        || !is_non_strict_horizontal_divider(rule_trimmed)
+    {
+        return false;
+    }
+    let Some(above_idx) = (0..rule_idx).rev().find(|&i| !lines[i].trim().is_empty()) else {
+        return false;
+    };
+    is_numbered_menu_item(lines[above_idx].trim())
 }
 
 /// History boundary for agy upward composer/menu walks: horizontal box-drawing lines never terminate
@@ -1259,7 +1284,7 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
         return ComposerCheck::Ready;
     }
 
-    // Compact 18..19-col framed composer with valid empty or strict status footer.
+    // Compact 8..19-col framed composer with valid empty or strict status footer.
     if has_bottom_border
         && is_framed_top_border(&lines[above_raw], above_line)
         && let Some(framed) = check_framed_composer_fallback(lines, ansi_lines, &non_empty)
@@ -1287,7 +1312,7 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
         while cur > 0 {
             cur -= 1;
             let trimmed = lines[cur].trim();
-            if is_agy_history_boundary(&lines[cur], trimmed) {
+            if is_agy_history_boundary(&lines[cur], trimmed) || is_flush_history_rule(&lines[cur], trimmed) {
                 break;
             }
             if trimmed.starts_with('>') {
@@ -1322,6 +1347,9 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
                 crossed_non_strict_divider && next_non_empty.is_some_and(|i| is_numbered_menu_item(lines[i].trim()));
             if just_crossed_divider || next_is_divider || next_is_menu_after_divider {
                 continue;
+            }
+            if has_menu_above_indented_rule(lines, cur) {
+                return ComposerCheck::Modal;
             }
             break;
         }
@@ -2524,6 +2552,61 @@ mod tests {
             assert_eq!(Agy.composer_draft(&indented_rule_draft), Some(true), "{indented_rule_draft:?}");
             assert_eq!(Agy.composer_check_ansi(&indented_rule_draft), ComposerCheck::Draft, "{indented_rule_draft:?}");
         }
+
+        // Dual-path consistency: compact 16-col and 8-col framed composers with bottom borders and prior
+        // `> old` history agree across both paths as `(Some(false), Ready)`, while indented rules separated
+        // by a blank line do not bridge history and contiguous indented rules remain `(Some(true), Draft)`.
+        for compact_framed in [
+            l(&["> old", "────────────────", ">", "────────────────", "? for shortcuts"]),
+            l(&[
+                "> old",
+                "────────────────",
+                ">",
+                "────────────────",
+                "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%",
+            ]),
+            l(&["> old", "────────", ">", "────────", "? for shortcuts"]),
+        ] {
+            assert_eq!(
+                (Agy.composer_draft(&compact_framed), Agy.composer_check_ansi(&compact_framed)),
+                (Some(false), ComposerCheck::Ready),
+                "{compact_framed:?}"
+            );
+        }
+
+        for blank_separated_indented_rule in [
+            l(&["> draft line 1", "  ────", "", ">", "? for shortcuts"]),
+            l(&["> draft line 1", "  ────────────────", "", ">", "? for shortcuts"]),
+        ] {
+            assert_eq!(
+                (
+                    Agy.composer_draft(&blank_separated_indented_rule),
+                    Agy.composer_check_ansi(&blank_separated_indented_rule)
+                ),
+                (Some(false), ComposerCheck::Ready),
+                "{blank_separated_indented_rule:?}"
+            );
+        }
+
+        let short_divider_menu = l(&[
+            "1. Model A",
+            "2. Model B",
+            "────────",
+            ">",
+            "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%",
+        ]);
+        assert_eq!(Agy.composer_check_ansi(&short_divider_menu), ComposerCheck::Modal);
+
+        let indented_divider_menu = l(&[
+            "1. Model A",
+            "2. Model B",
+            "",
+            "  ────────",
+            "",
+            ">",
+            "? for shortcuts      auto · Gemini 4 Neon · xhigh · ▇ 84%",
+        ]);
+        assert_eq!(Agy.composer_check_ansi(&indented_divider_menu), ComposerCheck::Modal);
 
         // Long multi-line draft (>10 blank rows after empty `>` before indented draft text + bottom border + footer)
         // must be blocked as Draft in both `composer_draft` and `composer_check_ansi`.
