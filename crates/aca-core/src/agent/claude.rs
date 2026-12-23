@@ -229,6 +229,9 @@ fn settings(aca: &str) -> String {
             list.push(json!({ "type": "command", "command": format!("{q} hook-name"), "timeout": 10 }));
         }
     }
+    if let Some(list) = hooks["SessionStart"][0]["hooks"].as_array_mut() {
+        list.push(json!({ "type": "command", "command": format!("{q} hook-context"), "timeout": 10 }));
+    }
     let take = json!({
         "type": "command", "command": format!("{q} inbox take"), "timeout": 30,
         "asyncRewake": true, "rewakeMessage": "[aca]", "rewakeSummary": BELL_SUMMARY,
@@ -1033,9 +1036,10 @@ mod tests {
         assert!(h["Stop"][0].get("matcher").is_none());
         // Doorbell: on startup report the file to watch; when it changes fetch the mail in the background and exit 2 to wake it
         let start = h["SessionStart"][0]["hooks"].as_array().unwrap();
-        assert_eq!((start.len(), start[1]["command"].as_str()), (3, Some(r#"'/a b/it'\''s/aca' inbox watch"#)));
-        // Name: handed to it on startup and on every prompt
+        assert_eq!((start.len(), start[1]["command"].as_str()), (4, Some(r#"'/a b/it'\''s/aca' inbox watch"#)));
+        // Name: handed to it on startup and on every prompt; backend context: handed at SessionStart
         assert_eq!(start[2]["command"], r#"'/a b/it'\''s/aca' hook-name"#);
+        assert_eq!(start[3]["command"], r#"'/a b/it'\''s/aca' hook-context"#);
         assert_eq!(h["UserPromptSubmit"][0]["hooks"][1]["command"], r#"'/a b/it'\''s/aca' hook-name"#);
         let take = &h["FileChanged"][0]["hooks"][0];
         assert_eq!((take["command"].as_str(), take["asyncRewake"].as_bool()), (Some(r#"'/a b/it'\''s/aca' inbox take"#), Some(true)));

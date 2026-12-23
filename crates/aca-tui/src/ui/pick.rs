@@ -117,7 +117,7 @@ impl App {
     /// sessions or empty groups)
     pub(super) fn pickable(&self, p: usize) -> bool {
         let s = &self.all[self.view[p]];
-        s.sub.is_none() && !s.blank && !s.deck_id.is_empty()
+        s.sub.is_none() && !s.blank && !s.deck_id.is_empty() && !self.tree.heading(s)
     }
 
     /// The range being selected (positions in the visible list): from the start row to the highlighted row. Start not listed = None.
@@ -177,6 +177,7 @@ impl App {
         let s = &self.all[self.view[p]];
         match () {
             _ if self.pickable(p) => None,
+            _ if self.tree.heading(s) => Some(t!("先展开分组", "Expand the group first")),
             _ if s.blank => Some(t!("空分组里没有会话", "the group has no sessions")),
             _ if s.sub.is_some() => Some(t!("只能多选会话", "only sessions can be selected")),
             _ => Some(t!("普通 tmux 会话 · A 接管后才能多选", "can't select an ordinary tmux session · A adopts it")),
@@ -357,14 +358,20 @@ impl App {
         let hangs = hangs(&self.all);
         let mut needed: HashSet<&str> = self.all.iter().filter(|s| open(s)).flat_map(|s| s.ancestors(&hangs)).collect();
         needed.extend(self.all.iter().filter_map(|s| s.sub.as_ref().map(|x| x.parent.as_str())));
-        self.all.iter().filter(|s| {
-            s.stopped_placeholder()
-                && !s.pinned && !s.noted && !s.attached
-                && !needed.contains(s.name.as_str())
-                && times.get(&s.deck_id).is_some_and(|&(at, restored)| {
-                    at > 0 && restored <= at && at <= now && now.saturating_sub(at) >= after
-                })
-        }).map(target_of).collect()
+        self.all
+            .iter()
+            .filter(|s| {
+                s.stopped_placeholder()
+                    && !s.pinned
+                    && !s.noted
+                    && !s.attached
+                    && !needed.contains(s.name.as_str())
+                    && times
+                        .get(&s.deck_id)
+                        .is_some_and(|&(at, restored)| at > 0 && restored <= at && at <= now && now.saturating_sub(at) >= after)
+            })
+            .map(target_of)
+            .collect()
     }
 
     /// m after multi-select: pick a group in fzf, the selected ones move into it together (ones already in it stay)

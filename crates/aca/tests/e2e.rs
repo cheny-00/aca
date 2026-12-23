@@ -625,8 +625,8 @@ fn the_tasks_page_makes_hands_over_finishes_and_deletes_tickets_in_the_real_inte
     ui.keys(&["c"]);
     assert!(sb.until(|| task("1")["state"] == "done"), "{}", ui.screen());
     assert!(sb.until(|| ui.screen().contains("✓ 告警规则上测试集群  #1") && ui.screen().contains("任务 1   会话 ")), "{}", ui.screen());
-    // The session's row on the sessions page says which ticket it finished (it was never started: listed among the recent)
-    ui.keys(&["Tab", "w"]);
+    // Include recently stopped sessions. The held worker has no visits to list under w.
+    ui.keys(&["Tab", "C-w"]);
     assert!(sb.until(|| ui.screen().contains("fix-alert  ✓ #1")), "{}", ui.screen());
     ui.keys(&["Tab", "Tab"]);
     // d asks; y deletes the one under the cursor (#2: the first not done)
@@ -911,6 +911,12 @@ fn output_folded_summaries_reopen_only_the_original_passage() {
     let later = format!("{original}\n{}", r#"{"type":"user","message":{"content":"next turn"}}"#);
     write(&log, &later);
     assert!(!sb.aca(&["output", &id, "--turns", "1", "--fold-summaries"]).contains("--summary "));
+    for selector in [&["--first", "1", "--fold-summaries"], &["--turns", "1..1", "--fold-summaries"]] {
+        let part = sb.aca(&["output", &id, selector[0], selector[1], selector[2]]);
+        assert!(part.contains(keys[0]) && part.contains(keys[1]) && !part.contains("next turn"), "{part}");
+    }
+    let recent = sb.aca(&["output", &id, "--recent"]);
+    assert!(recent.contains(keys[0]) && !recent.contains("first body") && recent.contains("next turn"), "{recent}");
     assert_eq!(sb.aca(&["output", &id, "--summary", keys[0]]), "older\nfirst body");
     write(&log, &later.replace("first body", "rewritten body"));
     assert!(!sb.run(&["output", &id, "--summary", keys[0]]).status.success());
@@ -972,6 +978,20 @@ fn output_turns_and_file_read_the_conversation_the_hook_pointed_at() {
     let all = sb.aca(&["output", &id, "--turns", "5"]);
     assert!(all.lines().nth(1) == Some("全部 2 轮") && all.contains("登录页 500 了") && all.contains("是 session 过期"), "{all}");
 
+    assert_eq!(sb.aca(&["output", &id, "--recent"]), all);
+    let first = sb.aca(&["output", &id, "--first", "1"]);
+    assert!(first.contains("登录页 500") && !first.contains("迁移跑完了"), "{first}");
+    let second = sb.aca(&["output", &id, "--turns", "2..2"]);
+    assert!(second.contains("迁移跑完了") && !second.contains("登录页 500"), "{second}");
+    let hit = sb.aca(&["output", &id, "--search", "SESSION 过期"]);
+    assert!(hit.contains("第 1 轮") && hit.contains("是 session 过期") && !hit.contains("迁移跑完了"), "{hit}");
+    assert!(sb.aca(&["output", &id, "--search", "--file"]).contains("没有匹配"));
+    assert!(!sb.home.join("state/ui/handoff").exists());
+    for range in ["2..1", "1..3", "0..1", "..", "1..", "1..2..3"] {
+        assert!(!sb.run(&["output", &id, "--turns", range]).status.success(), "{range}");
+    }
+    assert!(!sb.run(&["output", &id, "--first", "1", "--files"]).status.success());
+
     let file = sb.aca(&["output", &id, "--file"]);
     let at = file.lines().nth(1).and_then(|l| l.strip_prefix("文字版:")).and_then(|l| l.split('(').next()).unwrap();
     assert!(at.ends_with("/handoff/c9.md"), "{file}");
@@ -1017,7 +1037,9 @@ fn agy_references_offer_turns_and_file_read_from_its_full_record() {
     assert!(child.wait().unwrap().success());
 
     let out = sb.aca(&["ref", &id]);
-    assert!(out.contains(&format!("看它:aca output {id} --turns 5(整段:--file)")), "{out}");
+    assert_eq!(out, format!("[aca:{id} 修登录] (aca output '{id}' --recent)"));
+    let paths = sb.aca(&["output", &id, "--files"]);
+    assert!(paths.contains("/r/login.rs") && !paths.contains("登录页 500") && !paths.contains(&long), "{paths}");
     let one = sb.aca(&["output", &id, "--turns", "1"]);
     let mut it = one.lines();
     assert!(it.next().unwrap().starts_with(&format!("{id}「修登录」· Antigravity")), "{one}");
@@ -2987,6 +3009,7 @@ fn the_core_plugin_lets_an_agent_dispatch_a_worker_message_it_and_only_manage_it
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(tools.len(), 7, "{tools:?}");
+    assert!(!tools.iter().any(|t| t.ends_with("__read_ref") || t.ends_with("__find_sessions")));
     assert!(tools.contains(&"aca-core__dispatch".to_string()) && tools.contains(&"aca-core__interrupt".to_string()));
     let mut call = |id: u64, name: &str, args: Value| -> (bool, String) {
         let r = ask(id, "tools/call", serde_json::json!({ "name": name, "arguments": args }));
@@ -3016,6 +3039,93 @@ fn the_core_plugin_lets_an_agent_dispatch_a_worker_message_it_and_only_manage_it
     assert!(inbox.contains("[定时 ") && inbox.contains("回来看看 CI"), "{inbox}");
     drop(stdin);
     let _ = child.wait();
+}
+
+#[test]
+fn standalone_refs_mcp_uses_scoped_cli_without_the_core_plugin() {
+    use serde_json::json;
+    let Some(sb) = Sandbox::new("refs-stdio") else { return };
+    let lead = sb.aca(&["new", "fake", &sb.proj(), "--hold", "-g", "public"]);
+    let w = sb.aca(&["new", "fake", &sb.proj(), "-g", "work", "-t", "读登录"]);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/aca-refs");
+    let server = |id: &str, lang: &str| {
+        GwConn::start(
+            sb.command("python3")
+                .arg("-I")
+                .arg(dir.join("server.py"))
+                .env("ACA_BIN", env!("CARGO_BIN_EXE_aca"))
+                .env("ACA_HOME", &sb.home)
+                .env("ACA_TMUX_SOCKET", &sb.socket)
+                .env("ACA_LANG", lang)
+                .env("ACA_SESSION_ID", id),
+        )
+    };
+    let mut client = server(&lead, "zh");
+    assert_eq!(client.tools(), ["find_sessions", "read_ref"]);
+    let list = client.ask(3, "tools/list", json!({}));
+    assert!(list["result"]["tools"][0]["description"].as_str().unwrap().contains("关键词"));
+    let mut call = |id: u64, name: &str, args: Value| {
+        let r = client.ask(id, "tools/call", json!({"name": name, "arguments": args}));
+        let result = &r["result"];
+        (result["isError"].as_bool().unwrap(), result["content"][0]["text"].as_str().unwrap().trim().to_owned())
+    };
+    // Discovery only returns identifiers and basic metadata. Reading requires a separate, scoped call.
+    sb.finish_turn(&w, &sb.pane(&w), "只给接手方", "测试已跑完");
+    let (err, found) = call(9, "find_sessions", json!({"query": "读登录"}));
+    assert!(!err, "{found}");
+    let rows: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(rows[0]["id"], w);
+    assert_eq!(rows[0].as_object().unwrap().len(), 5);
+    assert!(!found.contains("测试已跑完") && !found.contains("只给接手方"));
+    let (err, reply) = call(10, "read_ref", json!({"id": w}));
+    assert!(!err && reply.contains("测试已跑完") && reply.contains("仅有最后回复"), "{reply}");
+    let (err, reply) = call(11, "read_ref", json!({"id": w, "last": true}));
+    assert!(!err && reply == "测试已跑完", "{reply}");
+    let (err, detail) = call(12, "read_ref", json!({"id": w, "first": 1, "files": true}));
+    assert!(err && detail.contains("读取方式"), "{detail}");
+    // A verified conversation can be read by turn without starting the session or exporting a file.
+    let record = sb.home.join("user-home/.claude/projects/test/ref-conv.jsonl");
+    let lines = [
+        json!({"type":"user","sessionId":"ref-conv","cwd": sb.proj(),"message":{"content":"最初需求"}}),
+        json!({"type":"assistant","message":{"content":"第一条回复"}}),
+        json!({"type":"user","message":{"content":"继续修复"}}),
+        json!({"type":"assistant","message":{"content":"登录页修好了"}}),
+    ];
+    write(&record, &lines.map(|line| line.to_string()).join("\n"));
+    let start = json!({"hook_event_name":"SessionStart","session_id":"ref-conv","transcript_path":record});
+    sb.hook(&w, &sb.pane(&w), &start.to_string());
+    let (err, hit) = call(13, "read_ref", json!({"id": w, "search":"登录页"}));
+    assert!(!err && hit.contains("第 2 轮") && !hit.contains("最初需求"), "{hit}");
+    let (err, first) = call(14, "read_ref", json!({"id": w, "turns":"1..1"}));
+    assert!(!err && first.contains("最初需求") && !first.contains("登录页修好了"), "{first}");
+    let (err, hit) = call(15, "read_ref", json!({"id": w, "search":"--file"}));
+    assert!(!err && hit.contains("没有匹配") && !sb.home.join("state/ui/handoff").exists(), "{hit}");
+    assert!(call(16, "read_ref", json!({"id": w, "first": true})).0);
+    assert!(call(17, "read_ref", json!({"id": w, "file": true})).0);
+    assert!(call(18, "find_sessions", json!({"query": "--full"})).0);
+    assert_eq!(call(19, "find_sessions", json!({"query":"读登录", "group":"public"})), (false, "[]".into()));
+    sb.aca(&["group", "visibility", "work", "private"]);
+    assert_eq!(call(20, "find_sessions", json!({"query":"读登录"})), (false, "[]".into()));
+    assert!(call(21, "read_ref", json!({"id": w})).0);
+    client.close();
+
+    let mut unscoped = server("", "en");
+    let request = json!({"name":"read_ref", "arguments":{"id":w}, "_meta":{"dev.aca/session":w}});
+    let denied = unscoped.ask(2, "tools/call", request);
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("Set the caller"));
+    unscoped.close();
+
+    // The optional launcher supplies language and caller identity without installing aca.core.
+    sb.aca(&["plugin", "link", dir.to_str().unwrap()]);
+    let mut linked = GwConn::start(sb.cmd().args(["plugin", "mcp", "aca.refs"]).env("ACA_SESSION_ID", &w).env("ACA_LANG", "en"));
+    let list = linked.ask(2, "tools/list", json!({}));
+    assert!(list["result"]["tools"][0]["description"].as_str().unwrap().starts_with("Find visible"));
+    let r = linked.ask(3, "tools/call", json!({"name":"read_ref", "arguments":{"id":w,"first":1}}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("turns 1..1 of 2") && text.contains("最初需求"), "{text}");
+    linked.close();
 }
 
 #[test]
@@ -5084,9 +5194,7 @@ fn typed_in_a_terminal_outside_tmux_aca_next_goes_in() {
 }
 
 /// The key aca binds for putting a session's reference where you type (`[keys] ref`, the prefix key then b by default, `aca ui --ref`),
-/// really pressed inside a session, pops the list up on that client; ⏎ on a session pastes its reference (the two lines `B`
-/// copies) into the pane the key was pressed in, without Enter, and the list closes. The key changes and goes away like the
-/// next key
+/// opens a picker on that client. Enter pastes the same line as c → b without submitting and closes the picker.
 #[test]
 fn the_ref_key_pops_up_the_list_and_puts_the_picked_reference_where_you_were_typing() {
     let Some(sb) = Sandbox::new("ref") else { return };
@@ -5126,8 +5234,7 @@ fn the_ref_key_pops_up_the_list_and_puts_the_picked_reference_where_you_were_typ
     out(&["send-keys", "Enter"]);
     out(&["send-keys", "Enter"]);
     let typed = || sb.tmux(&["capture-pane", "-p", "-t", &here_pane]);
-    assert!(sb.until(|| typed().contains(&format!("给它传话:aca msg {there} \"…\""))), "引用没插进来:\n{}", typed());
-    assert!(typed().contains(&format!("aca 会话 {there}「对面」(Claude,")), "{}", typed());
+    assert!(sb.until(|| typed().contains(&format!("[aca:{there} 对面] (aca output '{there}' --recent)"))), "引用没插进来:\n{}", typed());
     assert!(sb.until(|| !seen().contains(&caps("⏎ 插入"))), "列表没关:\n{}", seen());
     out(&["kill-server"]);
 
@@ -5151,6 +5258,8 @@ fn the_ref_key_pops_up_the_list_and_puts_the_picked_reference_where_you_were_typ
 #[test]
 fn the_ref_key_in_the_list_puts_the_picked_reference_into_the_highlighted_session() {
     let Some(sb) = Sandbox::new("ref-list") else { return };
+    // The default reference stays portable regardless of plugin configuration.
+    sb.aca(&["plugin", "install", "aca.core"]);
     let new = |t: &str| {
         let id = sb.aca(&["new", "fake", &sb.proj(), "-t", t]);
         let pane = sb.pane(&id);
@@ -5188,8 +5297,9 @@ fn the_ref_key_in_the_list_puts_the_picked_reference_into_the_highlighted_sessio
     assert!(sb.until(|| ui().contains("插入到「写这里」")), "{}", ui());
     keys(&["/", "被引用", "Enter", "Enter"]);
     let typed = || sb.tmux(&["capture-pane", "-p", "-t", &into]);
-    assert!(sb.until(|| typed().contains(&format!("aca 会话 {there}「被引用」"))), "引用没插进来:\n{}", typed());
+    assert!(sb.until(|| typed().contains(&format!("[aca:{there} 被引用]"))), "引用没插进来:\n{}", typed());
     assert!(sb.until(|| ui().contains("已插入「被引用」的引用")), "{}", ui());
+    assert!(typed().contains(&format!("aca output '{there}' --recent")), "{}", typed());
 }
 
 /// Entering a session from the UI passes first through the one just left (so ^` gets back to it once inside): tmux records the
@@ -8391,19 +8501,54 @@ fn panes_start_in_their_own_directory_after_the_one_the_tmux_server_was_started_
     assert_eq!(here, std::fs::canonicalize(&dir).unwrap().to_string_lossy(), "{}", sb.tmux(&["display-message", "-p", "-t", &pane, "#{pane_start_path}"]));
 }
 
-/// `aca ref`: the two lines the interface's c → b pastes (who it is and where; how to read it and message it), for Rex's
-/// 「引用会话」 (quote a session) action; a key that finds no session is an error
 #[test]
-fn ref_prints_the_two_lines_quoting_a_session() {
-    let Some(sb) = Sandbox::new("ref") else { return };
+fn handoff_from_history_to_another_harness_sends_one_live_reference_and_keeps_the_source_stopped() {
+    let Some(sb) = Sandbox::new("ref-success") else { return };
+    sb.aca(&["plugin", "install", "aca.core"]);
+    let cfg = sb.home.join("config/config.toml");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    write(&cfg, &format!("{base}\n[tools.fcx]\nkind='codex'\ncmd=['/bin/sh',{:?}]\n", sb.home.join("agent.sh")));
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-g", "auth", "-t", "修登录"]);
+    sb.aca(&["history", "add", &id]);
+    assert_eq!(sb.aca(&["ref", &id, "--short"]), format!("[aca:{id} 修登录]"));
+    let h = sb.json(&["handoff", &id, "--to", "fcx", "--also", "验证超时", "--wait", "12", "--json"]);
+    assert_eq!(h["sent"], true, "{h}");
+    let child = h["id"].as_str().unwrap();
+    let show = sb.json(&["show", child, "--json"]);
+    assert_eq!(show["group"], "auth");
+    assert_eq!(show["dir"], sb.json(&["show", &id, "--json"])["dir"]);
+    let pane = sb.pane(child);
+    let text = sb.tmux(&["capture-pane", "-p", "-t", &pane]);
+    assert!(text.contains("验证超时") && text.contains(&format!("aca output '{id}' --recent")), "{text}");
+    assert!(!text.contains("read_ref") && !text.contains(".jsonl"), "{text}");
+    assert_eq!(text.matches(&format!("[aca:{id} 修登录]")).count(), 1, "{text}");
+    assert_eq!(sb.json(&["history", "ls", "--json"])[0]["id"], id);
+    assert!(!sb.home.join("state/ui/handoff").exists());
+}
+
+#[test]
+fn handoff_without_a_record_saves_a_reference_and_the_goal_on_timeout() {
+    let Some(sb) = Sandbox::new("ref-handoff") else { return };
+    let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "修登录"]);
+    let notes = sb.home.join("state/ui/notes");
+    write(&notes, &serde_json::json!({id.clone(): "保留旧接口"}).to_string());
+    let h = sb.json(&["handoff", &id, "--to", "fake", "--also", "补并发测试", "--wait", "0", "--json"]);
+    assert_eq!(h["sent"], false, "{h}");
+    let child = h["id"].as_str().unwrap();
+    assert_ne!(child, id);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&notes).unwrap()).unwrap();
+    let text = saved[child].as_str().unwrap();
+    assert!(text.contains(&format!("[aca:{id} 修登录]")) && text.contains("保留旧接口") && text.ends_with("补并发测试"), "{text}");
+    assert!(saved.get(&id).is_none() && !sb.home.join("state/ui/handoff").exists());
+}
+
+#[test]
+fn ref_prints_a_single_reference_with_an_optional_cli_hint() {
+    let Some(sb) = Sandbox::new("ref-line") else { return };
     let id = sb.aca(&["new", "fake", &sb.proj(), "-t", "修登录"]);
     let out = sb.aca(&["ref", &id]);
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 2, "{out}");
-    assert!(lines[0].starts_with(&format!("aca 会话 {id}「修登录」(")), "{out}");
-    assert!(lines[0].ends_with(&format!("{})", sb.proj().rsplit('/').next().unwrap())), "{out}");
-    assert!(lines[1].starts_with(&format!("看它:aca output {id} --turns 5(整段:--file)")), "{out}");
-    assert!(lines[1].contains(&format!("给它传话:aca msg {id} \"…\"")), "{out}");
+    assert_eq!(out, format!("[aca:{id} 修登录] (aca output '{id}' --recent)"));
+    assert_eq!(sb.aca(&["ref", &id, "--short"]), format!("[aca:{id} 修登录]"));
     // By title too, as every command takes a session
     assert_eq!(sb.aca(&["ref", "修登录"]), out);
     let o = sb.run(&["ref", "nope-nope"]);
@@ -9365,6 +9510,25 @@ fn v03_tmux_command(sb: &Sandbox, script: &str) -> Command {
     let mut cmd = sb.cmd();
     cmd.env("REAL_TMUX", tmux).env("PATH", format!("{}:{}", sb.home.join("shim").display(), sb.path()));
     cmd
+}
+
+#[test]
+fn no_current_target_is_empty_only_on_a_verified_empty_tmux_server() {
+    let Some(sb) = Sandbox::new("tmux-target") else { return };
+    sb.tmux(&["start-server", ";", "set-option", "-g", "exit-empty", "off"]);
+    assert_eq!(sb.tmux(&["show-options", "-gv", "exit-empty"]), "off");
+    let id = sb.aca(&["new", "fake", &sb.proj()]);
+    let pane = sb.pane(&id);
+    let script = r#"
+case " $* " in
+  *" list-panes "*) echo 'no current target' >&2; exit 1 ;;
+  *" list-sessions "*) if [ "$DENY" = 1 ]; then echo 'permission denied' >&2; exit 1; fi ;;
+esac"#;
+    for deny in ["0", "1"] {
+        let out = v03_tmux_command(&sb, script).env("DENY", deny).args(["rm", &id]).output().unwrap();
+        assert!(!out.status.success(), "removed a session without confirming the server was empty");
+        assert_eq!(sb.pane(&id), pane);
+    }
 }
 
 fn v03_choice(sb: &Sandbox, id: &str, pane: &str) {
@@ -10710,7 +10874,8 @@ fn v03_ui_ctl_rejects_invalid_commands_and_unavailable_hosts() {
     let refresh = ["ui", "ctl", "refresh"];
     fail(sb.run(&refresh), "当前宿主不支持");
     fail(sb.cmd().env("TMUX", "test").args(refresh).output().unwrap(), "当前宿主不支持");
-    fail(sb.cmd().env("ACA_BACKEND", "rex").args(refresh).output().unwrap(), "当前宿主不支持");
+    // Both Rex and Tern expose a control endpoint. This sandbox has no resident listening on it.
+    fail(sb.cmd().env("ACA_BACKEND", "rex").args(refresh).output().unwrap(), "无法连接当前窗口的常驻界面");
     fail(sb.cmd().env("ACA_BACKEND", "tern").env("ACA_LANG", "en").args(refresh).output().unwrap(), "can't connect");
     assert!(!sb.home.join("state").exists());
     assert!(sb.aca(&["ui", "ctl", "--help"]).contains("ui ctl select-session <id> [--json]"));
@@ -16460,29 +16625,32 @@ fn delayed_retries_pin_the_backend_and_drop_the_instance_token() {
         assert!(!child_env.contains(cleared), "leaked {cleared} into delayed retry child: {child_env}");
     }
 
-    // 3. No cross-backend delivery: when target is not live in the current backend, keep upstream `NOT_RUNNING`.
+    // 3. Cross-backend routing via LiveLoc (PR #35): a caller on `rex` delivers to a verified live tmux target,
+    //    while a target recorded on an unavailable `rex` backend fails closed and stays pending.
     let from_rex = sb
         .cmd()
-        .args(["msg", &agy, "NO-CROSS-BACKEND-FROM-REX"])
+        .args(["msg", &agy, "CROSS-BACKEND-FROM-REX"])
         .env("ACA_BACKEND", "rex")
         .output()
         .unwrap();
     assert!(from_rex.status.success(), "{}", String::from_utf8_lossy(&from_rex.stderr));
     assert!(
-        String::from_utf8_lossy(&from_rex.stdout).contains("它未运行:启动后再送达"),
-        "expected NOT_RUNNING when current backend is rex: {}",
+        sb.until(|| std::fs::read_to_string(&agy_typed).is_ok_and(|t| t.contains("CROSS-BACKEND-FROM-REX"))),
+        "expected cross-backend LiveLoc delivery from rex to live tmux agy: {}",
         String::from_utf8_lossy(&from_rex.stdout)
     );
-    assert!(!std::fs::read_to_string(&agy_typed).unwrap().contains("NO-CROSS-BACKEND-FROM-REX"));
-    assert_eq!(sb.json(&["inbox", &agy, "--json"])[1]["stage"], "pending");
+    assert_ne!(sb.json(&["inbox", &agy, "--json"])[1]["stage"], "pending");
 
     let rex_only = sb.aca(&["new", "mockagy", &sb.proj(), "--hold", "-t", "rex-recorded-only"]);
     write(
         &sb.run_path(&rex_only),
         r#"{"started":1700000000,"status":"idle","backend":{"kind":"rex","pane":"rex-block-1"}}"#,
     );
-    let to_rex = sb.aca(&["msg", &rex_only, "NO-CROSS-BACKEND-TO-REX"]);
-    assert!(to_rex.contains("它未运行:启动后再送达"), "expected NOT_RUNNING for target recorded on rex: {to_rex}");
+    let to_rex = sb.aca(&["msg", &rex_only, "FAIL-CLOSED-TO-UNAVAILABLE-REX"]);
+    assert!(
+        to_rex.contains("无法送达"),
+        "expected fail-closed delivery error when recorded rex backend is unavailable: {to_rex}"
+    );
     assert_eq!(sb.json(&["inbox", &rex_only, "--json"])[0]["stage"], "pending");
 }
 

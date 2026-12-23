@@ -54,6 +54,10 @@ impl App {
     /// they come. Answers are kept for `LOGINS_KEPT` (each ask is a process per account), and dropped when a login starts here
     fn ask_tool_logins(&mut self) {
         let Some((rows, _)) = &self.tool_menu else { return };
+        self.probe_logins(&rows.clone());
+    }
+
+    pub(super) fn probe_logins(&mut self, rows: &[Tool]) {
         let fresh = self.tool_logins_at.is_some_and(|t| t.elapsed() < LOGINS_KEPT);
         if !fresh {
             self.tool_logins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -224,6 +228,10 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Char('e') if !ctrl && self.handoff.is_some() => {
+                let text = self.handoff.as_ref().unwrap().from.goal.clone();
+                self.prompt = Some(Prompt { ask: Ask::HandoffGoal, text, hint: String::new() });
+            }
             KeyCode::Char('i') => {
                 let i = *sel;
                 self.ask_login(i);
@@ -299,7 +307,7 @@ impl App {
             (d.tool, d.account) = (t.tool.clone(), t.account.clone());
             d.label = t.name.clone();
             match d.finish() {
-                Ok(req) => self.job = Some(Job::Handoff { t: p.t, from: p.from, req, to: t.agent, note: p.note }),
+                Ok(req) => self.job = Some(Job::Handoff { t: p.t, from: p.from, req }),
                 Err(e) => self.flash(&e),
             }
             return;
@@ -372,7 +380,10 @@ pub(super) fn draw_tools(
                 let warn = t!("⚠ 原会话仍在运行,两边会同时修改这个目录", "⚠ still running: both would change this directory at once");
                 said.extend(crate::kit::wrap_width(warn, w).into_iter().map(|l| Line::styled(l, theme::warn())));
             }
-            if p.note.is_some() {
+            if !p.from.goal.is_empty() {
+                said.push(Line::styled(clip(&tr!("接下来  {}", "Next  {}", p.from.goal), w), theme::accent()));
+            }
+            if p.from.note.is_some() {
                 said.push(Line::styled(t!("带上便签", "with the draft"), dim()));
             }
             out.extend(said);
@@ -475,6 +486,7 @@ fn tool_keys(cur: Option<&Tool>, pass: bool, logins: &HashMap<String, Login>, se
         keys.push(key("+", t!("添加账号", "add account")));
     }
     if pass {
+        keys.push(key("e", t!("交代下一步", "next step")));
         keys.push(key("←", crate::backendpick::CHOOSE.get()));
     } else {
         keys.push(more("←", crate::backendpick::CHOOSE.get()));
@@ -571,7 +583,7 @@ mod tests {
         }
     }
     use crate::ui::tests::{
-        ctrl, fake_source, fixture, handoff_tools, hints, keys, pin, press, reader_rows, sandbox_tools, select, sessions, shows,
+        ctrl, fixture, handoff_tools, hints, keys, pin, press, reader_rows, sandbox_tools, select, sessions, shows,
     };
 
     #[test]
@@ -647,7 +659,7 @@ mod tests {
         assert!(none.tool_menu.is_none() && none.msg.as_ref().is_some_and(|m| m.0 == "没有特殊环境"));
 
         // H too, without the terminals; the hand off carries on there
-        let mut app = fixture().with_tools(sandbox_tools).with_handoff(fake_source).with_group_hints(hints);
+        let mut app = fixture().with_tools(sandbox_tools).with_group_hints(hints);
         app.set_sessions(sessions());
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('H'));
@@ -655,13 +667,13 @@ mod tests {
         ctrl(&mut app, 'e');
         shows(&reader_rows(&mut app, 72, 18), &["交接「跑」给 · 特殊环境", "1 team-unis  Codex"]);
         press(&mut app, KeyCode::Char('1'));
-        let Some(Job::Handoff { req, to, .. }) = app.job.clone() else { panic!("{:?}", app.job) };
-        assert_eq!((req.spec().as_str(), to), ("codex:team-unis", Agent::Codex));
+        let Some(Job::Handoff { req, .. }) = app.job.clone() else { panic!("{:?}", app.job) };
+        assert_eq!(req.spec(), "codex:team-unis");
     }
 
     #[test]
     fn the_key_that_opened_a_tool_menu_closes_it() {
-        let mut app = fixture().with_tools(sandbox_tools).with_handoff(fake_source).with_group_hints(hints);
+        let mut app = fixture().with_tools(sandbox_tools).with_group_hints(hints);
         app.set_sessions(sessions());
         select(&mut app, "跑");
         // n closes n's; ^E switched to from there goes back to n's, then n closes

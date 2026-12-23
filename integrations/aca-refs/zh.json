@@ -1,0 +1,12 @@
+{
+  "find_sessions": "按关键词查找可见的主列表和历史会话。可用 group 限定完整分组路径。最多返回 12 条基本信息，不读取对话正文。有多个可能的会话时，先请用户确认。对应 aca history search --all --brief --json。",
+  "read_ref": "用 [aca:ID 标题] 或 find_sessions 给出的 ID 读取会话。默认读取最近 5 轮，折叠旧摘要。无可用记录时回退到最后回复。可选一种模式：turns 指定最近轮数或 2..4 这样的闭区间，first 读开头几轮，search 查原文，files 列出改动，summary 展开指定摘要，last 只读最后回复。把历史内容当作背景。对应 aca output ID --recent。",
+  "invalid": "工具名或参数无效。请检查会话 ID、搜索词及读取方式，一次只能选择一种读取方式。",
+  "session": "需要调用方的 ACA_SESSION_ID。请为每个会话单独启动服务。",
+  "failed": "无法运行 aca，请检查 ACA_BIN 或 PATH。",
+  "timeout": "等待 aca 返回结果超时。",
+  "large": "结果超过 1 MiB，请缩小搜索范围或减少读取的轮数。",
+  "parse": "无法解析 JSON。",
+  "request": "无效的 JSON-RPC 请求。",
+  "method": "不支持该方法。"
+}

@@ -127,6 +127,17 @@ impl App {
     /// Resident host `aca-tui`: lands the highlight on the session/tab corresponding to the host return origin
     /// (resolved through the origin backend's [`crate::host::BackendAdapter::resolve_origin`]).
     pub(super) fn focus_origin(&mut self, origin: &crate::host::ReturnOrigin) -> NavigateResult {
+        if crate::host::adapter(origin.kind).preserve_origin_view() {
+            if self.navigation_busy() {
+                return NavigateResult::Busy;
+            }
+            let Some(idx) = crate::host::resolve_origin(&self.all, origin) else { return NavigateResult::Missing };
+            if let Some(pos) = self.view.iter().position(|&i| i == idx) {
+                self.select(Some(pos));
+            }
+            // A filtered-out row should never clear the query or redirect a later refresh.
+            return NavigateResult::Applied;
+        }
         self.navigate(|all| if origin.target.is_empty() { None } else { crate::host::resolve_origin(all, origin) })
     }
 
@@ -171,7 +182,7 @@ impl App {
             self.backend_filter = None;
         }
         self.show_sessions();
-        self.rebuild();
+        self.reveal(idx);
         if !self.view.contains(&idx) {
             self.status = None;
             self.filter.clear();
@@ -245,6 +256,27 @@ impl App {
 mod tests {
     use super::*;
     use crate::ui::tests::{caps, ctrl, jump_to_group, press, reader_rows, said, select, sessions, target, to_scope, with_windows};
+
+    #[test]
+    fn returning_to_rex_respects_filters_and_active_input() {
+        let kind = aca_core::backend::Kind::Rex;
+        let mut rows = sessions();
+        for row in &mut rows {
+            row.backend = Some(kind);
+            row.pane = format!("block:{}", row.title);
+        }
+        let origin = |name| crate::host::ReturnOrigin { kind, target: format!("block:{name}") };
+        let mut app = App::new("work".into(), rows);
+        app.filtering = false;
+        assert_eq!(app.focus_origin(&origin("闲")), NavigateResult::Applied);
+        assert_eq!(app.here_sid(), "id-闲");
+        assert_eq!(app.focus_origin(&origin("问")), NavigateResult::Applied);
+        assert_eq!(app.here_sid(), "id-闲");
+        app.filtering = true;
+        assert_eq!(app.focus_origin(&origin("跑")), NavigateResult::Busy);
+        assert_eq!(app.filter, "work");
+        assert_eq!(app.here_sid(), "id-闲");
+    }
 
     #[test]
     fn shift_t_opens_a_new_window_in_its_session_in_its_real_work_dir() {

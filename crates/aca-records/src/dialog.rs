@@ -2,9 +2,8 @@
 //! changed, extracted from a conversation record that easily runs to tens of MB (mostly tool output).
 //!
 //! `aca output <id> --turns N` prints the last N turns; `aca output <id> --file` writes all of it to
-//! `~/.local/state/aca/ui/handoff/<conversation id>.md` (ones older than 30 days are deleted along the way), the same file the
-//! interface's `H` hands a new session. Both start with one line on where the session is now (state, agent, directory,
-//! branch), so the reference `B` copies carries nothing that goes stale.
+//! `~/.local/state/aca/ui/handoff/<conversation id>.md` (ones older than 30 days are deleted along the way).
+//! The reference stays small. Status, branch and selected passages are read on demand.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -104,7 +103,7 @@ fn parse_dialog(log: &Path, agent: Agent, scan_subagents: bool) -> Result<Dialog
     if agent == Agent::Codex {
         each_line(log, |v| codex_line(v, &mut d))?;
     } else if agent == Agent::Agy {
-        agy_dialog(log, &mut d)?;
+        agy_dialog(log, &mut d, scan_subagents)?;
     } else {
         let mut agents = HashMap::new();
         each_line(log, |v| claude_line(v, &mut d, &mut agents))?;
@@ -136,16 +135,22 @@ fn parse_dialog(log: &Path, agent: Agent, scan_subagents: bool) -> Result<Dialog
 }
 
 fn each_line(p: &Path, mut f: impl FnMut(&Value)) -> Result<(), String> {
-    scan_lines(p, false, |v| {
+    scan_lines(open_log(p)?, false, |v| {
         f(v);
         ControlFlow::Continue(())
     })
     .map(drop)
 }
 
-fn scan_lines(p: &Path, strict: bool, mut f: impl FnMut(&Value) -> ControlFlow<()>) -> Result<ControlFlow<()>, String> {
-    let read_error = |e| tr!("无法读取对话记录({e})", "can't read the conversation record ({e})");
-    let file = std::fs::File::open(p).map_err(read_error)?;
+fn read_error(e: std::io::Error) -> String {
+    tr!("无法读取对话记录({e})", "can't read the conversation record ({e})")
+}
+
+fn open_log(p: &Path) -> Result<std::fs::File, String> {
+    std::fs::File::open(p).map_err(read_error)
+}
+
+fn scan_lines(file: std::fs::File, strict: bool, mut f: impl FnMut(&Value) -> ControlFlow<()>) -> Result<ControlFlow<()>, String> {
     for line in BufReader::new(file).split(b'\n') {
         let line = match line {
             Ok(line) => line,
@@ -174,13 +179,23 @@ pub(crate) struct Turn {
 }
 
 /// Keep one turn and one decoded line. Never follow subagent logs for history.
-pub(crate) fn stream_turns(log: &Path, agent: Agent, mut on_turn: impl FnMut(&Turn) -> ControlFlow<()>) -> Result<(), String> {
+pub(crate) fn stream_turns(log: &Path, agent: Agent, on_turn: impl FnMut(&Turn) -> ControlFlow<()>) -> Result<(), String> {
+    stream_open_turns(log, open_log(log)?, agent, on_turn)
+}
+
+/// Parse the very handle checked by a deferred history lookup.
+pub(crate) fn stream_open_turns(
+    log: &Path,
+    file: std::fs::File,
+    agent: Agent,
+    mut on_turn: impl FnMut(&Turn) -> ControlFlow<()>,
+) -> Result<(), String> {
     let mut agents = HashMap::new();
     let mut agy = AgyRead::new(log);
     let mut line = Dialog::default();
     let mut turn = Turn::default();
     let mut last_user = false;
-    let flow = scan_lines(log, true, |v| {
+    let flow = scan_lines(file, true, |v| {
         match agent {
             Agent::Claude => claude_line(v, &mut line, &mut agents),
             Agent::Codex => codex_line(v, &mut line),
@@ -393,9 +408,12 @@ impl AgyRead {
 }
 
 /// Also collect edits in the subagents' records under the same brain directory.
-fn agy_dialog(log: &Path, d: &mut Dialog) -> Result<(), String> {
+fn agy_dialog(log: &Path, d: &mut Dialog, scan_subagents: bool) -> Result<(), String> {
     let mut st = AgyRead::new(log);
     each_line(log, |v| agy_line(v, d, &mut st))?;
+    if !scan_subagents {
+        return Ok(());
+    }
     let Some(brain) = log.ancestors().nth(4).and_then(|b| b.canonicalize().ok()) else { return Ok(()) };
     for sub in st.subs.keys().filter(|s| is_plain_name(s)) {
         let dir = brain.join(sub);
@@ -497,6 +515,11 @@ pub fn render(title: &str, log: &Path, agent: Agent, d: &Dialog, now: i64, off: 
     for s in &d.said {
         passage(&mut o, s, agent, off, &s.text);
     }
+    render_files(&mut o, agent, d, off);
+    o
+}
+
+fn render_files(o: &mut String, agent: Agent, d: &Dialog, off: i64) {
     o.push_str(t!("\n=== 它改过的文件 ===\n\n", "\n=== Files it changed ===\n\n"));
     o.push_str(t!(
         "按最后一次改的时间排,最近的在最后。只有记录里写明了的:",
@@ -513,7 +536,6 @@ pub fn render(title: &str, log: &Path, agent: Agent, d: &Dialog, now: i64, off: 
     for f in &d.files {
         let _ = writeln!(o, "- {} {}{}", stamp(f.at, off), f.path, if f.gone { t!("(删了)", " (deleted)") } else { "" });
     }
-    o
 }
 
 /// One passage of the text version: "=== who · MM-DD HH:MM ===", a blank line, what was said
@@ -548,10 +570,7 @@ fn last_turns(d: &Dialog, n: usize) -> (usize, usize) {
     (if n >= total { 0 } else { starts[total - n] }, total)
 }
 
-/// Render a 1-based inclusive turn window (`start..=end`) from a parsed [`Dialog`].
-/// Returns `(rendered_passages, total_turns)` and rejects empty or out-of-range windows.
-pub fn render_turn_range(d: &Dialog, agent: Agent, start: usize, end: usize, off: i64) -> Result<(String, usize), String> {
-    let starts = turn_starts(d);
+fn turn_bounds(d: &Dialog, starts: &[usize], start: usize, end: usize) -> Result<(usize, usize), String> {
     let total = starts.len();
     if total == 0 {
         return Err(t!("对话记录中没有可选择的轮次", "no selectable turns in the conversation record").into());
@@ -562,8 +581,15 @@ pub fn render_turn_range(d: &Dialog, agent: Agent, start: usize, end: usize, off
             "turn range {start}..{end} is out of bounds ({total} turns total)"
         ));
     }
-    let from = if start == 1 { 0 } else { starts[start - 1] };
-    let to = if end == total { d.said.len() } else { starts[end] };
+    Ok((if start == 1 { 0 } else { starts[start - 1] }, if end == total { d.said.len() } else { starts[end] }))
+}
+
+/// Render a 1-based inclusive turn window (`start..=end`) from a parsed [`Dialog`].
+/// Returns `(rendered_passages, total_turns)` and rejects empty or out-of-range windows.
+pub fn render_turn_range(d: &Dialog, agent: Agent, start: usize, end: usize, off: i64) -> Result<(String, usize), String> {
+    let starts = turn_starts(d);
+    let total = starts.len();
+    let (from, to) = turn_bounds(d, &starts, start, end)?;
     let mut out = String::new();
     for p in &d.said[from..to] {
         passage(&mut out, p, agent, off, &p.text);
@@ -611,7 +637,7 @@ fn record(cfg: &Config, s: &store::Session) -> Result<(Agent, PathBuf, String), 
         let w = Where { dir: s.dir.clone(), pid: 0, agent, id: conv.clone() };
         crate::workdir::log_of(&w, &conf).ok_or(t!("找不到对话记录", "can't find its conversation record"))?
     };
-    // The text version is named by conversation id, as `H` names it: Claude's record is named by it; Codex's is
+    // The text version is named by conversation id, as follows: Claude's record is named by it; Codex's is
     // rollout-<time>-<id>, Antigravity's sits in a directory named by it
     let sid = match agent {
         Agent::Claude => log.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -648,30 +674,11 @@ pub fn turns(cfg: &Config, s: &store::Session, n: usize) -> Result<String, Strin
 
 /// Read a turn window, optionally replacing each compaction body with its own expansion command.
 pub fn turns_view(cfg: &Config, s: &store::Session, n: usize, fold_summaries: bool) -> Result<String, String> {
-    let (agent, log, conv) = record(cfg, s)?;
-    let d = dialog(&log, agent)?;
-    let (from, total) = last_turns(&d, n);
-    // The title as the list shows it (the agent's own once it has one), not the one it was registered with
-    let row = aca_core::status::one(cfg, s, false);
-    let mut o = where_now(cfg, s, &row, agent, unix_now() as u64);
-    o.push('\n');
-    o += &if from == 0 {
-        tr!("全部 {total} 轮", "all {total} turns")
-    } else {
-        tr!("最近 {n} 轮(共 {total} 轮;整段:aca output {} --file)", "last {n} of {total} turns (all of it: aca output {} --file)", s.id)
-    };
-    o.push('\n');
-    let off = crate::usage::local_offset();
-    for (i, p) in d.said.iter().enumerate().skip(from) {
-        let marker = (fold_summaries && p.who == Who::Summary).then(|| {
-            let key = summary_key(&s.id, &log, &conv, i, p);
-            let id = aca_core::agent::sh_quote(&s.id);
-            tr!("展开旧摘要: aca output {id} --summary {key}", "Expand earlier summary: aca output {id} --summary {key}")
-        });
-        passage(&mut o, p, agent, off, marker.as_deref().unwrap_or(&p.text));
-    }
-    Ok(o)
+    read_view(cfg, s, View::Last(n), fold_summaries, false)
 }
+
+mod view;
+pub use view::{View, read_view};
 
 /// Keep a reference valid across appends and window sizes; reject a different source or a rewritten passage.
 fn summary_key(id: &str, log: &Path, conv: &str, i: usize, p: &Said) -> String {
@@ -686,20 +693,22 @@ fn summary_key(id: &str, log: &Path, conv: &str, i: usize, p: &Said) -> String {
 
 /// Open only the referenced compaction body, even if it has left the recent turn window.
 pub fn summary(cfg: &Config, s: &store::Session, key: &str) -> Result<String, String> {
-    let (agent, log, conv) = record(cfg, s)?;
-    let d = dialog(&log, agent)?;
+    read_view(cfg, s, View::Summary(key), false, false)
+}
+
+fn expand_summary(s: &store::Session, log: &Path, conv: &str, d: Dialog, key: &str) -> Result<String, String> {
     if let Some((number, _)) = key.split_once('-')
         && let Some(i) = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
         && let Some(p) = d.said.into_iter().nth(i)
         && p.who == Who::Summary
-        && summary_key(&s.id, &log, &conv, i, &p) == key
+        && summary_key(&s.id, log, conv, i, &p) == key
     {
         return Ok(p.text);
     }
     Err(t!("这份对话记录里没有匹配的摘要,请重新读取折叠视图", "no matching summary in this record; read the folded view again").into())
 }
 
-/// `aca output <id> --file`: the whole text version written to a file (the one `H` hands a new session); where it is now,
+/// `aca output <id> --file`: the whole text version written to a file; where it is now,
 /// then the file's path and line count
 pub fn text_file(cfg: &Config, s: &store::Session) -> Result<String, String> {
     let (agent, log, sid) = record(cfg, s)?;
@@ -729,7 +738,7 @@ fn stamp(ts: i64, off: i64) -> String {
     format!("{m:02}-{d:02} {:02}:{:02}", t.rem_euclid(86400) / 3600, t.rem_euclid(3600) / 60)
 }
 
-/// Write to ~/.local/state/aca/ui/handoff/<conversation id>.md (handing off the same conversation again overwrites it),
+/// Write to ~/.local/state/aca/ui/handoff/<conversation id>.md (exporting the same conversation again overwrites it),
 /// deleting ones older than 30 days along the way
 pub fn save(sid: &str, text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::paths::state_file("handoff").ok_or_else(|| std::io::Error::other(t!("未设置 HOME", "no HOME")))?;
@@ -1050,6 +1059,9 @@ mod tests {
         );
         assert_eq!(d.said[0].at, crate::usage::parse_ts("2026-11-25T03:25:59Z"));
         assert_eq!(files_of(&d), vec![("/r/sub.rs", false), ("/r/a.rs", false)]);
+        let turns = dialog_turns_only(&log, Agent::Agy).unwrap();
+        assert_eq!(turns.said, d.said);
+        assert_eq!(files_of(&turns), vec![("/r/a.rs", false)]);
         // A reminder coming due starts a turn, like something said to it
         assert_eq!(last_turns(&d, 2), (3, 3));
         let t = render("修登录", &log, Agent::Agy, &d, 0, 8 * 3600);

@@ -695,13 +695,25 @@ fn parse_panes_strict(out: &str) -> Res<Vec<Pane>> {
     Ok(panes)
 }
 
-/// Whether a `list-panes` failure simply means no tmux server is running yet (first start or cold recovery).
+/// Whether a listing failed because no tmux server is running yet (first start or cold recovery).
 fn is_no_server(err: &str) -> bool {
     let msg = err.trim().to_ascii_lowercase();
     !msg.contains('\n')
         && (msg.starts_with("no server running")
             || ((msg.starts_with("error connecting to ") || msg.starts_with("failed to connect to server"))
                 && msg.contains("no such file or directory")))
+}
+
+/// tmux 3.8 can keep a server running with zero sessions (exit-empty off). Both list-panes -a and list-clients then
+/// fail with "no current target". Confirm with a target-free query on the same socket before treating it as empty.
+fn list_all(args: &[&str]) -> Res<String> {
+    match run(args) {
+        Err(err) if is_no_server(&err) => Ok(String::new()),
+        Err(err) if err == "no current target" && run(&["list-sessions", "-F", "#{session_id}"]).is_ok_and(|s| s.is_empty()) => {
+            Ok(String::new())
+        }
+        result => result,
+    }
 }
 
 /// Attach to `to` from outside, passing through `via` first (the one this terminal just left): that's how tmux remembers
@@ -748,9 +760,8 @@ fn panes() -> Vec<Pane> {
 
 /// Strict `list-panes`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
 pub fn try_panes() -> Res<Vec<Pane>> {
-    match run(&["list-panes", "-a", "-F", FMT]) {
+    match list_all(&["list-panes", "-a", "-F", FMT]) {
         Ok(out) => parse_panes_strict(&out),
-        Err(err) if is_no_server(&err) => Ok(Vec::new()),
         Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 窗格", "can't read tmux panes")),
         Err(err) => Err(tr!("无法读取 tmux 窗格:{err}", "can't read tmux panes: {err}")),
     }
@@ -796,9 +807,8 @@ fn parse_live_clients_strict(out: &str) -> Res<Vec<LiveClient>> {
 
 /// Strict `list-clients`: normal no-server yields empty, while permission, communication, or malformed-output errors fail.
 pub fn try_clients() -> Res<Vec<Client>> {
-    match run(&["list-clients", "-F", CLIENT_FMT]) {
+    match list_all(&["list-clients", "-F", CLIENT_FMT]) {
         Ok(out) => parse_clients_strict(&out),
-        Err(err) if is_no_server(&err) => Ok(Vec::new()),
         Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 客户端", "can't read tmux clients")),
         Err(err) => Err(tr!("无法读取 tmux 客户端:{err}", "can't read tmux clients: {err}")),
     }
@@ -806,9 +816,8 @@ pub fn try_clients() -> Res<Vec<Client>> {
 
 /// Strict `list-clients` returning live interactive clients with PID, client name, session, and pane.
 pub fn try_live_clients() -> Res<Vec<LiveClient>> {
-    match run(&["list-clients", "-F", LIVE_CLIENT_FMT]) {
+    match list_all(&["list-clients", "-F", LIVE_CLIENT_FMT]) {
         Ok(out) => parse_live_clients_strict(&out),
-        Err(err) if is_no_server(&err) => Ok(Vec::new()),
         Err(err) if err.is_empty() => Err(tr!("无法读取 tmux 客户端", "can't read tmux clients")),
         Err(err) => Err(tr!("无法读取 tmux 客户端:{err}", "can't read tmux clients: {err}")),
     }

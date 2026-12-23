@@ -96,13 +96,17 @@ pub struct Pick {
 }
 
 impl Pick {
-    /// Which browsers to list: none when remote; only those in config.toml's `[login] browsers` if set; otherwise found automatically (.app
+    /// Which browsers to list: none when remote, a host-pinned macOS app or the configured browsers, otherwise found automatically (.app
     /// on Mac, .desktop on Linux)
     pub fn new(title: &str, link: Link) -> Pick {
         let cfg = aca_core::config::load();
         let far = aca_core::agent::remote(&cfg);
         let browsers = if far {
             vec![]
+        } else if cfg!(target_os = "macos")
+            && let Some(app) = std::env::var("ACA_LOGIN_BROWSER_APP").ok().filter(|s| !s.is_empty())
+        {
+            vec![Item { label: app.clone(), how: How::App(app) }]
         } else if !cfg.login.browsers.is_empty() {
             cfg.login.browsers.iter().map(|b| Item { label: b.name.clone(), how: How::Cmd(b.cmd.clone()) }).collect()
         } else if cfg!(target_os = "macos") {

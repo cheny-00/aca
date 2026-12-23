@@ -1,17 +1,33 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::ops::ControlFlow;
 
 use aca_core::{config::Config, paths::Res, store::Store};
 use serde::Serialize;
 
+use super::RecordLocator;
 use super::card::{self, Card, Record};
-use crate::dialog;
+use super::score::{CardScore, recent, terms};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     History,
+    /// Archived History plus stopped main-list sessions (e.g. stopped within the recent window before auto-history).
+    StoppedAndHistory,
     MainAndHistory,
+}
+
+pub fn scoped_sessions(store: &Store, scope: Scope) -> Res<Vec<aca_core::store::Session>> {
+    match scope {
+        Scope::History => store.history_sessions(),
+        Scope::MainAndHistory => store.main_and_history_sessions(),
+        Scope::StoppedAndHistory => {
+            // Use one visible snapshot, even if a session is moving into History.
+            let mut list = store.main_and_history_sessions()?;
+            list.retain(|s| s.history > 0 || aca_core::status::is_stopped_main(s));
+            list.sort_by_key(|s| Reverse((s.history, if s.history > 0 { s.created } else { 0 })));
+            Ok(list)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +58,16 @@ pub struct Hit {
     pub full_turn: Option<usize>,
 }
 
+fn task_map(store: &Store) -> Res<HashMap<String, Vec<String>>> {
+    let mut tasks: HashMap<String, Vec<String>> = HashMap::new();
+    for task in store.tasks()? {
+        if !task.session.is_empty() {
+            tasks.entry(task.session).or_default().push(format!("#{} {}", task.n, task.title));
+        }
+    }
+    Ok(tasks)
+}
+
 fn visit(
     store: &Store,
     cfg: &Config,
@@ -51,21 +77,12 @@ fn visit(
     full: bool,
     mut f: impl FnMut(Entry, Option<Record>),
 ) -> Res<()> {
-    let sessions = match scope {
-        Scope::History => store.history_sessions()?,
-        Scope::MainAndHistory => store.main_and_history_sessions()?,
-    };
-    let mut tasks: HashMap<String, Vec<String>> = HashMap::new();
-    for task in store.tasks()? {
-        if !task.session.is_empty() {
-            tasks.entry(task.session).or_default().push(format!("#{} {}", task.n, task.title));
-        }
-    }
+    let mut sessions = scoped_sessions(store, scope)?;
+    let mut tasks = task_map(store)?;
+    sessions.retain(|s| group.is_none_or(|g| g == s.group));
+    let locator = (sessions.len() > 1).then(RecordLocator::default);
     for s in sessions {
-        if group.is_some_and(|g| g != s.group) {
-            continue;
-        }
-        if let Some((card, record)) = card::load(store, cfg, &s, full)? {
+        if let Some((card, record)) = card::load_with(store, cfg, &s, full, locator.as_ref())? {
             let tasks = tasks.remove(&s.id).unwrap_or_default();
             let note = notes.get(&s.id).cloned().unwrap_or_default();
             f(Entry { card, tasks, note }, record);
@@ -92,16 +109,8 @@ pub fn list(
 /// Returns scoped entries immediately from cached cards or registration metadata, plus IDs needing refresh.
 /// Never acquires per-card locks or parses transcripts.
 pub fn peek_list(store: &Store, cfg: &Config, scope: Scope, notes: &HashMap<String, String>) -> Res<(Vec<Entry>, Vec<String>)> {
-    let sessions = match scope {
-        Scope::History => store.history_sessions()?,
-        Scope::MainAndHistory => store.main_and_history_sessions()?,
-    };
-    let mut tasks: HashMap<String, Vec<String>> = HashMap::new();
-    for task in store.tasks()? {
-        if !task.session.is_empty() {
-            tasks.entry(task.session).or_default().push(format!("#{} {}", task.n, task.title));
-        }
-    }
+    let sessions = scoped_sessions(store, scope)?;
+    let mut tasks = task_map(store)?;
     let mut entries = Vec::with_capacity(sessions.len());
     let mut stale = Vec::new();
     for s in sessions {
@@ -119,38 +128,69 @@ pub fn peek_list(store: &Store, cfg: &Config, scope: Scope, notes: &HashMap<Stri
 
 /// Refreshes a single visible session card and joins its caller-scoped tasks and note.
 pub fn load_one(store: &Store, cfg: &Config, id: &str, tasks: Vec<String>, note: String) -> Res<Option<Entry>> {
+    refresh(store, cfg, id, tasks, note, None)
+}
+
+impl RecordLocator {
+    /// Share discovery across a single batch of visible registrations.
+    pub fn load_one(&self, store: &Store, cfg: &Config, id: &str, tasks: Vec<String>, note: String) -> Res<Option<Entry>> {
+        refresh(store, cfg, id, tasks, note, Some(self))
+    }
+}
+
+fn refresh(store: &Store, cfg: &Config, id: &str, tasks: Vec<String>, note: String, locator: Option<&RecordLocator>) -> Res<Option<Entry>> {
     let Some(s) = store.find(id)?.filter(|s| s.id == id && s.archived == 0) else { return Ok(None) };
-    Ok(card::load(store, cfg, &s, false)?.map(|(card, _)| Entry { card, tasks, note }))
+    Ok(card::load_with(store, cfg, &s, false, locator)?.map(|(card, _)| Entry { card, tasks, note }))
 }
 
 pub fn search(store: &Store, cfg: &Config, q: &Query<'_>, notes: &HashMap<String, String>) -> Res<Vec<Hit>> {
     let terms = terms(q.text);
-    let mut hits = Vec::new();
     let full = q.full && !terms.is_empty();
+    let policy = (full && !store.is_owner()).then(|| store.visibility_policy()).transpose()?;
+    if policy.is_some() && &store.live_actor()? != store.actor() {
+        return Err(aca_core::t!("调用者身份已变化", "caller identity changed").into());
+    }
+    let mut hits = Vec::new();
+    let mut pending = Vec::new();
     visit(store, cfg, q.scope, q.group, notes, full, |entry, record| {
-        let body = record.as_ref().filter(|_| full && entry.card.turn_count > 0);
-        if let Some(hit) = score(&entry, &terms, body) {
+        let body = record.filter(|_| full && entry.card.turn_count > 0);
+        let score = CardScore::new(&entry, &terms);
+        if body.is_none() && score.missing() {
+            return;
+        }
+        let candidate = Candidate { entry, score, body };
+        if full && q.limit.is_some() {
+            pending.push(candidate);
+        } else if let Some(hit) = candidate.finish(&terms) {
             hits.push(hit);
         }
     })?;
-    Ok(rank(hits, q.limit))
+    let hits = match q.limit {
+        Some(limit) if full => top_hits(pending, &terms, limit),
+        _ => rank(hits, q.limit),
+    };
+    // A scoped query can outlive a change of caller, visibility or group.
+    // Recheck before returning any deferred transcript snippets.
+    if let Some(policy) = policy {
+        let visible: HashMap<_, _> = scoped_sessions(store, q.scope)?.into_iter().map(|s| (s.id, s.group)).collect();
+        if &store.live_actor()? != store.actor()
+            || store.visibility_policy()? != policy
+            || hits.iter().any(|h| visible.get(&h.card.id) != Some(&h.card.group))
+        {
+            return Err(aca_core::t!("历史已变更，请重试", "History changed, please retry").into());
+        }
+    }
+    Ok(hits)
 }
 
 /// Filters an already scoped snapshot without touching the registry, cache or transcripts.
 pub fn search_loaded(entries: &[Entry], q_text: &str, limit: Option<usize>) -> Vec<Hit> {
     let terms = terms(q_text);
-    rank(entries.iter().filter_map(|e| score(e, &terms, None)).collect(), limit)
-}
-
-fn terms(text: &str) -> Vec<String> {
-    let mut terms = text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
-    terms.sort_unstable();
-    terms.dedup();
-    terms
-}
-
-fn recent(c: &Card) -> (Reverse<u64>, &str) {
-    (Reverse(c.active_at.max(c.history_at)), &c.id)
+    let hits = entries.iter().filter_map(|entry| {
+        let score = CardScore::new(entry, &terms);
+        (!score.missing()).then(|| score.hit(entry.clone()))
+    });
+    rank(hits.collect(), limit)
 }
 
 fn rank(mut hits: Vec<Hit>, limit: Option<usize>) -> Vec<Hit> {
@@ -159,92 +199,60 @@ fn rank(mut hits: Vec<Hit>, limit: Option<usize>) -> Vec<Hit> {
     hits
 }
 
-// Score each term once at its strongest field, so repeated mentions cannot drown out a title.
-fn score(entry: &Entry, terms: &[String], body: Option<&Record>) -> Option<Hit> {
-    let c = &entry.card;
-    let mut weights = vec![0u32; terms.len()];
-    let mut matched_fields = Vec::new();
-    let mut snippet = String::new();
-    let mut field = |name, weight, text: &str| {
-        if text.is_empty() || terms.is_empty() {
-            return;
-        }
-        let lower = text.to_lowercase();
-        for (term, best) in terms.iter().zip(&mut weights) {
-            if let Some(i) = lower.find(term) {
-                *best = (*best).max(weight);
-                if matched_fields.last() != Some(&name) {
-                    matched_fields.push(name);
-                }
-                if snippet.is_empty() {
-                    snippet = excerpt(text, &lower[..i]);
-                }
-            }
-        }
-    };
-    field("title", 10, &c.title);
-    for file in &c.files {
-        field("files", 6, file);
-    }
-    field("branch", 6, &c.branch);
-    field("dir", 6, &c.dir);
-    field("group", 5, &c.group);
-    field("tool", 5, &c.tool);
-    field("account", 5, &c.account);
-    field("host", 4, &c.host);
-    for task in &entry.tasks {
-        field("tasks", 5, task);
-    }
-    field("note", 5, &entry.note);
-    field("first_prompt", 4, &c.first_prompt);
-    field("last_reply", 2, &c.last_reply);
-
-    let mut full_turn = None;
-    if let Some((agent, path)) = body {
-        let mut found = weights.clone();
-        let mut passage = None;
-        let result = dialog::stream_turns(path, *agent, |turn| {
-            for text in [&turn.prompt, &turn.reply] {
-                let lower = text.to_lowercase();
-                for (term, best) in terms.iter().zip(&mut found) {
-                    if let Some(i) = lower.find(term) {
-                        if *best == 0 || passage.is_none() {
-                            passage = Some((turn.number, excerpt(text, &lower[..i])));
-                        }
-                        *best = (*best).max(1);
-                    }
-                }
-                if passage.is_some() && !found.contains(&0) {
-                    return ControlFlow::Break(());
-                }
-            }
-            ControlFlow::Continue(())
-        });
-        if result.is_ok()
-            && let Some((n, text)) = passage
-        {
-            weights = found;
-            matched_fields.push("transcript");
-            full_turn = Some(n);
-            snippet = text;
-        }
-    }
-    if weights.contains(&0) {
-        return None;
-    }
-    Some(Hit {
-        card: c.clone(),
-        tasks: entry.tasks.clone(),
-        note: entry.note.clone(),
-        score: weights.iter().sum(),
-        matched_fields,
-        snippet,
-        full_turn,
-    })
+struct Candidate {
+    entry: Entry,
+    score: CardScore,
+    body: Option<Record>,
 }
 
-fn excerpt(text: &str, prefix: &str) -> String {
-    let start = prefix.chars().count().saturating_sub(48);
-    let window: String = text.chars().skip(start).take(160).collect();
-    window.split_whitespace().collect::<Vec<_>>().join(" ")
+impl Candidate {
+    fn rank(&self) -> (Reverse<u32>, (Reverse<u64>, &str)) {
+        (Reverse(self.score.score_if_complete()), recent(&self.entry.card))
+    }
+
+    fn finish(mut self, terms: &[String]) -> Option<Hit> {
+        // Even a complete card match needs its transcript snippet and turn.
+        if let Some(record) = self.body {
+            self.score.check_body(&record, terms);
+        }
+        (!self.score.missing()).then(|| self.score.hit(self.entry))
+    }
+}
+
+/// Every candidate either misses or lands at its exact precomputed rank.
+/// Workers take the next highest rank, stop issuing work at K successes and
+/// finish all earlier in-flight reads before applying the limit.
+fn top_hits(mut pending: Vec<Candidate>, terms: &[String], limit: usize) -> Vec<Hit> {
+    use std::sync::Mutex;
+    if limit == 0 || pending.is_empty() {
+        return Vec::new();
+    }
+    pending.sort_unstable_by(|a, b| a.rank().cmp(&b.rank()));
+    let workers = pending.len().min(super::MAX_SEARCH_WORKERS);
+    if workers == 1 || pending.iter().all(|c| c.body.is_none()) {
+        return pending.into_iter().filter_map(|c| c.finish(terms)).take(limit).collect();
+    }
+    let work = Mutex::new((pending.into_iter().enumerate(), Vec::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = {
+                        let mut work = work.lock().unwrap();
+                        if work.1.len() >= limit {
+                            break;
+                        }
+                        work.0.next()
+                    };
+                    let Some((i, candidate)) = next else { break };
+                    if let Some(hit) = candidate.finish(terms) {
+                        work.lock().unwrap().1.push((i, hit));
+                    }
+                }
+            });
+        }
+    });
+    let mut hits = work.into_inner().unwrap().1;
+    hits.sort_unstable_by_key(|(i, _)| *i);
+    hits.into_iter().take(limit).map(|(_, hit)| hit).collect()
 }

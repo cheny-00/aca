@@ -44,7 +44,7 @@
 //!                              # ⏎ / aca start resumes). Write 30m, 3h, 1d, 1h30m or never.
 //!                              # Checked every 5 minutes while the aca interface is open; not stopped: mid-turn,
 //!                              # someone attached, background tasks running, etc. (see session::stop_idle)
-//! history_after = "7d"         # time stopped before moving to History. Accepts the legacy remove_after key.
+//! history_after = "5d"         # time stopped before moving to History. Accepts the legacy remove_after key.
 //!
 //! [keys]                       # keys aca binds in tmux itself (no prefix, only caught in aca's sessions;
 //!                              # nothing written to your tmux.conf)
@@ -313,6 +313,8 @@ pub struct Config {
     pub idle: Idle,
     #[serde(deserialize_with = "lenient")]
     pub router: Router,
+    #[serde(deserialize_with = "lenient")]
+    pub context: Context,
 }
 
 /// `[sandbox.<name>]`, a special environment (see [`crate::sandbox`]): with `ssh`, a cage reached over ssh, with directories of
@@ -449,6 +451,9 @@ pub fn context_problem_in(text: &str) -> Option<String> {
     ))
 }
 
+/// Default duration stopped before moving a session to History (`5d`).
+pub const DEFAULT_HISTORY_AFTER: u64 = 5 * 86400;
+
 /// `[idle]`: idle sessions (see [`crate::session::stop_idle`])
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -476,11 +481,11 @@ impl Idle {
 
     pub fn history_after(&self) -> Result<Option<u64>, String> {
         if self.history_after.is_some() {
-            after("history_after", "7d", &self.history_after)
+            after("history_after", "5d", &self.history_after)
         } else if self.remove_after.is_some() {
             self.remove_after()
         } else {
-            Ok(Some(7 * 86400))
+            Ok(Some(DEFAULT_HISTORY_AFTER))
         }
     }
 
@@ -673,6 +678,44 @@ pub struct Inbox {
     /// Which events a worker tells the session that delegated it about: done (finished a turn) / failed (error) / exited / waiting
     /// (waiting for a confirmation). `all` = all four; unset = none (no word, nobody woken); `aca new --notify` sets it per session
     pub notify: Vec<String>,
+}
+
+/// `[context]`: per-backend `SessionStart` `additionalContext` injected into supporting agents (Codex, Claude Code).
+/// Resolution rules and named presets live in [`crate::hook::context`].
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Context {
+    /// Master switch (default: true; injects nothing unless `presets` or a text field below is configured).
+    pub enabled: bool,
+    /// Optional tool filter (e.g. `["codex"]` or `["codex", "claude"]`). Empty = all supported tools.
+    pub tools: Vec<String>,
+    /// Named built-in templates to enable (e.g. `["mermaid"]`). Empty by default.
+    pub presets: Vec<String>,
+    /// Override text for Tern (`""` suppresses preset text on Tern).
+    pub tern: Option<String>,
+    /// Override text for tmux (`""` suppresses preset text on tmux).
+    pub tmux: Option<String>,
+    /// Override text for Rex (`""` suppresses preset text on Rex).
+    pub rex: Option<String>,
+    /// Fallback override text for non-Tern backends when no backend-specific key is set.
+    pub default: Option<String>,
+    /// Optional extra text appended across every backend when non-empty.
+    pub extra: String,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tools: Vec::new(),
+            presets: Vec::new(),
+            tern: None,
+            tmux: None,
+            rex: None,
+            default: None,
+            extra: String::new(),
+        }
+    }
 }
 
 /// Relative scratch directories are resolved from home, as in the new-session dialog.
@@ -1008,7 +1051,7 @@ mod tests {
         assert_eq!(parse("idle = 3").idle.stop_after(), Ok(None));
         assert_eq!(parse("idle = 3").idle.history_after(), Ok(None));
         let idle = |text: &str| parse(&format!("[idle]\n{text}\n")).idle;
-        assert_eq!(idle("").history_after(), Ok(Some(7 * 86400)));
+        assert_eq!(idle("").history_after(), Ok(Some(5 * 86400)));
         assert_eq!(idle("remove_after = '2d'").history_after(), Ok(Some(2 * 86400)));
         assert_eq!(idle("remove_after = 'never'").history_after(), Ok(None));
         assert_eq!(idle("history_after = '4d'\nremove_after = 'never'").history_after(), Ok(Some(4 * 86400)));
@@ -1035,5 +1078,30 @@ mod tests {
         assert!(i.remove_after().is_err());
         assert!(idle_problem_in("[idle]\nremove_after = 30\n").is_some_and(|e| e.contains("remove_after") && e.contains("\"30d\"")));
         assert!(idle_problem_in("[idle]\nremove_after = \"一个月\"\n").is_some_and(|e| e.contains("never")));
+    }
+
+    #[test]
+    fn context_section_parses_cleanly_and_is_lenient_when_malformed() {
+        let def = parse("").context;
+        assert_eq!(def, Context::default());
+        assert!(def.enabled && def.presets.is_empty() && def.tern.is_none());
+
+        let parsed = parse(
+            r#"
+            [context]
+            tools = ["codex"]
+            presets = ["mermaid"]
+            tern = "Use tern open"
+            tmux = ""
+            extra = "Always brief"
+            "#,
+        )
+        .context;
+        assert_eq!(parsed.tools, ["codex"]);
+        assert_eq!(parsed.presets, ["mermaid"]);
+        assert_eq!(parsed.tern.as_deref(), Some("Use tern open"));
+        assert_eq!(parsed.tmux.as_deref(), Some(""));
+        assert_eq!(parsed.extra, "Always brief");
+        assert_eq!(parse("context = 123\n").context, Context::default());
     }
 }

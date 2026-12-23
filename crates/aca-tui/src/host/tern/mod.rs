@@ -112,6 +112,10 @@ impl HostSurface for TernHost {
         Kind::Tern
     }
 
+    fn displays(&self, kind: Kind) -> bool {
+        kind == Kind::Tern || (kind == Kind::Tmux && is_resident())
+    }
+
     fn control_endpoint(&self) -> Option<EndpointKey> {
         Some(endpoint_key())
     }
@@ -250,14 +254,6 @@ impl BackendAdapter for TernAdapter {
         t!("其他标签页", "Other tabs")
     }
 
-    fn hop_target(&self) -> Option<Kind> {
-        Some(Kind::Tmux)
-    }
-
-    fn next_create_backend(&self) -> Kind {
-        Kind::Tmux
-    }
-
     fn parse_unregistered_key<'a>(&self, key: &'a str) -> Option<&'a str> {
         key.strip_prefix("tern:")
     }
@@ -285,6 +281,10 @@ impl BackendAdapter for TernAdapter {
 
     fn tracks_attached(&self) -> bool {
         false
+    }
+
+    fn inventory_server(&self) -> Result<Option<String>, String> {
+        Ok(backend::tern::server())
     }
 
     fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
@@ -315,6 +315,10 @@ impl BackendAdapter for TernAdapter {
 
     fn park_unregistered_blocked(&self) -> Option<&'static str> {
         Some(t!("Tern 标签页请用 d 关闭", "use d to close a Tern tab"))
+    }
+
+    fn stop_closes_dead_pane(&self) -> bool {
+        true
     }
 
     fn remove_unregistered_note(&self) -> &'static str {

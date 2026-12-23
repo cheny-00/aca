@@ -14,6 +14,9 @@
 //! stdin to the end (otherwise the agent gets a broken pipe), and never wait on anything slow.
 
 mod codex;
+pub mod context;
+
+pub use context::cmd as context_cmd;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;

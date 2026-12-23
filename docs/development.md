@@ -19,6 +19,29 @@ above its own. Bundled plugins are in `plugins/` and are compiled into the binar
 in `crates/aca/src/help.rs`; the interface keys are described in `crates/aca-tui/src/keys.en.txt` and
 `keys.txt`.
 
+### History search across harnesses
+
+Both clients use the search rules in `aca-records`. For a new harness, check the account, project
+and conversation ID in `transcript.rs`, parse turns in `dialog.rs` and enable card reads in
+`history/card.rs`. Test duplicate names, foreign accounts, file replacement and damaged logs with
+synthetic records. Use a fixed path when available. Extend `transcript/locator.rs` for directory discovery.
+
+- One query or refresh shares a `RecordLocator`. It caches candidate paths by harness and account root
+  and checks for directory changes. Each read still needs attribution checks. Tasks and notes belong
+  only to the current viewer's in-memory snapshot.
+- `history/score.rs` owns terms, fields and weights. `history/index.rs` builds reusable text on the
+  first query. Reuse the previous matches only if the new terms imply every previous term. Keep
+  matches hidden by deduplication, filters or pagination in this set.
+- `history/search.rs` serves CLI queries. A body match earns one point per term, below every card
+  field. This determines the exact score of a candidate if it matches. `--full -n K` issues reads
+  in rank order, stops issuing work after K hits and waits for outstanding reads before truncation.
+  When changing weights, check order, snippets and turn numbers against the first K exhaustive hits.
+- `aca-tui/src/history/loader.rs` sends a preview and then batches updates from one refresh.
+  `history/finder.rs` merges sources by session ID, preferring live rows while running and history
+  cards after a stop. A change of viewer or visibility invalidates the index and pending requests.
+
+### Manual testing and releases
+
 **Keep manual tests isolated.** Set `ACA_HOME=<a temporary directory>` to keep configuration, the session
 database and state out of your real ones, and `ACA_TMUX_SOCKET=<a name>` to use a separate tmux server.
 `aca ui --snapshot 100x30 [keys]` renders one frame of the interface as text without doing anything. If

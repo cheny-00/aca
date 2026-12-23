@@ -140,8 +140,11 @@ fn loaded(kw: &str, readonly: bool) -> anyhow::Result<ui::App> {
         // The scratch group's sessions come first here as in the interface. Only found, never made: printing writes nothing
         .with_group_hints(data::group_hints)
         .with_scratch(config::scratch_dir, |_| Err(String::new()));
-    // The interactive list restores its last cursor and scope only when opened without a filter.
-    Ok(if readonly && kw.is_empty() { app.restore(view) } else { app.in_space(view.space) })
+    // Plain output and filtered lists share the workspace and ordering, without restoring the cursor or scope.
+    if !readonly || !kw.is_empty() {
+        view = state::View { space: view.space, session_order: view.session_order, ..Default::default() };
+    }
+    Ok(app.restore(view))
 }
 
 fn print_list(kw: &str) -> anyhow::Result<()> {
@@ -486,7 +489,7 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
             return Ok(());
         }
         if let [one] = hits.as_slice() {
-            match host::current().direct_open(one) {
+            match host::navigation::direct(host::current(), one) {
                 host::DirectOpen::Handled => return Ok(()),
                 host::DirectOpen::Returned => filter.clear(), // back from detach, show the full list
                 host::DirectOpen::Fallback => {}
@@ -498,11 +501,20 @@ pub fn main(mut args: Vec<String>) -> anyhow::Result<()> {
 
 // Commands that do what the interface does, for front ends without it (Rex's actions): `aca ref`, `aca handoff`
 
-/// `aca ref <id>`: the two lines `c` → `b` pastes in the interface: who the session is, how to look at it and send it word.
-/// None = not a registered session with an agent
+/// Reference a single registration, including History, without collecting unrelated live sessions.
 pub fn reference_of(id: &str) -> Option<String> {
+    reference_for_target(id, false)
+}
+
+pub fn reference_for_target(id: &str, short: bool) -> Option<String> {
     let store = aca_core::store::Store::open_scoped().ok()?;
-    data::collect_for(&store, false, false).iter().find(|s| s.deck_id == id).and_then(data::reference)
+    let s = store.get(id).ok()?;
+    let cfg = aca_core::config::load();
+    if s.id != id || s.archived != 0 || aca_records::agent::agent_of_tool(&cfg, &s.tool) == aca_records::agent::Agent::None {
+        return None;
+    }
+    let title = aca_core::status::one(&cfg, &s, false).title;
+    Some(data::reference_text(&s.id, &title, short))
 }
 
 /// What `aca handoff` did
@@ -515,45 +527,31 @@ pub struct HandedOff {
     pub msg: String,
 }
 
-/// `aca handoff <id> --to <tool:account> [--also …]`: what `H` does in the interface. The new session opens in the original's
-/// directory and group (under Rex: in that group's Rex session), and gets the handoff note once it's ready (at most a
-/// minute); `also` goes at its end as "另外交代" (also), after the note the interface keeps for the original, which it uses
-/// up as `H` does. Not sent in time: the note is left as the new session's note, and so said
+/// Start a new session with a reference to this registration. Only an owner brings the local UI draft.
 pub fn handoff(id: &str, to: &str, also: &str, within: Option<std::time::Duration>) -> Result<HandedOff, String> {
-    use aca_records::agent::Agent;
     let by = within.map(|w| std::time::Instant::now() + w);
     let store = aca_core::store::Store::open_scoped()?;
-    let s = data::collect_for(&store, false, false).into_iter().find(|s| s.deck_id == id).ok_or_else(|| tr!("没有会话 {id}", "no session {id}"))?;
-    if !matches!(s.agent, Agent::Claude | Agent::Codex) {
-        return Err(t!("只能交接 Claude / Codex 会话", "only Claude / Codex sessions can be handed off").into());
-    }
+    let s = store.get(id)?;
     let cfg = aca_core::config::load();
     let pick = aca_core::agent::pick(&cfg, to)?;
-    let mut from = handoff::source(&s)?;
-    let key = notes::key(&s);
+    let key = s.id.clone();
     let mut kept = notes::Notes::open(notes::Notes::default_path());
-    let had = kept.get(&key).map(str::to_string);
-    let said: Vec<&str> = [had.as_deref(), Some(also)].into_iter().flatten().map(str::trim).filter(|n| !n.is_empty()).collect();
-    from.note = (!said.is_empty()).then(|| said.join("\n\n"));
-    let mut d = create::Draft::from(Some(&s), data::group_hints);
-    let agent = tools::load().into_iter().find(|t| t.tool == pick.tool && (t.account == pick.account || t.account.is_empty())).map(|t| t.agent);
-    (d.tool, d.account) = (pick.tool.clone(), pick.account.clone());
-    let req = d.finish()?;
-    let done = |kept: &mut notes::Notes| {
-        if had.is_some() {
-            let _ = kept.set(&key, "");
-        }
+    let note = store.is_owner().then(|| kept.get(&key).map(String::from)).flatten();
+    let from = handoff::Source {
+        id: key,
+        title: aca_core::status::one(&cfg, &s, false).title,
+        note,
+        goal: also.to_owned(),
     };
-    match handoff::run_within(&from, &req, agent.unwrap_or(Agent::None), by) {
-        ops::Outcome::Made { msg, id } => {
-            done(&mut kept);
-            Ok(HandedOff { id, sent: true, msg })
-        }
-        ops::Outcome::Handed { msg, id, note } => {
-            done(&mut kept);
-            kept.set(&id, &note).map_err(|e| e.to_string())?;
-            Ok(HandedOff { id, sent: false, msg })
-        }
+    let req = create::NewReq {
+        dir: s.dir, group: s.group, tool: pick.tool, account: pick.account, args: vec![],
+        create_dir: false, bind: false, by_dir: false, router: false, backend: None,
+    };
+    let mut out = handoff::run_within(&from, &req, by);
+    from.finish(&mut kept, &mut out);
+    match out {
+        ops::Outcome::Made { msg, id } => Ok(HandedOff { id, sent: true, msg }),
+        ops::Outcome::Handed { msg, id, .. } => Ok(HandedOff { id, sent: false, msg }),
         ops::Outcome::Failed(m) => Err(m),
         _ => Err(t!("交接失败", "not handed off").into()),
     }
@@ -650,7 +648,7 @@ mod tests {
             reads.mark_unread("c", &|_| true).unwrap();
             let mut spaces = spaces::Spaces::open(None);
             spaces.set("d", Some('2'));
-            ui::App::new(kw.to_string(), sessions()).with_pins(pins).with_marks(reads, spaces).in_space(space)
+            ui::App::new(kw.to_string(), sessions()).with_pins(pins).with_marks(reads, spaces).restore(state::View { space, ..Default::default() })
         };
 
         // Workspace 1 (default Scope::Open): pinned `a`, open `b` and `c` (marked unread), excludes space 2 (`d`),

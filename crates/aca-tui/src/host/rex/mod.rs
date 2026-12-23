@@ -1,12 +1,16 @@
 //! Rex host surface, backend adapter, and jump-key bridge.
 //!
-//! Ready to host future resident Rex TUI lifecycle and return-origin support without modifying generic TUI modules.
+//! Only the dedicated overview is resident. Ordinary invocations keep their CLI semantics.
 
+mod home;
+mod viewer;
+pub(super) use home::open_external;
 pub mod keys;
+pub use home::command;
 
 use std::collections::HashSet;
 
-use aca_core::backend::{self, Kind, Pane};
+use aca_core::backend::{self, Kind, Pane, rex::RexClient};
 use aca_core::{t, tr};
 
 use crate::data::Session;
@@ -35,16 +39,82 @@ impl HostSurface for RexHost {
         Kind::Rex
     }
 
+    fn displays(&self, kind: Kind) -> bool {
+        kind == Kind::Rex || (kind == Kind::Tmux && super::is_resident())
+    }
+
+    fn control_endpoint(&self) -> Option<super::control::EndpointKey> {
+        Some(home::endpoint())
+    }
+
+    fn enter_home(&self, temporary: bool) -> super::HomeGuard {
+        home::enter(temporary)
+    }
+
+    fn opened_by_key(&self) -> bool {
+        super::is_resident()
+    }
+
     fn open_session(&self, req: &OpenRequest<'_>) -> OpenOutcome {
-        super::plain::open_non_resident(req)
+        if !super::is_resident() {
+            return super::plain::open_non_resident(req);
+        }
+        let mut effects = super::OpenEffects::default();
+        let result = match (req.target_backend, req.reg_id) {
+            (Some(Kind::Tmux), Some(id)) => viewer::open_tmux(req, id, &mut effects),
+            _ => home::open(req, &mut effects),
+        };
+        if let Err(e) = result {
+            effects.flash = Some(e);
+        }
+        OpenOutcome::Stayed { effects, refresh: true }
     }
 
     fn direct_open(&self, session: &Session) -> DirectOpen {
+        if session.backend == Some(Kind::Tmux) {
+            return DirectOpen::Fallback;
+        }
         super::plain::direct_attach(session)
     }
 }
 
+fn attached_elsewhere<'a>(clients: &'a [RexClient], viewer: Option<&str>, here: Option<&str>) -> HashSet<&'a str> {
+    let online = clients.iter().filter(|c| c.connection_state == "connected");
+    // Before Ctrl+Q registers the viewer, only a unique client on our own session identifies us.
+    let viewer = viewer.or_else(|| {
+        let here = here?;
+        let mut local = online.clone().filter(|c| c.session_ids.iter().any(|s| s == here));
+        let first = local.next()?;
+        local.next().is_none().then_some(first.client_id.as_str())
+    });
+    online.filter(|c| Some(c.client_id.as_str()) != viewer).flat_map(|c| c.session_ids.iter().map(String::as_str)).collect()
+}
+
 impl BackendAdapter for RexAdapter {
+    fn pane_env_vars(&self) -> &'static [&'static str] {
+        &["REX_BLOCK", "ACA_REX_RESIDENT"]
+    }
+
+    fn lazy_screen_capture(&self) -> bool {
+        true
+    }
+
+    fn preserve_origin_view(&self) -> bool {
+        true
+    }
+
+    fn owns_pane(&self, pane: &str) -> bool {
+        pane.starts_with("block:")
+    }
+
+    fn owns_key(&self, key: &str) -> bool {
+        key.starts_with("window:")
+    }
+
+    fn parse_unregistered_key<'a>(&self, key: &'a str) -> Option<&'a str> {
+        self.owns_pane(key).then_some(key)
+    }
+
     fn kind(&self) -> Kind {
         Kind::Rex
     }
@@ -58,49 +128,74 @@ impl BackendAdapter for RexAdapter {
     }
 
     fn unregistered_group_label(&self) -> &'static str {
-        t!("其他 Rex 标签页", "Other Rex tabs")
-    }
-
-    fn hop_unsupported_msg(&self) -> &'static str {
-        t!("Rex 会话不支持切换后端", "Rex sessions can't switch backends")
-    }
-
-    fn next_create_backend(&self) -> Kind {
-        Kind::Tern
+        t!("其他 Rex 窗格", "Other Rex blocks")
     }
 
     fn unregistered_row_identity(&self, pane: &Pane, own_title: &str) -> (String, String) {
-        (pane.session.clone(), if own_title.is_empty() { pane.session.clone() } else { own_title.to_string() })
+        // Window labels may be empty, duplicated or renamed between selection and confirmation.
+        let title = [own_title, &pane.session, &pane.cmd].into_iter().find(|s| !s.trim().is_empty()).unwrap_or("Shell");
+        (pane.pane.clone(), title.to_owned())
+    }
+
+    fn inventory_server(&self) -> Result<Option<String>, String> {
+        backend::rex::manage::endpoint()
     }
 
     fn collect_panes(&self, hidden: Option<&HiddenFilter<'_>>) -> Result<(Vec<Pane>, HashSet<String>), String> {
         let world = backend::rex::read_world(true)?;
         let mut panes = backend::rex::panes_in(&world, &backend::rex::marks(), &backend::rex::alive);
+        let block = std::env::var("REX_BLOCK").ok().filter(|_| in_rex_pane() && super::current().displays(Kind::Rex));
+        let here = block.as_ref().and_then(|b| panes.iter().find(|p| p.pane == *b)).map(|p| p.space.as_str());
+        let home = block.filter(|_| super::is_resident());
+        let viewer = home.as_ref().and_then(|_| home::source().ok()).map(|(client, _)| client);
+        let elsewhere = attached_elsewhere(&world.clients, viewer.as_deref(), here);
+        if let Some(home) = home {
+            panes.retain(|p| p.pane != home);
+        }
+        if let Some(viewer) = viewer::recorded() {
+            panes.retain(|p| !p.id.is_empty() || p.pane != viewer);
+        }
         filter_hidden_panes(&mut panes, hidden);
-        let attached =
-            panes.iter().filter(|p| world.clients.iter().any(|c| c.session_ids.contains(&p.space))).map(|p| p.sid.clone()).collect();
+        let attached = panes.iter().filter(|p| elsewhere.contains(p.space.as_str())).map(|p| p.sid.clone()).collect();
         Ok((panes, attached))
     }
 
+    fn closes_single_block(&self) -> bool {
+        true
+    }
+
+    fn stop_closes_dead_pane(&self) -> bool {
+        true
+    }
+
     fn remove_unregistered_note(&self) -> &'static str {
-        t!("Rex 标签页:将直接关闭,无法撤销", "a Rex tab: closed for good, no undo")
+        t!("只关闭此 Rex 窗格，无法撤销", "Close only this Rex block. This cannot be undone.")
     }
 
     fn close_pane(&self, pane: &str) -> Result<(), String> {
-        backend::of(Kind::Rex).kill_pane(pane).map_err(|e| crate::create::first_line(e.as_bytes()))
+        backend::rex::manage::close_block(pane).map_err(|e| crate::create::first_line(e.as_bytes()))
     }
 
     fn close_unregistered(&self, key: &str) -> Result<(), String> {
-        let b = backend::of(Kind::Rex);
-        b.kill_session(&b.session_named(key)).map_err(|e| crate::create::first_line(e.as_bytes()))
+        self.close_pane(key)
     }
 
     fn adopt_target(&self, s: &Session) -> String {
-        if s.sub.is_some() { s.pane.clone() } else { s.tmux.clone() }
+        s.pane.clone()
+    }
+
+    fn adopt_plan(
+        &self,
+        store: &aca_core::store::Store,
+        cfg: &aca_core::config::Config,
+        target: &str,
+    ) -> Option<Result<aca_core::adopt::Plan, String>> {
+        let block = self.parse_unregistered_key(target)?;
+        Some(aca_core::adopt::plan_on(store, cfg, Kind::Rex, block, &Default::default()))
     }
 
     fn adopt_rename_note(&self, title: &str) -> String {
-        tr!("Rex 标签页名改为「{title}」", "Rex tab renamed to “{title}”")
+        tr!("ACA 中显示为「{title}」，保留原窗格", "shown as “{title}” in ACA, keeping the original block")
     }
 
     fn fill_target(&self, target_sid: &str, focus_pane: Option<&str>, row_pane: Option<&str>, _reg_id: Option<&str>) -> Option<String> {
@@ -150,16 +245,46 @@ impl BackendAdapter for RexAdapter {
         if !c.is_ascii_uppercase() {
             return serde_json::Value::Null;
         }
-        let groups = if store.is_owner() {
-            keys::relabel(&world).unwrap_or_else(|_| keys::groups(&world))
-        } else {
-            keys::groups(&world)
-        };
+        let groups = if store.is_owner() { keys::relabel(&world).unwrap_or_else(|_| keys::groups(&world)) } else { keys::groups(&world) };
         match keys::group_of(&world, &groups, c) {
             Some((group, held)) if store.can_see_group(&group).unwrap_or(false) => {
                 serde_json::json!({ "key": c.to_string(), "group": group, "session": held, "window": "" })
             }
             _ => serde_json::Value::Null,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_elsewhere_excludes_this_app_and_lost_connections() {
+        let mut clients = vec![
+            RexClient { client_id: "mac".into(), connection_state: "connected".into(), session_ids: vec!["home".into(), "work".into()] },
+            RexClient { client_id: "phone".into(), connection_state: "lost".into(), session_ids: vec!["work".into()] },
+        ];
+        assert!(attached_elsewhere(&clients, Some("mac"), None).is_empty());
+        assert!(attached_elsewhere(&clients, None, Some("home")).is_empty());
+        // A Tern or tmux overview has no local Rex client.
+        assert_eq!(attached_elsewhere(&clients, None, None), HashSet::from(["home", "work"]));
+        clients[1].connection_state = "connected".into();
+        assert_eq!(attached_elsewhere(&clients, Some("mac"), Some("home")), HashSet::from(["work"]));
+        clients[1].session_ids = vec!["home".into()];
+        assert_eq!(attached_elsewhere(&clients, Some("mac"), Some("home")), HashSet::from(["home"]));
+        assert_eq!(attached_elsewhere(&clients, None, Some("home")), HashSet::from(["home", "work"]));
+    }
+
+    #[test]
+    fn unregistered_rows_keep_their_block_id_even_with_duplicate_titles() {
+        for block in ["block:first", "block:second"] {
+            let p = Pane { sid: "window:1".into(), pane: block.into(), session: "same".into(), ..Pane::default() };
+            let (key, title) = RexAdapter.unregistered_row_identity(&p, "");
+            assert_eq!(title, "same");
+            assert_eq!(key, block);
+            assert_eq!(crate::host::adapter_for_key(&key).kind(), Kind::Rex);
+            assert_eq!(crate::host::unregistered_pane_from_key(&key), Some(block));
         }
     }
 }

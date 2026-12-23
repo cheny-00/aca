@@ -532,7 +532,7 @@ fn settings_lines(s: &Settings, w: usize) -> Vec<Line<'static>> {
                 Err(_) => t!("配置无效，已停用", "invalid, disabled").into(),
             };
             let stop = span(s.idle.stop_after(), s.idle.stop_after.as_ref(), "3d");
-            let history = span(s.idle.history_after(), s.idle.history_after.as_ref().or(s.idle.remove_after.as_ref()), "7d");
+            let history = span(s.idle.history_after(), s.idle.history_after.as_ref().or(s.idle.remove_after.as_ref()), "5d");
             for text in [
                 tr!("[idle] stop_after = {stop}（空闲后停止）", "[idle] stop_after = {stop} (idle)"),
                 tr!("history_after = {history}（停止后移入历史）", "history_after = {history} (time stopped)"),
@@ -662,7 +662,7 @@ mod tests {
         let render = |s: &Settings| settings_lines(s, 88).into_iter().map(|l| l.to_string()).collect::<String>();
         s.idle = Default::default();
         let text = render(&s);
-        assert!(text.contains("stop_after = 3d") && text.contains("history_after = 7d") && text.contains("remove_after"));
+        assert!(text.contains("stop_after = 3d") && text.contains("history_after = 5d") && text.contains("remove_after"));
         s.idle.remove_after = Some("5d".into());
         assert!(render(&s).contains("history_after = 5d"));
         s.idle.history_after = Some("never".into());

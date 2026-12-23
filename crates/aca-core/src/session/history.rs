@@ -33,98 +33,62 @@ fn exclusive(id: &str, panes: &[Pane]) -> Res<Option<Pane>> {
     Ok(Some(p.clone()))
 }
 
-// tmux has its own marks. Native backends can only own a session through its runtime record.
-fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
-    let mut found = vec![];
-    if let Some(p) = exclusive(id, &backend::tmux::try_panes()?)? {
-        found.push((Kind::Tmux, p));
+fn exclusive_tern(id: &str, mark: &runtime::BackendState, panes: &[Pane]) -> Res<Option<Pane>> {
+    let mut mine = panes.iter().filter(|p| p.id == id);
+    let Some(p) = mine.next() else { return Ok(None) };
+    let adopted = mark.agent_pid.is_some();
+    let bad_tab = if adopted {
+        p.win_panes != 1 || panes.iter().filter(|other| other.sid == p.sid || other.pane == p.pane).count() != 1
+    } else {
+        // An aca-opened Tern tab belongs to this session as a whole (including split shells and viewer blocks);
+        // only refuse if another aca session also lives in the same tab or the same block is double-claimed.
+        panes.iter().any(|other| other.sid == p.sid && !other.id.is_empty() && other.id != id)
+            || panes.iter().filter(|other| other.pane == p.pane).count() != 1
+    };
+    if !p.agent || p.pane.is_empty() || p.sid.is_empty() || mine.next().is_some() || bad_tab {
+        return Err(tr!("{id} 有其他窗格或无法确认独占,请先检查", "can't close {id} exclusively, check its other windows or panes"));
     }
-    let current = backend::current_kind();
-    let mark = run.backend.as_ref();
-    let recorded = mark.map(|m| Kind::parse(&m.kind).ok_or_else(|| location_conflict(id))).transpose()?;
-    if let (Some(m), Some(kind)) = (mark, recorded)
-        && (m.pane.trim().is_empty()
-            || m.kind != kind.as_str()
-            || m.server.as_deref().is_some_and(|s| s.trim().is_empty())
-            || (kind != Kind::Tmux || m.server.is_some()) && backend::of(kind).server() != m.server)
-    {
-        return Err(location_conflict(id));
-    }
+    Ok(Some(p.clone()))
+}
 
-    if current == Kind::Tern || recorded == Some(Kind::Tern) {
-        let world = backend::tern::try_world()?;
-        if let Some(m) = mark.filter(|_| recorded == Some(Kind::Tern)) {
-            let marks = backend::tern::marks();
-            check_mark(id, m, &marks)?;
-            let list = backend::tern::panes_in(&world, &marks, &backend::tern::alive);
-            if let Some(mut p) = exclusive(id, &list)? {
-                let block = tern_blocks(&world).find(|b| b.id.to_string() == p.pane).ok_or_else(|| location_conflict(id))?;
-                let pid = verify_tern_block(id, block, m)?;
-                // A shell that hosted an adopted agent is the user's, even after that agent exits.
-                if block.exited.is_none() && (pid.is_none() || m.agent_pid.is_some() && backend::tern::block_pids(&p.pane)?.0 != pid) {
+/// History may have to retire a dead tmux placeholder as well as a native
+/// block. Preserve its stricter exclusivity and adopted-shell rules.
+fn panes(id: &str, run: &Run) -> Res<Vec<(Kind, Pane)>> {
+    let view = location::View::default();
+    let current = backend::current_kind();
+    let slot = view.resolve(id, location::preferred(run, current), run)?;
+    let mut resources = vec![];
+    if let Some(p) = exclusive(id, view.tmux()?)? {
+        resources.push((Kind::Tmux, p));
+    }
+    if let Some(m) = &run.backend {
+        let kind = Kind::parse(&m.kind).ok_or_else(|| location_conflict(id))?;
+        if kind == Kind::Tmux {
+            if m.server.is_some() && m.server != backend::of(kind).server() {
+                return Err(location_conflict(id));
+            }
+        } else if let (_, Some(p)) = slot.on(kind) {
+            if kind == Kind::Tern {
+                let (panes, block) = view.tern_resource(id, &p.pane)?;
+                exclusive_tern(id, m, panes)?;
+                if block.exited.is_none() && (p.dead || m.agent_pid.is_some() && backend::tern::block_pids(&p.pane)?.0 != Some(p.pid)) {
                     return Err(tr!(
                         "{id} 的 Tern 宿主仍在运行,请先关闭该格子",
                         "the Tern host for {id} is still running, close its block first"
                     ));
                 }
-                p.dead = pid.is_none();
-                p.pid = pid.unwrap_or(0);
-                p.seen.attached = u32::from(backend::tern::in_front(&world, &p.pane));
-                found.push((Kind::Tern, p));
             }
+            resources.push((kind, p));
         }
-    }
-    if current == Kind::Rex || recorded == Some(Kind::Rex) {
-        let world = backend::rex::read_world(true)?;
-        if let Some(m) = mark.filter(|_| recorded == Some(Kind::Rex)) {
-            let marks = backend::rex::marks();
-            check_mark(id, m, &marks)?;
-            let list = backend::rex::panes_in(&world, &marks, &backend::rex::alive);
-            if let Some(mut p) = exclusive(id, &list)? {
-                let block = world
-                    .sessions
-                    .iter()
-                    .flat_map(|s| &s.windows)
-                    .flat_map(|w| &w.blocks)
-                    .find(|b| b.block_id == p.pane)
-                    .ok_or_else(|| location_conflict(id))?;
-                let procs = block.process.as_ref().ok_or_else(|| location_conflict(id))?;
-                if p.dead {
-                    if procs.child.is_some() || procs.foreground.is_some() {
-                        return Err(location_conflict(id));
-                    }
-                } else if !proc::image(p.pid).is_some_and(|im| im.argv.iter().any(|a| a == "rex-run") && im.argv.iter().any(|a| a == id))
-                    || !procs.child.as_ref().is_some_and(|root| pid_under(&proc::fg_kids(), root.pid, p.pid))
-                {
-                    return Err(location_conflict(id));
-                }
-                p.seen.attached = u32::from(world.clients.iter().any(|c| c.session_ids.contains(&p.space)));
-                found.push((Kind::Rex, p));
-            }
-        }
-    }
-
-    // A runner outside this window, an ambiguous PID or a second live owner blocks both collection and removal.
-    if let Some(m) = mark {
-        let owns = |kind: Kind, p: &Pane| m.kind == kind.as_str() && m.pane == p.pane;
-        if found.iter().any(|(kind, p)| !p.dead && !owns(*kind, p))
-            || [m.runner_pid, m.agent_pid]
-                .into_iter()
-                .flatten()
-                .any(|pid| backend::rex::alive(pid) && !found.iter().any(|(kind, p)| owns(*kind, p) && !p.dead && p.pid == pid))
-        {
+        if [m.runner_pid, m.agent_pid].into_iter().flatten().any(|pid| {
+            pid <= i32::MAX as u32
+                && proc::alive(pid)
+                && !resources.iter().any(|(k, p)| *k == kind && m.pane == p.pane && !p.dead && p.pid == pid)
+        }) {
             return Err(location_conflict(id));
         }
     }
-    Ok(found)
-}
-
-fn check_mark(id: &str, mark: &runtime::BackendState, marks: &[(String, runtime::BackendState)]) -> Res<()> {
-    let mut claims = marks.iter().filter(|(_, m)| m.pane == mark.pane);
-    if claims.next().is_none_or(|(owner, m)| owner != id || m != mark) || claims.next().is_some() {
-        return Err(location_conflict(id));
-    }
-    Ok(())
+    Ok(resources)
 }
 
 /// Recheck a legacy placeholder under the lifecycle lock before starting its clock.
@@ -191,13 +155,18 @@ fn release(store: &Store, s: &Session, mode: HistoryMode, resources: Vec<(Kind, 
         }
         // Some backends remove the pane on exit. Never close a replacement or a still-running host.
         let fresh = panes(&s.id, &runtime::try_load(&s.id)?)?;
-        let Some((_, dead)) = fresh.iter().find(|(k, _)| *k == kind) else { continue };
+        let Some((_, dead)) = fresh.iter().find(|(k, _)| *k == kind) else {
+            if backend::of(kind).owns_whole_tab() {
+                backend::of(kind).release_session_pane(&s.id, &p.sid, &p.pane)?;
+            }
+            continue;
+        };
         if !dead.dead || dead.pane != p.pane || dead.sid != p.sid || !manual && dead.seen.attached > 0 {
             return Err(location_conflict(&s.id));
         }
         match kind {
             Kind::Tmux => backend::tmux::close_dead(&p.pane)?,
-            _ => backend::of(kind).kill_pane(&p.pane)?,
+            _ => backend::of(kind).release_session_pane(&s.id, &p.sid, &p.pane)?,
         }
     }
     let observed = runtime::try_load(&s.id)?;

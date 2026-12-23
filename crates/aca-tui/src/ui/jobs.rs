@@ -181,7 +181,7 @@ impl App {
             .iter()
             .find(|s| s.sub.is_none() && job.target().is_some_and(|t| s.deck_id == t.id && s.profile == t.profile))
             .is_none_or(|s| s.locked);
-        let out = match out {
+        let mut out = match out {
             Outcome::Historied { msg, moved } => {
                 if !moved.is_empty() {
                     self.remember(Undo::ToHistory { entries: moved });
@@ -227,15 +227,18 @@ impl App {
         if let (Job::Adopt { t, .. }, Outcome::Made { id, .. }) = (job, &out) {
             let _ = self.pins.rename(&t.name, id);
         }
+        if let (Job::Answer { t, .. }, Outcome::Done(_)) = (job, &out) {
+            self.visit(&t.id);
+        }
         if let (Job::Send { key, .. }, Outcome::Done(_)) = (job, &out) {
+            self.visit(key);
             self.note_filled(key);
         }
-        // Hand off: the note went with the handoff note to the new session
-        if let (Job::Handoff { note: Some(key), .. }, Outcome::Made { .. } | Outcome::Handed { .. }) = (job, &out) {
-            self.note_filled(key);
+        if let Job::Handoff { from, .. } = job {
+            from.finish(&mut self.notes, &mut out);
         }
         if matches!(out, Outcome::Done(_))
-            && let Job::Start { id, .. } | Job::PutBack { id, .. } | Job::DropHistory { id, .. } = job
+            && let Job::Start { id, .. } | Job::StartMain { id, .. } | Job::PutBack { id, .. } | Job::DropHistory { id, .. } = job
         {
             self.history.removed(id);
             self.vanish.retain(|v| !fresh.iter().any(|s| s.deck_id == *id && v.hides(s)));
@@ -244,7 +247,7 @@ impl App {
         if let (Job::Many(jobs), Outcome::Many(outs)) = (job, &out) {
             for (j, o) in jobs.iter().zip(outs) {
                 if matches!(o, Outcome::Done(_))
-                    && let Job::Start { id, .. } | Job::PutBack { id, .. } | Job::DropHistory { id, .. } = j
+                    && let Job::Start { id, .. } | Job::StartMain { id, .. } | Job::PutBack { id, .. } | Job::DropHistory { id, .. } = j
                 {
                     self.history.removed(id);
                     self.vanish.retain(|v| !fresh.iter().any(|s| s.deck_id == *id && v.hides(s)));
@@ -252,9 +255,18 @@ impl App {
                 }
             }
         }
+        let stay = std::mem::take(&mut self.recall.stay);
+        if let (Job::Rehome { t, .. }, Outcome::Done(_)) = (job, &out) {
+            self.history.removed(&t.id);
+            self.refresh = true;
+        }
         self.set_sessions(fresh);
-        if let (Job::Start { id, .. }, Outcome::Done(_)) = (job, &out) {
-            self.select_session_by_id(id);
+        if !stay
+            && let (Job::Start { id, .. } | Job::StartMain { id, .. }, Outcome::Done(_)) = (job, &out)
+            && self.select_session_by_id(id) == NavigateResult::Applied
+            && let Some(i) = self.all.iter().position(|s| s.sub.is_none() && s.deck_id == *id && !starts(s))
+        {
+            self.go(i);
         }
         // A group made with ^N is still empty: the highlight goes to its heading
         // (even while the new session box is open, so Esc lands here)
@@ -274,11 +286,7 @@ impl App {
                     self.flash(&ops::many_msg(jobs, &outs));
                 }
             }
-            Outcome::Made { msg, id } => self.made(&id, &msg),
-            Outcome::Handed { msg, id, note } => {
-                self.save_note(&id, &note);
-                self.made(&id, &msg);
-            }
+            Outcome::Made { msg, id } | Outcome::Handed { msg, id, .. } => self.made(&id, &msg),
         }
     }
 

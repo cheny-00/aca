@@ -493,7 +493,9 @@ fn tern_brings_a_running_session_back_and_leaves_a_stopped_one() {
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(lab.lines(&format!("starts-{keeps}")).len(), 2);
     assert_eq!(lab.lines(&format!("starts-{stops}")).len(), 1);
-    assert!(matches!(lab.row(&stops)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(&stops));
+    let stopped = lab.row(&stops);
+    assert!(matches!(stopped["state"].as_str(), Some("stopped" | "exited")), "{stopped}");
+    assert!(!lab.aca_with(&[], &["send", &stops, "-m", "do not type into a restored shell"]).status.success());
 }
 
 #[test]
@@ -508,7 +510,7 @@ fn a_session_running_under_one_backend_isnt_started_under_the_other() {
     let tmux = [("ACA_BACKEND", "tmux")];
     let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
 
-    // Running in Tern: tmux's side of aca sees it stopped, and doesn't start a second agent on it
+    // Running in Tern: a caller in tmux sees its owner and doesn't start a second agent on it
     let in_tern = lab.aca(&["new", "fake", dir, "-t", "in tern"]);
     wait_for("the agent to be up", || lab.lines(&format!("starts-{in_tern}")).len() == 1);
     let o = lab.aca_with(&tmux, &["start", &in_tern]);
@@ -584,10 +586,21 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
         assert!(o.status.success(), "{}", said(&o));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
-    let in_tmux = |id: &str| {
+    let listed_from_tmux = |id: &str| {
         let o = lab.aca_with(&tmux, &["ls", "--json"]);
         let rows: Value = serde_json::from_slice(&o.stdout).unwrap();
-        rows.as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["state"].as_str().unwrap_or_default().to_string()).unwrap()
+        rows.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone()
+    };
+    let in_tmux = |id: &str| {
+        let row = listed_from_tmux(id);
+        assert_eq!(row["backend"], "tmux", "{row}");
+        row["state"].as_str().unwrap().to_string()
+    };
+    let moved_to_tern = |id: &str| {
+        let row = listed_from_tmux(id);
+        assert_eq!(row["backend"], "tern", "{row}");
+        assert_eq!(row["pane"], lab.at(id).0, "{row}");
+        assert!(!matches!(row["state"].as_str(), Some("stopped" | "exited" | "unknown")), "{row}");
     };
     let page = || -> Value { serde_json::from_str(&lab.aca(&["tern", "jump"])).expect("aca tern jump prints JSON") };
     let at = |v: &Value, id: &str| v["rows"].as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["at"].clone()).unwrap();
@@ -618,7 +631,7 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
         "{:?}",
         lab.lines(&format!("starts-{idle}"))
     );
-    assert_eq!(in_tmux(&idle), "stopped");
+    moved_to_tern(&idle);
     let o = lab.aca_with(&tmux, &["start", &idle]);
     assert!(!o.status.success() && said(&o).contains("already runs in tern"), "{}", said(&o));
 
@@ -737,7 +750,7 @@ fn a_session_running_under_tmux_is_brought_over_when_nothing_is_lost() {
     assert_eq!(busy_pids_after.len(), 2, "{busy_pids_after:?}");
     assert_ne!(busy_pids_after[1], busy_agent_pid.to_string(), "{busy_pids_after:?}");
     wait_for("the original tmux agent to exit", || !alive(busy_agent_pid));
-    assert_eq!(in_tmux(&busy), "stopped");
+    moved_to_tern(&busy);
     let o = lab.aca_with(&tmux, &["start", &busy]);
     assert!(!o.status.success() && said(&o).contains("already runs in tern"), "{}", said(&o));
     assert_eq!(page()["away"].as_u64(), Some(0));
@@ -2248,6 +2261,87 @@ fn multi_backend_dynamic_routing_controls_tern_session_from_tmux_backend() {
 }
 
 #[test]
+fn removing_one_session_in_a_shared_tern_tab_leaves_the_other_running() {
+    let Some(lab) = Lab::new("sharedtab") else { return };
+    lab.install_pid_agent();
+    let (first, a, runner, _) = lab.spawn_pid_session("First", "work");
+    let (second, b, other, pid) = lab.spawn_pid_session("Second", "work");
+    let moved = lab.tern(&["move", &b, "right-of", &a]);
+    assert!(moved.status.success(), "{}", out_said(&moved));
+    assert!(lab.tern(&["focus", &b]).status.success());
+    check_front(&lab.inspect(), "work", 1, &b).unwrap();
+
+    lab.aca(&["tern", "op", "restart", "--id", &first]);
+    assert_eq!(lab.at(&first), (a.clone(), runner));
+    lab.assert_pid_session_intact(&second, &b, other, pid);
+    lab.aca(&["rm", &first]);
+    wait_for("the first block to close", || !alive(runner) && lab.block(&a).is_none());
+    lab.assert_pid_session_intact(&second, &b, other, pid);
+}
+
+#[test]
+fn a_failed_tern_close_keeps_its_registration_and_does_not_block_the_rest_of_rm() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(lab) = Lab::new("rmretry") else { return };
+    lab.install_pid_agent();
+    let (id, block, runner, _) = lab.spawn_pid_session("Retry", "work");
+    let (other, peer, _, _) = lab.spawn_pid_session("Other", "work");
+    assert!(lab.tern(&["keep-open", &block, "on"]).status.success());
+    let shim = lab.home.join("tern-wrapper");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$1" = close ] && [ "$2" = "$TARGET" ]; then echo 'close refused' >&2; exit 1; fi
+exec "$REAL_TERN" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = lab.aca_with(
+        &[("TERN_EXE", shim.to_str().unwrap()), ("REAL_TERN", lab.tern.to_str().unwrap()), ("TARGET", &block)],
+        &["rm", &id, &other],
+    );
+    assert!(!out.status.success() && out_said(&out).contains("close refused"), "{}", out_said(&out));
+    assert!(!alive(runner) && lab.block(&block).is_some());
+    assert_eq!(lab.row(&id)["id"], id);
+    assert!(lab.block(&peer).is_none() && lab.row(&other).is_null());
+    lab.aca(&["rm", &id]);
+    assert!(lab.block(&block).is_none() && lab.row(&id).is_null());
+}
+
+#[test]
+fn tern_lifecycle_with_an_empty_running_tmux_server() {
+    let Some(lab) = Lab::new("emptytmux") else { return };
+    lab.install_pid_agent();
+    let (id, block, runner, agent) = lab.spawn_pid_session("EmptyTmux", "work");
+
+    // tmux 3.8 reports "no current target" for list-panes -a and list-clients on a server with zero sessions.
+    let tmux = |args: &[&str]| {
+        let mut c = Command::new("tmux");
+        let out = scrub(&mut c).args(["-L", &lab.tmux, "-f", "/dev/null"]).args(args).output().unwrap();
+        assert!(out.status.success(), "tmux {args:?}: {}", out_said(&out));
+        out.stdout
+    };
+    tmux(&["start-server", ";", "set-option", "-g", "exit-empty", "off"]);
+    assert!(tmux(&["list-sessions"]).is_empty());
+
+    lab.aca(&["tern", "op", "restart", "--id", &id, "--at", "tern"]);
+    wait_for("one replacement agent in the original Tern block", || !alive(agent) && lab.lines(&format!("pids-{id}")).len() == 2);
+    assert_eq!(lab.at(&id), (block.clone(), runner));
+    let removed = lab.aca_json(&["tern", "op", "rm", "--id", &id, "--at", "tern"]);
+    assert!(removed["undo"].as_str().is_some_and(|t| t.starts_with(&format!("history:{id}:"))));
+    wait_for("the runner and its tab to go", || !alive(runner) && lab.block(&block).is_none());
+
+    lab.aca(&["start", &id]);
+    let (new_block, new_runner) = lab.at(&id);
+    wait_for("the agent to resume from History", || lab.lines(&format!("pids-{id}")).len() == 3);
+    lab.aca(&["rm", &id]);
+    wait_for("the restarted tab to close", || !alive(new_runner) && lab.block(&new_block).is_none());
+    assert_eq!(lab.run_state(&id), Value::Null);
+    assert!(tmux(&["list-sessions"]).is_empty());
+}
+
+#[test]
 fn tern_history_lifecycle_releases_block_and_sidebar_undo() {
     let Some(lab) = Lab::new("history") else { return };
     let dir = lab.home.join("proj").display().to_string();
@@ -2362,4 +2456,111 @@ fn tern_auto_detects_backend_and_syncs_group_rename() {
         .unwrap();
     let panes = String::from_utf8_lossy(&panes.stdout);
     assert!(panes.lines().any(|line| line == nested_id), "expected {nested_id} in tmux panes, got: {panes}");
+}
+
+#[test]
+fn stop_closes_tern_block_even_when_agent_traps_sigterm_and_exits_nonzero() {
+    let Some(lab) = Lab::new("sigterm1") else { return };
+    let proj = lab.home.join("proj");
+    let dir = proj.to_str().unwrap();
+
+    // Agent traps TERM/HUP and exits 1 (like codex/agy CLI wrappers that don't die by signal 143).
+    let trap_agent = format!(
+        "#!/bin/sh\necho fake trap agent up\necho start >> '{0}/starts-'$ACA_SESSION_ID\n\
+         trap 'exit 1' TERM HUP\n\
+         while true; do sleep 1; done\n",
+        proj.display()
+    );
+    std::fs::write(lab.home.join("agent.sh"), trap_agent).unwrap();
+
+    let id = lab.aca(&["new", "fake", dir, "-t", "TrapExit1", "-g", "work"]);
+    let (block, runner) = lab.at(&id);
+    wait_for("trap agent started", || lab.lines(&format!("starts-{id}")).len() == 1);
+    assert!(alive(runner) && lab.block(&block).is_some());
+
+    // `aca stop` must terminate the runner cleanly and close the Tern block instead of leaving `exited: 1`.
+    lab.aca(&["stop", &id]);
+    wait_for("trap runner exited", || !alive(runner));
+    wait_for("Tern block closed after stop", || lab.block(&block).is_none());
+    assert!(matches!(lab.row(&id)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(&id));
+
+    // Stopped main-list session is absent from archived-only `history ls` but visible via `history ls --stopped`.
+    let hist_only = lab.aca_json(&["history", "ls", "--json"]);
+    assert!(!hist_only.as_array().unwrap().iter().any(|r| r["id"] == id.as_str()), "{hist_only}");
+    let hist_with_stopped = lab.aca_json(&["history", "ls", "--stopped", "--json"]);
+    assert!(
+        hist_with_stopped.as_array().unwrap().iter().any(|r| r["id"] == id.as_str() && r["history_at"] == 0),
+        "{hist_with_stopped}"
+    );
+
+    // An already-dead `exited: 1` Tern tab (e.g. agent crashed on its own) can also be closed via `aca stop` / `tern op stop`.
+    let crash_agent = format!(
+        "#!/bin/sh\necho start >> '{0}/starts-'$ACA_SESSION_ID\nexit 1\n",
+        proj.display()
+    );
+    std::fs::write(lab.home.join("agent.sh"), crash_agent).unwrap();
+    let dead_id = lab.aca(&["new", "fake", dir, "-t", "CrashedTab", "-g", "work"]);
+    let (dead_block, dead_runner) = lab.at(&dead_id);
+    wait_for("crash agent exited", || !alive(dead_runner));
+    // Tern keeps non-zero exited blocks open until explicitly closed.
+    wait_for("dead block exited 1", || lab.block(&dead_block).is_none_or(|(_, _, b)| b["exited"] == 1));
+    if lab.block(&dead_block).is_some() {
+        let op = lab.aca_with(&[], &["tern", "op", "stop", "--id", &dead_id]);
+        assert!(op.status.success(), "{}", out_said(&op));
+        wait_for("dead Tern block closed via tern op stop", || lab.block(&dead_block).is_none());
+    }
+}
+
+#[test]
+fn closing_aca_session_closes_entire_tern_tab_including_splits() {
+    let Some(lab) = Lab::new("wholetab") else { return };
+    let dir = lab.home.join("proj").display().to_string();
+
+    let split_beside = |block: &str| -> String {
+        let o = lab.tern(&["split", block, "right", "--json", "--", "exec cat"]);
+        assert!(o.status.success(), "tern split: {}", String::from_utf8_lossy(&o.stderr));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        v["block"].to_string()
+    };
+
+    // 1. `aca stop` on an aca-owned tab with a live split closes BOTH the agent block and the split block (whole tab).
+    let s1 = lab.aca(&["new", "fake", &dir, "-t", "StopWholeTab", "-g", "work"]);
+    let (b1, r1) = lab.at(&s1);
+    wait_for("s1 started", || lab.lines(&format!("starts-{s1}")).len() == 1);
+    let split1 = split_beside(&b1);
+    assert!(lab.block(&b1).is_some() && lab.block(&split1).is_some());
+
+    lab.aca(&["stop", &s1]);
+    wait_for("s1 runner stopped", || !alive(r1));
+    wait_for("entire s1 Tern tab (agent + split) closed on stop", || {
+        lab.block(&b1).is_none() && lab.block(&split1).is_none()
+    });
+    assert!(matches!(lab.row(&s1)["state"].as_str(), Some("stopped" | "exited")), "{}", lab.row(&s1));
+
+    // 2. Tern sidebar `op rm` (same path as `d` in TUI / sidebar) on a tab with a live split succeeds and closes whole tab.
+    let s2 = lab.aca(&["new", "fake", &dir, "-t", "SidebarRmWholeTab", "-g", "work"]);
+    let (b2, r2) = lab.at(&s2);
+    wait_for("s2 started", || lab.lines(&format!("starts-{s2}")).len() == 1);
+    let split2 = split_beside(&b2);
+    assert!(lab.block(&b2).is_some() && lab.block(&split2).is_some());
+
+    let rm_out = lab.aca_with(&[], &["tern", "op", "rm", "--id", &s2]);
+    assert!(rm_out.status.success(), "tern op rm failed on split tab: {}", out_said(&rm_out));
+    wait_for("entire s2 Tern tab closed on tern op rm", || {
+        !alive(r2) && lab.block(&b2).is_none() && lab.block(&split2).is_none()
+    });
+    assert!(lab.aca_json(&["history", "ls", "--json"]).as_array().unwrap().iter().any(|r| r["id"] == s2.as_str()));
+
+    // 3. `aca history add` on a tab with a live split succeeds and closes whole tab.
+    let s3 = lab.aca(&["new", "fake", &dir, "-t", "HistAddWholeTab", "-g", "work"]);
+    let (b3, r3) = lab.at(&s3);
+    wait_for("s3 started", || lab.lines(&format!("starts-{s3}")).len() == 1);
+    let split3 = split_beside(&b3);
+    assert!(lab.block(&b3).is_some() && lab.block(&split3).is_some());
+
+    lab.aca(&["history", "add", &s3]);
+    wait_for("entire s3 Tern tab closed on history add", || {
+        !alive(r3) && lab.block(&b3).is_none() && lab.block(&split3).is_none()
+    });
+    assert!(lab.aca_json(&["history", "ls", "--json"]).as_array().unwrap().iter().any(|r| r["id"] == s3.as_str()));
 }

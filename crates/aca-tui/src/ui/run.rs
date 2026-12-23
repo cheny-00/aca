@@ -538,10 +538,10 @@ pub(super) fn idle_note(v: &[aca_core::session::Idled], scope: Scope) -> String 
     if v.len() > 3 {
         names.push(tr!("等 {} 个", "and {} more", v.len() - 3));
     }
-    let week = v.iter().all(|s| s.idle < WEEK);
+    let recent = v.iter().all(|s| s.idle < RECENT_WINDOW);
     let next = match scope {
-        Scope::Week if week => t!("⏎ 启动", "⏎ resumes"),
-        Scope::Open if week => t!("w 近 7 天", "w 7 days"),
+        Scope::Week if recent => t!("⏎ 启动", "⏎ resumes"),
+        Scope::Open if recent => t!("b 历史", "b History"),
         _ => t!("F 查看", "F shows them"),
     };
     tr!(
@@ -801,7 +801,6 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         .with_settings(crate::config::ime_auto, config_bad, crate::config::set, crate::accounts::all)
         .with_mcp(crate::mcp::load)
         .with_groups(crate::groups::load)
-        .with_handoff(crate::handoff::source)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true);
     // The remote tasks server is set in the settings page; P is the plugins page (mounts and remote tasks are plugins now, in the list's ?)
     app = app.with_plugins(|| Box::new(crate::plugins::Page::new(crate::plugins::load))).with_plugin_menu(aca_core::plugin::menu);
@@ -814,9 +813,15 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         thread::spawn(crate::host::refresh_configs);
         thread::spawn(aca_core::plugin::timer::refresh_locales);
     }
-    if let (true, Some(p)) = (restore, &view_file) {
+    if app.reads.live() {
+        app.open_visits();
+    }
+    app.tree.auto = true;
+    app.rebuild();
+    if let Some(p) = &view_file {
         let legacy = (view_key.is_some() && !p.exists()).then(|| p.with_file_name("view"));
-        app = app.restore(View::load(legacy.as_ref().unwrap_or(p)));
+        let view = View::load(legacy.as_ref().unwrap_or(p));
+        app = app.restore(if restore { view } else { View { session_order: view.session_order, ..Default::default() } });
     }
     if let Some((session, pane)) = crate::data::client_at() {
         app.highlight_here(&session, &pane);
@@ -921,7 +926,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         }
     });
 
-    let mut quiet_until = Instant::now() + startup_quiet(accounts.is_some() || crate::data::in_popup() || restarted.is_some());
+    let by_hand = accounts.is_some() || crate::data::in_popup() || restarted.is_some() || host.opened_by_key();
+    let mut quiet_until = Instant::now() + startup_quiet(by_hand);
     // ratatui::init installs its own panic cleanup; take out the original one (std's default) first, and after init swap in exitlog's
     let std_hook = std::panic::take_hook();
     let mut terminal = ratatui::init();
@@ -963,7 +969,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.observe_history(v.history.take());
                 pending = Some(v);
             }
-            if let Some(v) = pending.take_if(|_| !app.just_moved()) {
+            // Keep jump letters and the two ends of an in-progress range on the same rows while activity changes.
+            if let Some(v) = pending.take_if(|_| !app.just_moved() && app.jump.is_none() && app.anchor.is_none()) {
                 app.healthy = v.healthy;
                 app.set_sessions(v.sessions);
                 if let Some(origin) = controls.pending_origin.take()
@@ -1285,20 +1292,23 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     resume(&mut terminal, &mut app, &mut controls)?;
                 }
             }
+            let mut launched = None;
             if let Some(req) = app.create.take() {
                 app.flash(t!("正在新建…", "creating…"));
                 frame(&mut terminal, &mut app, &controls.activity)?;
-                match create::create(&req) {
+                let draft = app.recall.draft.take();
+                let result = match &draft {
+                    Some((id, _)) => create::from_reference(&req, id),
+                    None => create::create(&req),
+                };
+                match result {
                     Ok(made) => {
                         app.adopt(&made.id);
                         app.created(&req, &made);
-                        if let Some(target) = req.backend.filter(|k| !host.managed_backends().contains(k)) {
-                            // Don't try to attach through a host that cannot open this backend.
-                            if made.unsaid.is_none() {
-                                let name = target.as_str();
-                                app.flash(&tr!("已新建会话，请在 {name} 中打开", "Session created. Open it in {name}."));
-                            }
+                        if let Some((_, text)) = draft {
+                            app.save_reference(&made.id, &text);
                         } else {
+                            launched = Some(made.id.clone());
                             app.attach = Some(made.id);
                         }
                     }
@@ -1323,7 +1333,10 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                         (def != aca_core::backend::current_kind()).then_some(def)
                     });
                 match create::start_on(&t.id, start_backend) {
-                    Ok(()) => app.attach = Some(t.name),
+                    Ok(()) => {
+                        launched = Some(t.id);
+                        app.attach = Some(t.name);
+                    }
                     Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
                 }
                 while input_ready()? {
@@ -1436,12 +1449,15 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
             }
             if let Some(name) = app.attach.take() {
                 // name is the session's key; target is its backend session handle (session titles can change)
-                let target = app.tmux_of(&name);
                 let focus = app.focus.take();
                 let fill = app.fill.take();
-                let reg_id = app.registered_id(&name);
-                let target_backend = app.backend_of(&name);
-                let row_pane = app.pane_of_key(&name);
+                // A just-started session can have a new pane. Only an existing
+                // row should pin the old handles while navigation verifies it.
+                let (reg_id, target, target_backend, row_pane, focus) = if let Some(id) = launched {
+                    (Some(id), String::new(), None, None, None)
+                } else {
+                    (app.registered_id(&name), app.tmux_of(&name), app.backend_of(&name), app.pane_of_key(&name), focus)
+                };
                 let req = crate::host::OpenRequest {
                     name: &name,
                     target: &target,
@@ -1451,7 +1467,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     row_pane: row_pane.as_deref(),
                     fill: fill.as_ref().map(|(k, t)| (k.as_str(), t.as_str())),
                 };
-                match host.open_session(&req) {
+                match crate::host::navigation::open(host, &req) {
                     crate::host::OpenOutcome::Stayed { effects, refresh } => {
                         apply_open_effects(&mut app, &name, effects);
                         if refresh {
@@ -1564,9 +1580,13 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         .with_tools(|| Ok(crate::tools::load()))
         .with_mcp(crate::mcp::load)
         .with_groups(crate::groups::load)
-        .with_handoff(crate::handoff::source)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true)
         .with_plugin_menu(aca_core::plugin::menu);
+    app.tree.auto = true;
+    if store.is_owner() {
+        app.visits = Reads::open(aca_records::paths::state_file("visits")).detached();
+    }
+    app.rebuild();
     app.observe_history(history::Stamp::read(&store).ok());
     let mut t = Terminal::new(TestBackend::new(w, h))?;
     // The top of the preview is read in the background in the interface; here on the spot, before each frame
@@ -1869,7 +1889,7 @@ mod tests {
     #[test]
     fn navigation_only_targets_loaded_rows_and_respects_busy_ui() {
         let mut rows = sessions();
-        rows.push(mk("old", "archive", State::Stopped, WEEK + 1));
+        rows.push(mk("old", "archive", State::Stopped, RECENT_WINDOW + 1));
         rows.push(crate::data::blank_row("empty", 5));
         let mut app = App::new("work".into(), rows);
         let origin = ReturnOrigin { kind: aca_core::backend::current_kind(), target: String::new() };

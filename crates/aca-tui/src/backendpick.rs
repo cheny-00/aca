@@ -19,16 +19,16 @@ const DEFAULT: Tr = Tr::new("默认", "default");
 const BACK: Tr = Tr::new("返回", "back");
 const APPLY: Tr = Tr::new("⏎ 确定", "⏎ apply");
 
-pub(crate) fn navigate(k: KeyEvent, selected: &mut Kind, choices: &[Kind]) -> bool {
+pub(crate) fn navigate(k: KeyEvent, selected: &mut Kind) -> bool {
     if !k.modifiers.is_empty() {
         return false;
     }
     *selected = match k.code {
-        KeyCode::Up | KeyCode::Char('k') => host::step_backend(choices, *selected, true),
-        KeyCode::Down | KeyCode::Char('j') => host::step_backend(choices, *selected, false),
+        KeyCode::Up | KeyCode::Char('k') => host::step_backend(*selected, true),
+        KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') => host::next_create_backend(*selected),
         KeyCode::Char(c) => {
-            let Some(&kind) = choices.iter().find(|&&kind| host::adapter(kind).filter_key() == c) else { return false };
-            kind
+            let Some(adapter) = host::ALL_ADAPTERS.iter().find(|a| a.filter_key() == c) else { return false };
+            adapter.kind()
         }
         _ => return false,
     };
@@ -51,18 +51,19 @@ pub(crate) fn create_key(cursor: &mut Option<Kind>, target: &mut Option<Kind>, k
             *cursor = None;
         }
         _ => {
-            navigate(k, selected, host::create_backends(*selected));
+            navigate(k, selected);
         }
     }
     true
 }
 
-pub(crate) fn rows(choices: &[Kind], selected: Kind, marked: Option<Kind>, label: &'static str, w: usize) -> Vec<Line<'static>> {
-    choices
+pub(crate) fn rows(selected: Kind, marked: Option<Kind>, label: &'static str, w: usize) -> Vec<Line<'static>> {
+    host::ALL_ADAPTERS
         .iter()
-        .map(|&kind| {
+        .map(|adapter| {
+            let kind = adapter.kind();
             let on = kind == selected;
-            let key = host::adapter(kind).filter_key();
+            let key = adapter.filter_key();
             let left = vec![
                 Span::styled(if on { "› " } else { "  " }, theme::accent()),
                 Span::styled(format!("{key}  "), key_style()),
@@ -76,7 +77,7 @@ pub(crate) fn rows(choices: &[Kind], selected: Kind, marked: Option<Kind>, label
 
 pub(crate) fn create_lines(selected: Kind, w: usize) -> Vec<Line<'static>> {
     let mut out = vec![modal_title(CHOOSE.get(), theme::accent(), esc_hint(BACK.get()), w), Line::raw("")];
-    out.extend(rows(host::create_backends(selected), selected, Some(data::default_new_backend()), DEFAULT.get(), w));
+    out.extend(rows(selected, Some(data::default_new_backend()), DEFAULT.get(), w));
     out.push(Line::raw(""));
     out.push(keys_line(&[("↑↓", SELECT.get())], vec![button(APPLY.get(), theme::pal().accent)], w));
     out

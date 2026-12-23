@@ -45,6 +45,7 @@ use crate::paths::{self, Res};
 use crate::runtime::{self, Run, UserWords, clip};
 use crate::schedule::Due;
 pub use crate::screen::draft;
+use crate::session::location::LiveLoc;
 use crate::status::{self, State};
 use crate::store::{Session, Store};
 use crate::backend;
@@ -979,11 +980,6 @@ fn type_batch_current_in_store(store: &Store, s: &Session, pane: &backend::Pane,
         && msgs.iter().all(|m| type_matches(m, conv, pane, r.type_first_conv.as_ref()))
 }
 
-fn type_batch_current(s: &Session, pane: &backend::Pane, msgs: &[Msg]) -> bool {
-    backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid)
-        && Store::open().is_ok_and(|db| type_batch_current_in_store(&db, s, pane, msgs))
-}
-
 enum Target<'a> {
     Local,
     Queue(&'a Run),
@@ -1855,7 +1851,7 @@ fn held_for_compaction(
     s: &Session,
     agent: &dyn Agent,
     r: &Run,
-    pane: Option<&backend::Pane>,
+    loc: Option<&LiveLoc>,
     retry: bool,
     sandbox_ro: bool,
 ) -> Option<String> {
@@ -1871,9 +1867,9 @@ fn held_for_compaction(
         }
         return Some(why.into());
     }
-    let pane = pane?;
+    let loc = loc?;
     agent.compact()?;
-    if agent.compacting(&backend::capture(&pane.pane)) {
+    if agent.compacting(&backend::capture_in(loc.kind, &loc.pane.pane)) {
         if sandbox_ro {
             let _ = later_via_host_tmux(&s.id, RETRY_SECS, &["--retry"]);
         } else {
@@ -1890,7 +1886,7 @@ fn held_for_compaction(
             later(&s.id, RETRY_SECS, &["--retry"]);
         }
     };
-    match status::one(cfg, s, true).state {
+    match status::one_in(cfg, s, backend::of(loc.kind), Some(&loc.pane), true).state {
         State::Running | State::Ask => {
             // Hooks never said a turn is running: its end won't be reported either, look again (as `wait_turn` does)
             if !retry && !matches!(r.status.as_str(), "running" | "waiting") {
@@ -2176,8 +2172,6 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
     if s.history != 0 {
         return Ok(Sent::Held(NOT_RUNNING.get().into()));
     }
-    let slot = backend::find(&s.id);
-    let pane = slot.as_ref().filter(|p| !p.dead);
     let mut msgs = pending_deliverable(store, &s)?;
     if !msgs.iter().any(|m| m.wake) {
         return Ok(Sent::Nothing);
@@ -2187,7 +2181,6 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
     }
     let (agent, _) = agent::of(cfg, &s)?;
     let sandbox_ro = store.is_readonly();
-    let sandbox_deferred = sandbox_ro || (pane.is_none() && backend_blind_from_sandbox());
     let held = |why: &str| Ok(Sent::Held(why.to_string()));
     if shift.is_some() {
         let r_shift = runtime::load(&s.id);
@@ -2195,11 +2188,19 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
         // Never call `session::wake_shift` inside a read-only sandbox, or when sandbox-blind for a live
         // router or unreachable backend; still allow a host caller to wake a cold `--hold` router when
         // the backend is reachable and no server is running yet.
-        if sandbox_ro
-            || (pane.is_none()
+        let shift_blind = if sandbox_ro {
+            true
+        } else {
+            let live_shift = match crate::session::location::live(&s.id) {
+                Ok(t) => t,
+                Err(_) if backend_blind_from_sandbox() => None,
+                Err(e) => return Err(e),
+            };
+            live_shift.is_none()
                 && backend_blind_from_sandbox()
-                && (shift_likely_running || backend::get().reachable().is_err()))
-        {
+                && (shift_likely_running || backend::get().reachable().is_err())
+        };
+        if shift_blind {
             if !shift_likely_running {
                 return held(NOT_RUNNING.get());
             }
@@ -2212,7 +2213,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             }
             return held(NOT_RUNNING.get());
         }
-        if crate::session::wake_shift(store, cfg, &s, slot.as_ref())? {
+        if crate::session::wake_shift(store, cfg, &s)? {
             return Ok(Sent::Starting);
         }
         // The hook may have acknowledged the opening while we checked the pane. Take a consistent new batch.
@@ -2225,10 +2226,17 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             return Ok(Sent::Nothing);
         }
     }
+    let target = match crate::session::location::live(&s.id) {
+        Ok(t) => t,
+        Err(_) if sandbox_ro || backend_blind_from_sandbox() => None,
+        Err(e) => return Err(e),
+    };
+    let loc = target.as_ref();
+    let sandbox_deferred = sandbox_ro || (loc.is_none() && backend_blind_from_sandbox());
     let r = runtime::load(&s.id);
     let likely_running = target_likely_running(&s, &r);
     if agent.delivery() != Delivery::Keep
-        && let Some(why) = held_for_compaction(cfg, &s, &*agent, &r, pane, retry, sandbox_ro)
+        && let Some(why) = held_for_compaction(cfg, &s, &*agent, &r, loc, retry, sandbox_ro)
     {
         return held(&why);
     }
@@ -2236,7 +2244,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
         Delivery::Keep => {
             held(t!("它是 shell,不会输入到其中;可在 aca inbox 中查看", "it's a shell, nothing is typed into it; see aca inbox"))
         }
-        Delivery::Bell if sandbox_ro || pane.is_none() => {
+        Delivery::Bell if sandbox_ro || loc.is_none() => {
             if likely_running && sandbox_deferred {
                 if r.bell && bell_check.is_empty() {
                     let _mail = lock(&s.id)?;
@@ -2342,7 +2350,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             if !msgs.iter().any(|m| m.wake) {
                 return Ok(Sent::Nothing);
             }
-            deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), retry, !retry, |st, target| {
+            deliver_type_locked(cfg, &latest_s, &*agent, loc.unwrap(), retry, !retry, |st, target| {
                 eligible_with(st, target, Target::Local)
             })
         }
@@ -2370,7 +2378,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             // A connected bell may take over only before a paste is attempted.
             if has_user_words
                 && let Ok(sent @ (Sent::Typed | Sent::Unconfirmed)) =
-                    deliver_type_locked(cfg, &latest_s, &*agent, pane.unwrap(), retry, false, |st, target| {
+                    deliver_type_locked(cfg, &latest_s, &*agent, loc.unwrap(), retry, false, |st, target| {
                         let mut m = eligible_with(st, target, Target::Local)?;
                         m.retain(Msg::carries_user_words);
                         Ok(m)
@@ -2419,7 +2427,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                         None,
                     );
                     runtime::update(&s.id, |r| r.bell = false);
-                    deliver_type_locked(cfg, &ring_s, &*agent, pane.unwrap(), retry, !retry, |st, target| {
+                    deliver_type_locked(cfg, &ring_s, &*agent, loc.unwrap(), retry, !retry, |st, target| {
                         eligible_with(st, target, Target::Local)
                     })
                 }
@@ -2449,11 +2457,19 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                 log_queue_hold(&pending_ids, "unverified_target", (!r.conv.is_empty()).then_some(r.conv.as_str()));
                 return held(NOT_RUNNING.get());
             }
-            if !pane.is_some_and(|p| queue_target(&s, &r, &p.pane)) {
+            let Some(loc) = loc else {
+                log_queue_hold(&pending_ids, "unverified_target", (!r.conv.is_empty()).then_some(r.conv.as_str()));
+                return held(NOT_RUNNING.get());
+            };
+            let bound_here = |sess: &Session, run: &Run| {
+                (sess.conv.is_empty() || sess.conv == run.conv)
+                    && verified_in(&backend::of(loc.kind).panes(), &sess.id, run).as_deref() == Some(loc.pane.pane.as_str())
+            };
+            if !bound_here(&s, &r) {
                 log_queue_hold(&pending_ids, "unverified_target", (!r.conv.is_empty()).then_some(r.conv.as_str()));
                 return held(t!("无法确认目标对话,不输入", "unverified target thread, no input"));
             }
-            match status::one(cfg, &s, true).state {
+            match status::one_in(cfg, &s, backend::of(loc.kind), Some(&loc.pane), true).state {
                 State::Running => {
                     log_queue_hold(&pending_ids, "busy_running", Some(&r.conv));
                     return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
@@ -2532,7 +2548,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                         return Ok(Sent::Nothing);
                     }
                     let current = runtime::load(&s.id);
-                    if current.conv != r.conv || !pane.is_some_and(|p| queue_target(&latest_s, &current, &p.pane)) {
+                    if current.conv != r.conv || !bound_here(&latest_s, &current) || loc.recheck().is_err() {
                         log_queue_hold(&pending_ids, "target_changed", Some(&r.conv));
                         return held(t!("目标对话已改变", "target thread changed"));
                     }
@@ -2613,11 +2629,12 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                         Some(&current.conv),
                     );
                     // Complete every potentially blocking external/backend/runtime check (`runtime::load`,
-                    // `queue_target`, `queue_preflight_nonblocking`) FIRST, then atomically promote
+                    // `bound_here`, `loc.recheck`, `queue_preflight_nonblocking`) FIRST, then atomically promote
                     // `preparing_ids -> unconfirmed + batches` via `promote_queue_checked` inside SQLite's
                     // `BEGIN IMMEDIATE` write tx right before releasing `_mail` and spawning `enqueue`.
                     let cur_after = runtime::load(&s.id);
-                    let target_ok = cur_after.conv == current.conv && pane.is_some_and(|p| queue_target(&latest_s, &cur_after, &p.pane));
+                    let target_ok =
+                        cur_after.conv == current.conv && bound_here(&latest_s, &cur_after) && loc.recheck().is_ok();
                     let preflight_reason = if target_ok {
                         match agent.queue_preflight_nonblocking(tool_home.as_deref()) {
                             QueuePreflight::Ready(m) if m == mode => None,
@@ -2846,15 +2863,15 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                 }
                 return held(NOT_RUNNING.get());
             }
-            match pane {
+            match loc {
                 None => held(NOT_RUNNING.get()),
-                Some(p) => {
+                Some(loc) => {
                     let _mail = lock(&s.id)?;
-                    deliver_type_locked(cfg, &s, &*agent, p, retry, !retry, |st, latest| {
+                    deliver_type_locked(cfg, &s, &*agent, loc, retry, !retry, |st, latest| {
                         if agent.name() == "agy" {
                             let latest_r = runtime::load(&latest.id);
                             let conv = if latest_r.conv.is_empty() { latest.conv.clone() } else { latest_r.conv.clone() };
-                            eligible_with(st, latest, Target::Agy(p, conv, latest_r.type_first_conv))
+                            eligible_with(st, latest, Target::Agy(&loc.pane, conv, latest_r.type_first_conv))
                         } else {
                             eligible_with(st, latest, Target::Local)
                         }
@@ -3146,7 +3163,7 @@ fn deliver_type_locked<F>(
     cfg: &Config,
     s: &Session,
     agent: &dyn Agent,
-    pane: &backend::Pane,
+    loc: &LiveLoc,
     retry: bool,
     schedule_on_hold: bool,
     select_msgs: F,
@@ -3183,7 +3200,7 @@ where
         steps += 1;
         let parent = visible_parent(&fresh_store, &latest_s);
         let batch = if split_first { &msgs[..1] } else { msgs.as_slice() };
-        match type_in_locked(cfg, &latest_s, &parent, agent, pane, batch, schedule_on_hold)? {
+        match type_in_locked(cfg, &latest_s, &parent, agent, loc, batch, schedule_on_hold)? {
             TypeResult::Done(sent) => {
                 if split_first
                     && matches!(sent, Sent::Typed | Sent::Unconfirmed)
@@ -3234,10 +3251,12 @@ fn type_in_locked(
     s: &Session,
     parent: &str,
     agent: &dyn Agent,
-    pane: &backend::Pane,
+    loc: &LiveLoc,
     msgs: &[Msg],
     schedule_on_hold: bool,
 ) -> Res<TypeResult> {
+    let pane = &loc.pane;
+    let owner = backend::of(loc.kind);
     let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
     let conv = current_conversation(s);
     let thread = (!conv.is_empty()).then_some(conv.as_str());
@@ -3272,7 +3291,7 @@ fn type_in_locked(
                 Some(wait_secs),
             ));
         }
-        let block = match status::one(cfg, s, true).state {
+        let block = match status::one_in(cfg, s, owner, Some(pane), true).state {
             State::Running => Some(InputBlock {
                 text: t!("它正在运行:本轮结束后再送达", "it's running: delivered after this turn"),
                 error_class: "busy_running",
@@ -3281,7 +3300,7 @@ fn type_in_locked(
                 text: t!("它正在等待确认:不会输入到确认框", "it's waiting for a confirmation: nothing is typed into the prompt"),
                 error_class: "busy_asking",
             }),
-            State::Idle | State::Unread => input_block_detail(s, agent, backend::get(), &pane.pane),
+            State::Idle | State::Unread => input_block_detail(s, agent, owner, &pane.pane),
             _ => Some(InputBlock { text: t!("无法确认输入状态", "cannot verify input state"), error_class: "unknown_state" }),
         };
         block.map(|b| (b, None))
@@ -3297,10 +3316,13 @@ fn type_in_locked(
         return Ok(TypeResult::Done(Sent::Held(block.text.into())));
     }
     let still_current = || {
+        if loc.recheck().is_err() {
+            return false;
+        }
         if agent.name() == "agy" {
-            type_batch_current(s, pane, msgs)
+            Store::open().is_ok_and(|db| type_batch_current_in_store(&db, s, pane, msgs))
         } else {
-            backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid)
+            true
         }
     };
     if !still_current() {
@@ -3370,10 +3392,10 @@ fn type_in_locked(
     // Output-boundary verification & atomic promotion: `Tmux::paste_with_guard` runs `pane_in_mode`
     // and `load-buffer` FIRST (0 B to PTY), then executes `before_emit` right before `paste-buffer`. Inside
     // `before_emit`, SQLite `BEGIN IMMEDIATE` re-verifies ACL, `visible_parent`, `history == 0`, and live
-    // pane PID identity, and atomically promotes `preparing_ids -> unconfirmed`. Any abort deletes the tmux
-    // buffer and leaves 0 B on the PTY.
+    // pane PID/generation identity via `loc.recheck()`, and atomically promotes `preparing_ids -> unconfirmed`.
+    // Any abort deletes the tmux buffer and leaves 0 B on the PTY.
     let mut promoted = false;
-    match backend::paste_with_guard(&pane.pane, backend::Paste::Text(&input), || {
+    match owner.paste_with_guard(&pane.pane, backend::Paste::Text(&input), &mut || {
         if !still_current() {
             return Err(TARGET_CHANGED_ERR.into());
         }
@@ -3386,7 +3408,7 @@ fn type_in_locked(
         }
         save_checked(&s.id, &l, |tx_store| {
             verify_batch_acl(tx_store, s, Some(parent), msgs)?;
-            if !backend::find(&s.id).is_some_and(|p| !p.dead && p.pane == pane.pane && p.pid == pane.pid) {
+            if loc.recheck().is_err() {
                 return Err(TARGET_CHANGED_ERR.into());
             }
             if agent.name() == "agy" && !type_batch_current_in_store(tx_store, s, pane, msgs) {
@@ -3539,7 +3561,7 @@ fn type_in_locked(
         );
         return Ok(TypeResult::Done(Sent::Unconfirmed));
     }
-    if backend::get().keys(&pane.pane, &[backend::Key::Enter]).is_err() {
+    if owner.keys(&pane.pane, &[backend::Key::Enter]).is_err() {
         record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "enter_failed", "failed", "unknown", Some("enter_failed"), None, None, thread);
         return Ok(TypeResult::Done(Sent::Unconfirmed));
     }
@@ -3565,7 +3587,7 @@ fn bind_target(store: &Store, cfg: &Config, to: &Session, msg: &mut Msg) -> Res<
         msg.type_target = Some(if !conv.is_empty() {
             TypeTarget::Conversation(conv)
         } else if msg.what != "task.ref" {
-            if let Some(p) = backend::find(&to.id).filter(|p| !p.dead) {
+            if let Some(p) = crate::session::location::live(&to.id).ok().flatten().map(|l| l.pane) {
                 TypeTarget::BlankPane(p.pane, p.pid)
             } else if (store.is_readonly() || backend_blind_from_sandbox())
                 && let Some((pane, pid)) = runtime::load(&to.id).type_pane
@@ -4000,7 +4022,7 @@ impl Outcome {
 /// last turn's "finished"); with messages still undelivered, it hasn't started yet
 fn outcome(store: &Store, cfg: &Config, s: &Session, since: u64, now: u64) -> Option<Outcome> {
     // Read the screen: Claude sends no hook when interrupted with Esc, so going by hooks alone it would be "running" forever
-    let (pane, r, seen) = status::observe(cfg, s, true);
+    let Ok((pane, r, seen)) = status::observe_local(cfg, s, true) else { return Some(Outcome::Failed) };
     let (state, _, _) = status::merge(pane.as_ref(), &r, seen.as_ref(), now);
     match state {
         State::Running => None,
@@ -4008,7 +4030,7 @@ fn outcome(store: &Store, cfg: &Config, s: &Session, since: u64, now: u64) -> Op
         // answer for you, so it doesn't need you yet
         State::Ask if crate::trust::answering(cfg, s) => None,
         State::Ask => Some(Outcome::Asking),
-        State::Error => Some(Outcome::Failed),
+        State::Error | State::Unknown => Some(Outcome::Failed),
         State::Exited | State::Stopped => Some(Outcome::Exited),
         State::Idle | State::Unread => {
             if pane.and_then(|p| r.codex_turn(p.pid)).is_some_and(|t| t != runtime::CodexTurn::Done) {

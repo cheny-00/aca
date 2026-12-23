@@ -66,7 +66,7 @@ pub const GROUPS: &[(Tr, &[Cmd])] = &[
   --client 客户端    在 tmux 弹窗里使用:回车把这个客户端切换过去,打开时高亮它当前所在的会话
   --follow           弹窗只占屏幕一侧时使用(配合 --client):高亮移到哪,这个客户端就切换到哪,弹窗不关闭;
                      ⏎ 留在这里,Esc 返回打开时所在的会话,Ctrl+\\ 关闭。绑定按键的写法:aca help keys
-  --ref              在 tmux 里弹出列表,⏎ 把选中会话的引用(c b 复制的两行)插到窗格的输入框里(粘贴,不回车),
+  --ref              在 tmux 里弹出列表。w 最近，B 历史，Tab 全局搜索，F 筛选分组。⏎ 插入引用，不发送。
                      Esc 取消。列表在右侧打开,窗口不足 120 列时全屏。在 aca 的会话里按前缀键再按 b 就是它:
                      aca 把这个键绑定在 tmux 上(和 Ctrl+Q 一样),记在 config.toml 的 [keys] ref,换键:aca tmux key ref <键>
   --pane 窗格        --ref 插到哪个窗格(按键时由 tmux 填入);不写时:运行命令的这个
@@ -90,7 +90,7 @@ Press ? inside for the keys; every key in detail: aca help keys
   --follow           when the popup covers one side of the screen (with --client): the client follows the highlight
                      and the popup stays open; ⏎ stays there, Esc goes back where you started, Ctrl+\\ closes it.
                      How to bind it: aca help keys
-  --ref              inside tmux, pops up the list; ⏎ puts the picked session's reference (the two lines c b copies)
+  --ref              tmux picker. Use w for recent, B for history, Tab for global search, F for groups. ⏎ pastes
                      into the pane's input box (pasted, no Enter), Esc cancels. It opens on the right, full screen on a
                      window under 120 columns. The prefix key then b inside aca's sessions does this: aca binds the key in
                      tmux (the way Ctrl+Q is), kept as [keys] ref in config.toml; another key: aca tmux key ref <key>
@@ -132,12 +132,55 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
                 ),
             },
             Cmd {
+                names: &["rex"],
+                short: Tr::new("rex <子命令>", "rex <COMMAND>"),
+                brief: Tr::new("创建 Rex 分组和终端窗格", "create Rex sessions and terminal blocks"),
+                usage: &[
+                    Tr::new("rex session new <名字> [--cwd 目录] [--json] [-- 命令…]", "rex session new <NAME> [--cwd DIR] [--json] [-- COMMAND…]"),
+                    Tr::new("rex block new --session <SESSION> [--cwd 目录] [--json] [-- 命令…]", "rex block new --session <SESSION> [--cwd DIR] [--json] [-- COMMAND…]"),
+                    Tr::new("rex block new --beside <窗格> [--below] [--cwd 目录] [--json] [-- 命令…]", "rex block new --beside <BLOCK> [--below] [--cwd DIR] [--json] [-- COMMAND…]"),
+                    Tr::new("rex tui --from <窗格> [--client 客户端]", "rex tui --from <BLOCK> [--client CLIENT]"),
+                ],
+                more: Tr::new(
+                    "需要运行中的 Rex 服务。普通终端不会登记为 ACA 对话。省略命令时打开 shell。
+
+  session     管理 Rex 分组
+  block       在新标签页或分屏中打开终端
+  new         创建分组或窗格，打印完整 ID。新分组自带第一个终端
+  --session   指定 Rex 分组 ID，在该组内开新标签页
+  --beside    指定窗格 ID，在其右侧分屏
+  --below     改为在指定窗格下方分屏
+  --cwd 目录  设置工作目录，默认使用当前目录
+  --json      返回 session_id、window_id 和 block_id
+  tui         打开或返回常驻总览
+  --from      发起操作的窗格 ID
+  --client    发起操作的 Rex 客户端 ID
+
+要创建 ACA 管理的 Agent，请用 aca new codex . --backend rex -g app。",
+                    "Requires a running Rex server. Plain terminals are unregistered. Omit the command for a shell.
+
+  session     work with Rex sessions
+  block       open a terminal in a tab or split
+  new         print the new session or block ID. A new session includes its first terminal
+  --session   add a tab in the given Rex session ID
+  --beside    split to the right of the given block ID
+  --below     split below the given block instead
+  --cwd DIR   start in DIR, defaulting to the current directory
+  --json      return session_id, window_id and block_id
+  tui         open or return to the resident overview
+  --from      originating block ID
+  --client    requesting Rex client ID
+
+For an ACA-managed agent, use aca new codex . --backend rex -g app.",
+                ),
+            },
+            Cmd {
                 names: &["new"],
                 short: Tr::new("new <工具[:账号]> [目录]", "new <TOOL[:ACCOUNT]> [DIR]"),
                 brief: Tr::new("新建会话并启动(tmux 会话名即标题)", "create a session and start it (tmux session name = title)"),
                 usage: &[Tr::new(
-                    "new <工具[:账号]> [目录] [-t 标题] [-g 分组] [-w 分支] [--parent id] [--notify 哪些] [--hold] [--say 话] [--task 单号] [--watch] [--no-watch] [-- 给 agent 的参数…]",
-                    "new <TOOL[:ACCOUNT]> [DIR] [-t TITLE] [-g GROUP] [-w BRANCH] [--parent id] [--notify WHICH] [--hold] [--say TEXT] [--task N] [--watch] [--no-watch] [-- AGENT-ARGS…]",
+                    "new <工具[:账号]> [目录] [--backend rex|tern|tmux] [-t 标题] [-g 分组] [-w 分支] [--parent id] [--notify 哪些] [--hold] [--say 话] [--task 单号] [--watch] [--no-watch] [-- 给 agent 的参数…]",
+                    "new <TOOL[:ACCOUNT]> [DIR] [--backend rex|tern|tmux] [-t TITLE] [-g GROUP] [-w BRANCH] [--parent id] [--notify WHICH] [--hold] [--say TEXT] [--task N] [--watch] [--no-watch] [-- AGENT-ARGS…]",
                 )],
                 more: Tr::new(
                     "\
@@ -146,6 +189,10 @@ With fzf-tab, type a title or a group name in fzf to find a session. To preview 
   工具[:账号]    可用的名字:aca names。账号是 config.toml 里登记的名字,也可以直接写配置目录(claude:~/.claude-x);
                  不写账号时用这个工具的默认账号,没有默认账号就什么都不加(使用工具自己的配置目录和登录)
   目录           默认为当前目录
+  --backend rex|tern|tmux   仅指定本次启动使用的后端。例子见 aca help rex
+  rex            在 Rex 分组中创建标签页和终端窗格
+  tern           在 Tern 中创建标签页
+  tmux           在 tmux 中创建会话
   -t 标题        默认为目录名,之后跟随 agent 自己起的标题;指定了就锁定,不再跟随
   -g 分组        可以带层级(work/app),不存在时自动创建。写 . 表示按目录定(见 aca help group)。
                  不写时:在某个会话里新建的进入它所在的组,否则不分组
@@ -176,6 +223,10 @@ Prints the new session's id (the only line on standard output).
                   (claude:~/.claude-x); none given: the tool's default account; no default: nothing is added
                   (it uses its own config directory and login)
   DIR             default: the current directory
+  --backend rex|tern|tmux   use this backend for this launch only. See aca help rex
+  rex             open a tab with a terminal block in Rex
+  tern            open a tab in Tern
+  tmux            start a tmux session
   -t TITLE        default: the directory name, then it follows the title the agent gives itself; given: locked
   -g GROUP        can be nested (work/app), created if missing. . = decided by directory (see aca help group).
                   Default: run inside a session, the same group as that session; otherwise no group
@@ -211,8 +262,8 @@ Examples:
                 names: &["adopt"],
                 short: Tr::new("adopt [会话 | 格子…]", "adopt [SESSION | BLOCK…]"),
                 brief: Tr::new(
-                    "接管不是 aca 开的 tmux 会话 / Tern 格子(不用停);不带参数即列出",
-                    "adopt tmux sessions / Tern blocks aca didn't start; bare: list",
+                    "接管 tmux、Tern 或 Rex 中手动启动的 agent，不带参数列出候选项",
+                    "list or adopt agents running in tmux, Tern or Rex",
                 ),
                 usage: &[
                     Tr::same("adopt"),
@@ -242,6 +293,9 @@ Examples:
 agent-deck 启动的,标题、分组、id 按它那边的登记(只读取它的数据库)。
 接管后、重启前它没有带上 aca 的 hook:状态只能靠读屏幕,没有「未读」。重启一次(aca restart <id>,对话继续)后就完整了。
 agent-deck 启动的例外:它自己的 hook 仍在上报,「未读」借用它的记录,不用等重启。
+
+在 Rex 里，选中手动启动了 agent 的窗格并按 A，或运行 ACA_BACKEND=rex aca adopt block:<完整 ID>。
+ACA 只接管能识别的 agent。aca release <id> 让它继续独立运行。停止该 agent 后，原 shell 和旁边的分屏会保留。
 
 Tern 后端(ACA_BACKEND=tern)下接管的是格子:在 shell 格子里手敲的 agent,或 Tern 直接开着 agent 的格子。写格子 id
 (tern inspect 里的 block id)或标签页名;没起名的标签页按第一个格子的 id 列出。Tern 不给格子打标记,接管记在 aca 自己的
@@ -276,6 +330,10 @@ and id as registered there (its database is only read).
 After adopting and before a restart it carries no aca hooks: state comes from the screen alone, and there is no
 \"finished, unread\". Restart once (aca restart <id>, the conversation continues) and it's complete.
 agent-deck's are the exception: its own hooks still report, and \"finished, unread\" comes from its records, no restart.
+
+In Rex, select the block and press A or run ACA_BACKEND=rex aca adopt block:<full ID>.
+ACA requires a recognized agent. Use aca release <id> to leave it running independently. Stopping the adopted agent
+keeps its original shell and neighboring splits open.
 
 Under the Tern backend (ACA_BACKEND=tern) it adopts blocks: an agent typed into a shell block, or a block Tern opened with
 the agent. Name the block id (as tern inspect gives it) or the tab's name; a tab with no name is listed by its first
@@ -536,8 +594,8 @@ those are listed as waiting; look at aca output <id> before deciding.
                         "restart <id> [--fresh] [--as TOOL[:ACCOUNT]] [--wait SECS]",
                     ),
                     Tr::new(
-                        "handoff <id> [--to 工具[:账号]] [--also 话] [--wait 秒] [--json]",
-                        "handoff <id> [--to TOOL[:ACCOUNT]] [--also TEXT] [--wait SECS] [--json]",
+                        "handoff <id> <--to 工具[:账号]> [--also 话] [--wait 秒] [--json]",
+                        "handoff <id> <--to TOOL[:ACCOUNT]> [--also TEXT] [--wait SECS] [--json]",
                     ),
                     Tr::new(
                         "context [--to id] [--turns 轮数] [--diff id] [--budget 值] [--write] [--token 值] [--json]",
@@ -556,10 +614,9 @@ those are listed as waiting; look at aca output <id> before deciding.
   --wait 秒        (Rex 后端)整条命令最多用这么久:等 agent 停下、等它在原标签页里重新启动都算在内,到时没好就报错
                    (agent 还没停下时什么都不改);不写时各自最多等 20 秒和 15 秒。Rex 的命令面板用它赶在 30 秒内做完
 
-handoff:界面里 H 做的事。在原会话的目录和分组里新开一个会话(可以是别的工具),等它就绪(最多一分钟)后把交接说明
-发进去:原会话在哪、对话记录和文字版在哪,让它读完接着做。
+handoff 与主列表的 H 一样，在同目录同分组新开一个 agent 会话。就绪后发送原会话的引用，接手方按需读取。
   --to 工具[:账号]  新会话用的工具和账号(必须写)
-  --also 话         附在交接说明最后的「另外交代」(界面里给原会话记的便签也一起带上)
+  --also 话         指定下一步，单独列在原便签之后。在主列表的 H 菜单里按 e 填写
   --wait 秒         整条命令最多用这么久(含新建),不写时新建后最多等一分钟;Rex 的命令面板用它赶在 30 秒内做完
   --json            输出 JSON(供脚本读取):id、sent、msg
 到时没发出去(比如新账号第一次进这个目录,在问要不要信任),交接说明留在新会话的便签里,界面里按 s 发出;退出码仍是 0,
@@ -589,11 +646,10 @@ context:只在 localhost 组合已登记会话的明确轮次与工作区 Diff,�
                        hadn't stopped yet); without it: up to 20 and 15 seconds. Rex's palette uses it to be done
                        within its 30 seconds
 
-handoff: what H does in the UI. Opens a new session (any tool) in the original's directory and group, waits for it
-to be ready (at most a minute) and sends it a handoff note: where the original is, where its conversation record
-and text version are, so it reads them and carries on.
+handoff works like H in the main list. It starts an agent in the same directory and group, then sends a live
+reference when ready. The new agent can read the original conversation on demand.
   --to TOOL[:ACCOUNT]  the new session's tool and account (required)
-  --also TEXT          added at the end of the note as \"Also\" (the UI's note for the original comes along too)
+  --also TEXT          next step, separate from the original draft. In the main list, use e in the H menu
   --wait SECS          the whole command takes at most this long, making the session included (default: up to a
                        minute once it's made); Rex's palette uses it to be done within its 30 seconds
   --json               print as JSON (for scripts): id, sent, msg
@@ -918,29 +974,39 @@ Success only means Enter was pressed. Use aca msg to store a message first.",
                 ),
                 usage: &[
                     Tr::same("output [id]"),
+                    Tr::same("output [id] [--recent]"),
                     Tr::new("output [id] [--turns 轮数] [--fold-summaries]", "output [id] [--turns N] [--fold-summaries]"),
+                    Tr::new("output [id] [--first 轮数] [--fold-summaries]", "output [id] [--first N] [--fold-summaries]"),
+                    Tr::new("output [id] [--search 关键词]", "output [id] [--search TEXT]"),
+                    Tr::same("output [id] [--files]"),
                     Tr::new("output [id] [--summary 键]", "output [id] [--summary KEY]"),
                     Tr::same("output [id] [--file]"),
                     Tr::new("screen <id> [-n 行数]", "screen <id> [-n LINES]"),
                 ],
                 more: Tr::new(
                     "  id             不写时:在某个会话的 tmux 里另开的窗口中运行,就是那个会话
-  --turns 轮数   最近这么多轮双方说的话,从对话记录里取(工具调用、命令输出、思考过程都省了)
-  --fold-summaries  与 --turns 搭配,把每段旧压缩摘要换成单独展开该段的命令
+  --recent       最近 5 轮，折叠旧摘要。读不到记录时显示最后回复（可能截断）
+  --first N      最初 N 轮双方的发言，省略工具调用、命令输出和思考过程
+  --turns N      最近 N 轮。用 --turns A..B 读取第 A 到 B 轮，从 1 起，含两端
+  --search 关键词  按字面查找，忽略大小写，列出最近 20 个命中轮次和摘录
+  --files        只看该会话记录的文件改动列表
+  --fold-summaries  与 --turns 或 --first 搭配，把旧压缩摘要换成单独展开该段的命令
   --summary 键   按折叠行里的键输出那一段摘要原文
-  --file         整段对话的文字版写成文件,打印路径和行数(就是 H 交接时给新会话读的那份)
+  --file         将整段对话导出成文字版，打印路径和行数
   screen         它窗格里现在的屏幕,纯文字(不带颜色和光标控制),给脚本和插件读;id 必须写。
                  会话未在运行时退出码为 1,说明写在 stderr
   -n 行数        screen 只打印最后这么多行(默认 40);末尾的空行不算
 
 --turns 和 --file 的第一行是它现在的状态、工具和账号、目录、分支。只认 Claude、Codex 和 Antigravity 的对话记录。",
                     "  id          default: typed in a window you opened inside a session's tmux, that session
-  --turns N   what both sides said in the last N turns, from the conversation record (tool calls, command
-              output and thinking left out)
-  --fold-summaries  with --turns, replace each earlier compaction summary with a command to open it
+  --recent    last 5 turns with older summaries folded. Falls back to the last reply (possibly clipped)
+  --first N   first N turns of dialog, omitting tool calls, command output and thinking
+  --turns N   last N turns. Use --turns A..B for a 1-based inclusive range
+  --search TEXT  literal case-insensitive search with excerpts for the latest 20 matching turns
+  --files     show only the file changes recorded by the session
+  --fold-summaries  with --turns or --first, replace each compaction summary with a command to open it
   --summary KEY  print the original body of the summary named in a folded line
-  --file      the whole conversation as text, written to a file; prints its path and line count (the
-              same one H hands a new session)
+  --file      export the conversation as text and print the path and line count
   screen      what's on its pane now, as plain text (no colors or cursor control), for scripts and plugins;
               the id is required. Exits 1, saying why on stderr, when the session isn't running
   -n LINES    screen prints only the last this many lines (default 40); empty lines at the end don't count
@@ -953,13 +1019,13 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
                 // One row with ref: the overview has to fit a screen
                 names: &["seen", "ref"],
                 short: Tr::same("seen | ref <id>"),
-                brief: Tr::new("标为已读(◐ 未读 → ○)/ 引用它的两行", "mark as seen (◐ unread → ○) / two lines quoting it"),
-                usage: &[Tr::same("seen <id>"), Tr::same("ref <id>")],
+                brief: Tr::new("标为已读(◐ 未读 → ○)/ 复制会话引用", "mark as seen (◐ unread → ○) / print a reference"),
+                usage: &[Tr::same("seen <id>"), Tr::same("ref <id> [--short]")],
                 more: Tr::new(
-                    "ref:界面里 c → b 贴的那两行(是哪个会话,怎么看它、怎么给它传话),贴给别的会话就能找到它。
-不是 aca 登记的 agent 会话时报错。",
-                    "ref: the two lines c → b pastes in the UI (which session it is, how to look at it and pass it word):
-paste them to another session and it can find this one. An error for one that isn't a registered agent session.",
+                    "ref 输出一行 [aca:ID 标题] 和 aca output 的读取提示，可贴给别的会话。只支持登记的 agent 会话。
+  --short   仅输出引用标记，省略读取命令。",
+                    "ref prints [aca:ID title] and an aca output hint on one line for a registered agent session.
+  --short   omit the command and print only the marker.",
                 ),
             },
             Cmd {
@@ -968,12 +1034,12 @@ paste them to another session and it can find this one. An error for one that is
                 brief: Tr::new("列出、搜索、收起或找回历史会话", "list, search, close or restore sessions"),
                 usage: &[
                     Tr::new(
-                        "history [ls] [-g|--group 分组名] [-n|--limit 条数] [--json]",
-                        "history [ls] [-g|--group GROUP-NAME] [-n|--limit N] [--json]",
+                        "history [ls] [-g|--group 分组名] [--stopped] [-n|--limit 条数] [--json]",
+                        "history [ls] [-g|--group GROUP-NAME] [--stopped] [-n|--limit N] [--json]",
                     ),
                     Tr::new(
-                        "history search <关键词>… [-g|--group 分组名] [--all] [--full] [-n|--limit 条数] [--json]",
-                        "history search <KEYWORD>… [-g|--group GROUP-NAME] [--all] [--full] [-n|--limit N] [--json]",
+                        "history search <关键词>… [-g|--group 分组名] [--all] [--stopped] [--full] [--brief] [-n|--limit 条数] [--json]",
+                        "history search <KEYWORD>… [-g|--group GROUP-NAME] [--all] [--stopped] [--full] [--brief] [-n|--limit N] [--json]",
                     ),
                     Tr::same("history add <id>…"),
                     Tr::same("history restore <id>…"),
@@ -988,7 +1054,9 @@ paste them to another session and it can find this one. An error for one that is
   -n 条数          最多返回多少条(正整数,ls 默认 30,search 默认 20)
   --limit 条数     同 -n
   --all            同时搜索主列表和历史,不含旧归档
+  --stopped        同时包含主列表中已停止的会话
   --full           逐轮搜索对话正文,显示命中轮次
+  --brief          跳过便签，省略摘录。JSON 只含 id、标题、分组、工具和活动时间
   --json           输出单行 JSON 数组,搜索结果还包括匹配字段、摘录和得分",
                     "  ls                  list history by latest activity or closure (default)
   search              match every keyword across card fields. Only the owner can search local notes
@@ -999,7 +1067,9 @@ paste them to another session and it can find this one. An error for one that is
   -n N                positive result limit (default 30 for ls, 20 for search)
   --limit N           same as -n
   --all               search both the main list and history, excluding legacy archives
+  --stopped           include stopped sessions still in the main list
   --full              scan conversation text one turn at a time and show the matching turn
+  --brief             skip notes and excerpts. JSON includes only id, title, group, tool and activity time
   --json              print a one-line JSON array. Search includes matching fields, snippets and scores",
                 ),
             },
@@ -2113,9 +2183,14 @@ Claude router 的每一班(以下为默认值)
   stop_after = \"3h\"                # 空闲这么久就停止,列表里显示 ☾(30m、3h、1d、1h30m;never 或不写 = 不自动停止)。aca 界面打开时每 5 分钟检查一次;
                                    # 本轮未结束的、未读的、等待回应的、有人连着的、有后台任务的、输入框里有未发送文字的、
                                    # 派出去的会话仍未停止的、自己设了定时且还没到点的都不停止(aca help stop)。⏎ 启动并继续原来的对话
-  remove_after = \"30d\"             # 已停止(■ ☾,包括已归档的)这么久没有动静就删除,和 d 一样移到回收站,1 天内可用 ^Z / b 恢复
-                                   # (never 或不写 = 不删除)。置顶的、有便签的、派出去的会话仍未停止的不删除。Claude 自己的对话记录
-                                   # 默认保留 30 天,停止超过这么久的,重新启动也无法恢复原来的对话
+  history_after = \"5d\"             # 已停止(■ ☾)这么久没有动静就自动收进历史(never = 不自动收;兼容旧键名 remove_after)。
+                                   # 置顶的、有便签的、派出去的会话仍未停止的除外
+
+按后端注入启动上下文(Codex / Claude Code 的 SessionStart 钩子;未配置时不注入)
+  [context]
+  presets = [\"mermaid\"]            # 启用的内置模板(mermaid = 在 Tern 中引导用 tern open 原生渲染复杂图,非 Tern 引导用基础语法/ASCII)
+  tools = [\"codex\", \"claude\"]      # 仅对指定工具生效(不写 = 所有支持的工具);enabled = false 可整体关闭
+  tern = \"...\"                     # 按后端覆写文案(支持 tern / tmux / rex / default;写 \"\" 可屏蔽该后端模板);extra 追加到所有后端
 
 aca 绑定在 tmux 上的键(只在 aca 的会话里拦截;不写入你的 tmux.conf;写成 prefix b 的是前缀键之后的键)
   [keys]
@@ -2226,10 +2301,14 @@ Idle stops for ordinary sessions and session cleanup (aca help stop; a mistake d
                                    # Checked every 5 minutes while the aca interface is open; never mid-turn, finished-unread,
                                    # waiting for you, attached, with background tasks or unsent text, with dispatched
                                    # sessions still open, or with a schedule of its own not yet due (aca help stop). ⏎ resumes
-  remove_after = \"30d\"             # delete sessions stopped (■ ☾, archived ones too) this long, into the trash like d: ^Z / b
-                                   # brings them back within a day (never or unset = never). Not pinned ones, ones with a draft,
-                                   # or ones with dispatched sessions still open. Claude keeps its own records 30 days by
-                                   # default, so one stopped longer can't resume its conversation anyway
+  history_after = \"5d\"             # move stopped sessions (■ ☾) to History after this long (never = disable; accepts legacy remove_after).
+                                   # Pinned ones, ones with a note, or ones with dispatched sessions still open stay in the main list
+
+Per-backend SessionStart context (Codex / Claude Code; injects nothing when unset)
+  [context]
+  presets = [\"mermaid\"]            # built-in presets to enable (mermaid = Tern native preview vs non-Tern terminal limits)
+  tools = [\"codex\", \"claude\"]      # limit to specific tools (unset = all supported tools); enabled = false turns it off
+  tern = \"...\"                     # per-backend overrides (tern / tmux / rex / default; \"\" suppresses presets); extra appends to all
 
 Keys aca binds in tmux (only inside aca's sessions; nothing written to your tmux.conf; prefix b = b after the prefix key)
   [keys]
@@ -2322,8 +2401,8 @@ pub fn overview() -> String {
     let pad = GROUPS.iter().flat_map(|g| g.1.iter()).map(|c| width(&c.short)).max().unwrap_or(0) + 3;
     let row = |left: &str, right: &str| format!("  {left}{}{right}\n", " ".repeat(pad.saturating_sub(width(left))));
     let mut out = tr!(
-        "aca — 在一个屏幕上管理所有 agent 会话(Claude Code / Codex …)。基于 tmux,tmux 会话名即标题\n",
-        "aca — every agent session (Claude Code / Codex …) on one screen, on tmux; session name = title\n"
+        "aca — 在一个屏幕上管理所有 agent 会话，支持 tmux、Tern 和 Rex\n",
+        "aca — manage agent sessions on one screen with tmux, Tern or Rex\n"
     );
     out += &row(
         "aca",
@@ -2343,8 +2422,8 @@ pub fn overview() -> String {
         }
     }
     out += &tr!(
-        "\n<id> 可写前缀或标题。ls、show、new、adopt、group ls、note ls 和 history 查询可加 --json。\n",
-        "\n<id> accepts a prefix or title. Use --json with ls, show, new, adopt, group ls, note ls or history.\n"
+        "<id> 可写前缀或标题。ls、show、new、rex、adopt、group ls、note ls 和 history 查询可加 --json。\n",
+        "<id> takes a prefix or title. --json for ls, show, new, rex, adopt, group ls, note ls and history.\n"
     );
     out += &tr!(
         "输出到终端时排版并着色(配色跟随界面主题,设置了 NO_COLOR 时不着色);输出到管道时是不带颜色的原文。\n",
@@ -2380,7 +2459,7 @@ pub fn asked(args: &[String]) -> bool {
     let own = args.iter().position(|a| a == "--").map_or(args, |i| &args[..i]);
     own.iter()
         .enumerate()
-        .any(|(i, a)| matches!(a.as_str(), "-h" | "--help") && !(i > 0 && matches!(own[i - 1].as_str(), "-m" | "-t" | "--say")))
+        .any(|(i, a)| matches!(a.as_str(), "-h" | "--help") && !(i > 0 && matches!(own[i - 1].as_str(), "-m" | "-t" | "--say" | "--search" | "--also")))
 }
 
 #[cfg(test)]
@@ -2447,7 +2526,8 @@ mod tests {
         let output = of("output").unwrap();
         assert!(
             output.contains("最长 4000 字)")
-                && output.contains("就是那个会话\n  --turns 轮数")
+                && output.contains("就是那个会话\n  --recent")
+                && output.contains("--turns A..B") && output.contains("--search 关键词")
                 && output.ends_with("只认 Claude、Codex 和 Antigravity 的对话记录。"),
             "{output}"
         );
@@ -2501,6 +2581,7 @@ mod tests {
     fn help_is_asked_for_before_the_double_dash_and_not_as_a_message() {
         assert!(asked(&words(&["--help"])) && asked(&words(&["claude", "-h"])) && asked(&words(&["x", "--help", "--", "y"])));
         assert!(!asked(&words(&["claude", "--", "--help"])) && !asked(&words(&["ab12", "-m", "--help"])) && !asked(&words(&[])));
+        assert!(!asked(&words(&["output", "abc", "--search", "--help"])));
         assert!(!asked(&words(&["claude", "--say", "-h"])) && asked(&words(&["-m", "x", "-h"])));
     }
 }

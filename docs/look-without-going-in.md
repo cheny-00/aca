@@ -90,10 +90,40 @@ the same row brings it back; `exit` closes it.
 ```sh
 aca show 3f2a          # state, directory, conversation id and its last reply
 aca output 3f2a        # only its last reply
-aca output 3f2a --turns 3   # what both sides said in the last 3 turns, after a line on its state, directory, branch
-aca output 3f2a --file      # the whole conversation as text, written to a file (the one H hands a new session)
+aca history search login --all --brief --json  # candidates from the main list and history
+aca ref 3f2a                # one line to paste, or --short for the marker alone
+aca output 3f2a --recent    # last 5 turns, older summaries folded, last reply if unavailable
+aca output 3f2a --first 2   # first 2 turns
+aca output 3f2a --turns 3   # last 3 turns
+aca output 3f2a --search login  # short excerpts for up to 20 matching turns
+aca output 3f2a --turns 3..5  # turns 3 through 5, numbered from 1
+aca output 3f2a --files     # file edits recorded during the conversation
+aca output 3f2a --file      # explicitly export the conversation as a text file
 aca show 3f2a --json   # the same, for scripts
 ```
+
+Inside a session, press the tmux prefix followed by `b` to choose a session without typing an ID.
+Use `w` for recent visits, `B` for history, `Tab` for global search and `F` for groups. Enter pastes
+the reference into the original input box. You can then add instructions before sending.
+
+The inserted line looks like `[aca:3f2a Login failure] (aca output '3f2a' --recent)`. The recipient
+can run the command in parentheses. Use `aca ref 3f2a --short` for just the marker. A reference
+follows the original session, including later turns. Detailed turns require a Claude, Codex or
+Antigravity transcript. When `--recent` falls back to the last reply it marks it as possibly clipped.
+
+### Optional session reference MCP
+
+Run `aca plugin link ./integrations/aca-refs` from the repository root, then start or restart a session.
+[aca-refs](../integrations/aca-refs) uses the Python 3 standard library and the CLI above. It works
+without `aca.core`. Try asking your agent to find the earlier login investigation and check what was
+verified. It can use `find_sessions` to identify candidates and `read_ref` to read the selected ID.
+Run `aca plugin unlink aca.refs` to remove the mount.
+
+Other MCP clients can launch `python3 -I /absolute/path/to/aca-refs/server.py` as a separate stdio
+process for each caller. Pass the calling session's `ACA_SESSION_ID`. The target ID belongs in the
+tool arguments. Calls without a caller identity are refused. Set `ACA_BIN` if `aca` is outside PATH
+and `ACA_LANG` to `zh` or `en` for tool descriptions and messages. Standalone clients only need the
+script and the two JSON language files alongside it.
 
 ## More
 

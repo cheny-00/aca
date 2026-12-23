@@ -27,9 +27,9 @@ folder = true                             # answer "do you trust this folder?" f
 [idle]
 stop_after = "3h"                         # while the interface is open, stop ordinary sessions idle this long (they
                                           # resume their conversation with ⏎); idle agents still use CPU
-remove_after = "30d"                      # delete sessions stopped this long (into the trash, ^Z / b brings
-                                          # them back within a day); "never" or unset keeps them. Pinned ones
-                                          # and ones with a draft are never deleted
+history_after = "5d"                      # move stopped sessions to History after this long (default: 5d; "never"
+                                          # disables; accepts the legacy remove_after key). Pinned sessions, ones
+                                          # with a note, and ones with open dispatched workers stay in the main list
 
 [router]                                  # Claude project routers and the desk; defaults shown
 model = "sonnet"
@@ -66,6 +66,7 @@ Every section, and where to read more:
 | `[tools.<name>]` | Defaults for the built-in Claude, Codex and shell (account, arguments, environment, a wrapper command); variants you name yourself; other agents declared without writing code | `aca help config` |
 | `[trust]` | Answer "do you trust this folder?" for you | [Getting started](onboarding.md#two-questions-you-will-be-asked-the-first-time) |
 | `[idle]` | Stop sessions that have been idle for a while | `aca help stop` |
+| `[context]` | Inject backend-aware `SessionStart` context into Codex and Claude Code | [Backend SessionStart context](#backend-sessionstart-context) |
 | `[router]` | Model and effort at the start of each Claude router shift. The interface and incoming messages check its own idle limit. How full a session's context has to be before routers compact it ahead of new work | [Router shifts](many-sessions.md#let-one-session-dispatch-for-you) |
 | `[inbox]` | What a session that was handed work tells the session that handed it over: done, failed, and so on | `aca help msg` |
 | `[keys]` | The key aca binds in tmux to go to the next session waiting for you | [Keys](keys.md) |
@@ -82,6 +83,19 @@ Every section, and where to read more:
   [docs/plugins.md](plugins.md).
 - Environment variables win over the file for one terminal: `ACA_LANG` (`en` / `zh`), `ACA_THEME`, `ACA_IME`.
   `ACA_HOME` moves all of aca's files to another directory, which is handy for trying things out.
+
+## Backend SessionStart context
+
+When `[context]` is unset, aca injects nothing. Set `presets` or per-backend text to pass backend-aware
+`additionalContext` on `SessionStart` to Codex and Claude Code sessions (via `aca hook-context`):
+
+```toml
+[context]
+presets = ["mermaid"]            # built-in presets ("mermaid": Tern preview via `tern open` vs non-Tern limits)
+tools = ["codex", "claude"]      # limit to specific tools (empty = all supported tools); enabled = false disables all
+tern = "..."                     # per-backend override (`tern`, `tmux`, `rex`, or `default` fallback; "" suppresses presets)
+extra = "..."                    # extra text appended across every backend
+```
 
 ## Skills and MCP servers
 

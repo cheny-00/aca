@@ -738,15 +738,7 @@ pub fn on_path(cmd: &str) -> bool {
     which(cmd).is_some_and(|path| std::path::Path::new(&path).is_file())
 }
 
-pub fn self_exe() -> String {
-    self_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "aca".into())
-}
-
-/// The path of this program. Written into hooks, the status bar and tmux settings, and ^L restarts by exec'ing it: after an
-/// upgrade it must point at the newly installed one
-pub fn self_path() -> Option<PathBuf> {
-    std::env::current_exe().ok().map(|p| stable_exe(&p))
-}
+pub use crate::paths::{self_exe, self_path};
 
 /// When this process started, as [`note_start`] noted it
 static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
@@ -767,22 +759,6 @@ pub fn replaced() -> bool {
         + std::time::Duration::from_secs(meta.ctime().max(0) as u64)
         + std::time::Duration::from_nanos(meta.ctime_nsec().max(0) as u64);
     meta.modified().map_or(changed, |m| m.max(changed)) > *started
-}
-
-/// - Linux reads /proc/self/exe: once the program file is replaced (upgraded), " (deleted)" is appended. Strip it, and it's
-///   the new version installed in place
-/// - Installed with Homebrew: on Linux it reads the versioned `<prefix>/Cellar/aca/<version>/bin/aca` (macOS reads the
-///   bin/aca link), and upgrading removes the old version. Use the unversioned `<prefix>/opt/aca/bin/aca` that brew keeps
-///   pointing at the current one
-fn stable_exe(p: &Path) -> PathBuf {
-    let p = match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
-        Some(s) if !p.exists() => PathBuf::from(s),
-        _ => p.to_path_buf(),
-    };
-    let parts: Vec<_> = p.components().collect();
-    let Some(i) = parts.iter().rposition(|c| c.as_os_str() == "Cellar").filter(|i| parts.len() > i + 3) else { return p };
-    let opt = parts[..i].iter().collect::<PathBuf>().join("opt").join(parts[i + 1]).join(parts[i + 3..].iter().collect::<PathBuf>());
-    if opt.exists() { opt } else { p }
 }
 
 /// Tool name → (agent, the tool's definition). The hook entry point gets a built-in tool's name (`aca hook claude`) or a
@@ -1206,26 +1182,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn the_recorded_path_outlives_an_upgrade() {
-        let dir = std::env::temp_dir().join(format!("aca-exe-{}", std::process::id()));
-        let keg = dir.join("Cellar/aca/0.1.0");
-        std::fs::create_dir_all(keg.join("bin")).unwrap();
-        std::fs::write(keg.join("bin/aca"), "").unwrap();
-        let cellar = keg.join("bin/aca");
-        // brew's opt/aca doesn't point here yet (mid-install): keep using the one in Cellar
-        assert_eq!(stable_exe(&cellar), cellar);
-        std::fs::create_dir_all(dir.join("opt")).unwrap();
-        std::os::unix::fs::symlink("../Cellar/aca/0.1.0", dir.join("opt/aca")).unwrap();
-        assert_eq!(stable_exe(&cellar), dir.join("opt/aca/bin/aca"));
-        // Replaced by an upgrade on Linux: the same path now holds the new version
-        let local = dir.join("bin/aca");
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(&local, "").unwrap();
-        assert_eq!(stable_exe(&dir.join("bin/aca (deleted)")), local);
-        // Everything else unchanged: not under Cellar, or not deep enough under Cellar
-        assert_eq!(stable_exe(&local), local);
-        assert_eq!(stable_exe(Path::new("/x/Cellar/aca")), Path::new("/x/Cellar/aca"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

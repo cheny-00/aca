@@ -26,8 +26,8 @@ folder = true                             # 替你回答「是否信任这个目
 [idle]
 stop_after = "3h"                         # 界面打开时,停止空闲超过这么久的普通会话(⏎ 重新启动并继续原来的对话);
                                           # 空闲的 agent 也会一直占用 CPU
-remove_after = "30d"                      # 删除已停止超过这么久的会话(移到回收站,1 天内可用 ^Z / b 恢复);
-                                          # 写 "never" 或不写 = 不删除;置顶的、有便签的不会删除
+history_after = "5d"                      # 已停止的会话超过这么久自动收进历史(默认 5d;写 "never" 不自动收;
+                                          # 兼容旧键名 remove_after)。置顶、有便签或派出的子会话未停的除外
 
 [router]                                  # Claude 的项目 router 和总台,以下是默认值
 model = "sonnet"
@@ -63,6 +63,7 @@ busy = ['Working\.\.\.']
 | `[tools.<名字>]` | 内置的 Claude、Codex、shell 的默认设置(账号、参数、环境变量、外层包装的启动命令);自己命名的变体;不用写代码就能接入的其他 agent | `aca help config` |
 | `[trust]` | 替你回答「是否信任这个目录」 | [上手指南](onboarding.zh-CN.md#第一次会被问到的两个问题) |
 | `[idle]` | 把空闲了一段时间的会话停掉 | `aca help stop` |
+| `[context]` | 按后端向 Codex / Claude Code 注入 `SessionStart` 启动上下文 | [按后端注入启动上下文](#按后端注入启动上下文) |
 | `[router]` | Claude router 每一班启动时使用的模型、档位。界面和投递来话时按它自己的时限判闲。会话的上下文多满时 router 先压缩它再交新活 | [router 换班](many-sessions.zh-CN.md#让一个会话替你分发) |
 | `[inbox]` | 派出去的会话在哪些情况下通知派它的会话:完成、失败等 | `aca help msg` |
 | `[keys]` | aca 绑定在 tmux 上、进入下一个待处理会话的键 | [按键](keys.zh-CN.md) |
@@ -76,6 +77,19 @@ busy = ['Working\.\.\.']
 - 插件的设置单独放在 `~/.config/aca/plugins.toml` 里,在插件页(`P`)里改。见 [docs/plugins.zh-CN.md](plugins.zh-CN.md)。
 - 环境变量在当前终端里优先于配置文件:`ACA_LANG`(`en` / `zh`)、`ACA_THEME`、`ACA_IME`。
   `ACA_HOME` 把 aca 的所有文件放到另一个目录,适合用来测试。
+
+## 按后端注入启动上下文
+
+未配置 `[context]` 时 aca 不会注入任何内容。配置 `presets` 或按后端覆写文案后,aca 会在 Codex 和 Claude Code 的
+`SessionStart` 钩子(`aca hook-context`)中返回对应后端的 `additionalContext`:
+
+```toml
+[context]
+presets = ["mermaid"]            # 内置模板("mermaid":Tern 下引导用 `tern open` 侧栏渲染复杂图,非 Tern 引导基础语法/ASCII)
+tools = ["codex", "claude"]      # 仅对指定工具生效(不写 = 所有支持的工具);enabled = false 可整体关闭
+tern = "..."                     # 按后端覆写文案(支持 tern / tmux / rex / default 兜底;写 "" 可屏蔽该后端的内置模板)
+extra = "..."                    # 追加到所有后端的额外文案
+```
 
 ## Codex 沙箱可写目录与宿主 tmux 边界
 

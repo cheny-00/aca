@@ -1,0 +1,6 @@
+#!/bin/sh
+# Only for locally opened ACA/Rex web URLs. No changes to the macOS default browser.
+case "$1" in
+    http://*|https://*) exec /usr/bin/open -b com.google.Chrome "$1" ;;
+    *) printf '%s\n' "Expected an HTTP or HTTPS URL" >&2; exit 2 ;;
+esac

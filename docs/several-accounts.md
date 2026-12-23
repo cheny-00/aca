@@ -71,11 +71,18 @@ hand it off.
 
 ## Hand off to another tool or account: `H`
 
-`H` starts a new session that picks up where this one is. Pick its tool and account (the `n` menu without
-the shell). It is created in the same directory and group, and is sent a handoff note: the conversation
-record, a text version of it (what both sides said, subagent reports, the files changed), the directory, the
-conversation id, and your draft on the session. It reads all that and carries on, asking you first only if
-the original ended on a question that your draft doesn't answer. The original is left as it is.
+Press `H` in the main list to choose a tool and account. Press `e` to add an optional next step, such as
+“Reproduce the login failure first and keep the existing API.” Press Enter to start a new session in the
+same directory and group. Once it is ready, aca sends the reference, original draft and next step.
+If delivery fails, the new session keeps a draft.
+
+The reference follows the original session. The new agent can [read recent progress, the initial request or
+specific turns](look-without-going-in.md) as needed. The original session can keep working, so watch for
+concurrent edits. `H` on the History page leaves a draft for you to send.
+
+```sh
+aca handoff 3f2a --to codex --also "Reproduce the login failure first and keep the existing API"
+```
 
 ## Fork: `f`
 
@@ -93,7 +100,7 @@ aca fork 3f2a -t "try another approach"
 | | The new session has | Another tool | The original |
 |---|---|---|---|
 | `X` | (no new session) | No | Restarts under the other account, same conversation, same row |
-| `H` | A handoff note about the conversation | Yes | Left alone |
+| `H` | A reference, original draft and optional next step | Yes | Left alone |
 | `f` | A copy of the conversation | No | Left alone |
 
 ## More

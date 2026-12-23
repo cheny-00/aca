@@ -114,7 +114,8 @@ impl App {
     /// then is IME suggestions or a paste, not Moshi typing on your behalf
     pub fn typing(&self) -> bool {
         self.filtering
-            || self.history.page.as_ref().is_some_and(|p| p.typing)
+            || self.history.page.as_ref().is_some_and(|p| p.typing || p.finder.groups.is_some())
+            || self.recall.typing()
             || self.new_draft.is_some()
             || self.prompt.is_some()
             || self.term_on.is_some()
@@ -508,7 +509,7 @@ mod tests {
             let en = i18n::with(Lang::En, || reader_rows(&mut app, 32, 12));
             shows(&en, &["← choose", "⏎ create"]);
             press(&mut app, KeyCode::Left);
-            shows(&reader_rows(&mut app, 36, 16), &["选择后端", "默认", "tern", "tmux", "⏎ 确定"]);
+            shows(&reader_rows(&mut app, 36, 16), &["选择后端", "默认", "tern", "tmux", "rex", "⏎ 确定"]);
             let en = i18n::with(Lang::En, || reader_rows(&mut app, 36, 16));
             shows(&en, &["Choose backend", "default", "↑↓ select", "⏎ apply"]);
             keys(&mut app, "↓⎋");

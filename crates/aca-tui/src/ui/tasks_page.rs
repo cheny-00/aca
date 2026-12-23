@@ -686,15 +686,15 @@ mod tests {
         keys(&mut app, "m");
         let m = app.give_menu.as_ref().unwrap();
         let titles: Vec<&str> = m.rows.iter().map(|r| r.1.as_str()).collect();
-        assert_eq!((m.n, titles), (2, vec!["改登录页", "构建失败", "跑", "闲", "错", "取回"]));
+        assert_eq!((m.n, titles), (2, vec!["构建失败", "跑", "闲", "改登录页", "错", "取回"]));
         assert_eq!(m.rows[m.sel].1, "改登录页");
         let rows = reader_rows(&mut app, 150, 40);
-        shows(&rows, &["交给 · #2", "1  ◆ 改登录页", "在做", "3  ● 跑", "6  · 取回"]);
-        // ↓ and ⏎: the one below; a row's number picks it at once; the last row takes it back
-        keys(&mut app, "j⏎");
+        shows(&rows, &["交给 · #2", "4  ◆ 改登录页", "在做", "2  ● 跑", "6  · 取回"]);
+        // Move up to the first row and confirm. A number picks a row at once, the last row takes it back.
+        keys(&mut app, "kkk⏎");
         assert_eq!(job(&mut app), Some(TaskAct::Give { n: 2, to: "id-构建失败".into(), name: "构建失败".into() }));
         assert!(app.give_menu.is_none());
-        keys(&mut app, "m4");
+        keys(&mut app, "m3");
         assert_eq!(job(&mut app), Some(TaskAct::Give { n: 2, to: "id-闲".into(), name: "闲".into() }));
         keys(&mut app, "m6");
         assert_eq!(job(&mut app), Some(TaskAct::Give { n: 2, to: String::new(), name: "取回".into() }));
