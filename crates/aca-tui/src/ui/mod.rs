@@ -2079,7 +2079,31 @@ impl App {
         self.pending = Some(Pending::Copy);
     }
 
-    /// c then a key: c the last reply, b a reference, i s p a one thing about the session (see copies.rs); any other key does nothing
+    /// `c` then `a`: queue a full session metadata + conversation/screen copy assembled off the UI thread.
+    fn ask_copy_all(&mut self) {
+        if self.on_group(t!("复制", "copy")) {
+            return;
+        }
+        let Some(s) = self.current() else { return };
+        let id = if s.profile == crate::data::REGISTERED { s.deck_id.clone() } else { String::new() };
+        let screen = preview_lines(s).iter().map(ansi::plain).collect::<Vec<_>>().join("\n");
+        self.clip = Some(Clip::All {
+            id,
+            title: s.title.clone(),
+            info: crate::data::copy_text(s),
+            screen,
+            fallback_prompt: s.recall.prompt.clone(),
+            fallback_reply: s.replied.clone(),
+            agent: s.agent,
+            asking: s.state == State::Ask,
+            backend: s.backend,
+            pane: s.pane.clone(),
+            stale: s.screen_stale,
+        });
+    }
+
+    /// c then a key: c the last reply, b a reference, a all (metadata + conversation/screen), i s p one thing about the session
+    /// (see copies.rs); any other key does nothing
     pub(super) fn copy_by(&mut self, key: char) {
         if self.history.page.is_some() || (self.history.hit().is_some() && !self.on_rail() && !self.off_list()) {
             return self.history_copy(key);
@@ -2087,6 +2111,7 @@ impl App {
         match key {
             'c' => return self.ask_copy(true),
             'b' => return self.ask_copy(false),
+            'a' => return self.ask_copy_all(),
             _ => {}
         }
         let Some(s) = self.current() else { return };

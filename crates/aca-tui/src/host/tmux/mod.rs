@@ -45,7 +45,7 @@ pub fn copy_clipboard(text: &str, remote: bool) -> Option<Result<&'static str, S
     let res = (|| -> Result<&'static str, String> {
         pipe(backend::tmux::yours().args(["load-buffer", "-w", "-"]), text)?;
         if !remote {
-            let _ = pipe(&mut Command::new("pbcopy"), text);
+            let _ = crate::clip::copy_native(text);
         }
         Ok("tmux")
     })();

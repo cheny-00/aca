@@ -19,7 +19,21 @@ pub enum Clip {
         pane: String,
         stale: bool,
     },
-    /// B on an unregistered or shell session (and `C`'s all): path / branch / session id / home
+    /// `c` then `a`: structured session metadata plus recent conversation (or screen/card fallback), assembled off the UI thread
+    All {
+        id: String,
+        title: String,
+        info: String,
+        screen: String,
+        fallback_prompt: String,
+        fallback_reply: String,
+        agent: Agent,
+        asking: bool,
+        backend: Option<aca_core::backend::Kind>,
+        pane: String,
+        stale: bool,
+    },
+    /// B on an unregistered or shell session: path / branch / session id / home
     Info { title: String, text: String },
     /// B on a registered agent session: the single-line reference another agent acts on (see `data::reference`)
     Ref { title: String, text: String },
@@ -742,14 +756,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // c a, all: the lines together, ending with the config dir Claude uses (this machine's default / account): only that
-        // it's there
+        // c a, all: structured metadata + conversation/screen package
         keys(&mut app, "ca");
         match app.clip.take() {
-            Some(Clip::Text(text)) => {
-                let v: Vec<&str> = text.lines().collect();
+            Some(Clip::All { id, title, info, .. }) => {
+                assert_eq!((id.as_str(), title.as_str()), ("id-跑", "跑"));
+                let v: Vec<&str> = info.lines().collect();
                 assert_eq!((v[0], v.len()), ("Path: /p/work", 2));
-                assert!(v[1].starts_with("Home: /"), "{text}");
+                assert!(v[1].starts_with("Home: /"), "{info}");
             }
             other => panic!("{other:?}"),
         }
