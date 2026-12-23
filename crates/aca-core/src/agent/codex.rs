@@ -2324,6 +2324,9 @@ mod tests {
             unsafe { libc::close(cfd) };
         }
         assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        while let Ok((conn, _)) = listener.accept() {
+            drop(conn);
+        }
         assert_eq!(Codex.queue_preflight_nonblocking(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
 
         drop(listener);

@@ -942,7 +942,7 @@ mod tests {
         }
 
         if mode == "with_tmux" {
-            let expected_tmux = home.join("tmux-sockets");
+            let expected_tmux = paths::home().join("tmux-sockets");
             assert_eq!(env_val(&bare_launch.env, "TMUX_TMPDIR").as_deref(), Some(expected_tmux.to_string_lossy().as_ref()));
             assert_eq!(env_val(&fb.env, "TMUX_TMPDIR").as_deref(), Some(expected_tmux.to_string_lossy().as_ref()));
             assert_eq!(shell_set("TMUX_TMPDIR").as_deref(), Some(expected_tmux.to_string_lossy().as_ref()));
