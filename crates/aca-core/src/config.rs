@@ -217,6 +217,9 @@ pub struct Tool {
     /// Only for a Claude router launch: project and account directories used by its settings.
     #[serde(skip)]
     pub router_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Codex: resolved `CODEX_HOME` for this launch, used to read existing `writable_roots`. Filled at start.
+    #[serde(skip)]
+    pub codex_home: Option<std::path::PathBuf>,
 }
 
 impl Tool {

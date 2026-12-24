@@ -179,6 +179,13 @@ session has an unknown mount record, restart it to rebuild the record before the
   `~/.local/share/aca/codex-plugins`. Launch creates a missing link or repairs a dangling one. For a
   conflict, inspect and back up the existing file or directory before moving it aside. Relaunch Codex
   and check the link again. Until then, only MCP servers can be attached there.
+- **Codex sandbox writable roots and tmux socket boundary.** On non-bare Codex launches, aca preserves
+  the user's existing `sandbox_workspace_write.writable_roots` and adds `<ACA_HOME>/state/inbox` while
+  filtering out sensitive directories (`CODEX_HOME`, `data/`, `cache/`, `state/hooks`, `state/run`).
+  When `TMUX_TMPDIR` is set to an existing directory, aca passes `TMUX_TMPDIR` into the sandbox and
+  includes it in `writable_roots` so sandboxed processes can reach the host tmux socket and ask the host
+  to run delivery commands; mounted plugin `.mcp.json` copies keep the 8 `ACA_*` keys in `MCP_ENV` and
+  omit `TMUX_TMPDIR`.
 - **Antigravity (agy).** The global bridge is off by default. `aca setup --agy-skills on` adds an
   `inherits` entry to `~/.gemini/config/skills.json` pointing to `<data_dir>/agy-skills.json`. All agy
   projects see the index. Only global skills allowing agy without an account restriction and explicitly

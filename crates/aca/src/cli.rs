@@ -1881,9 +1881,16 @@ fn in_secs(v: &str) -> Res<u64> {
 /// `aca inbox [SESSION]`: what a session has received (the last few, with whether each was delivered); with no session given
 /// and not inside one: which sessions have undelivered messages
 fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
-    let n: usize = a.opt("-n")?.map(|n| n.parse().map_err(|_| t!("-n 应为条数", "-n takes a count"))).transpose()?.unwrap_or(20);
+    let diag = a.flag("--diag");
+    let msg_id = a.opt("--id")?;
+    let n_opt = a.opt("-n")?.map(|n| n.parse::<usize>().map_err(|_| t!("-n 应为条数", "-n takes a count"))).transpose()?;
+    let n: usize = n_opt.unwrap_or(20);
     let key = a.maybe().or_else(|| store.caller_id().map(str::to_string)).or_else(|| store.is_owner().then(here).flatten());
     let Some(key) = key else {
+        if diag || msg_id.is_some() {
+            SHORT.store(true, Ordering::Relaxed);
+            return Err(tr!("缺少{ID}", "missing {ID}"));
+        }
         let mut any = false;
         for s in store.sessions(false)? {
             let waiting =
@@ -1902,14 +1909,58 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         return Ok(0);
     };
     let s = store.get(&key)?;
+    if diag {
+        let all_diag = inbox::diagnostics_for(store, &s, msg_id.as_deref())?;
+        let rows = if msg_id.is_some() { &all_diag[..] } else { &all_diag[all_diag.len().saturating_sub(n)..] };
+        if json_out {
+            println!("{}", serde_json::to_string(rows).unwrap());
+            return Ok(0);
+        }
+        if rows.is_empty() {
+            println!("{}", tr!("{} 没有匹配的投递诊断记录", "no matching delivery diagnostics for {}", s.id));
+            return Ok(0);
+        }
+        for row in rows {
+            match &row.latest {
+                Some(ev) => {
+                    let mode = ev.mode.as_deref().map(|m| format!(" mode={m}")).unwrap_or_default();
+                    let err = ev.error_class.as_deref().map(|c| format!(" err={c}")).unwrap_or_default();
+                    let rc = ev.exit_code.map(|c| format!(" rc={c}")).unwrap_or_default();
+                    let count = tr!("({} 条事件)", "({} events)", row.events.len());
+                    println!(
+                        "{}  [{}]  {} {}/{}/{} {count}{mode}{err}{rc}",
+                        row.message_id,
+                        row.stage,
+                        ev.channel,
+                        ev.phase,
+                        ev.outcome,
+                        ev.effect,
+                    );
+                }
+                None => println!("{}  [{}]  {}", row.message_id, row.stage, t!("(尚无投递记录)", "(no attempts)")),
+            }
+        }
+        return Ok(0);
+    }
     let all = inbox::list_for(store, &s)?;
-    let tail = &all[all.len().saturating_sub(n)..];
+    let filtered: Vec<_> = match &msg_id {
+        Some(want) => all.into_iter().filter(|(m, _)| m.id == *want).collect(),
+        None => {
+            let start = all.len().saturating_sub(n);
+            all.into_iter().skip(start).collect()
+        }
+    };
+    let tail = &filtered[..];
     if json_out {
+        let latest = inbox::latest_diag_map(&s.id);
         let rows: Vec<serde_json::Value> = tail
             .iter()
             .map(|(m, st)| {
                 let mut v = serde_json::to_value(m).unwrap();
                 v["stage"] = json!(st);
+                if let Some(ev) = latest.get(&m.id) {
+                    v["last_attempt"] = serde_json::to_value(ev).unwrap();
+                }
                 v
             })
             .collect();

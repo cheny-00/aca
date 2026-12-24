@@ -1203,17 +1203,24 @@ More than 20 from one session to another within 10 minutes: the rest are kept, n
                     "收件箱:收到了什么、是否已送达;不给 id 时列出有未送达消息的会话",
                     "inbox: what came, delivered or not; no id: who has undelivered",
                 ),
-                usage: &[Tr::new("inbox [id] [-n 条数] [--json]", "inbox [id] [-n COUNT] [--json]")],
+                usage: &[Tr::new(
+                    "inbox [id] [-n 条数] [--id 消息id] [--diag] [--json]",
+                    "inbox [id] [-n COUNT] [--id MSG-ID] [--diag] [--json]",
+                )],
                 more: Tr::new(
-                    "  id        不写时:在某个会话里就是它自己的;在外面就列出哪些会话有未送达的消息
-  -n 条数   最近几条(默认 20)
-  --json    一行一条 JSON(供脚本读取)
+                    "  id           不写时:在某个会话里就是它自己的;在外面就列出哪些会话有未送达的消息
+  -n 条数      最近几条(默认 20)
+  --id 消息id  按消息 id 精确查看(不受 -n 限制,只读)
+  --diag       只读查看去敏投递诊断时间线(不含正文或原始错误输出,不触发投递、已读或重试)
+  --json       输出 JSON(供脚本读取)
 
 [定时 10:20] 还没到点  [未送达] 还在收件箱里  [排队中] 已放进 Codex 的队列,它还没为这条开始一轮  [已送达] 已交给它
 说(SendMessage):别的 Claude 会话用 Claude 自带的 SendMessage 直接发来的,一轮结束时从对话记录里记下",
-                    "  id         default: inside a session, its own; outside, which sessions have undelivered messages
-  -n COUNT   the latest few (default 20)
-  --json     one JSON message per line (for scripts)
+                    "  id           default: inside a session, its own; outside, which sessions have undelivered messages
+  -n COUNT     the latest few (default 20)
+  --id MSG-ID  inspect one exact message id (not limited by -n, read-only)
+  --diag       read-only sanitized delivery diagnostics timeline (no body or raw stderr; never triggers delivery, seen, or retry)
+  --json       output JSON (for scripts)
 
 [scheduled 10:20] not due yet  [undelivered] still in the inbox  [queued] in Codex's queue, no turn for it yet
 [delivered] in front of it

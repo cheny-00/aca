@@ -90,3 +90,8 @@ tools = ["codex", "claude"]      # 仅对指定工具生效(不写 = 所有支�
 tern = "..."                     # 按后端覆写文案(支持 tern / tmux / rex / default 兜底;写 "" 可屏蔽该后端的内置模板)
 extra = "..."                    # 追加到所有后端的额外文案
 ```
+
+## Codex 沙箱可写目录与宿主 tmux 边界
+
+- 非 bare 模式启动 Codex 时,aca 会保留用户原有的 `sandbox_workspace_write.writable_roots`,并加入 `<ACA_HOME>/state/inbox`(同时过滤 `CODEX_HOME`、`data/`、`cache/`、`state/hooks`、`state/run` 等敏感目录),便于沙箱内写收件箱并向宿主发起投递。
+- 若环境中设置了有效的 `TMUX_TMPDIR`,aca 会将其传入启动环境并加入 `writable_roots`,使沙箱内程序可以连接该目录下的宿主 tmux socket(相当于能请求宿主执行投递命令);挂载副本 `.mcp.json` 的 `MCP_ENV` 仍仅包含 8 个 `ACA_*` 键,不包含 `TMUX_TMPDIR`。

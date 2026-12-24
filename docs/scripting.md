@@ -81,10 +81,12 @@ For programs:
 - `aca group ls --json`: each group's `path`, `order` and `default_path`, and `router` when it names one. The
   scratch group (where sessions that belong to no project start, set by `[scratch] dir`) also has
   `"scratch": true`; no other group has the field. Its router is the desk that `aca msg desk` reaches.
-- `aca inbox <id> --json`: its messages as a JSON array, each with its sender, text and `stage` (whether
-  it was delivered). A message marked `unconfirmed` may already be in the terminal. Check the target
-  with `aca screen <id>` before acting. ACA will not replay that message automatically. The inbox
-  keeps the full message body, even if an event or terminal preview is shortened.
+- `aca inbox <id> --json`: its messages as a JSON array with sender, text, `stage`, and `last_attempt`
+  (when delivery diagnostics exist). A message marked `unconfirmed` may already be in the terminal. Check
+  the target with `aca screen <id>` before acting. ACA will not replay that message automatically. The
+  inbox keeps the full message body, even if an event or terminal preview is shortened.
+- `aca inbox <id> --id <msg-id>` filters to one message ID (read-only), and `aca inbox <id> --diag` prints delivery diagnostics (add `--id <msg-id>` and `--json` for structured `latest` and `events` output).
+- Delivery diagnostics are stored in `<ACA_HOME>/state/inbox/<id>.diag.jsonl` as sanitized JSON lines without message bodies or raw stderr, pruned once the file exceeds 2,000 entries.
 - `aca note ls --json`, `aca note show <NOTE-ID> --json`: a group's notes (one notebook per group; you and
   the sessions in it write there), each with its `text`, who wrote it (`by`: a session id, empty = you)
   and whether it's `pinned`. Run inside a session, the group is that session's; `aca note add 'text'`
@@ -106,9 +108,10 @@ For programs:
 
 Both commands check the destination before typing. A draft, an unrecognized input box, a busy
 session or a confirmation prompt blocks typing. This includes tools without a known prompt.
-For agy, ACA accepts a bare `>` above `? for shortcuts` or a single input line between
-horizontal rules above the shortcuts and status footer. The framed prompt must be empty
-or show only a recognized, colored mode hint.
+For agy, ACA uses a single composer classifier accepting an empty `>` or recognized styled mode
+hint (including narrow wrapped layouts and bordered cards) while blocking drafts, dialogs,
+authentication prompts, and busy screens. After typing and pressing Enter, another typed delivery
+to the same pane is deferred for 5 seconds unless a turn hook confirms progress.
 
 `aca send` reports a keyboard operation. `aca msg` stores mail first. Pasted mail stays
 `unconfirmed` even after Enter. A connected Claude can also collect mail via its doorbell.
@@ -122,6 +125,8 @@ after creation of the receipt marker blocks collection until the ledger is resto
 aca msg 3f2a 'the API spec changed, see docs/api.md'
 aca msg --in 1h30m 3f2a 'check whether CI passed'   # deliver it later (at most 7 days ahead)
 aca inbox 3f2a                                      # what came in, delivered or not
+aca inbox 3f2a --id m1234567                        # inspect a single message by ID
+aca inbox 3f2a --diag --id m1234567 --json          # inspect sanitized delivery diagnostics
 ```
 
 A scheduled message shows as `[scheduled 12:27]` in `aca inbox` and `◷ 12:27` after the title in the list,
