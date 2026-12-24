@@ -1039,16 +1039,64 @@ fn classify_ui_lines(slice: &[(usize, &str)]) -> Option<ComposerCheck> {
     None
 }
 
+/// Whether a plain screen line starts a historical user prompt (`> <text>` at column 0),
+/// excluding bare `>` and cursor-selected modal option rows (`> Yes,`, `> No,`, `> 1. ...`).
+fn is_history_prompt_start(raw_line: &str) -> bool {
+    let Some(rest) = raw_line.strip_prefix("> ") else {
+        return false;
+    };
+    let rest_trimmed = rest.trim_start();
+    !rest_trimmed.is_empty()
+        && !rest_trimmed.starts_with("Yes,")
+        && !rest_trimmed.starts_with("No,")
+        && !is_numbered_menu_item(rest_trimmed)
+}
+
+/// Whether `lines[raw_k]` is the full-width flush-left single/heavy horizontal rule agy 1.6.1
+/// renders immediately below a historical user prompt (single-line or wrapped multi-line,
+/// with no intervening blank line, divider, history boundary, or UI/menu line).
+fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str) -> bool {
+    const MAX_HISTORY_PROMPT_LINES: usize = 16;
+    if raw_k == 0 || !is_card_top_border(&lines[raw_k], trimmed_k) {
+        return false;
+    }
+    let start = raw_k.saturating_sub(MAX_HISTORY_PROMPT_LINES);
+    for idx in (start..raw_k).rev() {
+        let raw = &lines[idx];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if is_history_prompt_start(raw) {
+            return true;
+        }
+        if raw.starts_with('>')
+            || trimmed == ">"
+            || is_non_strict_horizontal_divider(trimmed)
+            || is_horizontal_border_line(raw, trimmed)
+            || crate::screen::is_history_boundary(trimmed)
+            || is_busy_line(trimmed)
+            || is_auth_line(trimmed)
+            || is_modal_line(trimmed)
+            || is_numbered_menu_item(trimmed)
+        {
+            return false;
+        }
+    }
+    false
+}
+
 /// Check for a double-bordered modal/auth/busy dialog above `top_pos` across the full captured terminal screen height:
 /// if any outer horizontal box-drawing border sits above `top_pos` and encloses auth/modal/busy/numbered-menu lines,
-/// classify and block, while a single top border with normal conversation history above it stays Ready.
+/// classify and block, while a single top border with normal conversation history above it — including agy 1.6.1
+/// full-width single/heavy dividers placed directly beneath historical user prompts — stays Ready.
 fn check_sandwich_above_top_border(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> Option<ComposerCheck> {
     if top_pos == 0 {
         return None;
     }
     for k in (0..top_pos).rev() {
         let (raw_k, line_k) = non_empty[k];
-        if !is_horizontal_border_line(&lines[raw_k], line_k) {
+        if !is_horizontal_border_line(&lines[raw_k], line_k) || is_history_prompt_divider(lines, raw_k, line_k) {
             continue;
         }
         let sandwich = &non_empty[k + 1..top_pos];
@@ -2629,5 +2677,266 @@ mod tests {
         long_nonempty_draft.push(footer.to_string());
         assert_eq!(Agy.composer_draft(&long_nonempty_draft), Some(true));
         assert_eq!(Agy.composer_check_ansi(&long_nonempty_draft), ComposerCheck::Draft);
+    }
+
+    #[test]
+    fn composer_ignores_history_prompt_dividers_while_blocking_real_double_bordered_dialogs() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let hist_rule_plain = "─".repeat(178);
+        let hist_rule_ansi = format!("\x1b[90m{hist_rule_plain}\x1b[39m");
+        let top_plain = "─".repeat(179);
+        let top_ansi = format!("\x1b[38;2;90;110;200m{top_plain}\x1b[39m");
+        let bottom_plain = format!("{} ctx 23% ──", "─".repeat(168));
+        let bottom_ansi = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m23%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(168));
+        let footer_plain =
+            "? for shortcuts                                                                                                                              auto · Gemini Neon · xhigh · ▅ 58%(4d)";
+        let footer_ansi =
+            "? for shortcuts\x1b[39m                                                                                                                              \x1b[33mauto\x1b[2m\x1b[39m · Gemini Neon · xhigh · \x1b[0m\x1b[32m▅ 58%(4d)";
+        let prompt_plain = ">";
+        let prompt_ansi = "\x1b[94m>\x1b[39m";
+
+        // Captured 33-line agy 1.6.1 screen with scroll indicator: historical user prompt + full-width gray
+        // rule + assistant reply containing numbered lists and scroll indicator, followed by an idle empty composer.
+        let mut captured_agy_scroll_indicator_plain: Vec<String> = vec![
+            "> [aca] from session a1b2c3d4 \"app\" shell: Please inspect /workspace/app/src/lib.rs and prepare a read-only summary before editing.".into(),
+            hist_rule_plain.clone(),
+            "  • Request arrived from session a1b2c3d4 \"app\" shell; read-only verification completed for /workspace/app/src/lib.rs.".into(),
+            "  • This turn only inspects the target module and drafts a concise change proposal without modifying any repository".into(),
+            "  files or running build commands; edits wait for explicit confirmation before proceeding.".into(),
+            "  ──────".into(),
+            "  Summary of Read-Only Checks".into(),
+            String::new(),
+            "  1. Workspace and branch: /workspace/app is on branch fix/sample-cleanup at HEAD 11223344556677889900aabbccddeeff00112233 (aligned with".into(),
+            "  origin/main), working tree clean.".into(),
+            "  2. Target implementation: /workspace/app/src/lib.rs:41-79 (PathFilter::is_excluded) tail lines 75-78 currently read:".into(),
+            "    if matches_sensitive && !(is_shared_temp(&literal_path) && is_shared_temp(&resolved_path)) {".into(),
+            "        return true;".into(),
+            "    }".into(),
+            "    false".into(),
+            "  Replacing with a single expression matches_sensitive && !(is_shared_temp(&literal_path) && is_shared_temp(&resolved_path)) preserves".into(),
+            "  identical semantics and stays within the 140-column rustfmt.toml line limit.".into(),
+            "  3. File and test coverage checks:".into(),
+            "      • /workspace/app/src/lib.rs contains no other trailing if ... { return true; } false blocks; remaining early returns are guard".into(),
+            "      clauses at the top of the helper.".into(),
+            "      • Existing unit tests in /workspace/app/src/lib.rs:210-390 already cover shared temporary directories, excluded roots, and nested".into(),
+            "      symlink topologies.".into(),
+            "      • Out-of-scope note (untouched): /workspace/app/src/ui/panel.rs:98-101 has a separate early-return branch that is outside this".into(),
+            "      task and will not be modified.".into(),
+            "  4. Local toolchain checks:".into(),
+            "      • /usr/local/bin/rustc and /usr/local/bin/cargo are available in PATH for isolated lint and unit-test verification.".into(),
+            "      • Build flags and lockfile checks match the workspace Cargo.toml and Cargo.lock configuration.".into(),
+            "      • Verification scripts are present and no temporary lock files exist in the workspace.".into(),
+            "                                                                                                                                                                         ↓ 33 lines".into(),
+            top_plain.clone(),
+            prompt_plain.into(),
+            bottom_plain.clone(),
+            footer_plain.into(),
+        ];
+        assert_eq!(captured_agy_scroll_indicator_plain.len(), 33);
+        assert_eq!(check_composer(&captured_agy_scroll_indicator_plain), ComposerCheck::Ready);
+        assert!(Agy.composer_visible(&captured_agy_scroll_indicator_plain));
+        assert_eq!(Agy.composer_check_ansi(&captured_agy_scroll_indicator_plain), ComposerCheck::Ready);
+        assert_eq!(Agy.composer_draft(&captured_agy_scroll_indicator_plain), Some(false));
+
+        let mut captured_agy_scroll_indicator_ansi = captured_agy_scroll_indicator_plain.clone();
+        captured_agy_scroll_indicator_ansi[0] = format!("\x1b[1m\x1b[34m{}\x1b[0m", captured_agy_scroll_indicator_plain[0]);
+        captured_agy_scroll_indicator_ansi[1] = hist_rule_ansi.clone();
+        captured_agy_scroll_indicator_ansi[29] = top_ansi.clone();
+        captured_agy_scroll_indicator_ansi[30] = prompt_ansi.into();
+        captured_agy_scroll_indicator_ansi[31] = bottom_ansi.clone();
+        captured_agy_scroll_indicator_ansi[32] = footer_ansi.into();
+        assert_eq!(Agy.composer_check_ansi(&captured_agy_scroll_indicator_ansi), ComposerCheck::Ready);
+        assert_eq!(Agy.composer_draft(&captured_agy_scroll_indicator_ansi), Some(false));
+
+        // Unsent draft on the exact same screen must still be blocked as Draft.
+        captured_agy_scroll_indicator_plain[30] = "> unfinished reply".into();
+        captured_agy_scroll_indicator_ansi[30] = "\x1b[94m>\x1b[39m unfinished reply".into();
+        assert_eq!(check_composer(&captured_agy_scroll_indicator_plain), ComposerCheck::Draft);
+        assert_eq!(Agy.composer_draft(&captured_agy_scroll_indicator_plain), Some(true));
+        assert_eq!(Agy.composer_check_ansi(&captured_agy_scroll_indicator_ansi), ComposerCheck::Draft);
+        assert_eq!(Agy.composer_draft(&captured_agy_scroll_indicator_ansi), Some(true));
+
+        let rule = "────────────────────────────────────────";
+        let ctx = "────────────────────────────── ctx 12% ──";
+        let foot = "? for shortcuts      auto · Gemini Neon · xhigh · ▅ 58%(4d)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+
+        // Single-line, wrapped (indented & column-0 soft-wrap), multi-turn, UI-keyword replies, and short-footer fallback.
+        for (label, screen) in [
+            (
+                "single-line-numbered-and-keywords",
+                format!(
+                    "> 請說明 Run this command? 與 Select model 的行為\n{rule}\n  1. Run this command? 用於工具確認\n2. Select model 用於切換模型\n  3. Confirm with [y/n] 或 Login required\n  4. 按 esc to cancel 中斷\n{rule}\n>\n{ctx}\n{foot}\n"
+                ),
+            ),
+            (
+                "wrapped-indented-prompt-plain",
+                format!(
+                    "> 第一行很長的使用者提問內容\n  第二行縮排續行內容\n  第三行結尾\n{rule}\n  1. 第一步\n  2. 第二步\n{rule}\n>\n{ctx}\n{foot}\n"
+                ),
+            ),
+            (
+                "wrapped-indented-prompt-ansi",
+                format!(
+                    "\x1b[1m\x1b[34m> 第一行很長的使用者提問內容\x1b[0m\n\x1b[1m\x1b[34m  第二行縮排續行內容\x1b[0m\n\x1b[90m{rule}\x1b[39m\n  1. 第一步\n  2. 第二步\n\x1b[90m{rule}\x1b[39m\n\x1b[94m>\x1b[39m\n{ctx}\n{foot}\n"
+                ),
+            ),
+            (
+                "wrapped-col0-softwrap-prompt",
+                format!("> first line of a long prompt that wraps\nat column zero without indentation\n{rule}\n1. Item one\n2. Item two\n{rule}\n>\n{ctx}\n{foot}\n"),
+            ),
+            (
+                "two-history-turns",
+                format!(
+                    "> 第一輪提問\n{rule}\n  1. 第一輪清單一\n  2. 第一輪清單二\n> 第二輪提問\n{rule}\n  1. 第二輪清單一\n  2. 第二輪清單二\n{rule}\n>\n{ctx}\n{foot}\n"
+                ),
+            ),
+            (
+                "short-footer-framed-fallback",
+                format!("> summarize changes\n{rule}\n  1. Added helper\n  2. Added tests\n{rule}\n>\n{ctx}\n{short_foot}\n"),
+            ),
+        ] {
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "{label} must be Ready (ansi)");
+            assert_eq!(Agy.composer_draft(&s), Some(false), "{label} must not be draft");
+            if !screen.contains('\x1b') {
+                assert_eq!(check_composer(&s), ComposerCheck::Ready, "{label} must be Ready (plain)");
+                assert!(Agy.composer_visible(&s), "{label} must be visible");
+            }
+        }
+
+        // Bounded upward walk: 16-row wrapped historical prompt stays Ready, while 17-row stays fail-closed Modal.
+        let make_wrapped_prompt = |total_rows: usize| {
+            let mut v = vec!["> wrapped historical prompt row 1".to_string()];
+            for i in 2..=total_rows {
+                v.push(format!("  wrapped continuation row {i}"));
+            }
+            v.extend([rule.into(), "  1. Reply item".into(), rule.into(), ">".into(), ctx.into(), foot.into()]);
+            v
+        };
+        assert_eq!(check_composer(&make_wrapped_prompt(16)), ComposerCheck::Ready);
+        assert_eq!(check_composer(&make_wrapped_prompt(17)), ComposerCheck::Modal);
+
+        // Negative: a real double-bordered dialog below a historical prompt + divider MUST still be blocked
+        // across all layouts (after assistant reply, after blank line, or directly beneath the history divider).
+        for (label, screen, expected) in [
+            (
+                "history-then-reply-then-modal-command",
+                format!(
+                    "> run command\n{rule}\n  • Preparing execution\n{rule}\nRequesting permission for:\n  ls\nRun this command?\n> 1. Yes, run command\n{rule}\n>\n{ctx}\n{foot}\n"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "history-then-plain-reply-then-modal-select",
+                format!(
+                    "> switch model\n{rule}\n  Opening model picker:\n{rule}\nSelect model\n1. Gemini Neon\n2. Gemini Flash\n{rule}\n>\n{ctx}\n{foot}\n"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "history-then-blank-then-numbered-menu",
+                format!("> pick option\n{rule}\n\n{rule}\n1. Option A\n2. Option B\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "history-divider-adjacent-dialog-top",
+                format!("> run command\n{rule}\n{rule}\nRun this command?\n> 1. Yes, run command\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "history-then-auth-dialog",
+                format!("> check quota\n{rule}\n  • Checking session\n{rule}\nLogin required\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Auth,
+            ),
+            (
+                "history-then-busy-dialog",
+                format!("> run tests\n{rule}\n  • Starting runner\n{rule}\n○ Running (esc to cancel)\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Busy,
+            ),
+            (
+                "history-then-ansi-modal",
+                format!(
+                    "\x1b[1m\x1b[34m> run command\x1b[0m\n\x1b[90m{rule}\x1b[39m\n  • Working\n\x1b[90m{rule}\x1b[39m\nRun this command?\n> 1. Yes, run command\n\x1b[90m{rule}\x1b[39m\n\x1b[94m>\x1b[39m\n{ctx}\n{foot}\n"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "blank-between-prompt-and-border",
+                format!("> ask something\n\n{rule}\n1. Option A\n2. Option B\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "double-line-border-below-prompt",
+                format!(
+                    "> ask something\n════════════════════════════════════════\n1. Option A\n2. Option B\n{rule}\n>\n{ctx}\n{foot}\n"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "box-corner-titled-border-below-prompt",
+                format!(
+                    "> ask something\n╭──── Select model ────╮\n1. Gemini Neon\n2. Gemini Flash\n{rule}\n>\n{ctx}\n{foot}\n"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "square-box-border-below-prompt",
+                format!("> ask something\n┌──────────────────────┐\nRun this command?\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "short-border-under-20-below-prompt",
+                format!("> ask something\n────────────────\n1. Option A\n2. Option B\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "menu-cursor-numbered-above-border",
+                format!("> 1. Yes, run command\n{rule}\n2. No, cancel\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "menu-cursor-yes-above-border",
+                format!("> Yes, I trust this folder\n{rule}\n1. Confirm\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "menu-cursor-no-above-border",
+                format!("> No, cancel\n{rule}\n1. Confirm\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "bare-prompt-above-border",
+                format!(">\n{rule}\nRun this command?\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "history-boundary-blocks-penetration",
+                format!("> old prompt\n• Assistant reply\n{rule}\nRun this command?\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "modal-line-blocks-penetration",
+                format!("> old prompt\nRequesting permission for:\n{rule}\nRun this command?\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "busy-line-blocks-penetration",
+                format!("> old prompt\n○ Running (sleep 5)\n{rule}\n1. Option A\n{rule}\n>\n{ctx}\n{foot}\n"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "short-footer-fallback-still-blocks-real-dialog",
+                format!("> run command\n{rule}\n  • Preparing\n{rule}\nSelect model\n1. Gemini\n{rule}\n>\n{ctx}\n{short_foot}\n"),
+                ComposerCheck::Modal,
+            ),
+        ] {
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), expected, "{label} must be {expected:?} (ansi)");
+            if !screen.contains('\x1b') {
+                assert_eq!(check_composer(&s), expected, "{label} must be {expected:?} (plain)");
+                assert!(!Agy.composer_visible(&s), "{label} must not be visible");
+            }
+        }
     }
 }
