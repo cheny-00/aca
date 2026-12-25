@@ -44,6 +44,7 @@ pub mod launch;
 pub mod marks;
 pub mod mount;
 pub mod paths;
+pub mod peer;
 pub mod plugin;
 pub mod proc;
 pub mod relay;

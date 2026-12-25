@@ -1044,7 +1044,9 @@ pub fn wants_wake(id: &str) -> bool {
 /// Puts a message into `m.to`'s inbox, filling in the id and time; if the same sender said too much within 10 minutes,
 /// it's stored without waking. Returns the message put in
 pub fn post(mut m: Msg) -> Res<Msg> {
-    m.id = format!("m{}", paths::short_id());
+    if m.id.is_empty() {
+        m.id = format!("m{}", paths::short_id());
+    }
     m.ts = paths::now();
     let braked = {
         let _l = lock(&m.to)?;
@@ -1455,8 +1457,521 @@ pub fn remove(id: &str) {
         remove_entry(paths::inbox_dir().join(format!("{id}.{ext}")));
     }
     remove_entry(kick_file(id));
+    remove_notice_artifacts(id);
+    remove_retry_lock(id);
     for ext in ["diag.lock", "lock"] {
         remove_entry(paths::inbox_dir().join(format!("{id}.{ext}")));
+    }
+}
+
+const RETRY_BACKOFF_SECS: &[u64] = &[5, 10, 20, 40, 60];
+pub(crate) const MAX_RETRY_TTL_SECS: u64 = 1800;
+pub(crate) const STOP_RETRY_WAIT_MS: u64 = 2000;
+const STOP_RETRY_POLL_MS: u64 = 50;
+
+static HELD_RETRY_LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+std::thread_local! {
+    static RETRY_RESCHEDULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct RetryLockInfo {
+    pid: u32,
+    run_gen: u64,
+    started_at: u64,
+}
+
+fn retry_backoff_secs(attempt: u32) -> u64 {
+    let idx = attempt.saturating_sub(1) as usize;
+    *RETRY_BACKOFF_SECS.get(idx).unwrap_or(&60)
+}
+
+pub(crate) fn self_holds_retry_lock(id: &str) -> bool {
+    HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+}
+
+enum RetryLockOutcome {
+    Acquired(RetryLockGuard),
+    AlreadyLocked,
+    Error,
+}
+
+struct RetryLockGuard {
+    id: String,
+    _file: std::fs::File,
+}
+
+impl RetryLockGuard {
+    #[cfg(test)]
+    fn acquire(id: &str, run_gen: u64, started_at: u64) -> Option<Self> {
+        match Self::acquire_outcome(id, run_gen, started_at) {
+            RetryLockOutcome::Acquired(g) => Some(g),
+            RetryLockOutcome::AlreadyLocked | RetryLockOutcome::Error => None,
+        }
+    }
+
+    fn acquire_outcome(id: &str, run_gen: u64, started_at: u64) -> RetryLockOutcome {
+        use std::io::Write;
+        if runtime::check_id(id).is_err() {
+            return RetryLockOutcome::Error;
+        }
+        if ensure_safe_subdir(&paths::inbox_dir(), &["retry"]).is_err() {
+            return RetryLockOutcome::Error;
+        }
+        let path = paths::retry_lock_file(id);
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return RetryLockOutcome::Error;
+        }
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+            {
+                Ok(f) => f,
+                Err(_) => return RetryLockOutcome::Error,
+            }
+        };
+        #[cfg(not(unix))]
+        let mut f = match std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path) {
+            Ok(f) => f,
+            Err(_) => return RetryLockOutcome::Error,
+        };
+        match f.metadata() {
+            Ok(m) if m.file_type().is_file() => {}
+            _ => return RetryLockOutcome::Error,
+        }
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return RetryLockOutcome::AlreadyLocked,
+            Err(std::fs::TryLockError::Error(_)) => return RetryLockOutcome::Error,
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(fd_meta) = f.metadata() else {
+                return RetryLockOutcome::Error;
+            };
+            let Ok(cur_meta) = std::fs::symlink_metadata(&path) else {
+                return RetryLockOutcome::Error;
+            };
+            if !cur_meta.file_type().is_file() || cur_meta.dev() != fd_meta.dev() || cur_meta.ino() != fd_meta.ino() {
+                return RetryLockOutcome::Error;
+            }
+        }
+        let info = RetryLockInfo { pid: std::process::id(), run_gen, started_at };
+        if let Ok(encoded) = serde_json::to_string(&info) {
+            use std::io::Seek;
+            let _ = f.seek(std::io::SeekFrom::Start(0));
+            let _ = f.set_len(0);
+            let _ = f.write_all(encoded.as_bytes());
+            let _ = f.flush();
+        }
+        HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+        RetryLockOutcome::Acquired(Self { id: id.to_string(), _file: f })
+    }
+}
+
+impl Drop for RetryLockGuard {
+    fn drop(&mut self) {
+        HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+fn is_deliver_process_for(pid: u32, id: &str) -> bool {
+    let Some(img) = crate::proc::image(pid) else { return false };
+    let self_exe = crate::agent::self_exe();
+    let exe_ok = img.argv.first().is_some_and(|a0| {
+        let base = std::path::Path::new(a0).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        base == "aca" || a0 == &self_exe
+    });
+    exe_ok && img.argv.windows(3).any(|w| w[0] == "inbox" && w[1] == "deliver" && w[2] == id)
+}
+
+fn record_retry_diag(id: &str, error_class: &str) {
+    let attempt_id = format!("r{}", paths::short_id());
+    let _ = try_record_session_diag(id, &attempt_id, "retry", error_class, "held", "none", Some(error_class));
+}
+
+pub fn remove_retry_lock(id: &str) {
+    if runtime::check_id(id).is_err() {
+        return;
+    }
+    let path = paths::retry_lock_file(id);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Actively stops an external retry chain holding `retry/<id>.lock`.
+/// Re-entrant when called from the lock-holding chain itself (`self_holds_retry_lock` or `pid == self`).
+pub fn stop_retry_chain(id: &str) -> Res<()> {
+    if runtime::check_id(id).is_err() || self_holds_retry_lock(id) {
+        return Ok(());
+    }
+    let path = paths::retry_lock_file(id);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(()) };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let open_lock = || {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+    };
+    #[cfg(not(unix))]
+    let open_lock = || std::fs::OpenOptions::new().read(true).write(true).open(&path);
+
+    let f = match open_lock() {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    match f.try_lock() {
+        Ok(()) => return Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(_)) => return Ok(()),
+    }
+    let info: Option<RetryLockInfo> = read_regular_nonblocking(&path)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    if let Some(ref i) = info {
+        if i.pid == std::process::id() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if i.pid > 1 && is_deliver_process_for(i.pid, id) {
+            unsafe {
+                libc::kill(i.pid as i32, libc::SIGTERM);
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(STOP_RETRY_WAIT_MS);
+    loop {
+        if !path.exists() {
+            return Ok(());
+        }
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    record_retry_diag(id, "stop_retry_timeout");
+                    return Ok(());
+                };
+                if rem.is_zero() {
+                    record_retry_diag(id, "stop_retry_timeout");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(STOP_RETRY_POLL_MS).min(rem));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return Ok(()),
+        }
+    }
+}
+
+fn schedule_hold_retry(id: &str, sandbox_ro: bool) {
+    schedule_hold_retry_after(id, None, sandbox_ro);
+}
+
+fn schedule_hold_retry_after(id: &str, initial_after: Option<u64>, sandbox_ro: bool) {
+    if self_holds_retry_lock(id) {
+        RETRY_RESCHEDULE.with(|c| c.set(true));
+        return;
+    }
+    let expect_gen = runtime::load(id).run_gen.to_string();
+    let args = ["--attempt", "1", "--expect-gen", expect_gen.as_str()];
+    let after = initial_after.unwrap_or(0);
+    if sandbox_ro {
+        let _ = later_via_host_tmux(id, after, &args);
+    } else {
+        later(id, after, &args);
+    }
+}
+
+const NOTICE_INLINE_MAX_BYTES: usize = 4 * 1024;
+const NOTICE_SNAPSHOT_MAX_BYTES: usize = 1024 * 1024;
+const NOTICE_TRUNCATE_MARKER: &str = "\n[truncated at 1 MiB]";
+const NOTICE_ROTATE_MAX_FILES: usize = 64;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PendingNotice {
+    run_gen: u64,
+    turn: u64,
+    prompt_id: String,
+    text: String,
+}
+
+/// Ensures `root` exists as a directory (allowing symlinks on ancestor paths such as GNU Stow `HOME`,
+/// symlinked `ACA_HOME`, or macOS `/var -> /private/var`), then walks only `aca`-owned `rel_segments`
+/// below `root` refusing any symlink or non-directory component.
+fn ensure_safe_subdir(root: &std::path::Path, rel_segments: &[&str]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    if !std::fs::metadata(root)?.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "root path is not a directory"));
+    }
+    let mut cur = root.to_path_buf();
+    for seg in rel_segments {
+        if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains(['/', '\\']) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid relative segment"));
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-directory"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().mode(0o700).create(&cur)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(&cur)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_notice_parent_dir(parent_sid: &str) -> std::io::Result<PathBuf> {
+    if runtime::check_id(parent_sid).is_err() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid parent session id"));
+    }
+    ensure_safe_subdir(&paths::inbox_dir(), &["notices", parent_sid])
+}
+
+fn write_private_nofollow_in(
+    root: &std::path::Path,
+    rel_segments: &[&str],
+    file_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let dir = ensure_safe_subdir(root, rel_segments)?;
+    let path = dir.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-regular target"));
+    }
+    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), paths::short_id()));
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-regular target"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+fn cap_notice_snapshot(text: &str) -> String {
+    if text.len() <= NOTICE_SNAPSHOT_MAX_BYTES {
+        return text.to_string();
+    }
+    let limit = NOTICE_SNAPSHOT_MAX_BYTES.saturating_sub(NOTICE_TRUNCATE_MARKER.len());
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + NOTICE_TRUNCATE_MARKER.len());
+    out.push_str(&text[..end]);
+    out.push_str(NOTICE_TRUNCATE_MARKER);
+    out
+}
+
+fn protected_snapshot_names(parent_sid: &str, keep_name: &str) -> std::collections::HashSet<String> {
+    let mut keep = std::collections::HashSet::new();
+    keep.insert(keep_name.to_string());
+    let Ok(msgs) = all(parent_sid) else { return keep };
+    let l = ledger(parent_sid).unwrap_or_default();
+    let dir_prefix = paths::notice_dir(parent_sid).to_string_lossy().into_owned();
+    for m in msgs {
+        if m.kind != "notice" {
+            continue;
+        }
+        let st = stage(&l, &m);
+        if matches!(st, Stage::Pending | Stage::Unconfirmed) {
+            keep.insert(format!("{}.txt", m.id));
+            if let Some(idx) = m.text.find(&dir_prefix) {
+                let tail = &m.text[idx + dir_prefix.len()..];
+                if let Some(rest) = tail.strip_prefix('/') {
+                    let fname: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != '(' && *c != ')').collect();
+                    if fname.ends_with(".txt") && !fname.contains('/') {
+                        keep.insert(fname);
+                    }
+                }
+            }
+        }
+    }
+    keep
+}
+
+fn rotate_notice_snapshots(parent_sid: &str, dir: &std::path::Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = vec![];
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(String::from) else { continue };
+        if !name.ends_with(".txt") {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((mtime, name, path));
+    }
+    if files.len() <= NOTICE_ROTATE_MAX_FILES {
+        return;
+    }
+    let protected = protected_snapshot_names(parent_sid, keep_name);
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut remaining = files.len();
+    for (_, name, path) in files {
+        if remaining <= NOTICE_ROTATE_MAX_FILES {
+            break;
+        }
+        if protected.contains(&name) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining -= 1;
+        }
+    }
+}
+
+fn write_notice_snapshot(parent_sid: &str, msg_id: &str, full_text: &str) -> Option<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    let dir = ensure_notice_parent_dir(parent_sid).ok()?;
+    let file_name = format!("{msg_id}.txt");
+    let body = cap_notice_snapshot(full_text);
+    let path = write_private_nofollow_in(&paths::inbox_dir(), &["notices", parent_sid], &file_name, body.as_bytes()).ok()?;
+    let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
+    rotate_notice_snapshots(parent_sid, &dir, &file_name);
+    Some((path, sha256))
+}
+
+pub(crate) fn save_pending_notice(sid: &str, run_gen: u64, turn: u64, prompt_id: &str, text: &str) {
+    if runtime::check_id(sid).is_err() || text.trim().is_empty() || prompt_id.is_empty() {
+        return;
+    }
+    let payload = PendingNotice { run_gen, turn, prompt_id: prompt_id.to_string(), text: text.to_string() };
+    let Ok(encoded) = serde_json::to_string(&payload) else { return };
+    let file_name = format!(".pending-{sid}.json");
+    let _ = write_private_nofollow_in(&paths::inbox_dir(), &["notices"], &file_name, encoded.as_bytes());
+}
+
+pub(crate) fn take_pending_notice(sid: &str, run_gen: u64, turn: u64, prompt_id: &str) -> Option<String> {
+    if runtime::check_id(sid).is_err() {
+        return None;
+    }
+    let path = paths::notice_pending_file(sid);
+    let raw = read_regular_nonblocking(&path).ok().flatten();
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+    let pending: PendingNotice = serde_json::from_str(&raw?).ok()?;
+    if pending.run_gen != run_gen || pending.turn != turn || pending.prompt_id.is_empty() || pending.prompt_id != prompt_id {
+        return None;
+    }
+    (!pending.text.trim().is_empty()).then_some(pending.text)
+}
+
+pub(crate) fn clear_pending_notice(sid: &str) {
+    if runtime::check_id(sid).is_err() {
+        return;
+    }
+    let path = paths::notice_pending_file(sid);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Safely removes notice snapshot artifacts and pending notice file for `id` without `remove_dir_all`
+/// and without following symlinks.
+pub fn remove_notice_artifacts(id: &str) {
+    if runtime::check_id(id).is_err() {
+        return;
+    }
+    clear_pending_notice(id);
+    let dir = paths::notice_dir(id);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(emeta) = std::fs::symlink_metadata(&path) else { continue };
+            let is_txt = path.extension().and_then(|e| e.to_str()) == Some("txt");
+            if is_txt && emeta.file_type().is_file() && !emeta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
+fn extract_turn_bounded_fulltext(ev: &str, v: &Value, r: &Run) -> Option<String> {
+    let non_empty = |s: Option<&str>| s.filter(|x| !x.trim().is_empty()).map(String::from);
+    match ev {
+        "turn.done" => non_empty(v["last_assistant_message"].as_str()),
+        "turn.failed" => non_empty(v["last_assistant_message"].as_str())
+            .or_else(|| non_empty(v["error"].as_str()))
+            .or_else(|| non_empty(v["message"].as_str()))
+            .or_else(|| non_empty(Some(r.error.as_str()))),
+        "agent.waiting" => non_empty(v["message"].as_str()).or_else(|| non_empty(Some(r.ask.as_str()))),
+        _ => None,
     }
 }
 
@@ -1606,19 +2121,36 @@ fn wanted(own: &str, default: &[String], short: &str) -> bool {
 fn notice_text(id: &str, ev: &str, r: &Run) -> String {
     let one_line = |s: &str, n: usize| clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), n);
     match ev {
-        "turn.done" if r.last.trim().is_empty() => format!("全文:aca output {id}"),
-        "turn.done" => format!("最后一句:「{}」  全文:aca output {id}", one_line(&r.last, 120)),
-        "turn.failed" if r.error_kind.is_empty() => format!("原因:{}", one_line(&r.error, 200)),
-        "turn.failed" => format!("原因:{}({})", one_line(&r.error, 200), r.error_kind_said()),
-        "agent.exited" => "它的进程退出了".into(),
+        "turn.done" if r.last.trim().is_empty() => tr!("全文:aca output {id}", "Full reply: aca output {id}"),
+        "turn.done" => tr!(
+            "最后一句:「{}」  全文:aca output {id}",
+            "Last reply: \"{}\"  Full reply: aca output {id}",
+            one_line(&r.last, 120)
+        ),
+        "turn.failed" if r.error_kind.is_empty() => tr!("原因:{}", "Reason: {}", one_line(&r.error, 200)),
+        "turn.failed" => tr!("原因:{}({})", "Reason: {} ({})", one_line(&r.error, 200), r.error_kind_said()),
+        "agent.exited" => t!("它的进程退出了", "Its process exited").into(),
         _ => match r.ask_kind.as_str() {
-            "choice" if r.ask_multi => format!("在问:「{}」(一次问了好几题,得在它的界面里答)", r.ask),
+            "choice" if r.ask_multi => tr!(
+                "在问:「{}」(一次问了好几题,得在它的界面里答)",
+                "Asking: \"{}\" (multiple questions at once; answer in its pane)",
+                r.ask
+            ),
             "choice" => {
                 let opts: Vec<String> = r.ask_opts.iter().enumerate().map(|(i, o)| format!("{} {o}", i + 1)).collect();
-                format!("在问:「{}」\n选项:{}  回答:aca answer {id} <选项号>", r.ask, opts.join("  "))
+                tr!(
+                    "在问:「{}」\n选项:{}  回答:aca answer {id} <选项号>",
+                    "Asking: \"{}\"\nOptions: {}  Answer: aca answer {id} <option>",
+                    r.ask,
+                    opts.join("  ")
+                )
             }
-            "permission" => format!("要你同意:{}\n回答:aca answer {id} yes|no", r.ask),
-            _ => format!("在等你:{}", r.ask),
+            "permission" => tr!(
+                "要你同意:{}\n回答:aca answer {id} yes|no",
+                "Needs permission: {}\nAnswer: aca answer {id} yes|no",
+                r.ask
+            ),
+            _ => tr!("在等你:{}", "Waiting for you: {}", r.ask),
         },
     }
 }
@@ -1674,6 +2206,10 @@ fn notices(store: &Store, s: &Session, r: &Run, ev: &str, short: &str, cfg: &Con
 }
 
 pub fn notify(id: &str, ev: &str, cfg: &Config) {
+    notify_with_event(id, ev, cfg, &Value::Null, false);
+}
+
+pub fn notify_with_event(id: &str, ev: &str, cfg: &Config, v: &Value, turn_bounded: bool) {
     let short = match ev {
         "turn.done" => "done",
         "turn.failed" => "failed",
@@ -1683,10 +2219,35 @@ pub fn notify(id: &str, ev: &str, cfg: &Config) {
     };
     let Ok(store) = Store::open() else { return };
     let Ok(Some(s)) = store.raw_get_exact(id) else { return };
-    for mut msg in notices(&store, &s, &runtime::load(id), ev, short, cfg) {
+    let run = runtime::load(id);
+    let full_text = if turn_bounded { extract_turn_bounded_fulltext(ev, v, &run) } else { None };
+    for mut msg in notices(&store, &s, &run, ev, short, cfg) {
         let Ok(Some(to)) = store.raw_get_exact(&msg.to) else { continue };
         if bind_target(&store, cfg, &to, &mut msg).is_err() {
             continue;
+        }
+        if let Some(ref text) = full_text
+            && to.tool != "cursor"
+            && agent::tool(cfg, &to.tool).is_none_or(|t| t.kind != "cursor")
+        {
+            if text.len() <= NOTICE_INLINE_MAX_BYTES {
+                let already_inline = (ev == "agent.waiting" && text.as_str() == run.ask)
+                    || (ev == "turn.failed" && text.as_str() == run.error);
+                if !already_inline {
+                    msg.text.push_str(&tr!("\n全文:\n{}", "\nFull reply:\n{}", text));
+                }
+            } else {
+                let mid = format!("m{}", paths::short_id());
+                if let Some((path, sha256)) = write_notice_snapshot(&to.id, &mid, text) {
+                    msg.id = mid;
+                    msg.text.push_str(&tr!(
+                        "\n全文快照:{} (sha256:{})",
+                        "\nFull reply snapshot: {} (sha256:{})",
+                        path.display(),
+                        sha256
+                    ));
+                }
+            }
         }
         match post(msg) {
             Ok(m) if m.wake => later(&m.to, 0, &[]),
@@ -1842,10 +2403,10 @@ pub(crate) fn deliver_soon(id: &str) {
 /// - it's compacting, or a compaction is on its way ([`crate::session::compaction_hold`]): its PostCompact delivers them
 ///   (`on_hook`); in case none comes, a look is set for the moment the hold runs out (30 minutes after the start at the most,
 ///   3 after it was set on its way)
-/// - its screen shows it compacting (a session with no hooks): looked at again every [`RETRY_SECS`] while it does
+/// - its screen shows it compacting (a session with no hooks): retried via the single-locked backoff chain (5s..60s, up to 30m) while it does
 /// - a compaction is left for after its turn ([`Run::compact_after`]) and it's still running or asking: its turn's end puts the
-///   compaction on its way. Not running any more on the screen: looked at again once after [`RETRY_SECS`], as the turn's end may
-///   be on its way; still the same then, it was interrupted (Esc reports nothing) and they go, its next turn's end compacts it
+///   compaction on its way. Not running any more on the screen: retried on the single-locked backoff chain (`retry=true` keeps the
+///   existing single-recheck escape once the screen looks idle); still the same then, it was interrupted (Esc reports nothing) and they go, its next turn's end compacts it
 fn held_for_compaction(
     cfg: &Config,
     s: &Session,
@@ -1870,21 +2431,13 @@ fn held_for_compaction(
     let loc = loc?;
     agent.compact()?;
     if agent.compacting(&backend::capture_in(loc.kind, &loc.pane.pane)) {
-        if sandbox_ro {
-            let _ = later_via_host_tmux(&s.id, RETRY_SECS, &["--retry"]);
-        } else {
-            later(&s.id, RETRY_SECS, &["--retry"]);
-        }
+        schedule_hold_retry(&s.id, sandbox_ro);
         return Some(crate::session::HELD_COMPACTING.get().into());
     }
     r.compact_after.as_ref()?;
     let why = crate::session::HELD_AFTER_TURN.get();
     let schedule_retry = || {
-        if sandbox_ro {
-            let _ = later_via_host_tmux(&s.id, RETRY_SECS, &["--retry"]);
-        } else {
-            later(&s.id, RETRY_SECS, &["--retry"]);
-        }
+        schedule_hold_retry(&s.id, sandbox_ro);
     };
     match status::one_in(cfg, s, backend::of(loc.kind), Some(&loc.pane), true).state {
         State::Running | State::Ask => {
@@ -1923,9 +2476,10 @@ fn wait_turn(id: &str, retry: bool, why: &str) -> Res<Sent> {
     wait_turn_after(id, retry, why, RETRY_SECS)
 }
 
-fn wait_turn_after(id: &str, retry: bool, why: &str, secs: u64) -> Res<Sent> {
-    if !retry && !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
-        later(id, secs, &["--retry"]);
+fn wait_turn_after(id: &str, _retry: bool, why: &str, secs: u64) -> Res<Sent> {
+    if !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
+        let initial = (secs < RETRY_BACKOFF_SECS[0]).then_some(secs.max(1));
+        schedule_hold_retry_after(id, initial, false);
     }
     Ok(Sent::Held(why.into()))
 }
@@ -2350,7 +2904,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             if !msgs.iter().any(|m| m.wake) {
                 return Ok(Sent::Nothing);
             }
-            deliver_type_locked(cfg, &latest_s, &*agent, loc.unwrap(), retry, !retry, |st, target| {
+            deliver_type_locked(cfg, &latest_s, &*agent, loc.unwrap(), retry, true, |st, target| {
                 eligible_with(st, target, Target::Local)
             })
         }
@@ -2427,7 +2981,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                         None,
                     );
                     runtime::update(&s.id, |r| r.bell = false);
-                    deliver_type_locked(cfg, &ring_s, &*agent, loc.unwrap(), retry, !retry, |st, target| {
+                    deliver_type_locked(cfg, &ring_s, &*agent, loc.unwrap(), retry, true, |st, target| {
                         eligible_with(st, target, Target::Local)
                     })
                 }
@@ -2505,9 +3059,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             let pre_ids: Vec<String> = pre_msgs.iter().map(|m| m.id.clone()).collect();
             let hold_preflight = |ids: &[String], reason: &str, thread: &str| {
                 log_queue_hold(ids, reason, Some(thread));
-                if !retry {
-                    later(&s.id, RETRY_SECS, &["--retry"]);
-                }
+                schedule_hold_retry(&s.id, false);
                 let why = match reason {
                     "daemon_transition" => {
                         t!("Codex 常驻服务正在切换状态,暂不排队", "Codex daemon is starting or stopping; holding queue attempt")
@@ -2590,9 +3142,8 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                                 && cur_s.archived == 0
                                 && eligible_with(&st, &cur_s, Target::Queue(&runtime::load(&s.id)))
                                     .is_ok_and(|rem| rem.iter().any(|m| m.wake))
-                                && !retry
                             {
-                                later(&s.id, RETRY_SECS, &["--retry"]);
+                                schedule_hold_retry(&s.id, false);
                             }
                             return Ok(Sent::Nothing);
                         }
@@ -2665,8 +3216,8 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                             None,
                             Some(&current.conv),
                         );
-                        if preflight_reason.is_some() && !retry {
-                            later(&s.id, RETRY_SECS, &["--retry"]);
+                        if preflight_reason.is_some() {
+                            schedule_hold_retry(&s.id, false);
                         }
                         return Ok(Sent::Nothing);
                     }
@@ -2698,9 +3249,8 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                                 && cur_s.archived == 0
                                 && eligible_with(&st, &cur_s, Target::Queue(&runtime::load(&s.id)))
                                     .is_ok_and(|rem| rem.iter().any(|m| m.wake))
-                                && !retry
                             {
-                                later(&s.id, RETRY_SECS, &["--retry"]);
+                                schedule_hold_retry(&s.id, false);
                             }
                             return Ok(Sent::Nothing);
                         }
@@ -2867,7 +3417,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                 None => held(NOT_RUNNING.get()),
                 Some(loc) => {
                     let _mail = lock(&s.id)?;
-                    deliver_type_locked(cfg, &s, &*agent, loc, retry, !retry, |st, latest| {
+                    deliver_type_locked(cfg, &s, &*agent, loc, retry, true, |st, latest| {
                         if agent.name() == "agy" {
                             let latest_r = runtime::load(&latest.id);
                             let conv = if latest_r.conv.is_empty() { latest.conv.clone() } else { latest_r.conv.clone() };
@@ -3164,7 +3714,7 @@ fn deliver_type_locked<F>(
     s: &Session,
     agent: &dyn Agent,
     loc: &LiveLoc,
-    retry: bool,
+    _retry: bool,
     schedule_on_hold: bool,
     select_msgs: F,
 ) -> Res<Sent>
@@ -3204,7 +3754,6 @@ where
             TypeResult::Done(sent) => {
                 if split_first
                     && matches!(sent, Sent::Typed | Sent::Unconfirmed)
-                    && !retry
                     && let Ok(st) = Store::open()
                     && let Ok(Some(cur)) = st.raw_get_exact(&s.id)
                     && cur.history == 0
@@ -3213,7 +3762,7 @@ where
                         || (agent.name() != "agy"
                             && eligible_with(&st, &cur, Target::Local).is_ok_and(|rem| rem.iter().any(|m| m.wake))))
                 {
-                    later(&s.id, RETRY_SECS, &["--retry"]);
+                    schedule_hold_retry(&s.id, false);
                 }
                 return Ok(sent);
             }
@@ -3236,7 +3785,7 @@ where
                     && cur.archived == 0
                     && select_msgs(&st, &cur).is_ok_and(|rem| rem.iter().any(|m| m.wake))
                 {
-                    later(&s.id, RETRY_SECS, &["--retry"]);
+                    schedule_hold_retry(&s.id, false);
                 }
                 return Ok(if quarantined_any { Sent::Unconfirmed } else { Sent::Nothing });
             }
@@ -3311,7 +3860,7 @@ fn type_in_locked(
             return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
         }
         if schedule_on_hold {
-            later(&s.id, RETRY_SECS, &["--retry"]);
+            schedule_hold_retry(&s.id, false);
         }
         return Ok(TypeResult::Done(Sent::Held(block.text.into())));
     }
@@ -3382,7 +3931,7 @@ fn type_in_locked(
                 return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
             }
             if schedule_on_hold {
-                later(&s.id, RETRY_SECS, &["--retry"]);
+                schedule_hold_retry(&s.id, false);
             }
             return Ok(TypeResult::Done(Sent::Held(block.text.into())));
         }
@@ -3463,7 +4012,7 @@ fn type_in_locked(
             let _ = clear_preparing(&s.id);
             record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("pane_in_mode"), None, None, thread);
             if schedule_on_hold {
-                later(&s.id, RETRY_SECS, &["--retry"]);
+                schedule_hold_retry(&s.id, false);
             }
             return Ok(TypeResult::Done(Sent::Held(t!("窗格处于 tmux 模式", "the pane is in a tmux mode").into())));
         }
@@ -3715,15 +4264,14 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
     }
     // The message is in the inbox now: a failed attempt (a router's new shift that didn't come up, a paste tmux refused…)
     // doesn't undo that. Saying it failed would have the sender send it again and the inbox hold it twice; instead it's
-    // held, tried once more in a while, and otherwise waits for the receiver's own hooks like any held message
+    // held and retried on the single-locked backoff chain (5s..60s cap, up to 30m TTL) while waiting for the receiver's hooks
     let sent = deliver(store, cfg, &to.id, false).unwrap_or_else(|e| {
-        if store.is_readonly() {
-            let _ = later_via_host_tmux(&to.id, RETRY_SECS, &["--retry"]);
-        } else {
-            later(&to.id, RETRY_SECS, &["--retry"]);
-        }
+        schedule_hold_retry(&to.id, store.is_readonly());
         let e = clip(e.trim(), 300);
-        Sent::Held(tr!("无法送达({e}),{RETRY_SECS} 秒后重试一次", "couldn't deliver it ({e}); trying once more in {RETRY_SECS} seconds"))
+        Sent::Held(tr!(
+            "无法送达({e}),将在 5 秒起退避重试(最长 30 分钟)",
+            "couldn't deliver it ({e}); retrying with backoff from 5s (up to 30m)"
+        ))
     });
     let sent = match ledger(&to.id) {
         Ok(l) => taken_along(sent, stage(&l, &m)),
@@ -3763,6 +4311,9 @@ pub fn take_cmd() -> i32 {
     let Some(id) = std::env::var("ACA_SESSION_ID").ok().filter(|s| !s.is_empty()) else { return 0 };
     // Claude's background sessions inherit the original pane's environment; they aren't this session itself
     if std::env::var_os("CLAUDE_JOB_DIR").is_some() {
+        return 0;
+    }
+    if matches!(runtime::SourceGen::from_env_for(&id), runtime::SourceGen::Invalid) {
         return 0;
     }
     let mut stderr = std::io::stderr();
@@ -3831,6 +4382,7 @@ fn take_bell_to_writer<W: std::io::Write>(id: &str, writer: &mut W) -> Res<bool>
     for attempt in 0..2 {
         let cur_r = run_lock.load();
         if !cur_r.current_shift()
+            || !runtime::SourceGen::from_env_for(id).matches(cur_r.run_gen)
             || cur_r.opening_mail.is_some()
             || crate::session::compaction_hold(&cur_r, paths::now()).is_some()
         {
@@ -3940,7 +4492,8 @@ pub fn watch_cmd() -> i32 {
         .and_then(|v| v["hook_event_name"].as_str().map(str::to_string))
         .filter(|e| e == "CwdChanged")
         .unwrap_or_else(|| "SessionStart".into());
-    if !runtime::load(&id).current_shift() {
+    let cur_r = runtime::load(&id);
+    if !cur_r.current_shift() || !runtime::SourceGen::from_env_for(&id).matches(cur_r.run_gen) {
         return 0;
     }
     let b = bell(&id);
@@ -3966,10 +4519,20 @@ pub fn watch_cmd() -> i32 {
     0
 }
 
-/// `aca inbox deliver <id> [--after secs] [--at time] [--retry] [--check id,…]`: the follow-up hooks and commands leave,
-/// delivering once after a while. `--at`: a scheduled one is delivered at this moment. `--check`: the doorbell was rung and
-/// these still weren't taken = this run of Claude didn't connect the doorbell, so use typing from now on
-pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String]) -> i32 {
+/// `aca inbox deliver <id> [--after secs] [--at time] [--retry] [--attempt n] [--expect-gen g] [--check id,…]`:
+/// the follow-up hooks and commands leave, delivering once after a while or running the single-locked capped backoff chain.
+pub fn deliver_cmd(
+    id: &str,
+    after: u64,
+    at: u64,
+    retry: bool,
+    check: &[String],
+    attempt: u32,
+    expect_gen: Option<u64>,
+) -> i32 {
+    if attempt >= 1 {
+        return run_retry_chain(id, after, check, attempt, expect_gen, paths::now());
+    }
     let mut rem = after;
     while rem > 0 {
         if !paths::run_file(id).exists() {
@@ -3992,6 +4555,88 @@ pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String])
     let Ok(store) = Store::open() else { return 0 };
     let _ = deliver_inner(&store, &crate::config::load(), id, retry, check);
     0
+}
+
+fn retry_chain_should_continue(res: &Res<Sent>, rescheduled: bool) -> bool {
+    match res {
+        Ok(Sent::Starting) | Ok(Sent::Unconfirmed) => false,
+        Ok(Sent::Held(_)) | Err(_) => true,
+        Ok(_) => rescheduled,
+    }
+}
+
+fn run_retry_chain(
+    id: &str,
+    after: u64,
+    check: &[String],
+    attempt: u32,
+    expect_gen: Option<u64>,
+    started_at: u64,
+) -> i32 {
+    let target_gen = expect_gen.unwrap_or_else(|| runtime::load(id).run_gen);
+    let _guard = match RetryLockGuard::acquire_outcome(id, target_gen, started_at) {
+        RetryLockOutcome::Acquired(g) => g,
+        RetryLockOutcome::AlreadyLocked => return 0,
+        RetryLockOutcome::Error => {
+            record_retry_diag(id, "retry_lock_error");
+            return 0;
+        }
+    };
+    let mut cur_attempt = attempt;
+    let sleep_step_ok = |id: &str, target_gen: u64, started_at: u64| -> bool {
+        if !paths::run_file(id).exists() {
+            return false;
+        }
+        if paths::now().saturating_sub(started_at) >= MAX_RETRY_TTL_SECS {
+            record_retry_diag(id, "retry_ttl_expired");
+            return false;
+        }
+        let cur_r = runtime::load(id);
+        cur_r.run_gen == target_gen && cur_r.status != "ended" && cur_r.idle_stopped == 0
+    };
+    loop {
+        let wait_secs = if cur_attempt == attempt && after > 0 { after } else { retry_backoff_secs(cur_attempt) };
+        let mut rem = wait_secs;
+        while rem > 0 {
+            if !sleep_step_ok(id, target_gen, started_at) {
+                return 0;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            rem -= 1;
+        }
+        if !sleep_step_ok(id, target_gen, started_at) {
+            return 0;
+        }
+        let Ok(store) = Store::open() else { return 0 };
+        let Ok(Some(s)) = store.raw_get_exact(id) else { return 0 };
+        let cur_r = runtime::load(id);
+        if !target_likely_running(&s, &cur_r) || !wants_wake(id) {
+            return 0;
+        }
+        if !crate::task::is_router(&store, &s)
+            && !backend_blind_from_sandbox()
+            && !matches!(crate::session::location::live(id), Ok(Some(_)))
+        {
+            return 0;
+        }
+        RETRY_RESCHEDULE.with(|c| c.set(false));
+        let res = deliver_inner(&store, &crate::config::load(), id, true, check);
+        let rescheduled = RETRY_RESCHEDULE.with(|c| {
+            let v = c.get();
+            c.set(false);
+            v
+        });
+        if !retry_chain_should_continue(&res, rescheduled) {
+            return 0;
+        }
+        if !crate::task::is_router(&store, &s)
+            && !backend_blind_from_sandbox()
+            && !matches!(crate::session::location::live(id), Ok(Some(_)))
+        {
+            return 0;
+        }
+        cur_attempt = cur_attempt.saturating_add(1);
+    }
 }
 
 /// What `aca wait` ended on
@@ -4136,6 +4781,10 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             }
             eligible_with(store, &me, Target::Agy(&pane, now_conv, r.type_first_conv))?
         } else {
+            let r = runtime::load(&me.id);
+            if r.run_gen != before.run_gen || !runtime::SourceGen::from_env_for(&me.id).matches(r.run_gen) {
+                return Ok(out);
+            }
             eligible_with(store, &me, Target::Local)?
         };
         let mut matched: Vec<Msg> = vec![];
@@ -5320,5 +5969,728 @@ mod tests {
         assert_eq!(taken_along(Sent::Unconfirmed, Stage::Pending), behind);
         assert_eq!(taken_along(Sent::Typed, Stage::Unconfirmed), Sent::Typed);
         assert_eq!(taken_along(Sent::Bell, Stage::Pending), Sent::Bell);
+    }
+
+    #[test]
+    fn run_gen_source_gen_rejects_stale_and_invalid_and_keeps_legacy() {
+        use runtime::SourceGen;
+        assert!(SourceGen::Legacy.matches(2));
+        assert!(SourceGen::Gen(2).matches(2));
+        assert!(!SourceGen::Gen(1).matches(2));
+        assert!(!SourceGen::Invalid.matches(2));
+        assert_eq!(SourceGen::parse(None), SourceGen::Legacy);
+        assert_eq!(SourceGen::parse(Some("")), SourceGen::Legacy);
+        assert_eq!(SourceGen::parse(Some("0")), SourceGen::Invalid);
+        assert_eq!(SourceGen::parse(Some("abc")), SourceGen::Invalid);
+        assert_eq!(SourceGen::parse(Some("2")), SourceGen::Gen(2));
+    }
+
+    #[test]
+    fn run_gen_guards_take_watch_and_wait_reject_stale_and_invalid_and_keep_legacy() {
+        let name = "inbox::tests::run_gen_guards_take_watch_and_wait_reject_stale_and_invalid_and_keep_legacy";
+        let Some(phase) = std::env::var("ACA_TEST_INBOX_GEN").ok() else {
+            let dir = std::env::temp_dir().join(format!("aca-inbox-gen-{}", paths::short_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let run_phase = |phase: &str, sid: Option<&str>, run_gen: Option<&str>| {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", name])
+                    .stdin(std::process::Stdio::null())
+                    .env("ACA_TEST_INBOX_GEN", phase)
+                    .env("HOME", &dir)
+                    .env("ACA_HOME", &dir)
+                    .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                    .env_remove("CLAUDE_JOB_DIR")
+                    .env_remove("ACA_ROUTER_SHIFT");
+                match sid {
+                    Some(v) => {
+                        cmd.env("ACA_SESSION_ID", v);
+                    }
+                    None => {
+                        cmd.env_remove("ACA_SESSION_ID");
+                    }
+                }
+                match run_gen {
+                    Some(v) => {
+                        cmd.env("ACA_RUN_GEN", v);
+                    }
+                    None => {
+                        cmd.env_remove("ACA_RUN_GEN");
+                    }
+                }
+                let out = cmd.output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "phase {phase} failed:\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run_phase("setup", None, None);
+            // inbox.rs:3768 take_cmd early exit on Invalid vs entering take_bell_to_writer on valid gen
+            run_phase("take_cmd_invalid", Some("missing-s"), Some("not-a-num"));
+            run_phase("take_cmd_live", Some("missing-s"), Some("2"));
+            // inbox.rs:3837 take_bell_to_writer
+            run_phase("take_bell_stale", Some("s1"), Some("1"));
+            run_phase("take_bell_invalid", Some("s1"), Some("abc"));
+            run_phase("take_bell_live", Some("s1"), Some("2"));
+            run_phase("take_bell_legacy", Some("s1"), None);
+            // inbox.rs:3948 watch_cmd
+            run_phase("watch_stale", Some("s2"), Some("1"));
+            run_phase("watch_invalid", Some("s2"), Some("bad"));
+            run_phase("watch_live", Some("s2"), Some("2"));
+            run_phase("watch_legacy", Some("s2"), None);
+            // inbox.rs:4145 wait (Claude else branch)
+            run_phase("wait_stale", Some("me"), Some("1"));
+            run_phase("wait_invalid", Some("me"), Some("bad"));
+            run_phase("wait_live", Some("me"), Some("2"));
+            run_phase("wait_legacy", Some("me"), None);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+
+        match phase.as_str() {
+            "setup" => {
+                let store = Store::open().unwrap();
+                let mk = |id: &str, group: &str, parent: &str| Session {
+                    id: id.into(),
+                    title: id.into(),
+                    tool: "claude".into(),
+                    group: group.into(),
+                    parent: parent.into(),
+                    ..Default::default()
+                };
+                store.insert(&mk("s1", "g", "")).unwrap();
+                store.insert(&mk("s2", "g", "")).unwrap();
+                store.insert(&mk("me", "g", "")).unwrap();
+                store.insert(&mk("w1", "g", "me")).unwrap();
+                runtime::update("s1", |r| r.run_gen = 2);
+                runtime::update("s2", |r| {
+                    r.run_gen = 2;
+                    r.bell = false;
+                });
+                runtime::update("me", |r| r.run_gen = 2);
+                runtime::update("w1", |r| r.status = "ended".into());
+                post(Msg { to: "s1".into(), from: "you".into(), ..msg("", "msg", "bell-1") }).unwrap();
+            }
+            "take_cmd_invalid" => assert_eq!(take_cmd(), 0),
+            "take_cmd_live" => assert_eq!(take_cmd(), 1),
+            "take_bell_stale" | "take_bell_invalid" => assert!(take_bell("s1").unwrap().is_none()),
+            "take_bell_live" => assert!(take_bell("s1").unwrap().is_some()),
+            "take_bell_legacy" => {
+                post(Msg { to: "s1".into(), from: "you".into(), ..msg("", "msg", "bell-legacy") }).unwrap();
+                assert!(take_bell("s1").unwrap().is_some());
+            }
+            "watch_stale" | "watch_invalid" => {
+                assert_eq!(watch_cmd(), 0);
+                assert!(!runtime::load("s2").bell);
+            }
+            "watch_live" => {
+                assert_eq!(watch_cmd(), 0);
+                assert!(runtime::load("s2").bell);
+            }
+            "watch_legacy" => {
+                runtime::update("s2", |r| r.bell = false);
+                assert_eq!(watch_cmd(), 0);
+                assert!(runtime::load("s2").bell);
+            }
+            "wait_stale" | "wait_invalid" => {
+                let n = post(Msg {
+                    ts: paths::now(),
+                    to: "me".into(),
+                    from: "w1".into(),
+                    what: "agent.exited".into(),
+                    ..msg("", "notice", "worker exited blocked")
+                })
+                .unwrap();
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(!ledger("me").unwrap().got.contains(&n.id));
+            }
+            "wait_live" => {
+                let n = post(Msg {
+                    ts: paths::now(),
+                    to: "me".into(),
+                    from: "w1".into(),
+                    what: "agent.exited".into(),
+                    ..msg("", "notice", "worker exited live")
+                })
+                .unwrap();
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(ledger("me").unwrap().got.contains(&n.id));
+            }
+            "wait_legacy" => {
+                let n = post(Msg {
+                    ts: paths::now(),
+                    to: "me".into(),
+                    from: "w1".into(),
+                    what: "agent.exited".into(),
+                    ..msg("", "notice", "worker exited legacy")
+                })
+                .unwrap();
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(ledger("me").unwrap().got.contains(&n.id));
+            }
+            other => panic!("unknown phase {other}"),
+        }
+    }
+
+    #[test]
+    fn notify_fulltext_inline_snapshot_truncation_rotation_symlink_bilingual_and_remove() {
+        let name = "inbox::tests::notify_fulltext_inline_snapshot_truncation_rotation_symlink_bilingual_and_remove";
+        if std::env::var_os("ACA_TEST_F10").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-f10-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_F10", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use sha2::{Digest, Sha256};
+
+        // Bilingual notice_text assertions (preserve zh, add en).
+        let r_done = Run { last: "summary ok".into(), ..Default::default() };
+        let r_fail = Run { error: "boom".into(), ..Default::default() };
+        let r_ask = Run { ask: "pick".into(), ask_kind: "choice".into(), ask_opts: vec!["A".into(), "B".into()], ..Default::default() };
+        let r_perm = Run { ask: "run ls".into(), ask_kind: "permission".into(), ..Default::default() };
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert!(notice_text("w1", "turn.done", &r_done).contains("Last reply:"));
+            assert!(notice_text("w1", "turn.done", &r_done).contains("Full reply: aca output w1"));
+            assert!(notice_text("w1", "turn.failed", &r_fail).contains("Reason: boom"));
+            assert!(notice_text("w1", "agent.exited", &Run::default()).contains("Its process exited"));
+            assert!(notice_text("w1", "agent.waiting", &r_ask).contains("Options: 1 A  2 B"));
+            assert!(notice_text("w1", "agent.waiting", &r_perm).contains("Needs permission: run ls"));
+        });
+
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open().unwrap();
+        let mk = |id: &str, tool: &str, parent: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: tool.into(),
+            dir: ws.to_string_lossy().into_owned(),
+            parent: parent.into(),
+            ..Default::default()
+        };
+        store.insert(&mk("par", "claude", "")).unwrap();
+        store.insert(&mk("wrk", "claude", "par")).unwrap();
+        store.insert(&mk("curp", "cursor", "")).unwrap();
+        store.insert(&mk("curw", "cursor", "curp")).unwrap();
+        runtime::update("wrk", |r| r.notify = "all".into());
+        runtime::update("curw", |r| r.notify = "all".into());
+        let mut cfg = crate::config::load();
+        cfg.tools.insert("cursor".into(), crate::config::Tool { cmd: vec!["true".into()], ..Default::default() });
+
+        // 1. Inline <= 4 KiB
+        let short_body = "short-ok-".repeat(20);
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":short_body}),
+            true,
+        );
+        let m_short = all("par").unwrap().pop().unwrap();
+        assert!(m_short.text.contains(&short_body), "inline text missing: {}", m_short.text);
+        assert!(!paths::notice_dir("par").exists(), "inline reply should not create snapshot file");
+
+        // 2. Snapshot > 8,000 chars -> 0600 file under notices/par/<msg_id>.txt with matching sha256, zero workspace writes
+        let long_body = "L".repeat(8_500);
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+            true,
+        );
+        let m_long = all("par").unwrap().pop().unwrap();
+        let snap_path = paths::notice_dir("par").join(format!("{}.txt", m_long.id));
+        assert!(snap_path.is_file(), "snapshot missing: {}", snap_path.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let disk = std::fs::read_to_string(&snap_path).unwrap();
+        assert_eq!(disk, long_body);
+        let sha = format!("{:x}", Sha256::digest(disk.as_bytes()));
+        assert!(m_long.text.contains(&snap_path.display().to_string()), "{}", m_long.text);
+        assert!(m_long.text.contains(&sha), "{}", m_long.text);
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0, "workspace must stay untouched");
+
+        // 3. Cursor parent excluded from F10 snapshot/inline
+        notify_with_event(
+            "curw",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+            true,
+        );
+        assert!(!paths::notice_dir("curp").exists());
+        let m_cur = all("curp").unwrap().pop().unwrap();
+        assert!(!m_cur.text.contains(&long_body) && !m_cur.text.contains("sha256:"));
+
+        // 4. > 1 MiB truncated with marker and total <= 1 MiB
+        let huge = "H".repeat(NOTICE_SNAPSHOT_MAX_BYTES + 20_000);
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":huge}),
+            true,
+        );
+        let m_huge = all("par").unwrap().pop().unwrap();
+        let huge_path = paths::notice_dir("par").join(format!("{}.txt", m_huge.id));
+        let huge_disk = std::fs::read_to_string(&huge_path).unwrap();
+        assert!(huge_disk.len() <= NOTICE_SNAPSHOT_MAX_BYTES);
+        assert!(huge_disk.ends_with("[truncated at 1 MiB]"));
+
+        // 5. 64-file rotation protects Pending/Unconfirmed snapshot files
+        let mut l = ledger("par").unwrap();
+        l.got.push(m_huge.id.clone());
+        save("par", &l).unwrap();
+        let protected_name = format!("{}.txt", m_long.id);
+        let ndir = paths::notice_dir("par");
+        for i in 0..70 {
+            let p = ndir.join(format!("old-{i:03}.txt"));
+            std::fs::write(&p, "old").unwrap();
+        }
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+            true,
+        );
+        assert!(ndir.join(&protected_name).is_file(), "pending snapshot must be protected from rotation");
+        let count_after = std::fs::read_dir(&ndir).unwrap().count();
+        assert!(count_after <= NOTICE_ROTATE_MAX_FILES, "expected <= 64 files after rotation, got {count_after}");
+
+        // 6. Symlink dir/file refusal
+        let sym_target = paths::home().join("sym-target");
+        std::fs::create_dir_all(&sym_target).unwrap();
+        let sym_parent = "symp";
+        store.insert(&mk(sym_parent, "claude", "")).unwrap();
+        store.insert(&mk("symw", "claude", sym_parent)).unwrap();
+        runtime::update("symw", |r| r.notify = "all".into());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(paths::inbox_dir().join("notices")).unwrap();
+            std::os::unix::fs::symlink(&sym_target, paths::notice_dir(sym_parent)).unwrap();
+            notify_with_event(
+                "symw",
+                "turn.done",
+                &cfg,
+                &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+                true,
+            );
+            assert_eq!(std::fs::read_dir(&sym_target).unwrap().count(), 0, "must not follow directory symlink");
+        }
+        // Remove must not delete symlink target
+        save_pending_notice("par", 1, 1, "p1", "pending");
+        assert!(paths::notice_pending_file("par").is_file());
+        remove("par");
+        assert!(!paths::notice_dir("par").exists(), "remove must clean notices/<id>/");
+        assert!(!paths::notice_pending_file("par").exists(), "remove must clean .pending-<id>.json");
+        remove(sym_parent);
+        assert!(sym_target.is_dir(), "remove must not touch symlink target dir");
+    }
+
+    #[test]
+    fn notify_fulltext_codex_relay_three_orderings_and_four_negative_guards() {
+        let name = "inbox::tests::notify_fulltext_codex_relay_three_orderings_and_four_negative_guards";
+        if std::env::var_os("ACA_TEST_F10_NEG").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-f10neg-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_F10_NEG", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let store = Store::open().unwrap();
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mk = |id: &str, tool: &str, parent: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: tool.into(),
+            dir: ws.to_string_lossy().into_owned(),
+            parent: parent.into(),
+            ..Default::default()
+        };
+        store.insert(&mk("par", "claude", "")).unwrap();
+        store.insert(&mk("wrk", "codex", "par")).unwrap();
+        runtime::update("wrk", |r| {
+            r.run_gen = 3;
+            r.turn = 100;
+            r.notify = "all".into();
+        });
+        let cfg = crate::config::load();
+        let old_long = "O".repeat(8_200);
+        let new_long = "N".repeat(8_300);
+
+        // Codex relay ordering 1: Stop arrives first -> saves .pending -> done consumes it & deletes .pending
+        save_pending_notice("wrk", 3, 100, "t1", &new_long);
+        assert!(paths::notice_pending_file("wrk").is_file());
+        let consumed = take_pending_notice("wrk", 3, 100, "t1");
+        assert_eq!(consumed.as_deref(), Some(new_long.as_str()));
+        assert!(!paths::notice_pending_file("wrk").exists());
+
+        // Three-key mismatch guards: wrong run_gen, wrong turn, wrong prompt_id all reject & delete .pending
+        for (rg, trn, pid) in [(2, 100, "t1"), (3, 99, "t1"), (3, 100, "other")] {
+            save_pending_notice("wrk", 3, 100, "t1", &old_long);
+            assert!(take_pending_notice("wrk", rg, trn, pid).is_none());
+            assert!(!paths::notice_pending_file("wrk").exists());
+        }
+
+        // Negative guard (i): turn.done with empty/missing last_assistant_message must NOT leak previous r.last (>8 KiB)
+        runtime::update("wrk", |r| r.last = old_long.clone());
+        notify_with_event("wrk", "turn.done", &cfg, &json!({"hook_event_name":"Stop","last_assistant_message":""}), true);
+        let m1 = all("par").unwrap().pop().unwrap();
+        assert!(!m1.text.contains("sha256:") && !m1.text.contains("全文:\n") && !m1.text.contains("Full reply:\n"));
+        notify_with_event("wrk", "turn.done", &cfg, &json!({"hook_event_name":"Stop"}), true);
+        let m2 = all("par").unwrap().pop().unwrap();
+        assert!(!m2.text.contains("sha256:") && !m2.text.contains("全文:\n") && !m2.text.contains("Full reply:\n"));
+
+        // Negative guard (ii): turn.failed with no output must NOT leak r.last
+        runtime::update("wrk", |r| r.error.clear());
+        notify_with_event("wrk", "turn.failed", &cfg, &json!({"hook_event_name":"StopFailure"}), true);
+        let m3 = all("par").unwrap().pop().unwrap();
+        assert!(!m3.text.contains("sha256:") && !m3.text.contains(&old_long));
+
+        // Negative guard (iii): agent.waiting with no long text must NOT leak r.last
+        runtime::update("wrk", |r| r.ask.clear());
+        notify_with_event("wrk", "agent.waiting", &cfg, &json!({"hook_event_name":"Notification"}), true);
+        let m4 = all("par").unwrap().pop().unwrap();
+        assert!(!m4.text.contains("sha256:") && !m4.text.contains(&old_long));
+
+        // Negative guard (iv): turn_bounded=false (sandbox_report) must NEVER emit F10 snapshot even if event carries >8 KiB
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":old_long}),
+            false,
+        );
+        let m5 = all("par").unwrap().pop().unwrap();
+        assert!(!m5.text.contains("sha256:") && !m5.text.contains("全文:\n") && !m5.text.contains("Full reply:\n"));
+        assert!(!paths::notice_dir("par").exists(), "no snapshot may be created by any negative guard");
+    }
+
+    #[test]
+    fn idle_retry_backoff_schedule_lock_reentry_stop_ttl_and_cleanup() {
+        let name = "inbox::tests::idle_retry_backoff_schedule_lock_reentry_stop_ttl_and_cleanup";
+        let phase = std::env::var("ACA_TEST_IDLE_RETRY").unwrap_or_default();
+        if phase == "hold_ignore_term" {
+            // Child process holding retry lock and ignoring SIGTERM; must exit via 1s gen-bump check.
+            let id = std::env::var("ACA_TEST_RETRY_ID").unwrap();
+            let run_gen: u64 = std::env::var("ACA_TEST_RETRY_GEN").unwrap().parse().unwrap();
+            #[cfg(unix)]
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            }
+            let _ = deliver_cmd(&id, 10, 0, true, &[], 1, Some(run_gen));
+            return;
+        }
+        if phase == "hold_external" {
+            let id = std::env::var("ACA_TEST_RETRY_ID").unwrap();
+            let _g = RetryLockGuard::acquire(&id, 1, paths::now()).unwrap();
+            if let Ok(ready) = std::env::var("ACA_TEST_READY_FILE") {
+                let _ = std::fs::write(ready, "1");
+            }
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        if phase.is_empty() {
+            let dir = std::env::temp_dir().join(format!("aca-idle-retry-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_IDLE_RETRY", "main")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        // 1. Capped backoff schedule [5, 10, 20, 40, 60, 60]
+        let seq: Vec<u64> = (1..=7).map(retry_backoff_secs).collect();
+        assert_eq!(seq, vec![5, 10, 20, 40, 60, 60, 60]);
+        assert_eq!(MAX_RETRY_TTL_SECS, 1800);
+        assert_eq!(STOP_RETRY_WAIT_MS, 2000);
+
+        let store = Store::open().unwrap();
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let s = Session {
+            id: "rtry1".into(),
+            title: "rtry1".into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: ws.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        store.insert(&s).unwrap();
+        runtime::update(&s.id, |r| {
+            r.run_gen = 2;
+            r.started = paths::now();
+            r.status = "idle".into();
+        });
+
+        // 2. Single lock file + self-reentry guard (no self-SIGTERM, no deadlock, sets RETRY_RESCHEDULE)
+        {
+            let _g = RetryLockGuard::acquire(&s.id, 2, paths::now()).unwrap();
+            assert!(self_holds_retry_lock(&s.id));
+            assert!(RetryLockGuard::acquire(&s.id, 2, paths::now()).is_none(), "second concurrent holder must fail");
+            let t0 = Instant::now();
+            assert!(stop_retry_chain(&s.id).is_ok());
+            assert!(t0.elapsed() < Duration::from_millis(500), "re-entrant stop_retry_chain must return immediately");
+            RETRY_RESCHEDULE.with(|c| c.set(false));
+            schedule_hold_retry(&s.id, false);
+            assert!(RETRY_RESCHEDULE.with(|c| c.get()));
+            let lock_files: Vec<_> = std::fs::read_dir(paths::inbox_dir().join("retry")).unwrap().flatten().collect();
+            assert_eq!(lock_files.len(), 1, "must keep exactly one <sid>.lock file");
+        }
+        assert!(!self_holds_retry_lock(&s.id));
+
+        let is_locked = |id: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(paths::retry_lock_file(id))
+                .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        };
+
+        // 3. SIGTERM-ignoring holder exits within <= 1.5s once run_gen bumps
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("ACA_TEST_IDLE_RETRY", "hold_ignore_term")
+            .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("ACA_TEST_RETRY_GEN", "2")
+            .env("HOME", paths::home())
+            .env("ACA_HOME", paths::home())
+            .env("ACA_TMUX_SOCKET", std::env::var("ACA_TMUX_SOCKET").unwrap_or_default())
+            .spawn()
+            .unwrap();
+        let wait_locked = Instant::now();
+        while !is_locked(&s.id) {
+            if wait_locked.elapsed() > Duration::from_secs(3) {
+                let _ = child.kill();
+                panic!("child failed to acquire retry lock");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bump_t = Instant::now();
+        runtime::update(&s.id, |r| r.run_gen = 3);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if bump_t.elapsed() > Duration::from_millis(1500) {
+                let _ = child.kill();
+                panic!("SIGTERM-ignoring retry chain did not exit within 1.5s after gen bump");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(status.success());
+
+        // 4. SIGKILL of holder lets a new chain immediately take over
+        let ready_kill = paths::home().join("ready-kill");
+        let _ = std::fs::remove_file(&ready_kill);
+        let mut killed = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("ACA_TEST_IDLE_RETRY", "hold_external")
+            .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("ACA_TEST_READY_FILE", &ready_kill)
+            .env("HOME", paths::home())
+            .env("ACA_HOME", paths::home())
+            .spawn()
+            .unwrap();
+        let wait_locked = Instant::now();
+        while !ready_kill.exists() {
+            if wait_locked.elapsed() > Duration::from_secs(3) {
+                let _ = killed.kill();
+                panic!("hold_external child failed to acquire retry lock");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        killed.kill().unwrap();
+        let _ = killed.wait();
+        assert!(RetryLockGuard::acquire(&s.id, 3, paths::now()).is_some(), "new chain must take over after SIGKILL");
+
+        // 5. Unkillable non-aca holder triggers STOP_RETRY_WAIT_MS timeout diag and returns Ok(())
+        let ready_block = paths::home().join("ready-block");
+        let _ = std::fs::remove_file(&ready_block);
+        let mut blocker = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("ACA_TEST_IDLE_RETRY", "hold_external")
+            .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("ACA_TEST_READY_FILE", &ready_block)
+            .env("HOME", paths::home())
+            .env("ACA_HOME", paths::home())
+            .spawn()
+            .unwrap();
+        let wait_locked = Instant::now();
+        while !ready_block.exists() {
+            if wait_locked.elapsed() > Duration::from_secs(3) {
+                let _ = blocker.kill();
+                panic!("blocker child failed to acquire retry lock");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t_stop = Instant::now();
+        assert!(stop_retry_chain(&s.id).is_ok());
+        assert!(t_stop.elapsed() >= Duration::from_millis(STOP_RETRY_WAIT_MS.saturating_sub(200)));
+        let _ = blocker.kill();
+        let _ = blocker.wait();
+        let diag_raw = std::fs::read_to_string(diag_file(&s.id)).unwrap_or_default();
+        assert!(diag_raw.contains("stop_retry_timeout"), "expected stop_retry_timeout diag, got: {diag_raw}");
+
+        // 6. Real TTL expiry circuit breaker (`retry_ttl_expired`)
+        runtime::update(&s.id, |r| {
+            r.run_gen = 3;
+            r.status = "idle".into();
+        });
+        let t_ttl = Instant::now();
+        assert_eq!(run_retry_chain(&s.id, 5, &[], 1, Some(3), paths::now().saturating_sub(MAX_RETRY_TTL_SECS)), 0);
+        assert!(t_ttl.elapsed() < Duration::from_millis(500), "expired TTL must exit immediately");
+        let ttl_diag = std::fs::read_to_string(diag_file(&s.id)).unwrap_or_default();
+        assert!(ttl_diag.contains("retry_ttl_expired"), "expected retry_ttl_expired diag, got: {ttl_diag}");
+
+        // 7. Dead / missing live pane circuit breaker exits promptly (bounded via thread channel)
+        let m_live = post(Msg { to: s.id.clone(), from: "you".into(), ..msg("", "msg", "no-pane") }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sid_dead = s.id.clone();
+        std::thread::spawn(move || {
+            let rc = run_retry_chain(&sid_dead, 1, &[], 1, Some(3), paths::now());
+            let _ = tx.send(rc);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(2500)).expect("dead/missing pane circuit breaker did not exit within 2.5s"),
+            0
+        );
+
+        // 8. Stage::Unconfirmed never auto-retries & pure transition guard refuses Starting/Unconfirmed even if rescheduled
+        assert!(!retry_chain_should_continue(&Ok(Sent::Starting), true));
+        assert!(!retry_chain_should_continue(&Ok(Sent::Unconfirmed), true));
+        assert!(retry_chain_should_continue(&Ok(Sent::Held("x".into())), false));
+        assert!(retry_chain_should_continue(&Err("err".into()), false));
+        assert!(retry_chain_should_continue(&Ok(Sent::Nothing), true));
+        assert!(!retry_chain_should_continue(&Ok(Sent::Nothing), false));
+        let mut l = ledger(&s.id).unwrap();
+        l.unconfirmed.push(m_live.id.clone());
+        save(&s.id, &l).unwrap();
+        assert!(!wants_wake(&s.id), "unconfirmed mail must not trigger wake");
+        let t_unc = Instant::now();
+        assert_eq!(run_retry_chain(&s.id, 1, &[], 1, Some(3), paths::now()), 0);
+        assert!(t_unc.elapsed() < Duration::from_millis(1500));
+        assert!(ledger(&s.id).unwrap().unconfirmed.contains(&m_live.id));
+
+        // 9. Router is exempt from dead-pane breaker yet still stops on TTL expiry and ended status
+        let rt_s = Session { id: "rtryrt".into(), title: "rt".into(), group: "g".into(), tool: "claude".into(), ..Default::default() };
+        store.insert(&rt_s).unwrap();
+        store.group_set_router("g", &rt_s.id).unwrap();
+        runtime::update(&rt_s.id, |r| {
+            r.run_gen = 1;
+            r.started = paths::now();
+            r.status = "idle".into();
+        });
+        assert_eq!(run_retry_chain(&rt_s.id, 1, &[], 1, Some(1), paths::now().saturating_sub(MAX_RETRY_TTL_SECS)), 0);
+        assert!(std::fs::read_to_string(diag_file(&rt_s.id)).unwrap_or_default().contains("retry_ttl_expired"));
+        runtime::update(&rt_s.id, |r| r.status = "ended".into());
+        assert_eq!(run_retry_chain(&rt_s.id, 10, &[], 1, Some(1), paths::now()), 0);
+        remove(&rt_s.id);
+
+        // 10. Directly verify deliver_cmd exits immediately on ended status without spinning
+        runtime::update(&s.id, |r| r.status = "ended".into());
+        let t_end = Instant::now();
+        assert_eq!(deliver_cmd(&s.id, 10, 0, true, &[], 1, Some(3)), 0);
+        assert!(t_end.elapsed() < Duration::from_millis(500), "ended session must exit retry loop immediately");
+
+        // 11. Ancestor symlinks (e.g. symlinked root/state like GNU Stow or macOS /var -> /private/var) are allowed;
+        //     symlinked aca-owned subdirs (`inbox/retry`) are rejected AND logged as retry_lock_error.
+        #[cfg(unix)]
+        {
+            let real_root = paths::home().join("real-inbox");
+            let sym_root = paths::home().join("sym-inbox");
+            std::fs::create_dir_all(&real_root).unwrap();
+            std::os::unix::fs::symlink(&real_root, &sym_root).unwrap();
+            let sub = ensure_safe_subdir(&sym_root, &["notices", "p1"]).unwrap();
+            assert!(sub.is_dir());
+            assert!(write_private_nofollow_in(&sym_root, &["notices", "p1"], "m1.txt", b"ok").is_ok());
+
+            let real_retry = paths::home().join("real-retry-escape");
+            std::fs::create_dir_all(&real_retry).unwrap();
+            let sym_s = Session { id: "rtrysym".into(), title: "sym".into(), group: "g".into(), tool: "claude".into(), ..Default::default() };
+            store.insert(&sym_s).unwrap();
+            runtime::update(&sym_s.id, |r| {
+                r.run_gen = 1;
+                r.status = "idle".into();
+            });
+            let retry_path = paths::inbox_dir().join("retry");
+            let _ = std::fs::remove_file(paths::retry_lock_file(&s.id));
+            let _ = std::fs::remove_dir(&retry_path);
+            std::os::unix::fs::symlink(&real_retry, &retry_path).unwrap();
+            assert!(matches!(RetryLockGuard::acquire_outcome(&sym_s.id, 1, paths::now()), RetryLockOutcome::Error));
+            assert_eq!(run_retry_chain(&sym_s.id, 1, &[], 1, Some(1), paths::now()), 0);
+            let sym_diag = std::fs::read_to_string(diag_file(&sym_s.id)).unwrap_or_default();
+            assert!(sym_diag.contains("retry_lock_error"), "expected retry_lock_error diag, got: {sym_diag}");
+            let _ = std::fs::remove_file(&retry_path);
+            remove(&sym_s.id);
+        }
+
+        save_pending_notice(&s.id, 3, 1, "p", "hello");
+        std::fs::create_dir_all(paths::notice_dir(&s.id)).unwrap();
+        std::fs::write(paths::notice_dir(&s.id).join("m1.txt"), "snap").unwrap();
+        remove(&s.id);
+        assert!(!paths::retry_lock_file(&s.id).exists());
+        assert!(!paths::notice_dir(&s.id).exists());
+        assert!(!paths::notice_pending_file(&s.id).exists());
     }
 }

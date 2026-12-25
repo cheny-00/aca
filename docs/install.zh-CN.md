@@ -4,7 +4,10 @@
 
 怎样安装、升级和卸载 aca,以及每个可选的工具带来什么功能。
 
-aca 就是一个程序 `aca`。有三种装法,都是把它放到 `~/.local/bin/aca`(可以用 `--prefix` 换位置),不安装任何别的东西。
+aca 包含两个程序:`aca` 和可选的零控制面辅助程序 `aca-peer`。有三种装法,都是把它们放到 `~/.local/bin/`
+(可以用 `--prefix` 换位置),不安装任何别的东西。`aca-peer` 仅在开启可选插件 `aca.peer` 时需要;如果 `aca`
+同级缺少 `aca-peer`,主程序和普通会话仍可正常启动(记录 `aca.peer:missing-bin`,不误标为陈旧),直到补上同级
+`aca-peer` 为止。
 
 | 装法 | 适合 | 需要 |
 |---|---|---|
@@ -36,7 +39,7 @@ git、fzf、jq 这些工具是可选的,每个只开启一项功能,见[可选�
 curl -fsSL https://raw.githubusercontent.com/cheny-00/aca/main/install.sh | sh
 ```
 
-这条命令下载一个已经编译好的文件,放到 `~/.local/bin/aca`。它只做这一件事:
+这条命令下载一个已经编译好的归档,把 `aca` 和 `aca-peer` 放到 `~/.local/bin/`。它只做这一件事:
 
 - **不安装任何别的东西**:不装 tmux,不装 Rust,也不装 fzf、yazi、lazygit 等工具。
   如果缺少 aca 需要的东西,脚本会提示你,由你决定是否安装。
@@ -78,24 +81,24 @@ curl -fsSL https://raw.githubusercontent.com/cheny-00/aca/main/install.sh | sh -
    curl -fLO https://github.com/cheny-00/aca/releases/latest/download/$f.sha256
    ```
 
-2. 核对、解压。压缩包里只有一个文件 `aca`。
+2. 核对、解压。压缩包里有两个文件 `aca` 和 `aca-peer`。
 
    ```sh
    shasum -a 256 -c $f.sha256              # Linux 上用 sha256sum -c $f.sha256
    tar -xzf $f
    ```
 
-3. 放进 `PATH` 里的目录:
+3. 一起放进 `PATH` 里的同一个目录(让 `aca` 能找到同级 `aca-peer`):
 
    ```sh
-   mkdir -p ~/.local/bin && mv aca ~/.local/bin/
+   mkdir -p ~/.local/bin && mv aca aca-peer ~/.local/bin/
    ```
 
-4. **只有 Mac、而且是用浏览器下载的才需要:** 去掉浏览器给它打的标记。aca 没有用苹果开发者证书签名,
+4. **只有 Mac、而且是用浏览器下载的才需要:** 去掉浏览器给它们打的标记。aca 没有用苹果开发者证书签名,
    不去掉的话 macOS 不让运行浏览器下载的文件。用 curl 下载的没有这个标记。
 
    ```sh
-   xattr -d com.apple.quarantine ~/.local/bin/aca
+   xattr -d com.apple.quarantine ~/.local/bin/aca ~/.local/bin/aca-peer
    ```
 
 然后接着看[快速上手](../README.zh-CN.md#快速上手)。
@@ -118,8 +121,9 @@ git clone https://github.com/cheny-00/aca && cd aca
 ./install.sh
 ```
 
-`./install.sh` 编译出发布版(第一次要几分钟),安装到 `~/.local/bin/aca`,和下载安装的效果一样:同样的参数都能用
-(`--prefix`、`--statusline`、`--no-setup`),也不会安装别的东西。第一次在终端里运行时,安装完成后会打开 `aca setup`,按 Esc 可以跳过。
+`./install.sh` 编译出发布版(第一次要几分钟),把 `aca` 和 `aca-peer` 安装到 `~/.local/bin/`,和下载安装的效果一样:
+同样的参数都能用(`--prefix`、`--statusline`、`--no-setup`),也不会安装别的东西。第一次在终端里运行时,安装完成后会打开
+`aca setup`,按 Esc 可以跳过。
 
 想编某个发布的版本而不是最新代码,先切到它的 tag(例如 `git checkout v0.1.0`)。
 不想留一份源码的话,在安装脚本那条命令后面加上 `--from-source`:它会用 `cargo install` 在临时目录里编译出同样的程序。
@@ -181,7 +185,7 @@ aca completion zsh             # 输出 zsh 的补全脚本;放在哪里见 aca 
 aca setup --statusline off     # 只有接过 Claude 状态栏才需要:恢复你原来的状态栏
 aca tmux uninstall             # 只有运行过 aca tmux install 才需要
 aca plugin timer               # 列出插件的定时任务;关闭已开启的:aca plugin timer off <插件.能力>
-rm ~/.local/bin/aca
+rm ~/.local/bin/aca ~/.local/bin/aca-peer
 rm -rf ~/.config/aca ~/.local/share/aca ~/.local/state/aca ~/.cache/aca
 ```
 

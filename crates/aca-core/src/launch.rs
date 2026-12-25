@@ -135,6 +135,7 @@ pub(crate) fn render(cfg: &Config, s: &Session, how: &How, say: Option<&str>, ba
     if agent.name() == "agy" {
         // Registry refresh can repair old entries, but must never replace an unreadable snapshot.
         crate::plugin::read_registry_ro()?;
+        crate::plugin::first_party::refresh();
         crate::plugin::registry();
         mount::agy::sync_agy_global_if_bridged()?;
     } else if crate::plugin::AGENTS.contains(&agent.name()) || matches!(agent.name(), "pi" | "omp") {
@@ -151,6 +152,13 @@ pub(crate) fn render(cfg: &Config, s: &Session, how: &How, say: Option<&str>, ba
         && (!plan.dirs.is_empty() || !plan.skills.is_empty() || codex_home.is_some() && (plan.needs_relay() || !plan.mcps.is_empty()));
     let lease = needs_cache.then(mount::lease).transpose()?;
     let receipt = plan.receipt(&catalog, agent.name(), Some((&mut tool.bindings, codex_home.as_deref())));
+    if tool.bindings.peer_enabled && !tool.bare {
+        std::fs::create_dir_all(paths::peer_dir())
+            .map_err(|e| tr!("无法创建对等协作目录 {}:{e}", "can't create peer directory {}: {e}", paths::peer_dir().display()))?;
+        crate::peer::issue_cap(&s.id, attempt.run_gen, &attempt.token, agent.name())?;
+    } else {
+        let _ = crate::peer::revoke_cap(&s.id);
+    }
     if let Some(role) = claude_role {
         validate_router(s, role, &catalog, &plan, &tool.bindings)?;
     }

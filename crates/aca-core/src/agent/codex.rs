@@ -53,7 +53,7 @@ static ACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[ \S \] Action 
 const SPINNER: &str = "⠁⠂⠄⡀⢀⠠⠐⠈⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 fn hook_command(aca: &str) -> String {
-    format!("{} hook codex", super::sh_quote(aca))
+    super::soft_hook_cmd(aca, "hook codex")
 }
 
 #[cfg(test)]
@@ -198,6 +198,8 @@ fn is_shared_temp_root(cand: &Path) -> bool {
 struct SensitiveRoots {
     inbox_resolved: PathBuf,
     inbox_paths: Vec<PathBuf>,
+    peer_resolved: Option<PathBuf>,
+    peer_paths: Vec<PathBuf>,
     state_dirs: Vec<PathBuf>,
     forbidden_trees: Vec<PathBuf>,
     explicit_roots: Vec<PathBuf>,
@@ -259,7 +261,11 @@ impl SensitiveRoots {
                     let ep = entry.path();
                     let ep_lit = lexical_abs_path(&ep);
                     let ep_res = resolve_path_for_policy(&ep);
-                    if self.inbox_paths.contains(&ep_lit) || self.inbox_paths.contains(&ep_res) {
+                    if self.inbox_paths.contains(&ep_lit)
+                        || self.inbox_paths.contains(&ep_res)
+                        || self.peer_paths.contains(&ep_lit)
+                        || self.peer_paths.contains(&ep_res)
+                    {
                         continue;
                     }
                     self.add_forbidden_tree(&ep);
@@ -293,16 +299,30 @@ impl SensitiveRoots {
         }
     }
 
-    fn collect(codex_home: &Path, inbox_dir: &Path, include_process_paths: bool) -> Self {
+    fn collect(codex_home: &Path, inbox_dir: &Path, peer_dir: Option<&Path>, include_process_paths: bool) -> Self {
         let inbox_literal = lexical_abs_path(inbox_dir);
         let inbox_resolved = resolve_path_for_policy(inbox_dir);
         let mut inbox_paths = Vec::new();
         for p in [inbox_literal.clone(), inbox_resolved.clone()] {
             Self::push_unique(&mut inbox_paths, p);
         }
+        let (peer_resolved, peer_paths) = match peer_dir {
+            Some(pd) => {
+                let lit = lexical_abs_path(pd);
+                let res = resolve_path_for_policy(pd);
+                let mut paths = Vec::new();
+                for p in [lit, res.clone()] {
+                    Self::push_unique(&mut paths, p);
+                }
+                (Some(res), paths)
+            }
+            None => (None, Vec::new()),
+        };
         let mut out = Self {
             inbox_resolved,
             inbox_paths,
+            peer_resolved,
+            peer_paths,
             state_dirs: Vec::new(),
             forbidden_trees: Vec::new(),
             explicit_roots: Vec::new(),
@@ -358,6 +378,13 @@ impl SensitiveRoots {
         {
             return false;
         }
+        if let Some(peer_res) = &self.peer_resolved
+            && !peer_res.as_os_str().is_empty()
+            && cand_res.starts_with(peer_res)
+            && !hits_real_sensitive
+        {
+            return false;
+        }
         if self.forbidden_trees.iter().any(|sens| cands.iter().any(|c| c.starts_with(sens))) {
             return true;
         }
@@ -383,7 +410,8 @@ fn merged_writable_roots(tool: &Tool, extra_args: &[String]) -> Vec<String> {
         .or_else(|| std::env::var("CODEX_HOME").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| crate::paths::home().join(".codex"));
     let tmux_tmpdir = std::env::var("TMUX_TMPDIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
-    merged_writable_roots_inner(&home, extra_args, crate::paths::inbox_dir(), tmux_tmpdir, true)
+    let peer_dir = tool.bindings.peer_enabled.then(crate::paths::peer_dir);
+    merged_writable_roots_inner(&home, extra_args, crate::paths::inbox_dir(), peer_dir, tmux_tmpdir, true)
 }
 
 #[cfg(test)]
@@ -393,17 +421,29 @@ fn merged_writable_roots_with(
     inbox_dir: PathBuf,
     tmux_tmpdir: Option<PathBuf>,
 ) -> Vec<String> {
-    merged_writable_roots_inner(home, extra_args, inbox_dir, tmux_tmpdir, false)
+    merged_writable_roots_inner(home, extra_args, inbox_dir, None, tmux_tmpdir, false)
+}
+
+#[cfg(test)]
+pub(crate) fn merged_writable_roots_with_peer(
+    home: &Path,
+    extra_args: &[String],
+    inbox_dir: PathBuf,
+    peer_dir: Option<PathBuf>,
+    tmux_tmpdir: Option<PathBuf>,
+) -> Vec<String> {
+    merged_writable_roots_inner(home, extra_args, inbox_dir, peer_dir, tmux_tmpdir, false)
 }
 
 fn merged_writable_roots_inner(
     home: &Path,
     extra_args: &[String],
     inbox_dir: PathBuf,
+    peer_dir: Option<PathBuf>,
     tmux_tmpdir: Option<PathBuf>,
     include_process_paths: bool,
 ) -> Vec<String> {
-    let policy = SensitiveRoots::collect(home, &inbox_dir, include_process_paths);
+    let policy = SensitiveRoots::collect(home, &inbox_dir, peer_dir.as_deref(), include_process_paths);
     let mut roots = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for existing in config_writable_roots(home, extra_args) {
@@ -432,6 +472,9 @@ fn merged_writable_roots_inner(
     // Least-privilege writable roots: ONLY `<ACA_HOME>/state/inbox` and existing non-sensitive `TMUX_TMPDIR`.
     // Never grant write access to `data/`, whole `state/` (hooks/run), `cache/`, `config/`, `ACA_HOME`, or `CODEX_HOME`.
     push_existing_dir(inbox_dir);
+    if let Some(pd) = peer_dir {
+        push_existing_dir(pd);
+    }
     if let Some(dir) = tmux_tmpdir {
         push_existing_dir(dir);
     }
@@ -469,7 +512,7 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
     };
     let writable_roots = if tool.bare { vec![] } else { merged_writable_roots(tool, &extra_args) };
     let hook_cmd = if tool.bare { String::new() } else { hook_command(aca) };
-    let context_cmd = if tool.bare { String::new() } else { format!("{} hook-context", super::sh_quote(aca)) };
+    let context_cmd = if tool.bare { String::new() } else { super::soft_hook_cmd(aca, "hook-context") };
     let start_hooks: Vec<&str> = (!context_cmd.is_empty()).then_some(context_cmd.as_str()).into_iter().collect();
     aca_harness::codex::launch_argv(&aca_harness::codex::LaunchPlan {
         base: &base,
@@ -1278,7 +1321,10 @@ mod tests {
         // The value must be TOML Codex can read: an array with one group, holding one command
         let v: toml::Value = toml::from_str(&format!("x = {value}")).unwrap();
         let h = &v["x"][0]["hooks"][0];
-        assert_eq!((h["type"].as_str(), h["command"].as_str()), (Some("command"), Some("'/a b/aca' hook codex")));
+        assert_eq!(
+            (h["type"].as_str(), h["command"].as_str()),
+            (Some("command"), Some("[ -x '/a b/aca' ] || exit 0; exec '/a b/aca' hook codex"))
+        );
         assert!(v["x"][0].get("matcher").is_none());
         // Of tool events only the one that asks you (matcher is a regex; tested on 0.163, running Bash doesn't trigger it)
         let (key, value) = EVENTS

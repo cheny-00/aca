@@ -177,6 +177,7 @@ pub struct LaunchBindings {
     pub skill_dirs: Vec<String>,
     pub mcp: Vec<(String, Vec<String>)>,
     pub codex_plugins: Vec<String>,
+    pub peer_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
