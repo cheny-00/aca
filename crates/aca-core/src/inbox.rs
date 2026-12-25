@@ -5356,7 +5356,6 @@ mod tests {
                 cmd.args(["--exact", name])
                     .stdin(std::process::Stdio::null())
                     .env("ACA_TEST_INBOX_GEN", phase)
-                    .env("ACA_TEST_INBOX_DIR", &dir)
                     .env("HOME", &dir)
                     .env("ACA_HOME", &dir)
                     .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
@@ -5409,7 +5408,6 @@ mod tests {
             return;
         };
 
-        let dir = std::path::PathBuf::from(std::env::var("ACA_TEST_INBOX_DIR").unwrap());
         match phase.as_str() {
             "setup" => {
                 let store = Store::open().unwrap();
@@ -5433,15 +5431,6 @@ mod tests {
                 runtime::update("me", |r| r.run_gen = 2);
                 runtime::update("w1", |r| r.status = "ended".into());
                 post(Msg { to: "s1".into(), from: "you".into(), ..msg("", "msg", "bell-1") }).unwrap();
-                let n1 = post(Msg {
-                    ts: paths::now(),
-                    to: "me".into(),
-                    from: "w1".into(),
-                    what: "agent.exited".into(),
-                    ..msg("", "notice", "worker exited 1")
-                })
-                .unwrap();
-                std::fs::write(dir.join("notice1"), n1.id).unwrap();
             }
             "take_cmd_invalid" => assert_eq!(take_cmd(), 0),
             "take_cmd_live" => assert_eq!(take_cmd(), 1),
@@ -5465,30 +5454,12 @@ mod tests {
                 assert!(runtime::load("s2").bell);
             }
             "wait_stale" | "wait_invalid" => {
-                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
-                let cfg = crate::config::load();
-                let n1 = std::fs::read_to_string(dir.join("notice1")).unwrap();
-                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
-                assert_eq!(out.len(), 1);
-                assert_eq!(out[0].1, Outcome::Exited);
-                assert!(!ledger("me").unwrap().got.contains(&n1));
-            }
-            "wait_live" => {
-                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
-                let cfg = crate::config::load();
-                let n1 = std::fs::read_to_string(dir.join("notice1")).unwrap();
-                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
-                assert_eq!(out.len(), 1);
-                assert_eq!(out[0].1, Outcome::Exited);
-                assert!(ledger("me").unwrap().got.contains(&n1));
-            }
-            "wait_legacy" => {
-                let n2 = post(Msg {
+                let n = post(Msg {
                     ts: paths::now(),
                     to: "me".into(),
                     from: "w1".into(),
                     what: "agent.exited".into(),
-                    ..msg("", "notice", "worker exited 2")
+                    ..msg("", "notice", "worker exited blocked")
                 })
                 .unwrap();
                 let store = Store::open().unwrap().scoped_to_session("me").unwrap();
@@ -5496,7 +5467,39 @@ mod tests {
                 let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
                 assert_eq!(out.len(), 1);
                 assert_eq!(out[0].1, Outcome::Exited);
-                assert!(ledger("me").unwrap().got.contains(&n2.id));
+                assert!(!ledger("me").unwrap().got.contains(&n.id));
+            }
+            "wait_live" => {
+                let n = post(Msg {
+                    ts: paths::now(),
+                    to: "me".into(),
+                    from: "w1".into(),
+                    what: "agent.exited".into(),
+                    ..msg("", "notice", "worker exited live")
+                })
+                .unwrap();
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(ledger("me").unwrap().got.contains(&n.id));
+            }
+            "wait_legacy" => {
+                let n = post(Msg {
+                    ts: paths::now(),
+                    to: "me".into(),
+                    from: "w1".into(),
+                    what: "agent.exited".into(),
+                    ..msg("", "notice", "worker exited legacy")
+                })
+                .unwrap();
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(ledger("me").unwrap().got.contains(&n.id));
             }
             other => panic!("unknown phase {other}"),
         }
