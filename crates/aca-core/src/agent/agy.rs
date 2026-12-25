@@ -263,34 +263,123 @@ pub(crate) fn configure_router(tool: &mut Tool, cfg: &crate::config::Router) {
     }
 }
 
+fn live_agy_allow(home: &Path) -> Vec<Value> {
+    let path = home.join(".gemini/antigravity-cli/settings.json");
+    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else { return vec![] };
+    val.pointer("/permissions/allow").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn ensure_peer_agy_plugin_dir(peer_bin: &Path) -> Res<std::path::PathBuf> {
+    let root = paths::peer_agy_cache_dir();
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(crate::t!("peer-agy 缓存目录不能是符号链接", "peer-agy cache directory cannot be a symlink").into());
+    }
+    let mut cur = root.clone();
+    for seg in [".agents", "plugins", "aca-peer"] {
+        cur = cur.join(seg);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(crate::t!("peer-agy 插件目录不能是符号链接", "peer-agy plugin directory cannot be a symlink").into());
+        }
+    }
+    let plugin_json = json!({
+        "name": "aca-peer",
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    let mcp_json = json!({
+        "mcpServers": {
+            "aca_peer": {
+                "command": peer_bin.to_string_lossy(),
+                "args": ["mcp"],
+            }
+        }
+    });
+    paths::write_atomic(&cur.join("plugin.json"), &serde_json::to_string_pretty(&plugin_json).unwrap())
+        .map_err(|e| e.to_string())?;
+    paths::write_atomic(&cur.join("mcp_config.json"), &serde_json::to_string_pretty(&mcp_json).unwrap())
+        .map_err(|e| e.to_string())?;
+    Ok(root)
+}
+
+pub(crate) fn agy_argv_with_home(tool: &Tool, s: &Session, how: &How, aca: &str, home: &Path) -> Res<Vec<String>> {
+    let mut argv = super::base(tool, "agy");
+    if let How::Resume(id) = how {
+        argv.extend(["--conversation".into(), id.clone()]);
+    }
+    let mut extra = super::extra(tool, s);
+    let mut settings = serde_json::Map::new();
+    for value in super::settings_args(&mut extra) {
+        let next = super::settings_object(&value, &s.dir)?;
+        if let (Some(previous), Some(new)) = (settings.get("permissions"), next.get("permissions"))
+            && previous != new
+        {
+            return Err(crate::t!("权限设置冲突", "conflicting permission settings").into());
+        }
+        settings.extend(next);
+    }
+    if extra.iter().any(|a| a == "--settings") {
+        return Err(crate::t!("--settings 后面需要一个值", "--settings needs a value").into());
+    }
+    settings.insert("title".into(), json!({"type":"command", "command": super::soft_hook_cmd(aca, "hook-title agy")}));
+    let mut peer_add_dir = None;
+    if !tool.bare && !s.id.is_empty() {
+        let perms = settings.entry("permissions").or_insert_with(|| json!({}));
+        if let Some(perms_obj) = perms.as_object_mut() {
+            let allow = perms_obj.entry("allow").or_insert_with(|| json!([]));
+            if let Some(allow_arr) = allow.as_array_mut() {
+                let mut push_unique = |val: Value| {
+                    if !allow_arr.contains(&val) {
+                        allow_arr.push(val);
+                    }
+                };
+                for existing in live_agy_allow(home) {
+                    push_unique(existing);
+                }
+                push_unique(json!(format!("read_file({})", paths::notice_dir(&s.id).display())));
+                if tool.bindings.peer_enabled {
+                    for rule in [
+                        "mcp(aca-peer_aca_peer/peer_submit)".to_string(),
+                        "mcp(aca-peer_aca_peer/peer_read)".to_string(),
+                        "mcp(aca-peer_aca_peer/peer_ack)".to_string(),
+                        "mcp(aca-peer_aca_peer/peer_reply)".to_string(),
+                        format!("read_file({})", paths::peer_cap_file(&s.id).display()),
+                    ] {
+                        push_unique(json!(rule));
+                    }
+                }
+            }
+            if tool.bindings.peer_enabled {
+                let deny = perms_obj.entry("deny").or_insert_with(|| json!([]));
+                if let Some(deny_arr) = deny.as_array_mut() {
+                    let rule = json!("command(aca)");
+                    if !deny_arr.contains(&rule) {
+                        deny_arr.push(rule);
+                    }
+                }
+            }
+        }
+        if tool.bindings.peer_enabled {
+            let peer_bin = crate::paths::peer_bin_path()
+                .or_else(|| Path::new(aca).parent().map(|p| p.join("aca-peer")))
+                .unwrap_or_else(|| std::path::PathBuf::from("aca-peer"));
+            peer_add_dir = Some(ensure_peer_agy_plugin_dir(&peer_bin)?);
+        }
+    }
+    argv.extend(["--settings".into(), Value::Object(settings).to_string()]);
+    if let Some(dir) = peer_add_dir {
+        argv.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
+    }
+    argv.extend(extra);
+    Ok(argv)
+}
+
 impl Agent for Agy {
     fn name(&self) -> &str {
         "agy"
     }
 
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>> {
-        let mut argv = super::base(tool, self.name());
-        if let How::Resume(id) = how {
-            argv.extend(["--conversation".into(), id.clone()]);
-        }
-        let mut extra = super::extra(tool, s);
-        let mut settings = serde_json::Map::new();
-        for value in super::settings_args(&mut extra) {
-            let next = super::settings_object(&value, &s.dir)?;
-            if let (Some(previous), Some(new)) = (settings.get("permissions"), next.get("permissions"))
-                && previous != new
-            {
-                return Err(crate::t!("权限设置冲突", "conflicting permission settings").into());
-            }
-            settings.extend(next);
-        }
-        if extra.iter().any(|a| a == "--settings") {
-            return Err(crate::t!("--settings 后面需要一个值", "--settings needs a value").into());
-        }
-        settings.insert("title".into(), json!({"type":"command", "command":format!("{} hook-title agy", super::sh_quote(aca))}));
-        argv.extend(["--settings".into(), Value::Object(settings).to_string()]);
-        argv.extend(extra);
-        Ok(argv)
+        agy_argv_with_home(tool, s, how, aca, &paths::home())
     }
 
     fn resume(&self, conv: &str, _: &Run) -> How {
@@ -1554,7 +1643,7 @@ mod tests {
         assert_eq!(
             settings,
             json!({"permissions":{"allow":[],"deny":["*"]},"colorScheme":"light", "agentMode":"", "x":1,
-            "title":{"type":"command", "command":r#"'/it'\''s aca' hook-title agy"#}})
+            "title":{"type":"command", "command":r#"[ -x '/it'\''s aca' ] || exit 0; exec '/it'\''s aca' hook-title agy"#}})
         );
         assert_eq!(fs::read_to_string(dir.join("my settings.json")).unwrap(), original);
         let conflicting = Session { args: strings(&[r#"--settings={"permissions":{"allow":["*"]}}"#]), ..s.clone() };

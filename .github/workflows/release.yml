@@ -1,6 +1,6 @@
 # Pushing a tag that starts with v (git tag v0.1.0 && git push origin v0.1.0) builds aca for four platforms and attaches
 # them to that version's release.
-# install.sh downloads the files made here: aca-<platform>.tar.gz (holding only the aca file) and its .sha256.
+# install.sh downloads the files made here: aca-<platform>.tar.gz (holding aca and aca-peer) and its .sha256.
 name: release
 
 on:
@@ -33,10 +33,10 @@ jobs:
           rustup default stable
           rustup target add "$TARGET"
       - name: Build
-        run: cargo build --release --locked -p aca --target "$TARGET"
+        run: cargo build --release --locked -p aca --bins --target "$TARGET"
       - name: Package
         run: |
-          tar -czf "aca-$TARGET.tar.gz" -C "target/$TARGET/release" aca
+          tar -czf "aca-$TARGET.tar.gz" -C "target/$TARGET/release" aca aca-peer
           shasum -a 256 "aca-$TARGET.tar.gz" > "aca-$TARGET.tar.gz.sha256"
       - name: Upload
         run: |

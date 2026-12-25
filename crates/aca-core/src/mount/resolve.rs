@@ -54,6 +54,7 @@ pub struct Plan<'a> {
     pub mcps: Vec<ResolvedMcp>,
     pub tools: Vec<(String, Vec<String>)>,
     pub gateway_enabled: bool,
+    pub peer_enabled: bool,
     pub(super) skipped: Vec<(&'a str, Option<&'static str>)>,
 }
 
@@ -94,7 +95,9 @@ pub fn resolve<'a>(catalog: &'a Catalog, ctx: &ResolveCtx<'_>) -> Plan<'a> {
         }
     }
     let tools = resolve_tools(catalog, ctx);
-    Plan { dirs, skills, notes: conflicts.notes, mcps, tools, gateway_enabled: catalog.gateway_enabled, skipped }
+    let peer_enabled =
+        ctx.role.is_none() && crate::plugin::PEER_AGENTS.contains(&ctx.kind) && catalog.eligible(ctx).any(|e| e.id == super::PEER_PLUGIN);
+    Plan { dirs, skills, notes: conflicts.notes, mcps, tools, gateway_enabled: catalog.gateway_enabled, peer_enabled, skipped }
 }
 
 pub(crate) fn resolve_tools(catalog: &Catalog, ctx: &ResolveCtx<'_>) -> Vec<(String, Vec<String>)> {

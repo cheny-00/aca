@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+default-run = "aca"
+
+[[bin]]
+name = "aca"
+path = "src/main.rs"
+
+[[bin]]
+name = "aca-peer"
+path = "src/bin/aca-peer.rs"
 
 [dependencies]
 aca-core.workspace = true

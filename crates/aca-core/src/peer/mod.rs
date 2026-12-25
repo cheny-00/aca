@@ -5,6 +5,7 @@
 //! (`SUBMITTED -> ACKED -> REPLIED`), per-port locking, and compile-time `origin_kind = "peer_agent"`.
 
 pub mod cap;
+pub mod mcp;
 pub mod pointer;
 pub mod store;
 
@@ -340,29 +341,35 @@ pub fn check_peer_bin_version(peer_bin: &Path) -> Res<()> {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_home() -> std::path::PathBuf {
+    static KEPT_HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let root = KEPT_HOME.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("aca-peer-home-{}", paths::uuid4()));
+        std::fs::create_dir_all(&p).unwrap();
+        paths::keep_in(p.clone());
+        p
+    });
+    let _ = root;
+    let dir = std::env::temp_dir().join(format!("aca-peer-test-{}", paths::uuid4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
-
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn sha(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
     }
 
     fn setup_home() -> std::path::PathBuf {
-        static KEPT_HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let root = KEPT_HOME.get_or_init(|| {
-            let p = std::env::temp_dir().join(format!("aca-peer-home-{}", paths::uuid4()));
-            std::fs::create_dir_all(&p).unwrap();
-            paths::keep_in(p.clone());
-            p
-        });
-        let _ = root;
-        let dir = std::env::temp_dir().join(format!("aca-peer-test-{}", paths::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        super::test_home()
     }
 
     fn write_artifact(base: &Path, rel: &str, body: &str) -> String {
@@ -374,7 +381,7 @@ mod tests {
 
     #[test]
     fn peer_plugin_manifest_and_sweep_and_constants() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = setup_home();
         assert_eq!(PEER_AGENTS, ["claude", "codex", "agy"]);
         assert_eq!(plugin::SCHEMA, 2);
@@ -461,7 +468,7 @@ mod tests {
 
     #[test]
     fn peer_state_machine_cap_plugin_gates_and_v8_store() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = setup_home();
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();

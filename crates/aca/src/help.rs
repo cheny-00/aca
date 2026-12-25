@@ -1891,7 +1891,7 @@ Which events there are and their fields: https://github.com/cheny-00/aca/blob/ma
                     Tr::new("plugin gateway import [--apply] [名字…]", "plugin gateway import [--apply] [NAME…]"),
                     Tr::new("plugin gateway off | on <服务> [--session id]", "plugin gateway off | on <SERVER> [--session id]"),
                     Tr::new("plugin peer bind <A> <B> [--max-rounds N]", "plugin peer bind <A> <B> [--max-rounds N]"),
-                    Tr::new("plugin peer reset <会话 id>", "plugin peer reset <SESSION-ID>"),
+                    Tr::same("plugin peer reset <id>"),
                     Tr::same("plugin peer list [--rows] [--json]"),
                     Tr::new("plugin remove | enable | disable | log <插件 id>", "plugin remove | enable | disable | log <PLUGIN-ID>"),
                     Tr::new("plugin new <目录> [--id 插件 id]", "plugin new <DIR> [--id PLUGIN-ID]"),
@@ -1952,6 +1952,12 @@ Which events there are and their fields: https://github.com/cheny-00/aca/blob/ma
   --apply        导入:写入 aca 的 config.toml [mcps.*] 再加入 gateway。账号里的配置保持原样,是否删除由你决定
   off            只对一个会话关闭 gateway 下的某个服务(Claude 立即生效,Codex 重启后生效)
   on             重新开启
+  peer           对等协作配对(仅所有者可用;bind 需 aca.peer 开启且同级 aca-peer 版本匹配)
+  bind           绑定两个会话进行对等协作
+  --max-rounds   覆盖本次配对的最大往返轮次(默认读取 aca.peer 的 max_rounds 设置)
+  reset          解除该会话的配对并清理未结往返状态(插件停用时仍可用)
+  list           列出全部配对会话(不写子命令时默认为 list;插件停用时仍可用)
+  --rows         以列表视图 JSON 格式输出配对会话
   remove         不再使用它:git 安装的连同目录删除,链接的目录不变,解除它的热键;插件自己的配置和状态保留(空目录不保留)
   enable         开启
   disable        暂时关闭(不运行它的钩子和能力,不把它的目录带给 agent),enable 重新开启;agent 下次启动时生效
@@ -2024,6 +2030,12 @@ No plugin to make: write ~/.config/aca/user/aca-plugin.toml and it's there (its 
   --apply        take them in: written to [mcps.*] in aca's config.toml, then served. The accounts are left as they are
   off            switch a server under the gateway off for one session (Claude picks it up now, Codex after a restart)
   on             switch it back on
+  peer           peer collaboration pairs (owner only; bind requires aca.peer enabled and matching aca-peer binary)
+  bind           bind two sessions for peer collaboration
+  --max-rounds   override max exchange rounds for this pair (defaults to aca.peer max_rounds setting)
+  reset          unbind a session pair and clear in-flight state (still works when disabled)
+  list           list all paired sessions (default when omitted; still works when disabled)
+  --rows         print paired sessions as list-view JSON
   remove         stop using it: a git one's directory is deleted, a linked one is left alone, its hotkeys are unbound;
                  its own config and state stay (empty directories don't)
   enable         switch it on
