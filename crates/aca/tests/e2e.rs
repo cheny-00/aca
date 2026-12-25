@@ -15097,8 +15097,8 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
         );
         let retry_logged = std::fs::read_to_string(&cap_runshell_log).unwrap_or_default();
         assert!(
-            retry_logged.contains(&cc) && retry_logged.contains("'--retry'"),
-            "SplitBatch must schedule a background --retry for remaining wake mail: {retry_logged}"
+            retry_logged.contains(&cc) && retry_logged.contains("'--attempt'") && retry_logged.contains("'--expect-gen'"),
+            "SplitBatch must schedule a background retry chain for remaining wake mail: {retry_logged}"
         );
 
         sb.hook_as("claude", &cc, &pane, &format!(r#"{{"hook_event_name":"Stop","session_id":"conv-{cc}","last_assistant_message":"turn-one"}}"#));
@@ -15255,8 +15255,8 @@ fn large_mail_pastes_whole_and_one_bad_message_does_not_stall_the_rest() {
         );
         let retry_cmd = std::fs::read_to_string(&cap_runshell_log).unwrap_or_default();
         assert!(
-            retry_cmd.contains(&cc_bell) && retry_cmd.contains("'--retry'"),
-            "connected-bell SplitBatch failed to schedule background --retry: {retry_cmd}"
+            retry_cmd.contains(&cc_bell) && retry_cmd.contains("'--attempt'") && retry_cmd.contains("'--expect-gen'"),
+            "connected-bell SplitBatch failed to schedule background retry chain: {retry_cmd}"
         );
 
         // Age out the 5s `type_inflight` timestamp without calling any hook or manual `deliver` so the

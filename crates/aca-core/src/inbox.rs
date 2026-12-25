@@ -1659,16 +1659,21 @@ pub fn stop_retry_chain(id: &str) -> Res<()> {
 }
 
 fn schedule_hold_retry(id: &str, sandbox_ro: bool) {
+    schedule_hold_retry_after(id, None, sandbox_ro);
+}
+
+fn schedule_hold_retry_after(id: &str, initial_after: Option<u64>, sandbox_ro: bool) {
     if self_holds_retry_lock(id) {
         RETRY_RESCHEDULE.with(|c| c.set(true));
         return;
     }
     let expect_gen = runtime::load(id).run_gen.to_string();
     let args = ["--attempt", "1", "--expect-gen", expect_gen.as_str()];
+    let after = initial_after.unwrap_or(0);
     if sandbox_ro {
-        let _ = later_via_host_tmux(id, 0, &args);
+        let _ = later_via_host_tmux(id, after, &args);
     } else {
-        later(id, 0, &args);
+        later(id, after, &args);
     }
 }
 
@@ -2189,7 +2194,11 @@ pub fn notify_with_event(id: &str, ev: &str, cfg: &Config, v: &Value, turn_bound
             && agent::tool(cfg, &to.tool).is_none_or(|t| t.kind != "cursor")
         {
             if text.len() <= NOTICE_INLINE_MAX_BYTES {
-                msg.text.push_str(&tr!("\n全文:\n{}", "\nFull reply:\n{}", text));
+                let already_inline = (ev == "agent.waiting" && text.as_str() == run.ask)
+                    || (ev == "turn.failed" && text.as_str() == run.error);
+                if !already_inline {
+                    msg.text.push_str(&tr!("\n全文:\n{}", "\nFull reply:\n{}", text));
+                }
             } else {
                 let mid = format!("m{}", paths::short_id());
                 if let Some((path, sha256)) = write_notice_snapshot(&to.id, &mid, text) {
@@ -2430,9 +2439,10 @@ fn wait_turn(id: &str, retry: bool, why: &str) -> Res<Sent> {
     wait_turn_after(id, retry, why, RETRY_SECS)
 }
 
-fn wait_turn_after(id: &str, _retry: bool, why: &str, _secs: u64) -> Res<Sent> {
+fn wait_turn_after(id: &str, _retry: bool, why: &str, secs: u64) -> Res<Sent> {
     if !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
-        schedule_hold_retry(id, false);
+        let initial = (secs < RETRY_BACKOFF_SECS[0]).then_some(secs.max(1));
+        schedule_hold_retry_after(id, initial, false);
     }
     Ok(Sent::Held(why.into()))
 }
@@ -4550,7 +4560,10 @@ fn run_retry_chain(
         if !target_likely_running(&s, &cur_r) || !wants_wake(id) {
             return 0;
         }
-        if !backend_blind_from_sandbox() && !matches!(crate::session::location::live(id), Ok(Some(_))) {
+        if !crate::task::is_router(&store, &s)
+            && !backend_blind_from_sandbox()
+            && !matches!(crate::session::location::live(id), Ok(Some(_)))
+        {
             return 0;
         }
         RETRY_RESCHEDULE.with(|c| c.set(false));
@@ -4566,7 +4579,10 @@ fn run_retry_chain(
             Ok(_) if rescheduled => {}
             Ok(_) => return 0,
         }
-        if !backend_blind_from_sandbox() && !matches!(crate::session::location::live(id), Ok(Some(_))) {
+        if !crate::task::is_router(&store, &s)
+            && !backend_blind_from_sandbox()
+            && !matches!(crate::session::location::live(id), Ok(Some(_)))
+        {
             return 0;
         }
         cur_attempt = cur_attempt.saturating_add(1);
@@ -6366,6 +6382,9 @@ mod tests {
         if phase == "hold_external" {
             let id = std::env::var("ACA_TEST_RETRY_ID").unwrap();
             let _g = RetryLockGuard::acquire(&id, 1, paths::now()).unwrap();
+            if let Ok(ready) = std::env::var("ACA_TEST_READY_FILE") {
+                let _ = std::fs::write(ready, "1");
+            }
             std::thread::sleep(Duration::from_secs(10));
             return;
         }
@@ -6430,6 +6449,14 @@ mod tests {
         }
         assert!(!self_holds_retry_lock(&s.id));
 
+        let is_locked = |id: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(paths::retry_lock_file(id))
+                .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        };
+
         // 3. SIGTERM-ignoring holder exits within <= 1.5s once run_gen bumps
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
@@ -6442,7 +6469,7 @@ mod tests {
             .spawn()
             .unwrap();
         let wait_locked = Instant::now();
-        while RetryLockGuard::acquire(&s.id, 2, paths::now()).is_some() {
+        while !is_locked(&s.id) {
             if wait_locked.elapsed() > Duration::from_secs(3) {
                 let _ = child.kill();
                 panic!("child failed to acquire retry lock");
@@ -6464,16 +6491,19 @@ mod tests {
         assert!(status.success());
 
         // 4. SIGKILL of holder lets a new chain immediately take over
+        let ready_kill = paths::home().join("ready-kill");
+        let _ = std::fs::remove_file(&ready_kill);
         let mut killed = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env("ACA_TEST_IDLE_RETRY", "hold_external")
             .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("ACA_TEST_READY_FILE", &ready_kill)
             .env("HOME", paths::home())
             .env("ACA_HOME", paths::home())
             .spawn()
             .unwrap();
         let wait_locked = Instant::now();
-        while RetryLockGuard::acquire(&s.id, 3, paths::now()).is_some() {
+        while !ready_kill.exists() {
             if wait_locked.elapsed() > Duration::from_secs(3) {
                 let _ = killed.kill();
                 panic!("hold_external child failed to acquire retry lock");
@@ -6485,16 +6515,19 @@ mod tests {
         assert!(RetryLockGuard::acquire(&s.id, 3, paths::now()).is_some(), "new chain must take over after SIGKILL");
 
         // 5. Unkillable non-aca holder triggers STOP_RETRY_WAIT_MS timeout diag and returns Ok(())
+        let ready_block = paths::home().join("ready-block");
+        let _ = std::fs::remove_file(&ready_block);
         let mut blocker = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env("ACA_TEST_IDLE_RETRY", "hold_external")
             .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("ACA_TEST_READY_FILE", &ready_block)
             .env("HOME", paths::home())
             .env("ACA_HOME", paths::home())
             .spawn()
             .unwrap();
         let wait_locked = Instant::now();
-        while RetryLockGuard::acquire(&s.id, 3, paths::now()).is_some() {
+        while !ready_block.exists() {
             if wait_locked.elapsed() > Duration::from_secs(3) {
                 let _ = blocker.kill();
                 panic!("blocker child failed to acquire retry lock");
