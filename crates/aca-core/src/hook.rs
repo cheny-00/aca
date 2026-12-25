@@ -786,4 +786,76 @@ mod tests {
         // After /clear the new conversation has no name yet: it keeps the old one
         assert_eq!(name_for(&s("aca", false), &r("Fix login", "Fix login"), "").as_deref(), Some("Fix login"));
     }
+
+    #[test]
+    fn notify_fulltext_sandbox_report_excludes_cage_from_f10_snapshot() {
+        let name = "hook::tests::notify_fulltext_sandbox_report_excludes_cage_from_f10_snapshot";
+        if std::env::var_os("ACA_TEST_SANDBOX_F10").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-sb-f10-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_SANDBOX_F10", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        struct LongReplyStub(String);
+        impl Agent for LongReplyStub {
+            fn name(&self) -> &str { "claude" }
+            fn argv(&self, _: &config::Tool, _: &Session, _: &agent::How, _: &str) -> paths::Res<Vec<String>> { Ok(vec![]) }
+            fn resume(&self, _: &str, _: &Run) -> agent::How { agent::How::Fresh }
+            fn on_hook(&self, r: &mut Run, v: &Value, now: u64) -> Events { agent::lifecycle::apply(r, v, now) }
+            fn last_reply(&self, _: &Run) -> Option<String> { Some(self.0.clone()) }
+        }
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open().unwrap();
+        let parent = Session {
+            id: "sbpar".into(),
+            title: "parent".into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: ws.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let worker = Session {
+            id: "sbwrk".into(),
+            title: "worker".into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: ws.to_string_lossy().into_owned(),
+            parent: "sbpar".into(),
+            ..Default::default()
+        };
+        store.insert(&parent).unwrap();
+        store.insert(&worker).unwrap();
+        runtime::update(&worker.id, |r| {
+            r.status = "running".into();
+            r.notify = "all".into();
+        });
+        let cfg = config::load();
+        let long_reply = "C".repeat(8_500);
+        sandbox_report(&cfg, &worker, SourceGen::Legacy, &LongReplyStub(long_reply.clone()), "done", "", "");
+        assert!(!runtime::load(&worker.id).last.is_empty(), "sandbox_report must keep r.last compatibility");
+        let msgs = inbox::all(&parent.id).unwrap();
+        assert_eq!(msgs.len(), 1, "expected 1 turn.done notice, got {msgs:?}");
+        assert_eq!(msgs[0].what, "turn.done");
+        assert!(!paths::notice_dir(&parent.id).exists(), "cage sandbox_report must NOT create F10 snapshot");
+        assert!(
+            !msgs[0].text.contains("sha256:") && !msgs[0].text.contains("全文:\n") && !msgs[0].text.contains("Full reply:\n"),
+            "cage sandbox_report must NOT emit F10 fulltext: {}",
+            msgs[0].text
+        );
+    }
 }

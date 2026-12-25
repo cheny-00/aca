@@ -417,5 +417,22 @@ mod tests {
         let late_evs = hook(sid, a, &mut r3, &json!({"hook_event_name":"Stop","turn_id":"t3","last_assistant_message":long_b}), 9, 34);
         assert!(late_evs.is_empty());
         assert!(!crate::paths::notice_pending_file(sid).exists());
+
+        // New turn start clears any stale .pending-<sid>.json in both hook(UserPromptSubmit) and report(working).
+        crate::inbox::save_pending_notice(sid, 1, 31, "t3", &long_b);
+        assert!(crate::paths::notice_pending_file(sid).is_file());
+        let _ = hook(sid, a, &mut r3, &json!({"hook_event_name":"UserPromptSubmit","turn_id":"t4","prompt":"next"}), 9, 35);
+        assert!(!crate::paths::notice_pending_file(sid).exists(), "UserPromptSubmit must clear stale pending notice");
+
+        crate::inbox::save_pending_notice(sid, 1, 35, "t4", &long_b);
+        assert!(crate::paths::notice_pending_file(sid).is_file());
+        let mut r4 = Run {
+            run_gen: 1,
+            ps: Some(Program { pid: 10, codex_turn: Some(CodexTurn::Ready), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut p4_work = Program { pid: 10, state: "working".into(), at: 41, ..Default::default() };
+        let _ = report(sid, a, &mut r4, &mut p4_work);
+        assert!(!crate::paths::notice_pending_file(sid).exists(), "report(working) new turn must clear stale pending notice");
     }
 }

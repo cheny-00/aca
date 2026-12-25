@@ -17672,8 +17672,8 @@ fn idle_drain_single_lock_backoff_cleanup_and_release() {
     assert!(sb.until(|| typed.exists()));
     set_cc_mode(&s, "draft", &pane);
 
-    // Send 3 messages while draft blocks typing -> held behind single retry/<sid>.lock
-    for i in 1..=3 {
+    // Send 5 messages while draft blocks typing -> held behind single retry/<sid>.lock and <= 1 deliver process.
+    for i in 1..=5 {
         sb.aca(&["msg", &s, &format!("HOLD-{i}")]);
     }
     let retry_dir = sb.home.join("state/inbox/retry");
@@ -17684,55 +17684,90 @@ fn idle_drain_single_lock_backoff_cleanup_and_release() {
         .filter(|e| e.file_name().to_string_lossy().starts_with(&s))
         .collect();
     assert_eq!(locks.len(), 1, "must maintain at most 1 lock file per session: {locks:?}");
+    let deliver_procs = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+        .filter(|raw| {
+            let parts: Vec<&str> = raw.split(|b| *b == 0).filter_map(|p| std::str::from_utf8(p).ok()).collect();
+            parts.windows(3).any(|w| w[0] == "inbox" && w[1] == "deliver" && w[2] == s)
+                && parts.contains(&"--attempt")
+        })
+        .count();
+    assert!(deliver_procs <= 1, "expected <= 1 retry chain process for 5 held messages, got {deliver_procs}");
 
-    // Clearing the draft lets the single-locked retry chain drain all held messages automatically.
+    // Clearing the draft lets the single-locked retry chain drain all 5 held messages automatically.
     set_cc_mode(&s, "clean", &pane);
     assert!(
         sb.until(|| {
             let body = std::fs::read_to_string(&typed).unwrap_or_default();
-            body.contains("HOLD-1") && body.contains("HOLD-2") && body.contains("HOLD-3")
+            (1..=5).all(|i| body.contains(&format!("HOLD-{i}")))
         }),
-        "retry chain did not drain held messages after draft cleared"
+        "retry chain did not drain all 5 held messages after draft cleared"
     );
 
-    // Real external stop_retry_chain sends SIGTERM to an `aca inbox deliver` child and frees lock quickly.
-    let s2 = sb.aca(&["new", "claude", &proj, "-t", "stopper"]);
-    let s2_gen = sb.run_json(&s2)["run_gen"].as_u64().unwrap_or(0);
-    let mut holder = std::process::Command::new(env!("CARGO_BIN_EXE_aca"))
-        .args(["inbox", "deliver", &s2, "--after", "10", "--attempt", "1", "--expect-gen", &s2_gen.to_string()])
-        .env("ACA_HOME", &sb.home)
-        .env("HOME", &sb.home)
-        .env("ACA_TMUX_SOCKET", &sb.socket)
-        .env("ACA_LANG", "zh")
-        .spawn()
-        .unwrap();
-    let s2_lock = retry_dir.join(format!("{s2}.lock"));
-    assert!(
-        sb.until(|| {
-            std::fs::OpenOptions::new().read(true).write(true).open(&s2_lock).is_ok_and(|f| f.try_lock().is_err())
-        }),
-        "deliver child did not lock retry/<s2>.lock"
-    );
-    let stop_t = Instant::now();
-    sb.aca(&["stop", &s2]);
-    let status = loop {
-        if let Some(st) = holder.try_wait().unwrap() {
-            break st;
-        }
-        if stop_t.elapsed() > Duration::from_millis(1500) {
-            let _ = holder.kill();
-            panic!("aca stop did not terminate external retry holder within 1.5s");
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    let spawn_locked_holder = |sid: &str| {
+        let run_gen = sb.run_json(sid)["run_gen"].as_u64().unwrap_or(0);
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_aca"))
+            .args(["inbox", "deliver", sid, "--after", "20", "--attempt", "1", "--expect-gen", &run_gen.to_string()])
+            .env("ACA_HOME", &sb.home)
+            .env("HOME", &sb.home)
+            .env("ACA_TMUX_SOCKET", &sb.socket)
+            .env("ACA_LANG", "zh")
+            .spawn()
+            .unwrap();
+        let lock_path = retry_dir.join(format!("{sid}.lock"));
+        assert!(
+            sb.until(|| {
+                std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).is_ok_and(|f| f.try_lock().is_err())
+            }),
+            "deliver child did not lock retry/{sid}.lock"
+        );
+        (child, lock_path)
     };
-    assert!(!status.success(), "expected external holder terminated by SIGTERM, got {status:?}");
+    let assert_sigterm = |mut child: std::process::Child, label: &str| {
+        use std::os::unix::process::ExitStatusExt;
+        let t = Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if t.elapsed() > Duration::from_millis(1500) {
+                let _ = child.kill();
+                panic!("{label} did not terminate external retry holder within 1.5s");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(status.signal(), Some(15), "{label} must stop holder via SIGTERM, got {status:?}");
+    };
+
+    // 1. session.rs:1443 record_stop (`aca stop`) sends SIGTERM to external retry holder.
+    let s2 = sb.aca(&["new", "claude", &proj, "-t", "stopper"]);
+    let (h_stop, s2_lock) = spawn_locked_holder(&s2);
+    sb.aca(&["stop", &s2]);
+    assert_sigterm(h_stop, "aca stop");
     let f2 = std::fs::OpenOptions::new().read(true).write(true).open(&s2_lock).unwrap();
     assert!(f2.try_lock().is_ok(), "retry lock must be free after stop");
     drop(f2);
+
+    // 2. session.rs:1048 prepare_start (`aca start`) sends SIGTERM to external retry holder
+    //    (restore idle status on stopped session so holder stays asleep until prepare_start kills it).
+    let run_s2_path = sb.home.join(format!("state/run/{s2}.json"));
+    let mut run_s2: Value = serde_json::from_str(&std::fs::read_to_string(&run_s2_path).unwrap()).unwrap();
+    run_s2["status"] = serde_json::json!("idle");
+    run_s2["idle_stopped"] = serde_json::json!(0);
+    write(&run_s2_path, &run_s2.to_string());
+    let (h_start, _) = spawn_locked_holder(&s2);
+    sb.aca(&["start", &s2]);
+    assert_sigterm(h_start, "aca start (prepare_start)");
+
+    // 3. session.rs:2292 remove_resolved (`aca rm`) sends SIGTERM to external retry holder & removes lock.
+    let (h_rm, _) = spawn_locked_holder(&s2);
     sb.aca(&["rm", &s2]);
+    assert_sigterm(h_rm, "aca rm (remove_resolved)");
     assert!(!s2_lock.exists(), "rm must remove retry lock");
 
-    // Seed notice & pending artifacts and verify `aca release` cleans lock, notices, pending, and cap.
+    // 4. session.rs:2357 release (`aca release`) sends SIGTERM to external retry holder & removes lock/notices/pending/cap.
     let notice_dir = sb.home.join(format!("state/inbox/notices/{s}"));
     std::fs::create_dir_all(&notice_dir).unwrap();
     std::fs::write(notice_dir.join("snap.txt"), "snap").unwrap();
@@ -17740,11 +17775,120 @@ fn idle_drain_single_lock_backoff_cleanup_and_release() {
     let cap_dir = sb.home.join("state/peer-caps");
     std::fs::create_dir_all(&cap_dir).unwrap();
     std::fs::write(cap_dir.join(format!("{s}.cap")), "{}").unwrap();
+    let (h_rel, _) = spawn_locked_holder(&s);
     sb.aca(&["release", &s]);
+    assert_sigterm(h_rel, "aca release");
     assert!(!retry_dir.join(format!("{s}.lock")).exists(), "release must remove retry lock");
     assert!(!notice_dir.exists(), "release must remove notices dir");
     assert!(!sb.home.join(format!("state/inbox/notices/.pending-{s}.json")).exists(), "release must remove pending notice");
     assert!(!cap_dir.join(format!("{s}.cap")).exists(), "release must revoke cap");
+}
+
+#[test]
+fn idle_drain_and_notify_fulltext_work_under_symlinked_aca_home_and_state() {
+    let Some(sb) = Sandbox::new("symhome") else { return };
+    let base = sb.home.clone();
+    for (label, use_state_link) in [("sym-aca-home", false), ("sym-state-dir", true)] {
+        let real_home = base.join(format!("{label}-real"));
+        let sym_home = if use_state_link {
+            std::fs::create_dir_all(&real_home).unwrap();
+            let real_state = base.join(format!("{label}-real-state"));
+            std::fs::create_dir_all(&real_state).unwrap();
+            std::os::unix::fs::symlink(&real_state, real_home.join("state")).unwrap();
+            real_home.clone()
+        } else {
+            std::fs::create_dir_all(&real_home).unwrap();
+            let link = base.join(format!("{label}-link"));
+            std::os::unix::fs::symlink(&real_home, &link).unwrap();
+            link
+        };
+        std::fs::create_dir_all(sym_home.join("config")).unwrap();
+        let fake_cc = sym_home.join("fake_cc.sh");
+        write(
+            &fake_cc,
+            &format!(
+                "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
+                 mf='{h}/cc-mode-'\"$ACA_SESSION_ID\"\n  \
+                 while [ -d '{h}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
+                   if [ -f \"$mf\" ]; then\n      \
+                     m=$(cat \"$mf\"); rm -f \"$mf\"\n      \
+                     if [ \"$m\" = draft ]; then printf '\\033[2J\\033[H❯ UNSENT-DRAFT\\r\\n'; else printf '\\033[2J\\033[H❯ \\r\\n'; fi\n    \
+                   fi\n    sleep 0.02\n  done\n) &\nexec /bin/cat > '{h}/cc-typed-'\"$ACA_SESSION_ID\"\n",
+                h = sym_home.display()
+            ),
+        );
+        write(
+            &sym_home.join("config/config.toml"),
+            &format!("[tools.claude]\ncmd = [\"/bin/sh\", \"{}\"]\n", fake_cc.display()),
+        );
+        let proj = sym_home.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let sock = format!("{}-{label}", sb.socket);
+        let run = |args: &[&str], stdin_body: Option<&str>| {
+            let mut c = sb.command(env!("CARGO_BIN_EXE_aca"));
+            c.args(args).env("ACA_HOME", &sym_home).env("ACA_TMUX_SOCKET", &sock);
+            if let Some(body) = stdin_body {
+                let mut child = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+                use std::io::Write;
+                child.stdin.as_mut().unwrap().write_all(body.as_bytes()).unwrap();
+                child.wait_with_output().unwrap()
+            } else {
+                c.output().unwrap()
+            }
+        };
+        let aca = |args: &[&str]| {
+            let o = run(args, None);
+            assert!(o.status.success(), "{label} aca {args:?}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+
+        let parent = aca(&["new", "claude", proj.to_str().unwrap(), "-t", "p"]);
+        let worker = aca(&["new", "claude", proj.to_str().unwrap(), "-t", "w", "--parent", &parent, "--notify", "all"]);
+        let p_pane = aca(&["show", &parent, "--json"]);
+        let p_pane = serde_json::from_str::<Value>(&p_pane).unwrap()["pane"].as_str().unwrap().to_string();
+        let typed = sym_home.join(format!("cc-typed-{parent}"));
+        assert!(sb.until(|| typed.exists()));
+
+        // Verify F10 >9,000-char snapshot works under symlinked ACA_HOME / state.
+        let long_reply = "Z".repeat(9_200);
+        let hook_json = serde_json::json!({"hook_event_name":"Stop","session_id":"sym-c1","last_assistant_message":long_reply}).to_string();
+        let mut hc = sb.command(env!("CARGO_BIN_EXE_aca"));
+        hc.args(["hook", "claude"])
+            .env("ACA_HOME", &sym_home)
+            .env("ACA_TMUX_SOCKET", &sock)
+            .env("ACA_SESSION_ID", &worker)
+            .env("TMUX_PANE", "")
+            .stdin(std::process::Stdio::piped());
+        let mut hchild = hc.spawn().unwrap();
+        use std::io::Write;
+        hchild.stdin.as_mut().unwrap().write_all(hook_json.as_bytes()).unwrap();
+        assert!(hchild.wait().unwrap().success());
+        assert!(sb.until(|| {
+            let o = run(&["inbox", &parent, "--json"], None);
+            serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.as_array().cloned()).is_some_and(|a| !a.is_empty())
+        }));
+        let ib: Value = serde_json::from_slice(&run(&["inbox", &parent, "--json"], None).stdout).unwrap();
+        let mid = ib[0]["id"].as_str().unwrap();
+        let snap = sym_home.join(format!("state/inbox/notices/{parent}/{mid}.txt"));
+        assert!(snap.is_file(), "{label}: snapshot missing at {}", snap.display());
+        assert_eq!(std::fs::read_to_string(&snap).unwrap(), long_reply);
+
+        // Verify single-locked retry drain works under symlinked ACA_HOME / state.
+        write(&sym_home.join(format!("cc-mode-{parent}")), "draft");
+        assert!(sb.until(|| {
+            let out = std::process::Command::new("tmux").args(["-u", "-L", &sock, "capture-pane", "-p", "-t", &p_pane]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains("UNSENT-DRAFT")
+        }));
+        aca(&["msg", &parent, "SYM-HOLD-1"]);
+        assert!(sb.until(|| sym_home.join(format!("state/inbox/retry/{parent}.lock")).is_file()), "{label}: retry lock missing");
+        write(&sym_home.join(format!("cc-mode-{parent}")), "clean");
+        assert!(
+            sb.until(|| std::fs::read_to_string(&typed).unwrap_or_default().contains("SYM-HOLD-1")),
+            "{label}: retry chain failed to drain under symlink"
+        );
+        aca(&["rm", &worker, &parent]);
+        let _ = std::process::Command::new("tmux").args(["-u", "-L", &sock, "kill-server"]).output();
+    }
 }
 
 #[test]

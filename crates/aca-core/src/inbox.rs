@@ -1492,52 +1492,80 @@ pub(crate) fn self_holds_retry_lock(id: &str) -> bool {
     HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
 }
 
+enum RetryLockOutcome {
+    Acquired(RetryLockGuard),
+    AlreadyLocked,
+    Error,
+}
+
 struct RetryLockGuard {
     id: String,
     _file: std::fs::File,
 }
 
 impl RetryLockGuard {
+    #[cfg(test)]
     fn acquire(id: &str, run_gen: u64, started_at: u64) -> Option<Self> {
+        match Self::acquire_outcome(id, run_gen, started_at) {
+            RetryLockOutcome::Acquired(g) => Some(g),
+            RetryLockOutcome::AlreadyLocked | RetryLockOutcome::Error => None,
+        }
+    }
+
+    fn acquire_outcome(id: &str, run_gen: u64, started_at: u64) -> RetryLockOutcome {
         use std::io::Write;
         if runtime::check_id(id).is_err() {
-            return None;
+            return RetryLockOutcome::Error;
+        }
+        if ensure_safe_subdir(&paths::inbox_dir(), &["retry"]).is_err() {
+            return RetryLockOutcome::Error;
         }
         let path = paths::retry_lock_file(id);
-        let dir = path.parent()?;
-        ensure_safe_dir(dir).ok()?;
         if let Ok(meta) = std::fs::symlink_metadata(&path)
             && (meta.file_type().is_symlink() || !meta.file_type().is_file())
         {
-            return None;
+            return RetryLockOutcome::Error;
         }
         #[cfg(unix)]
         let mut f = {
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
+            match std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)
-                .ok()?
+            {
+                Ok(f) => f,
+                Err(_) => return RetryLockOutcome::Error,
+            }
         };
         #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path).ok()?;
-        if !f.metadata().ok()?.file_type().is_file() {
-            return None;
+        let mut f = match std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path) {
+            Ok(f) => f,
+            Err(_) => return RetryLockOutcome::Error,
+        };
+        match f.metadata() {
+            Ok(m) if m.file_type().is_file() => {}
+            _ => return RetryLockOutcome::Error,
         }
-        if f.try_lock().is_err() {
-            return None;
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return RetryLockOutcome::AlreadyLocked,
+            Err(std::fs::TryLockError::Error(_)) => return RetryLockOutcome::Error,
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let fd_meta = f.metadata().ok()?;
-            let cur_meta = std::fs::symlink_metadata(&path).ok()?;
+            let Ok(fd_meta) = f.metadata() else {
+                return RetryLockOutcome::Error;
+            };
+            let Ok(cur_meta) = std::fs::symlink_metadata(&path) else {
+                return RetryLockOutcome::Error;
+            };
             if !cur_meta.file_type().is_file() || cur_meta.dev() != fd_meta.dev() || cur_meta.ino() != fd_meta.ino() {
-                return None;
+                return RetryLockOutcome::Error;
             }
         }
         let info = RetryLockInfo { pid: std::process::id(), run_gen, started_at };
@@ -1549,7 +1577,7 @@ impl RetryLockGuard {
             let _ = f.flush();
         }
         HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
-        Some(Self { id: id.to_string(), _file: f })
+        RetryLockOutcome::Acquired(Self { id: id.to_string(), _file: f })
     }
 }
 
@@ -1690,14 +1718,21 @@ struct PendingNotice {
     text: String,
 }
 
-fn ensure_safe_dir(path: &std::path::Path) -> std::io::Result<()> {
-    let mut built = PathBuf::new();
-    for comp in path.components() {
-        built.push(comp.as_os_str());
-        if built.as_os_str().is_empty() || built == std::path::Path::new("/") {
-            continue;
+/// Ensures `root` exists as a directory (allowing symlinks on ancestor paths such as GNU Stow `HOME`,
+/// symlinked `ACA_HOME`, or macOS `/var -> /private/var`), then walks only `aca`-owned `rel_segments`
+/// below `root` refusing any symlink or non-directory component.
+fn ensure_safe_subdir(root: &std::path::Path, rel_segments: &[&str]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    if !std::fs::metadata(root)?.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "root path is not a directory"));
+    }
+    let mut cur = root.to_path_buf();
+    for seg in rel_segments {
+        if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains(['/', '\\']) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid relative segment"));
         }
-        match std::fs::symlink_metadata(&built) {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-directory"));
@@ -1707,35 +1742,36 @@ fn ensure_safe_dir(path: &std::path::Path) -> std::io::Result<()> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::DirBuilderExt;
-                    std::fs::DirBuilder::new().mode(0o700).create(&built)?;
+                    std::fs::DirBuilder::new().mode(0o700).create(&cur)?;
                 }
                 #[cfg(not(unix))]
                 {
-                    std::fs::create_dir(&built)?;
+                    std::fs::create_dir(&cur)?;
                 }
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(cur)
 }
 
 fn ensure_notice_parent_dir(parent_sid: &str) -> std::io::Result<PathBuf> {
     if runtime::check_id(parent_sid).is_err() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid parent session id"));
     }
-    let root = paths::inbox_dir().join("notices");
-    ensure_safe_dir(&root)?;
-    let dir = root.join(parent_sid);
-    ensure_safe_dir(&dir)?;
-    Ok(dir)
+    ensure_safe_subdir(&paths::inbox_dir(), &["notices", parent_sid])
 }
 
-fn write_private_nofollow(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_nofollow_in(
+    root: &std::path::Path,
+    rel_segments: &[&str],
+    file_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    let dir = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
-    ensure_safe_dir(dir)?;
-    if let Ok(meta) = std::fs::symlink_metadata(path)
+    let dir = ensure_safe_subdir(root, rel_segments)?;
+    let path = dir.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-regular target"));
@@ -1758,17 +1794,17 @@ fn write_private_nofollow(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
         return Err(e);
     }
     drop(f);
-    if let Ok(meta) = std::fs::symlink_metadata(path)
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
         let _ = std::fs::remove_file(&tmp);
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-regular target"));
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    Ok(())
+    Ok(path)
 }
 
 fn cap_notice_snapshot(text: &str) -> String {
@@ -1851,11 +1887,11 @@ fn rotate_notice_snapshots(parent_sid: &str, dir: &std::path::Path, keep_name: &
 fn write_notice_snapshot(parent_sid: &str, msg_id: &str, full_text: &str) -> Option<(PathBuf, String)> {
     use sha2::{Digest, Sha256};
     let dir = ensure_notice_parent_dir(parent_sid).ok()?;
-    let path = dir.join(format!("{msg_id}.txt"));
+    let file_name = format!("{msg_id}.txt");
     let body = cap_notice_snapshot(full_text);
-    write_private_nofollow(&path, body.as_bytes()).ok()?;
+    let path = write_private_nofollow_in(&paths::inbox_dir(), &["notices", parent_sid], &file_name, body.as_bytes()).ok()?;
     let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
-    rotate_notice_snapshots(parent_sid, &dir, &format!("{msg_id}.txt"));
+    rotate_notice_snapshots(parent_sid, &dir, &file_name);
     Some((path, sha256))
 }
 
@@ -1865,7 +1901,8 @@ pub(crate) fn save_pending_notice(sid: &str, run_gen: u64, turn: u64, prompt_id:
     }
     let payload = PendingNotice { run_gen, turn, prompt_id: prompt_id.to_string(), text: text.to_string() };
     let Ok(encoded) = serde_json::to_string(&payload) else { return };
-    let _ = write_private_nofollow(&paths::notice_pending_file(sid), encoded.as_bytes());
+    let file_name = format!(".pending-{sid}.json");
+    let _ = write_private_nofollow_in(&paths::inbox_dir(), &["notices"], &file_name, encoded.as_bytes());
 }
 
 pub(crate) fn take_pending_notice(sid: &str, run_gen: u64, turn: u64, prompt_id: &str) -> Option<String> {
@@ -2366,10 +2403,10 @@ pub(crate) fn deliver_soon(id: &str) {
 /// - it's compacting, or a compaction is on its way ([`crate::session::compaction_hold`]): its PostCompact delivers them
 ///   (`on_hook`); in case none comes, a look is set for the moment the hold runs out (30 minutes after the start at the most,
 ///   3 after it was set on its way)
-/// - its screen shows it compacting (a session with no hooks): looked at again every [`RETRY_SECS`] while it does
+/// - its screen shows it compacting (a session with no hooks): retried via the single-locked backoff chain (5s..60s, up to 30m) while it does
 /// - a compaction is left for after its turn ([`Run::compact_after`]) and it's still running or asking: its turn's end puts the
-///   compaction on its way. Not running any more on the screen: looked at again once after [`RETRY_SECS`], as the turn's end may
-///   be on its way; still the same then, it was interrupted (Esc reports nothing) and they go, its next turn's end compacts it
+///   compaction on its way. Not running any more on the screen: retried on the single-locked backoff chain (`retry=true` keeps the
+///   existing single-recheck escape once the screen looks idle); still the same then, it was interrupted (Esc reports nothing) and they go, its next turn's end compacts it
 fn held_for_compaction(
     cfg: &Config,
     s: &Session,
@@ -4227,11 +4264,14 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
     }
     // The message is in the inbox now: a failed attempt (a router's new shift that didn't come up, a paste tmux refused…)
     // doesn't undo that. Saying it failed would have the sender send it again and the inbox hold it twice; instead it's
-    // held, tried once more in a while, and otherwise waits for the receiver's own hooks like any held message
+    // held and retried on the single-locked backoff chain (5s..60s cap, up to 30m TTL) while waiting for the receiver's hooks
     let sent = deliver(store, cfg, &to.id, false).unwrap_or_else(|e| {
         schedule_hold_retry(&to.id, store.is_readonly());
         let e = clip(e.trim(), 300);
-        Sent::Held(tr!("无法送达({e}),{RETRY_SECS} 秒后重试一次", "couldn't deliver it ({e}); trying once more in {RETRY_SECS} seconds"))
+        Sent::Held(tr!(
+            "无法送达({e}),将在 5 秒起退避重试(最长 30 分钟)",
+            "couldn't deliver it ({e}); retrying with backoff from 5s (up to 30m)"
+        ))
     });
     let sent = match ledger(&to.id) {
         Ok(l) => taken_along(sent, stage(&l, &m)),
@@ -4517,6 +4557,14 @@ pub fn deliver_cmd(
     0
 }
 
+fn retry_chain_should_continue(res: &Res<Sent>, rescheduled: bool) -> bool {
+    match res {
+        Ok(Sent::Starting) | Ok(Sent::Unconfirmed) => false,
+        Ok(Sent::Held(_)) | Err(_) => true,
+        Ok(_) => rescheduled,
+    }
+}
+
 fn run_retry_chain(
     id: &str,
     after: u64,
@@ -4526,8 +4574,13 @@ fn run_retry_chain(
     started_at: u64,
 ) -> i32 {
     let target_gen = expect_gen.unwrap_or_else(|| runtime::load(id).run_gen);
-    let Some(_guard) = RetryLockGuard::acquire(id, target_gen, started_at) else {
-        return 0;
+    let _guard = match RetryLockGuard::acquire_outcome(id, target_gen, started_at) {
+        RetryLockOutcome::Acquired(g) => g,
+        RetryLockOutcome::AlreadyLocked => return 0,
+        RetryLockOutcome::Error => {
+            record_retry_diag(id, "retry_lock_error");
+            return 0;
+        }
     };
     let mut cur_attempt = attempt;
     let sleep_step_ok = |id: &str, target_gen: u64, started_at: u64| -> bool {
@@ -4573,11 +4626,8 @@ fn run_retry_chain(
             c.set(false);
             v
         });
-        match res {
-            Ok(Sent::Starting) | Ok(Sent::Unconfirmed) => return 0,
-            Ok(Sent::Held(_)) | Err(_) => {}
-            Ok(_) if rescheduled => {}
-            Ok(_) => return 0,
+        if !retry_chain_should_continue(&res, rescheduled) {
+            return 0;
         }
         if !crate::task::is_router(&store, &s)
             && !backend_blind_from_sandbox()
@@ -6482,11 +6532,11 @@ mod tests {
             if let Some(st) = child.try_wait().unwrap() {
                 break st;
             }
-            if bump_t.elapsed() > Duration::from_millis(1800) {
+            if bump_t.elapsed() > Duration::from_millis(1500) {
                 let _ = child.kill();
-                panic!("SIGTERM-ignoring retry chain did not exit within 1.8s after gen bump");
+                panic!("SIGTERM-ignoring retry chain did not exit within 1.5s after gen bump");
             }
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(25));
         };
         assert!(status.success());
 
@@ -6553,13 +6603,26 @@ mod tests {
         let ttl_diag = std::fs::read_to_string(diag_file(&s.id)).unwrap_or_default();
         assert!(ttl_diag.contains("retry_ttl_expired"), "expected retry_ttl_expired diag, got: {ttl_diag}");
 
-        // 7. Dead / missing live pane circuit breaker exits without entering next backoff round
+        // 7. Dead / missing live pane circuit breaker exits promptly (bounded via thread channel)
         let m_live = post(Msg { to: s.id.clone(), from: "you".into(), ..msg("", "msg", "no-pane") }).unwrap();
-        let t_dead = Instant::now();
-        assert_eq!(run_retry_chain(&s.id, 1, &[], 1, Some(3), paths::now()), 0);
-        assert!(t_dead.elapsed() < Duration::from_millis(2500), "dead/missing pane must exit promptly");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sid_dead = s.id.clone();
+        std::thread::spawn(move || {
+            let rc = run_retry_chain(&sid_dead, 1, &[], 1, Some(3), paths::now());
+            let _ = tx.send(rc);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(2500)).expect("dead/missing pane circuit breaker did not exit within 2.5s"),
+            0
+        );
 
-        // 8. Stage::Unconfirmed never auto-retries
+        // 8. Stage::Unconfirmed never auto-retries & pure transition guard refuses Starting/Unconfirmed even if rescheduled
+        assert!(!retry_chain_should_continue(&Ok(Sent::Starting), true));
+        assert!(!retry_chain_should_continue(&Ok(Sent::Unconfirmed), true));
+        assert!(retry_chain_should_continue(&Ok(Sent::Held("x".into())), false));
+        assert!(retry_chain_should_continue(&Err("err".into()), false));
+        assert!(retry_chain_should_continue(&Ok(Sent::Nothing), true));
+        assert!(!retry_chain_should_continue(&Ok(Sent::Nothing), false));
         let mut l = ledger(&s.id).unwrap();
         l.unconfirmed.push(m_live.id.clone());
         save(&s.id, &l).unwrap();
@@ -6569,11 +6632,58 @@ mod tests {
         assert!(t_unc.elapsed() < Duration::from_millis(1500));
         assert!(ledger(&s.id).unwrap().unconfirmed.contains(&m_live.id));
 
-        // 9. Directly verify deliver_cmd exits immediately on ended status without spinning
+        // 9. Router is exempt from dead-pane breaker yet still stops on TTL expiry and ended status
+        let rt_s = Session { id: "rtryrt".into(), title: "rt".into(), group: "g".into(), tool: "claude".into(), ..Default::default() };
+        store.insert(&rt_s).unwrap();
+        store.group_set_router("g", &rt_s.id).unwrap();
+        runtime::update(&rt_s.id, |r| {
+            r.run_gen = 1;
+            r.started = paths::now();
+            r.status = "idle".into();
+        });
+        assert_eq!(run_retry_chain(&rt_s.id, 1, &[], 1, Some(1), paths::now().saturating_sub(MAX_RETRY_TTL_SECS)), 0);
+        assert!(std::fs::read_to_string(diag_file(&rt_s.id)).unwrap_or_default().contains("retry_ttl_expired"));
+        runtime::update(&rt_s.id, |r| r.status = "ended".into());
+        assert_eq!(run_retry_chain(&rt_s.id, 10, &[], 1, Some(1), paths::now()), 0);
+        remove(&rt_s.id);
+
+        // 10. Directly verify deliver_cmd exits immediately on ended status without spinning
         runtime::update(&s.id, |r| r.status = "ended".into());
         let t_end = Instant::now();
         assert_eq!(deliver_cmd(&s.id, 10, 0, true, &[], 1, Some(3)), 0);
         assert!(t_end.elapsed() < Duration::from_millis(500), "ended session must exit retry loop immediately");
+
+        // 11. Ancestor symlinks (e.g. symlinked root/state like GNU Stow or macOS /var -> /private/var) are allowed;
+        //     symlinked aca-owned subdirs (`inbox/retry`) are rejected AND logged as retry_lock_error.
+        #[cfg(unix)]
+        {
+            let real_root = paths::home().join("real-inbox");
+            let sym_root = paths::home().join("sym-inbox");
+            std::fs::create_dir_all(&real_root).unwrap();
+            std::os::unix::fs::symlink(&real_root, &sym_root).unwrap();
+            let sub = ensure_safe_subdir(&sym_root, &["notices", "p1"]).unwrap();
+            assert!(sub.is_dir());
+            assert!(write_private_nofollow_in(&sym_root, &["notices", "p1"], "m1.txt", b"ok").is_ok());
+
+            let real_retry = paths::home().join("real-retry-escape");
+            std::fs::create_dir_all(&real_retry).unwrap();
+            let sym_s = Session { id: "rtrysym".into(), title: "sym".into(), group: "g".into(), tool: "claude".into(), ..Default::default() };
+            store.insert(&sym_s).unwrap();
+            runtime::update(&sym_s.id, |r| {
+                r.run_gen = 1;
+                r.status = "idle".into();
+            });
+            let retry_path = paths::inbox_dir().join("retry");
+            let _ = std::fs::remove_file(paths::retry_lock_file(&s.id));
+            let _ = std::fs::remove_dir(&retry_path);
+            std::os::unix::fs::symlink(&real_retry, &retry_path).unwrap();
+            assert!(matches!(RetryLockGuard::acquire_outcome(&sym_s.id, 1, paths::now()), RetryLockOutcome::Error));
+            assert_eq!(run_retry_chain(&sym_s.id, 1, &[], 1, Some(1), paths::now()), 0);
+            let sym_diag = std::fs::read_to_string(diag_file(&sym_s.id)).unwrap_or_default();
+            assert!(sym_diag.contains("retry_lock_error"), "expected retry_lock_error diag, got: {sym_diag}");
+            let _ = std::fs::remove_file(&retry_path);
+            remove(&sym_s.id);
+        }
 
         save_pending_notice(&s.id, 3, 1, "p", "hello");
         std::fs::create_dir_all(paths::notice_dir(&s.id)).unwrap();
