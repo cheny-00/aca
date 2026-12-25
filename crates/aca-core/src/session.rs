@@ -174,6 +174,7 @@ fn revoke_mount(id: &str) -> Res<()> {
         }
         Ok(identities)
     })?;
+    crate::peer::revoke_cap(id)?;
     for (run_gen, instance_token) in revoked {
         notify_mount_change(MountChange::SessionRevoked { session: id.into(), run_gen, instance_token });
     }

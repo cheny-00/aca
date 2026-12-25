@@ -65,6 +65,8 @@ pub const AGENTS: &[&str] = &["claude", "codex"];
 pub const SKILL_AGENTS: &[&str] = &["pi", "omp", "agy"];
 /// The agents that can take plugin MCP servers at launch (only the [`AGENTS`] ones accept plugin directories)
 pub const MCP_AGENTS: &[&str] = &["claude", "codex", "pi", "omp", "opencode"];
+/// The built-in agents supported by the optional `aca.peer` collaboration plugin
+pub const PEER_AGENTS: &[&str] = &["claude", "codex", "agy"];
 /// What `contexts` accepts: on a session, on a group, anywhere
 pub const CONTEXTS: &[&str] = &["session", "group", "global"];
 

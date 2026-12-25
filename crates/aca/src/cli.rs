@@ -381,13 +381,18 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         "run" => {
             let session = a.opt("--session")?;
             let what = a.next(Tr::new("插件.能力", "PLUGIN.ACTION"))?;
+            let is_peer = what == "aca.peer" || what.starts_with("aca.peer.");
+            if is_peer && !store.is_owner() {
+                return Err(t!("只有所有者可以调用 aca.peer", "only the owner can run aca.peer").into());
+            }
             // What's left are the arguments: name=value
             let mut given = vec![];
             while let Some(kv) = a.maybe() {
                 let (k, v) = kv.split_once('=').ok_or_else(|| tr!("参数应写为 名称=值:{kv}", "arguments are NAME=VALUE: {kv}"))?;
                 given.push((k.to_string(), v.to_string()));
             }
-            return plugin::invoke(&what, &context(store, session, "cli")?, &given);
+            let ctx = if is_peer { Context { source: "cli".into(), ..Default::default() } } else { context(store, session, "cli")? };
+            return plugin::invoke(&what, &ctx, &given);
         }
         "timer" | "timers" => {
             let what = Tr::new("插件.能力", "PLUGIN.COMMAND");
@@ -576,7 +581,12 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             let session = a.opt("--session")?;
             let raw = json_out;
             let what = a.next(Tr::new("插件.视图", "PLUGIN.VIEW"))?;
-            let (ok, out) = plugin::capture(&what, &context(store, session, "cli")?, &[])?;
+            let is_peer = what == "aca.peer" || what.starts_with("aca.peer.");
+            if is_peer && !store.is_owner() {
+                return Err(t!("只有所有者可以查看 aca.peer 视图", "only the owner can view aca.peer").into());
+            }
+            let ctx = if is_peer { Context { source: "cli".into(), ..Default::default() } } else { context(store, session, "cli")? };
+            let (ok, out) = plugin::capture(&what, &ctx, &[])?;
             // A list view prints one row per line (for the raw JSON add --json)
             let rows = plugin::menu().into_iter().any(|i| i.qualified() == what && i.rows);
             match plugin::ViewRows::parse(&out) {
@@ -584,6 +594,161 @@ fn plugin_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
                 _ => print!("{out}"),
             }
             return Ok(if ok { 0 } else { 1 });
+        }
+        "peer" => {
+            if !store.is_owner() {
+                return Err(t!("只有所有者可以管理对等配对", "only the owner can manage peer bindings").into());
+            }
+            let sub = a.maybe().unwrap_or_else(|| "list".into());
+            match sub.as_str() {
+                "bind" => {
+                    let max_opt = a.opt("--max-rounds")?;
+                    let a_key = a.next(ID)?;
+                    let b_key = a.next(ID)?;
+                    let reg = plugin::read_registry_ro()?;
+                    let entry = reg
+                        .iter()
+                        .find(|e| e.id == "aca.peer" && e.enabled)
+                        .ok_or_else(|| t!("aca.peer 未安装或未启用(aca plugin install aca.peer)", "aca.peer is not installed or enabled (aca plugin install aca.peer)"))?;
+                    let exe_dir = paths::self_path()
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                        .ok_or_else(|| t!("无法定位 aca 所在目录", "cannot locate aca executable directory"))?;
+                    let peer_bin = exe_dir.join("aca-peer");
+                    aca_core::peer::check_peer_bin_version(&peer_bin)?;
+                    let max_rounds = match max_opt {
+                        Some(raw) => raw
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|n| *n >= 1)
+                            .ok_or_else(|| t!("--max-rounds 必须是正整数", "--max-rounds must be a positive integer"))?,
+                        None => plugin::read_manifest(Path::new(&entry.path))
+                            .ok()
+                            .and_then(|(m, _)| {
+                                plugin::decl::settings("aca.peer", &m)
+                                    .get("max_rounds")
+                                    .and_then(|v| v.as_integer())
+                                    .filter(|n| *n >= 1)
+                                    .map(|n| n as u32)
+                            })
+                            .unwrap_or(3),
+                    };
+                    let sa = store.get(&a_key)?;
+                    let sb = store.get(&b_key)?;
+                    let binding = store.bind_pair(&sa.id, &sb.id, max_rounds)?;
+                    if json_out {
+                        println!("{}", serde_json::to_string(&binding).unwrap_or_default());
+                    } else {
+                        println!(
+                            "{}",
+                            tr!(
+                                "已绑定 {} ↔ {}(max_rounds={})",
+                                "bound {} ↔ {} (max_rounds={})",
+                                binding.session_a,
+                                binding.session_b,
+                                binding.max_rounds
+                            )
+                        );
+                        for s in [&sa, &sb] {
+                            let mounted = runtime::load_mount_record(&s.id)
+                                .ok()
+                                .flatten()
+                                .and_then(|m| m.committed)
+                                .is_some_and(|c| c.receipt.plugins.iter().any(|p| p == "aca.peer"));
+                            let running = backend::find(&s.id).is_some_and(|p| !p.dead);
+                            if running && !mounted {
+                                println!(
+                                    "{}",
+                                    tr!(
+                                        "提示:会话 {} 运行中但未挂载 aca.peer,请重启一次以挂载",
+                                        "note: session {} is running without aca.peer mounted; restart it once to mount",
+                                        s.id
+                                    )
+                                );
+                            }
+                        }
+                    }
+                    return Ok(0);
+                }
+                "reset" => {
+                    let key = a.next(ID)?;
+                    let sid = store.get(&key).map(|s| s.id).unwrap_or(key);
+                    match store.unbind_pair(&sid)? {
+                        Some(b) => {
+                            aca_core::peer::reset_pair_state(&b.session_a, &b.session_b)?;
+                            if json_out {
+                                println!("{}", serde_json::to_string(&b).unwrap_or_default());
+                            } else {
+                                println!(
+                                    "{}",
+                                    tr!("已解除配对 {} ↔ {}", "unbound {} ↔ {}", b.session_a, b.session_b)
+                                );
+                            }
+                        }
+                        None => {
+                            if json_out {
+                                println!("null");
+                            } else {
+                                println!("{}", tr!("{sid} 当前没有配对", "{sid} has no pair binding"));
+                            }
+                        }
+                    }
+                    return Ok(0);
+                }
+                "list" => {
+                    let rows_mode = a.flag("--rows");
+                    let pairs = store.list_pairs()?;
+                    if rows_mode {
+                        let rows: Vec<plugin::ViewRow> = pairs
+                            .iter()
+                            .map(|b| {
+                                let mut fields = std::collections::BTreeMap::new();
+                                fields.insert("session".into(), b.session_a.clone());
+                                fields.insert("other".into(), b.session_b.clone());
+                                plugin::ViewRow {
+                                    id: format!("{}-{}", b.session_a, b.session_b),
+                                    mark: "↔".into(),
+                                    tone: "ok".into(),
+                                    text: format!("{} ↔ {}", b.session_a, b.session_b),
+                                    right: format!("max {}", b.max_rounds),
+                                    detail: vec![tr!(
+                                        "配对 {} ↔ {} · 最大轮次 {}",
+                                        "pair {} ↔ {} · max rounds {}",
+                                        b.session_a,
+                                        b.session_b,
+                                        b.max_rounds
+                                    )],
+                                    fields,
+                                }
+                            })
+                            .collect();
+                        let view = plugin::ViewRows {
+                            head: if pairs.is_empty() {
+                                String::new()
+                            } else {
+                                tr!("{} 对绑定会话", "{} paired sessions", pairs.len())
+                            },
+                            warn: String::new(),
+                            empty: t!("暂无配对会话(使用 aca plugin peer bind <A> <B> 绑定)", "no paired sessions (use aca plugin peer bind <A> <B>)").into(),
+                            fields: std::collections::BTreeMap::new(),
+                            rows,
+                        };
+                        println!("{}", serde_json::to_string(&view).unwrap_or_default());
+                    } else if json_out {
+                        println!("{}", serde_json::to_string(&pairs).unwrap_or_default());
+                    } else if pairs.is_empty() {
+                        println!("{}", t!("暂无配对会话", "no paired sessions"));
+                    } else {
+                        for b in &pairs {
+                            println!("{} ↔ {}  max_rounds={}", b.session_a, b.session_b, b.max_rounds);
+                        }
+                    }
+                    return Ok(0);
+                }
+                other => {
+                    SHORT.store(true, Ordering::Relaxed);
+                    return Err(tr!("aca plugin peer 没有子命令 {other}", "aca plugin peer has no {other}"));
+                }
+            }
         }
         "gateway" => match a.maybe().as_deref().unwrap_or("status") {
             "status" => {

@@ -63,6 +63,7 @@ pub const ALL: &[Bundled] = &[
         ],
     },
     Bundled { id: "aca.gateway", dir: "gateway", files: &[file!("gateway", "aca-plugin.toml")] },
+    Bundled { id: "aca.peer", dir: "peer", files: &[file!("peer", "aca-plugin.toml"), file!("peer", "peer.sh")] },
     Bundled { id: "aca.remote", dir: "remote", files: &[file!("remote", "aca-plugin.toml"), file!("remote", "remote.sh")] },
     Bundled { id: "aca.bark", dir: "bark", files: &[file!("bark", "aca-plugin.toml"), file!("bark", "push.sh")] },
     Bundled {

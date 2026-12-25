@@ -3765,6 +3765,9 @@ pub fn take_cmd() -> i32 {
     if std::env::var_os("CLAUDE_JOB_DIR").is_some() {
         return 0;
     }
+    if matches!(runtime::SourceGen::from_env_for(&id), runtime::SourceGen::Invalid) {
+        return 0;
+    }
     let mut stderr = std::io::stderr();
     match take_bell_to_writer(&id, &mut stderr) {
         Ok(true) => 2,
@@ -3831,6 +3834,7 @@ fn take_bell_to_writer<W: std::io::Write>(id: &str, writer: &mut W) -> Res<bool>
     for attempt in 0..2 {
         let cur_r = run_lock.load();
         if !cur_r.current_shift()
+            || !runtime::SourceGen::from_env_for(id).matches(cur_r.run_gen)
             || cur_r.opening_mail.is_some()
             || crate::session::compaction_hold(&cur_r, paths::now()).is_some()
         {
@@ -3940,7 +3944,8 @@ pub fn watch_cmd() -> i32 {
         .and_then(|v| v["hook_event_name"].as_str().map(str::to_string))
         .filter(|e| e == "CwdChanged")
         .unwrap_or_else(|| "SessionStart".into());
-    if !runtime::load(&id).current_shift() {
+    let cur_r = runtime::load(&id);
+    if !cur_r.current_shift() || !runtime::SourceGen::from_env_for(&id).matches(cur_r.run_gen) {
         return 0;
     }
     let b = bell(&id);
@@ -4136,6 +4141,10 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             }
             eligible_with(store, &me, Target::Agy(&pane, now_conv, r.type_first_conv))?
         } else {
+            let r = runtime::load(&me.id);
+            if r.run_gen != before.run_gen || !runtime::SourceGen::from_env_for(&me.id).matches(r.run_gen) {
+                return Ok(out);
+            }
             eligible_with(store, &me, Target::Local)?
         };
         let mut matched: Vec<Msg> = vec![];
@@ -5320,5 +5329,19 @@ mod tests {
         assert_eq!(taken_along(Sent::Unconfirmed, Stage::Pending), behind);
         assert_eq!(taken_along(Sent::Typed, Stage::Unconfirmed), Sent::Typed);
         assert_eq!(taken_along(Sent::Bell, Stage::Pending), Sent::Bell);
+    }
+
+    #[test]
+    fn run_gen_source_gen_rejects_stale_and_invalid_and_keeps_legacy() {
+        use runtime::SourceGen;
+        assert!(SourceGen::Legacy.matches(2));
+        assert!(SourceGen::Gen(2).matches(2));
+        assert!(!SourceGen::Gen(1).matches(2));
+        assert!(!SourceGen::Invalid.matches(2));
+        assert_eq!(SourceGen::parse(None), SourceGen::Legacy);
+        assert_eq!(SourceGen::parse(Some("")), SourceGen::Legacy);
+        assert_eq!(SourceGen::parse(Some("0")), SourceGen::Invalid);
+        assert_eq!(SourceGen::parse(Some("abc")), SourceGen::Invalid);
+        assert_eq!(SourceGen::parse(Some("2")), SourceGen::Gen(2));
     }
 }

@@ -50,6 +50,10 @@ pub fn state_dir() -> PathBuf {
     root("state", ".local/state")
 }
 
+pub fn cache_dir() -> PathBuf {
+    root("cache", ".cache")
+}
+
 pub fn db() -> PathBuf {
     data_dir().join("aca.db")
 }
@@ -66,6 +70,38 @@ pub fn events_log() -> PathBuf {
 /// Inbox: `inbox/<id>.jsonl` (messages), `.state` (which ones were delivered), `.bell` (the doorbell)
 pub fn inbox_dir() -> PathBuf {
     state_dir().join("inbox")
+}
+
+pub fn peer_dir() -> PathBuf {
+    state_dir().join("peer")
+}
+
+pub fn peer_db() -> PathBuf {
+    peer_dir().join("peer.db")
+}
+
+pub fn peer_caps_dir() -> PathBuf {
+    state_dir().join("peer-caps")
+}
+
+pub fn peer_cap_file(id: &str) -> PathBuf {
+    peer_caps_dir().join(format!("{id}.cap"))
+}
+
+pub fn peer_agy_cache_dir() -> PathBuf {
+    cache_dir().join("peer-agy")
+}
+
+pub fn notice_dir(parent_sid: &str) -> PathBuf {
+    inbox_dir().join("notices").join(parent_sid)
+}
+
+pub fn notice_pending_file(sid: &str) -> PathBuf {
+    inbox_dir().join("notices").join(format!(".pending-{sid}.json"))
+}
+
+pub fn retry_lock_file(sid: &str) -> PathBuf {
+    inbox_dir().join("retry").join(format!("{sid}.lock"))
 }
 
 /// Paths in the configuration may contain ~
@@ -325,5 +361,16 @@ mod tests {
         assert_eq!(stable_exe(&local), local);
         assert_eq!(stable_exe(Path::new("/x/Cellar/aca")), Path::new("/x/Cellar/aca"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn peer_and_notice_helpers_stay_under_expected_roots() {
+        assert_eq!(peer_dir(), state_dir().join("peer"));
+        assert_eq!(peer_db(), state_dir().join("peer/peer.db"));
+        assert_eq!(peer_cap_file("s1"), state_dir().join("peer-caps/s1.cap"));
+        assert_eq!(peer_agy_cache_dir(), cache_dir().join("peer-agy"));
+        assert_eq!(notice_dir("p1"), state_dir().join("inbox/notices/p1"));
+        assert_eq!(notice_pending_file("s1"), state_dir().join("inbox/notices/.pending-s1.json"));
+        assert_eq!(retry_lock_file("s1"), state_dir().join("inbox/retry/s1.lock"));
     }
 }
