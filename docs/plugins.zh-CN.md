@@ -587,6 +587,7 @@ plugins.toml 里只写一个 `[plugins."aca.core"]` 表头(不写 source),换台
 | `aca.router` | 项目 router 有 12 个分发工具,总台另有 `groups`。其中 `compact` 对停着的会话先启动它、接着原来的对话;正在压缩或马上要压缩的会话,发给它的话等压完再送。插件也提供 Claude 的角色文件。关闭插件后 router 无法启动,用 `aca plugin enable aca.router` 可重新启用。 |
 | `aca.core` | 把 aca 的核心能力作为工具提供给 agent(Claude、Codex 都支持):`sessions` 查看会话、`dispatch` 派出 worker(挂在调用者下面,可以带 worktree 分支)、`message` 发送消息、`wait` 等待(每次最多 240 秒)、`answer` 代为回答、`interrupt` 中止、`wakeup` 过会儿叫醒自己(定时消息发给自己,`aca msg --in`)。代为回答、中止的对象只能是调用者自己派出的会话。Codex 另外带一个 `wakeup` skill:要等好几分钟的活不在这一轮里干等,结束这一轮,让 aca 过会儿叫醒它回来看 |
 | `aca.gateway` | MCP gateway,见下一节 |
+| `aca.peer` | 可选的零控制面对等协作插件(支持 `claude`、`codex`、`agy`),见[对等协作](#对等协作acapeer) |
 | `aca.remote` | 远端任务,全部实现在插件脚本里(sh + jq + curl + ssh):把长任务派到别的机器上后台运行,结束时结果作为一条消息放进派出它的会话的收件箱。列表的 `?` 里 `r` 派出、`t` 列表(⏎ 复制查看日志的命令、`x` 撤销、`r` 立即获取)、「测试 server」;agent 有 `run`、`list` 两个工具。回调先发到一台始终在线的 server 上([jobhook](https://github.com/cheny-00/jobhook)),设置:`url`、`token`。有等待中的任务时才开启每 5 分钟拉取一次的定时任务 |
 | `aca.tailnet` | tailnet 挂载,全部实现在插件脚本里(sh + jq,需要 `jq`):列表的 `?` 里 `m` 是列表,每条 `tailscale serve` 一行(显示目标端口是否在监听),⏎ 复制地址、`x` 撤销(并写出如何加回去)、`a` 把本机端口挂载出去、`p` 开启 / 关闭发布(需安装 tpub)。agent 可以列出;挂端口是 `agent?`,需你明确允许(`aca plugin allow aca.tailnet add`) |
 | `aca.bark` | 一轮结束、等待你确认、出错时通过 Bark 推送到手机(有人正连着那个会话时不推送)。设置:`url`(推送地址)、`workers`(派出去的 worker 也推送)、`group`;发送一条测试推送:`aca plugin run aca.bark.test` |
@@ -690,6 +691,41 @@ aca skill sync
 用 `aca mcp bind <名字> <分组>` 或 `unbind` 改分组绑定。SQLite v8 把它和 skill 绑定存在 `groups.mounts`。
 首次打开时自动在事务中升级,同时添加 `v1_forbidden` 防止旧连接绕过身份检查、`group_restores` 记录分组恢复操作。
 升级中断可重新打开 aca,无需删除旧表或修改项目里的 `.mcp.json`。
+
+## 对等协作(`aca.peer`)
+
+[`aca.peer`](../plugins/peer) **默认不安装**。普通会话以及未支持的 agent(`pi`、`omp`、`opencode` 和外部客户端)
+零额外工具、零 token 开销,也不会得到 `.cap` 令牌或 `state/peer` 写权限。
+
+```sh
+aca plugin install aca.peer
+aca plugin peer bind <会话A> <会话B> [--max-rounds N]
+aca plugin peer list [--rows | --json]
+aca plugin peer reset <会话>
+```
+
+- **仅所有者可调用宿主命令。** `aca plugin peer bind|reset|list` 与 `aca plugin run/view aca.peer.*` 会核验
+  `store.is_owner()`,拒绝带 `ACA_SESSION_ID` 的非拥有者会话调用。界面里按 `p` 打开 `pairs` 视图,按 `x` 确认解绑
+  (所有者菜单在高亮会话行时也可正常操作)。
+- **先建后绑免重启。** 插件启用后启动的 `claude`、`codex`、`agy` 会话会预先挂载同级 `aca-peer`。未绑定前调用返回
+  `NOT_PAIRED`;执行 `bind` 后即可立即完成四窄动词(`submit`、`read`、`ack`、`reply`),无需重启两端会话。
+- **`plugins.toml` 范围与轮次设置。** 通过 `agents` 过滤允许挂载的 agent,并通过 `settings.max_rounds` 设定默认最大往返轮次(默认 `3`):
+
+  ```toml
+  [plugins."aca.peer"]
+  agents = ["claude", "codex", "agy"]
+  settings = { max_rounds = 3 }
+  ```
+
+  停用插件或将运行中会话的 agent 移出 `agents` 后,对等调用立即返回 `PLUGIN_DISABLED` 并标为陈旧;`list` 与 `reset`
+  在停用状态下仍可用。
+- **独立零控制面程序与缺档降级。** 独立的 `aca-peer` 仅提供 `submit`、`read`、`ack`、`reply` 与 `mcp`(控制面或未知子命令退出码
+  `2` 并输出 `UNKNOWN_COMMAND`)。若 `aca` 同级缺少 `aca-peer`,不影响主程序和普通会话启动(记录 `aca.peer:missing-bin`,
+  补齐后才标为陈旧);`aca` 与 `aca-peer` 或 `.cap` 版本不符时返回 `VERSION_MISMATCH`。
+- **零全域配置污染。** 挂载与权限规则仅经当次启动命令行临时参数注入(Claude 用与 `aca.gateway` 共存的 `--mcp-config` 与
+  `--settings`,agy 用 `--add-dir <ACA_HOME>/cache/peer-agy` 与 `--settings`,Codex 用临时 `-c` `writable_roots`),绝不修改
+  `~/.claude*`、`~/.codex*`、`~/.gemini*` 或工作区配置。`aca plugin remove` 与 `unlink` 会安全清理
+  `<ACA_HOME>/cache/peer-agy/`。
 
 ## plugins.toml:要用哪些插件
 

@@ -4,8 +4,11 @@ English | [简体中文](install.zh-CN.md)
 
 How to install aca, upgrade it and remove it, and what each optional tool adds.
 
-aca is a single program, `aca`. There are three ways to get it. All three put it at `~/.local/bin/aca`
-(change that with `--prefix`) and install nothing else.
+aca ships two programs: `aca` and the optional zero-control-plane helper `aca-peer`. There are three ways to
+get them. All three put both binaries at `~/.local/bin/` (change that with `--prefix`) and install nothing
+else. `aca-peer` is only required when the optional `aca.peer` plugin is enabled; if it is missing next to
+`aca`, `aca` and ordinary sessions still start normally (`aca.peer:missing-bin`) and are not marked stale
+until `aca-peer` is placed beside `aca`.
 
 | Way | When | It needs |
 |---|---|---|
@@ -42,7 +45,7 @@ Tools such as git, fzf and jq are optional: each one switches on one feature. Se
 curl -fsSL https://raw.githubusercontent.com/cheny-00/aca/main/install.sh | sh
 ```
 
-This downloads one prebuilt file and puts it at `~/.local/bin/aca`. That is all it does:
+This downloads one prebuilt archive and puts `aca` and `aca-peer` at `~/.local/bin/`. That is all it does:
 
 - It installs **nothing else**: not tmux, not Rust, not fzf, yazi, lazygit or any other tool. If something
   aca needs is missing, the script tells you and leaves the installing to you.
@@ -83,25 +86,25 @@ checksum file next to it:
    curl -fLO https://github.com/cheny-00/aca/releases/latest/download/$f.sha256
    ```
 
-2. Check it and unpack it. The archive holds one file, `aca`.
+2. Check it and unpack it. The archive holds two files, `aca` and `aca-peer`.
 
    ```sh
    shasum -a 256 -c $f.sha256              # on Linux: sha256sum -c $f.sha256
    tar -xzf $f
    ```
 
-3. Put it on your `PATH`:
+3. Put both on your `PATH` (in the same directory so `aca` finds its sibling `aca-peer`):
 
    ```sh
-   mkdir -p ~/.local/bin && mv aca ~/.local/bin/
+   mkdir -p ~/.local/bin && mv aca aca-peer ~/.local/bin/
    ```
 
-4. **Only on a Mac, and only if a browser downloaded it:** remove the mark the browser put on it.
+4. **Only on a Mac, and only if a browser downloaded it:** remove the mark the browser put on them.
    aca is not signed with an Apple developer ID, so macOS refuses to run a browser download until you do.
    Files fetched with curl do not get this mark.
 
    ```sh
-   xattr -d com.apple.quarantine ~/.local/bin/aca
+   xattr -d com.apple.quarantine ~/.local/bin/aca ~/.local/bin/aca-peer
    ```
 
 Then go on with the [Quick start](../README.md#quick-start).
@@ -125,8 +128,8 @@ git clone https://github.com/cheny-00/aca && cd aca
 ./install.sh
 ```
 
-`./install.sh` builds a release binary (the first build takes a few minutes) and installs it at
-`~/.local/bin/aca`, just like the download: the same options work (`--prefix`, `--statusline`, `--no-setup`),
+`./install.sh` builds release binaries (the first build takes a few minutes) and installs `aca` and `aca-peer`
+at `~/.local/bin/`, just like the download: the same options work (`--prefix`, `--statusline`, `--no-setup`),
 and it installs nothing else. The first time, run in a terminal, it opens `aca setup` at the end; Esc skips it.
 
 To build a release instead of the latest code, check out its tag first (for example `git checkout v0.1.0`).
@@ -192,7 +195,7 @@ launchd entry for a plugin timer you switch on.
 aca setup --statusline off     # only if you connected Claude's status bar: puts your own back
 aca tmux uninstall             # only if you ran aca tmux install
 aca plugin timer               # lists plugin timers; switch off any that are on: aca plugin timer off <plugin.command>
-rm ~/.local/bin/aca
+rm ~/.local/bin/aca ~/.local/bin/aca-peer
 rm -rf ~/.config/aca ~/.local/share/aca ~/.local/state/aca ~/.cache/aca
 ```
 

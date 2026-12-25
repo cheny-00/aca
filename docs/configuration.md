@@ -181,11 +181,17 @@ session has an unknown mount record, restart it to rebuild the record before the
   and check the link again. Until then, only MCP servers can be attached there.
 - **Codex sandbox writable roots and tmux socket boundary.** On non-bare Codex launches, aca preserves
   the user's existing `sandbox_workspace_write.writable_roots` and adds `<ACA_HOME>/state/inbox` while
-  filtering out sensitive directories (`CODEX_HOME`, `data/`, `cache/`, `state/hooks`, `state/run`).
-  When `TMUX_TMPDIR` is set to an existing directory, aca passes `TMUX_TMPDIR` into the sandbox and
-  includes it in `writable_roots` so sandboxed processes can reach the host tmux socket and ask the host
-  to run delivery commands; mounted plugin `.mcp.json` copies keep the 8 `ACA_*` keys in `MCP_ENV` and
-  omit `TMUX_TMPDIR`.
+  filtering out sensitive directories (`CODEX_HOME`, `data/`, `cache/`, `state/hooks`, `state/run`,
+  `state/peer-caps`). `<ACA_HOME>/state/peer` is added only when the optional `aca.peer` plugin is enabled
+  for that session. All injections use temporary per-launch `-c` flags and never modify `~/.codex*` or
+  project config files. When `TMUX_TMPDIR` is set to an existing directory, aca passes `TMUX_TMPDIR` into
+  the sandbox and includes it in `writable_roots` so sandboxed processes can reach the host tmux socket and
+  ask the host to run delivery commands; mounted plugin `.mcp.json` copies keep the 8 `ACA_*` keys in
+  `MCP_ENV` and omit `TMUX_TMPDIR`.
+- **Peer collaboration state (SQLite v8 compatible).** Installing `aca.peer` adds `pair_bindings` on demand
+  inside `aca.db` without bumping schema v8 (no unused `session_caps` table). Pair scope and default round
+  limits (`[plugins."aca.peer"]` `agents` and `settings.max_rounds`) live in `plugins.toml`. See
+  [Peer collaboration](plugins.md#peer-collaboration-acapeer).
 - **Antigravity (agy).** The global bridge is off by default. `aca setup --agy-skills on` adds an
   `inherits` entry to `~/.gemini/config/skills.json` pointing to `<data_dir>/agy-skills.json`. All agy
   projects see the index. Only global skills allowing agy without an account restriction and explicitly
