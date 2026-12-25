@@ -271,6 +271,7 @@ mod tests {
 
     #[test]
     fn peer_adapter_missing_bin_stale_symmetry() {
+        let _g = super::super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("aca-peer-stale-{}", paths::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let fake_bin = dir.join("aca-peer");
@@ -341,6 +342,8 @@ mod tests {
 
     #[test]
     fn peer_adapter_three_clients_enabled_vs_disabled() {
+        let _g = super::super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _kept = super::super::test_home();
         let dir = std::env::temp_dir().join(format!("aca-peer-clients-{}", paths::uuid4()));
         let home = dir.join("home");
         let codex_home = dir.join("codex-home");
@@ -413,6 +416,7 @@ mod tests {
         assert!(!roots_on.iter().any(|r| r.ends_with("/state/peer-caps")));
         assert!(!roots_on.iter().any(|r| r.ends_with("/data")));
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&_kept);
     }
 
     #[test]

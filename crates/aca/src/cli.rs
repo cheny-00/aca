@@ -3778,4 +3778,81 @@ mod tests {
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_session));
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_from));
     }
+
+    #[test]
+    fn peer_cli_and_plugin_commands_reject_non_owner_sessions() {
+        crate::isolated(|st| {
+            for id in ["caller", "peer_a", "peer_b"] {
+                st.insert(&aca_core::store::Session {
+                    id: id.into(),
+                    title: id.into(),
+                    group: "team".into(),
+                    tool: "shell".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let _ = std::fs::remove_file(paths::config_dir().join("plugins.json"));
+            plugin::install("aca.peer", None).unwrap();
+
+            assert_eq!(plugin_cmd(&st, args("peer list"), false), Ok(0));
+            let restricted = st.scoped_to_session("caller").unwrap();
+            for cmd in [
+                "run aca.peer.list",
+                "view aca.peer.pairs",
+                "peer list",
+                "peer bind peer_a peer_b",
+                "peer reset peer_a",
+            ] {
+                let err = plugin_cmd(&restricted, args(cmd), false).unwrap_err();
+                assert!(err.contains("only the owner") || err.contains("只有所有者"), "{cmd}: {err}");
+            }
+        });
+    }
+
+    #[test]
+    fn peer_sh_only_clears_session_env_for_menu_invocations() {
+        let dir = std::env::temp_dir().join(format!("aca-peersh-{}", paths::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_aca = dir.join("fake-aca");
+        std::fs::write(
+            &fake_aca,
+            "#!/bin/sh\nprintf 'SID=%s|GEN=%s|SHIFT=%s|ARGS=%s\\n' \"${ACA_SESSION_ID:-}\" \"${ACA_RUN_GEN:-}\" \"${ACA_ROUTER_SHIFT:-}\" \"$*\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_aca, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/peer/peer.sh");
+
+        let agent_out = std::process::Command::new("/bin/sh")
+            .arg(&script)
+            .arg("list")
+            .env("ACA_BIN", &fake_aca)
+            .env("ACA_INVOKED_BY", "agent")
+            .env("ACA_SESSION_ID", "s1")
+            .env("ACA_RUN_GEN", "2")
+            .env("ACA_ROUTER_SHIFT", "sh1")
+            .output()
+            .unwrap();
+        assert!(agent_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&agent_out.stdout), "SID=s1|GEN=2|SHIFT=sh1|ARGS=plugin peer list\n");
+
+        let menu_out = std::process::Command::new("/bin/sh")
+            .arg(&script)
+            .arg("list")
+            .env("ACA_BIN", &fake_aca)
+            .env("ACA_INVOKED_BY", "menu")
+            .env("ACA_SESSION_ID", "s1")
+            .env("ACA_RUN_GEN", "2")
+            .env("ACA_ROUTER_SHIFT", "sh1")
+            .output()
+            .unwrap();
+        assert!(menu_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&menu_out.stdout), "SID=|GEN=|SHIFT=|ARGS=plugin peer list\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

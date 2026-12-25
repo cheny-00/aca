@@ -20,6 +20,7 @@ pub struct VerifiedArtifact {
     pub content: String,
 }
 
+/// Parses a single-line `<rel_path> <64-hex>` artifact pointer (allowing at most one trailing LF).
 pub fn parse_pointer_line(line: &str) -> Result<(&str, &str), PeerError> {
     let trimmed = line.strip_suffix('\n').unwrap_or(line);
     if trimmed.contains(['\n', '\r', '\0']) {
@@ -76,12 +77,20 @@ fn openat_nofollow(parent: &OwnedFd, segment: &str, is_dir: bool) -> Result<Owne
     let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     if is_dir {
         flags |= libc::O_DIRECTORY;
+    } else {
+        flags |= libc::O_NONBLOCK;
     }
     let fd = unsafe { libc::openat(parent.as_raw_fd(), cseg.as_ptr(), flags) };
     if fd < 0 {
         return Err(PeerError::new("INVALID_POINTER", "artifact path rejected or inaccessible"));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Parses and verifies a single-line `<rel_path> <64-hex>` artifact pointer against `base_dir`.
+pub fn verify_pointer_line(base_dir: &Path, line: &str) -> Result<VerifiedArtifact, PeerError> {
+    let (rel_path, expected_digest) = parse_pointer_line(line)?;
+    verify_artifact(base_dir, rel_path, expected_digest)
 }
 
 pub fn verify_artifact(base_dir: &Path, rel_path: &str, expected_digest: &str) -> Result<VerifiedArtifact, PeerError> {

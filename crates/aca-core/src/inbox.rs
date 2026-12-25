@@ -5344,4 +5344,161 @@ mod tests {
         assert_eq!(SourceGen::parse(Some("abc")), SourceGen::Invalid);
         assert_eq!(SourceGen::parse(Some("2")), SourceGen::Gen(2));
     }
+
+    #[test]
+    fn run_gen_guards_take_watch_and_wait_reject_stale_and_invalid_and_keep_legacy() {
+        let name = "inbox::tests::run_gen_guards_take_watch_and_wait_reject_stale_and_invalid_and_keep_legacy";
+        let Some(phase) = std::env::var("ACA_TEST_INBOX_GEN").ok() else {
+            let dir = std::env::temp_dir().join(format!("aca-inbox-gen-{}", paths::short_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let run_phase = |phase: &str, sid: Option<&str>, run_gen: Option<&str>| {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", name])
+                    .stdin(std::process::Stdio::null())
+                    .env("ACA_TEST_INBOX_GEN", phase)
+                    .env("ACA_TEST_INBOX_DIR", &dir)
+                    .env("HOME", &dir)
+                    .env("ACA_HOME", &dir)
+                    .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                    .env_remove("CLAUDE_JOB_DIR")
+                    .env_remove("ACA_ROUTER_SHIFT");
+                match sid {
+                    Some(v) => {
+                        cmd.env("ACA_SESSION_ID", v);
+                    }
+                    None => {
+                        cmd.env_remove("ACA_SESSION_ID");
+                    }
+                }
+                match run_gen {
+                    Some(v) => {
+                        cmd.env("ACA_RUN_GEN", v);
+                    }
+                    None => {
+                        cmd.env_remove("ACA_RUN_GEN");
+                    }
+                }
+                let out = cmd.output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "phase {phase} failed:\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run_phase("setup", None, None);
+            // inbox.rs:3768 take_cmd early exit on Invalid vs entering take_bell_to_writer on valid gen
+            run_phase("take_cmd_invalid", Some("missing-s"), Some("not-a-num"));
+            run_phase("take_cmd_live", Some("missing-s"), Some("2"));
+            // inbox.rs:3837 take_bell_to_writer
+            run_phase("take_bell_stale", Some("s1"), Some("1"));
+            run_phase("take_bell_invalid", Some("s1"), Some("abc"));
+            run_phase("take_bell_live", Some("s1"), Some("2"));
+            run_phase("take_bell_legacy", Some("s1"), None);
+            // inbox.rs:3948 watch_cmd
+            run_phase("watch_stale", Some("s2"), Some("1"));
+            run_phase("watch_invalid", Some("s2"), Some("bad"));
+            run_phase("watch_live", Some("s2"), Some("2"));
+            run_phase("watch_legacy", Some("s2"), None);
+            // inbox.rs:4145 wait (Claude else branch)
+            run_phase("wait_stale", Some("me"), Some("1"));
+            run_phase("wait_invalid", Some("me"), Some("bad"));
+            run_phase("wait_live", Some("me"), Some("2"));
+            run_phase("wait_legacy", Some("me"), None);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+
+        let dir = std::path::PathBuf::from(std::env::var("ACA_TEST_INBOX_DIR").unwrap());
+        match phase.as_str() {
+            "setup" => {
+                let store = Store::open().unwrap();
+                let mk = |id: &str, group: &str, parent: &str| Session {
+                    id: id.into(),
+                    title: id.into(),
+                    tool: "claude".into(),
+                    group: group.into(),
+                    parent: parent.into(),
+                    ..Default::default()
+                };
+                store.insert(&mk("s1", "g", "")).unwrap();
+                store.insert(&mk("s2", "g", "")).unwrap();
+                store.insert(&mk("me", "g", "")).unwrap();
+                store.insert(&mk("w1", "g", "me")).unwrap();
+                runtime::update("s1", |r| r.run_gen = 2);
+                runtime::update("s2", |r| {
+                    r.run_gen = 2;
+                    r.bell = false;
+                });
+                runtime::update("me", |r| r.run_gen = 2);
+                runtime::update("w1", |r| r.status = "ended".into());
+                post(Msg { to: "s1".into(), from: "you".into(), ..msg("", "msg", "bell-1") }).unwrap();
+                let n1 = post(Msg {
+                    ts: paths::now(),
+                    to: "me".into(),
+                    from: "w1".into(),
+                    what: "agent.exited".into(),
+                    ..msg("", "notice", "worker exited 1")
+                })
+                .unwrap();
+                std::fs::write(dir.join("notice1"), n1.id).unwrap();
+            }
+            "take_cmd_invalid" => assert_eq!(take_cmd(), 0),
+            "take_cmd_live" => assert_eq!(take_cmd(), 1),
+            "take_bell_stale" | "take_bell_invalid" => assert!(take_bell("s1").unwrap().is_none()),
+            "take_bell_live" => assert!(take_bell("s1").unwrap().is_some()),
+            "take_bell_legacy" => {
+                post(Msg { to: "s1".into(), from: "you".into(), ..msg("", "msg", "bell-legacy") }).unwrap();
+                assert!(take_bell("s1").unwrap().is_some());
+            }
+            "watch_stale" | "watch_invalid" => {
+                assert_eq!(watch_cmd(), 0);
+                assert!(!runtime::load("s2").bell);
+            }
+            "watch_live" => {
+                assert_eq!(watch_cmd(), 0);
+                assert!(runtime::load("s2").bell);
+            }
+            "watch_legacy" => {
+                runtime::update("s2", |r| r.bell = false);
+                assert_eq!(watch_cmd(), 0);
+                assert!(runtime::load("s2").bell);
+            }
+            "wait_stale" | "wait_invalid" => {
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let n1 = std::fs::read_to_string(dir.join("notice1")).unwrap();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(!ledger("me").unwrap().got.contains(&n1));
+            }
+            "wait_live" => {
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let n1 = std::fs::read_to_string(dir.join("notice1")).unwrap();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(ledger("me").unwrap().got.contains(&n1));
+            }
+            "wait_legacy" => {
+                let n2 = post(Msg {
+                    ts: paths::now(),
+                    to: "me".into(),
+                    from: "w1".into(),
+                    what: "agent.exited".into(),
+                    ..msg("", "notice", "worker exited 2")
+                })
+                .unwrap();
+                let store = Store::open().unwrap().scoped_to_session("me").unwrap();
+                let cfg = crate::config::load();
+                let out = wait(&store, &cfg, &["w1".into()], false, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, Outcome::Exited);
+                assert!(ledger("me").unwrap().got.contains(&n2.id));
+            }
+            other => panic!("unknown phase {other}"),
+        }
+    }
 }

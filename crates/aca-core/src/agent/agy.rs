@@ -3,8 +3,8 @@
 //! gets its ID after startup; a resumed one does not emit SessionStart. Denial, Esc and a finished
 //! `/compact` all return to idle without a Stop hook. Only the transcript in antigravity-cli/brain
 //! has the reply, and the checkpoint that tells a compaction from an interrupt.
-//! Hooks and MCP load from an added workspace, but agy sorts workspace paths and runs commands
-//! in the first one. Adding aca's private directory can change the project commands run in.
+//! agy 1.6+ loads session-scoped MCP plugins from `--add-dir` (`cache/peer-agy`) without
+//! changing the project `pwd`.
 
 use std::path::{Path, PathBuf};
 
@@ -321,6 +321,7 @@ pub(crate) fn agy_argv_with_home(tool: &Tool, s: &Session, how: &How, aca: &str,
         return Err(crate::t!("--settings 后面需要一个值", "--settings needs a value").into());
     }
     settings.insert("title".into(), json!({"type":"command", "command": super::soft_hook_cmd(aca, "hook-title agy")}));
+    let user_set_permissions = settings.contains_key("permissions");
     let mut peer_add_dir = None;
     if !tool.bare && !s.id.is_empty() {
         let perms = settings.entry("permissions").or_insert_with(|| json!({}));
@@ -332,8 +333,12 @@ pub(crate) fn agy_argv_with_home(tool: &Tool, s: &Session, how: &How, aca: &str,
                         allow_arr.push(val);
                     }
                 };
-                for existing in live_agy_allow(home) {
-                    push_unique(existing);
+                // Only merge live user allow rules when the caller did not pass explicit --settings permissions;
+                // an explicit permissions block may intentionally narrow a single launch.
+                if !user_set_permissions {
+                    for existing in live_agy_allow(home) {
+                        push_unique(existing);
+                    }
                 }
                 push_unique(json!(format!("read_file({})", paths::notice_dir(&s.id).display())));
                 if tool.bindings.peer_enabled {
@@ -3027,5 +3032,37 @@ mod tests {
                 assert!(!Agy.composer_visible(&s), "{label} must not be visible");
             }
         }
+    }
+
+    #[test]
+    fn agy_argv_skips_live_allow_merge_when_user_sets_explicit_permissions() {
+        let dir = std::env::temp_dir().join(format!("aca-agy-perms-{}", paths::uuid4()));
+        let home = dir.join("home");
+        let gemini_settings = home.join(".gemini/antigravity-cli/settings.json");
+        std::fs::create_dir_all(gemini_settings.parent().unwrap()).unwrap();
+        std::fs::write(&gemini_settings, r#"{"permissions":{"allow":["command(echo)"]}}"#).unwrap();
+        let s = Session { id: "agyp001".into(), dir: dir.to_string_lossy().into_owned(), ..Default::default() };
+
+        // Default launch without explicit permissions merges live allow rules.
+        let argv_default = agy_argv_with_home(&Tool::default(), &s, &How::Fresh, "/bin/aca", &home).unwrap();
+        let settings_default: Value = serde_json::from_str(&argv_default[2]).unwrap();
+        let allow_default = settings_default["permissions"]["allow"].as_array().unwrap();
+        assert!(allow_default.iter().any(|v| v == "command(echo)"));
+        assert!(allow_default.iter().any(|v| v.as_str().is_some_and(|x| x.contains("notices/agyp001"))));
+
+        // Explicit --settings permissions keeps the narrowed base and does not widen with live allow rules.
+        let tool = Tool {
+            args: vec!["--settings".into(), r#"{"permissions":{"allow":["read_file(/only)"],"deny":["*"]}}"#.into()],
+            ..Default::default()
+        };
+        let argv_narrow = agy_argv_with_home(&tool, &s, &How::Fresh, "/bin/aca", &home).unwrap();
+        let settings_narrow: Value = serde_json::from_str(&argv_narrow[2]).unwrap();
+        let allow_narrow = settings_narrow["permissions"]["allow"].as_array().unwrap();
+        assert!(!allow_narrow.iter().any(|v| v == "command(echo)"));
+        assert!(allow_narrow.iter().any(|v| v == "read_file(/only)"));
+        assert!(allow_narrow.iter().any(|v| v.as_str().is_some_and(|x| x.contains("notices/agyp001"))));
+        assert!(settings_narrow["permissions"]["deny"].as_array().unwrap().iter().any(|v| v == "*"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

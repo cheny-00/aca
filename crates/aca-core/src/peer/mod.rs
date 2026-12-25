@@ -467,6 +467,26 @@ mod tests {
     }
 
     #[test]
+    fn peer_pointer_rejects_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("aca-fifo-{}", paths::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "ok\n";
+        let d = write_artifact(&dir, "ok.md", body);
+        assert!(pointer::verify_pointer_line(&dir, &format!("ok.md {d}\n")).is_ok());
+        assert!(pointer::verify_pointer_line(&dir, &format!("ok.md  {d}")).is_err());
+
+        let fifo_path = dir.join("pipe.fifo");
+        use std::os::unix::ffi::OsStrExt;
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let err = pointer::verify_artifact(&dir, "pipe.fifo", &"0".repeat(64)).unwrap_err();
+        assert_eq!(err.code, "INVALID_POINTER");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "FIFO check blocked: {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn peer_state_machine_cap_plugin_gates_and_v8_store() {
         let _g = super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = setup_home();
