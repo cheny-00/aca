@@ -1458,8 +1458,217 @@ pub fn remove(id: &str) {
     }
     remove_entry(kick_file(id));
     remove_notice_artifacts(id);
+    remove_retry_lock(id);
     for ext in ["diag.lock", "lock"] {
         remove_entry(paths::inbox_dir().join(format!("{id}.{ext}")));
+    }
+}
+
+const RETRY_BACKOFF_SECS: &[u64] = &[5, 10, 20, 40, 60];
+pub(crate) const MAX_RETRY_TTL_SECS: u64 = 1800;
+pub(crate) const STOP_RETRY_WAIT_MS: u64 = 2000;
+const STOP_RETRY_POLL_MS: u64 = 50;
+
+static HELD_RETRY_LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+std::thread_local! {
+    static RETRY_RESCHEDULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct RetryLockInfo {
+    pid: u32,
+    run_gen: u64,
+    started_at: u64,
+}
+
+fn retry_backoff_secs(attempt: u32) -> u64 {
+    let idx = attempt.saturating_sub(1) as usize;
+    *RETRY_BACKOFF_SECS.get(idx).unwrap_or(&60)
+}
+
+pub(crate) fn self_holds_retry_lock(id: &str) -> bool {
+    HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+}
+
+struct RetryLockGuard {
+    id: String,
+    _file: std::fs::File,
+}
+
+impl RetryLockGuard {
+    fn acquire(id: &str, run_gen: u64, started_at: u64) -> Option<Self> {
+        use std::io::Write;
+        if runtime::check_id(id).is_err() {
+            return None;
+        }
+        let path = paths::retry_lock_file(id);
+        let dir = path.parent()?;
+        ensure_safe_dir(dir).ok()?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .ok()?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path).ok()?;
+        if !f.metadata().ok()?.file_type().is_file() {
+            return None;
+        }
+        if f.try_lock().is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fd_meta = f.metadata().ok()?;
+            let cur_meta = std::fs::symlink_metadata(&path).ok()?;
+            if !cur_meta.file_type().is_file() || cur_meta.dev() != fd_meta.dev() || cur_meta.ino() != fd_meta.ino() {
+                return None;
+            }
+        }
+        let info = RetryLockInfo { pid: std::process::id(), run_gen, started_at };
+        if let Ok(encoded) = serde_json::to_string(&info) {
+            use std::io::Seek;
+            let _ = f.seek(std::io::SeekFrom::Start(0));
+            let _ = f.set_len(0);
+            let _ = f.write_all(encoded.as_bytes());
+            let _ = f.flush();
+        }
+        HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+        Some(Self { id: id.to_string(), _file: f })
+    }
+}
+
+impl Drop for RetryLockGuard {
+    fn drop(&mut self) {
+        HELD_RETRY_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+fn is_deliver_process_for(pid: u32, id: &str) -> bool {
+    let Some(img) = crate::proc::image(pid) else { return false };
+    let self_exe = crate::agent::self_exe();
+    let exe_ok = img.argv.first().is_some_and(|a0| {
+        let base = std::path::Path::new(a0).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        base == "aca" || a0 == &self_exe
+    });
+    exe_ok && img.argv.windows(3).any(|w| w[0] == "inbox" && w[1] == "deliver" && w[2] == id)
+}
+
+fn record_retry_diag(id: &str, error_class: &str) {
+    let attempt_id = format!("r{}", paths::short_id());
+    let _ = try_record_session_diag(id, &attempt_id, "retry", error_class, "held", "none", Some(error_class));
+}
+
+pub fn remove_retry_lock(id: &str) {
+    if runtime::check_id(id).is_err() {
+        return;
+    }
+    let path = paths::retry_lock_file(id);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Actively stops an external retry chain holding `retry/<id>.lock`.
+/// Re-entrant when called from the lock-holding chain itself (`self_holds_retry_lock` or `pid == self`).
+pub fn stop_retry_chain(id: &str) -> Res<()> {
+    if runtime::check_id(id).is_err() || self_holds_retry_lock(id) {
+        return Ok(());
+    }
+    let path = paths::retry_lock_file(id);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(()) };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let open_lock = || {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+    };
+    #[cfg(not(unix))]
+    let open_lock = || std::fs::OpenOptions::new().read(true).write(true).open(&path);
+
+    let f = match open_lock() {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    match f.try_lock() {
+        Ok(()) => return Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(_)) => return Ok(()),
+    }
+    let info: Option<RetryLockInfo> = read_regular_nonblocking(&path)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    if let Some(ref i) = info {
+        if i.pid == std::process::id() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if i.pid > 1 && is_deliver_process_for(i.pid, id) {
+            unsafe {
+                libc::kill(i.pid as i32, libc::SIGTERM);
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(STOP_RETRY_WAIT_MS);
+    loop {
+        if !path.exists() {
+            return Ok(());
+        }
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    record_retry_diag(id, "stop_retry_timeout");
+                    return Ok(());
+                };
+                if rem.is_zero() {
+                    record_retry_diag(id, "stop_retry_timeout");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(STOP_RETRY_POLL_MS).min(rem));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return Ok(()),
+        }
+    }
+}
+
+fn schedule_hold_retry(id: &str, sandbox_ro: bool) {
+    if self_holds_retry_lock(id) {
+        RETRY_RESCHEDULE.with(|c| c.set(true));
+        return;
+    }
+    let expect_gen = runtime::load(id).run_gen.to_string();
+    let args = ["--attempt", "1", "--expect-gen", expect_gen.as_str()];
+    if sandbox_ro {
+        let _ = later_via_host_tmux(id, 0, &args);
+    } else {
+        later(id, 0, &args);
     }
 }
 
@@ -2176,21 +2385,13 @@ fn held_for_compaction(
     let loc = loc?;
     agent.compact()?;
     if agent.compacting(&backend::capture_in(loc.kind, &loc.pane.pane)) {
-        if sandbox_ro {
-            let _ = later_via_host_tmux(&s.id, RETRY_SECS, &["--retry"]);
-        } else {
-            later(&s.id, RETRY_SECS, &["--retry"]);
-        }
+        schedule_hold_retry(&s.id, sandbox_ro);
         return Some(crate::session::HELD_COMPACTING.get().into());
     }
     r.compact_after.as_ref()?;
     let why = crate::session::HELD_AFTER_TURN.get();
     let schedule_retry = || {
-        if sandbox_ro {
-            let _ = later_via_host_tmux(&s.id, RETRY_SECS, &["--retry"]);
-        } else {
-            later(&s.id, RETRY_SECS, &["--retry"]);
-        }
+        schedule_hold_retry(&s.id, sandbox_ro);
     };
     match status::one_in(cfg, s, backend::of(loc.kind), Some(&loc.pane), true).state {
         State::Running | State::Ask => {
@@ -2229,9 +2430,9 @@ fn wait_turn(id: &str, retry: bool, why: &str) -> Res<Sent> {
     wait_turn_after(id, retry, why, RETRY_SECS)
 }
 
-fn wait_turn_after(id: &str, retry: bool, why: &str, secs: u64) -> Res<Sent> {
-    if !retry && !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
-        later(id, secs, &["--retry"]);
+fn wait_turn_after(id: &str, _retry: bool, why: &str, _secs: u64) -> Res<Sent> {
+    if !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
+        schedule_hold_retry(id, false);
     }
     Ok(Sent::Held(why.into()))
 }
@@ -2656,7 +2857,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             if !msgs.iter().any(|m| m.wake) {
                 return Ok(Sent::Nothing);
             }
-            deliver_type_locked(cfg, &latest_s, &*agent, loc.unwrap(), retry, !retry, |st, target| {
+            deliver_type_locked(cfg, &latest_s, &*agent, loc.unwrap(), retry, true, |st, target| {
                 eligible_with(st, target, Target::Local)
             })
         }
@@ -2733,7 +2934,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                         None,
                     );
                     runtime::update(&s.id, |r| r.bell = false);
-                    deliver_type_locked(cfg, &ring_s, &*agent, loc.unwrap(), retry, !retry, |st, target| {
+                    deliver_type_locked(cfg, &ring_s, &*agent, loc.unwrap(), retry, true, |st, target| {
                         eligible_with(st, target, Target::Local)
                     })
                 }
@@ -2811,9 +3012,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             let pre_ids: Vec<String> = pre_msgs.iter().map(|m| m.id.clone()).collect();
             let hold_preflight = |ids: &[String], reason: &str, thread: &str| {
                 log_queue_hold(ids, reason, Some(thread));
-                if !retry {
-                    later(&s.id, RETRY_SECS, &["--retry"]);
-                }
+                schedule_hold_retry(&s.id, false);
                 let why = match reason {
                     "daemon_transition" => {
                         t!("Codex 常驻服务正在切换状态,暂不排队", "Codex daemon is starting or stopping; holding queue attempt")
@@ -2896,9 +3095,8 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                                 && cur_s.archived == 0
                                 && eligible_with(&st, &cur_s, Target::Queue(&runtime::load(&s.id)))
                                     .is_ok_and(|rem| rem.iter().any(|m| m.wake))
-                                && !retry
                             {
-                                later(&s.id, RETRY_SECS, &["--retry"]);
+                                schedule_hold_retry(&s.id, false);
                             }
                             return Ok(Sent::Nothing);
                         }
@@ -2971,8 +3169,8 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                             None,
                             Some(&current.conv),
                         );
-                        if preflight_reason.is_some() && !retry {
-                            later(&s.id, RETRY_SECS, &["--retry"]);
+                        if preflight_reason.is_some() {
+                            schedule_hold_retry(&s.id, false);
                         }
                         return Ok(Sent::Nothing);
                     }
@@ -3004,9 +3202,8 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                                 && cur_s.archived == 0
                                 && eligible_with(&st, &cur_s, Target::Queue(&runtime::load(&s.id)))
                                     .is_ok_and(|rem| rem.iter().any(|m| m.wake))
-                                && !retry
                             {
-                                later(&s.id, RETRY_SECS, &["--retry"]);
+                                schedule_hold_retry(&s.id, false);
                             }
                             return Ok(Sent::Nothing);
                         }
@@ -3173,7 +3370,7 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
                 None => held(NOT_RUNNING.get()),
                 Some(loc) => {
                     let _mail = lock(&s.id)?;
-                    deliver_type_locked(cfg, &s, &*agent, loc, retry, !retry, |st, latest| {
+                    deliver_type_locked(cfg, &s, &*agent, loc, retry, true, |st, latest| {
                         if agent.name() == "agy" {
                             let latest_r = runtime::load(&latest.id);
                             let conv = if latest_r.conv.is_empty() { latest.conv.clone() } else { latest_r.conv.clone() };
@@ -3470,7 +3667,7 @@ fn deliver_type_locked<F>(
     s: &Session,
     agent: &dyn Agent,
     loc: &LiveLoc,
-    retry: bool,
+    _retry: bool,
     schedule_on_hold: bool,
     select_msgs: F,
 ) -> Res<Sent>
@@ -3510,7 +3707,6 @@ where
             TypeResult::Done(sent) => {
                 if split_first
                     && matches!(sent, Sent::Typed | Sent::Unconfirmed)
-                    && !retry
                     && let Ok(st) = Store::open()
                     && let Ok(Some(cur)) = st.raw_get_exact(&s.id)
                     && cur.history == 0
@@ -3519,7 +3715,7 @@ where
                         || (agent.name() != "agy"
                             && eligible_with(&st, &cur, Target::Local).is_ok_and(|rem| rem.iter().any(|m| m.wake))))
                 {
-                    later(&s.id, RETRY_SECS, &["--retry"]);
+                    schedule_hold_retry(&s.id, false);
                 }
                 return Ok(sent);
             }
@@ -3542,7 +3738,7 @@ where
                     && cur.archived == 0
                     && select_msgs(&st, &cur).is_ok_and(|rem| rem.iter().any(|m| m.wake))
                 {
-                    later(&s.id, RETRY_SECS, &["--retry"]);
+                    schedule_hold_retry(&s.id, false);
                 }
                 return Ok(if quarantined_any { Sent::Unconfirmed } else { Sent::Nothing });
             }
@@ -3617,7 +3813,7 @@ fn type_in_locked(
             return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
         }
         if schedule_on_hold {
-            later(&s.id, RETRY_SECS, &["--retry"]);
+            schedule_hold_retry(&s.id, false);
         }
         return Ok(TypeResult::Done(Sent::Held(block.text.into())));
     }
@@ -3688,7 +3884,7 @@ fn type_in_locked(
                 return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
             }
             if schedule_on_hold {
-                later(&s.id, RETRY_SECS, &["--retry"]);
+                schedule_hold_retry(&s.id, false);
             }
             return Ok(TypeResult::Done(Sent::Held(block.text.into())));
         }
@@ -3769,7 +3965,7 @@ fn type_in_locked(
             let _ = clear_preparing(&s.id);
             record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "rolled_back", "held", "none", Some("pane_in_mode"), None, None, thread);
             if schedule_on_hold {
-                later(&s.id, RETRY_SECS, &["--retry"]);
+                schedule_hold_retry(&s.id, false);
             }
             return Ok(TypeResult::Done(Sent::Held(t!("窗格处于 tmux 模式", "the pane is in a tmux mode").into())));
         }
@@ -4023,11 +4219,7 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
     // doesn't undo that. Saying it failed would have the sender send it again and the inbox hold it twice; instead it's
     // held, tried once more in a while, and otherwise waits for the receiver's own hooks like any held message
     let sent = deliver(store, cfg, &to.id, false).unwrap_or_else(|e| {
-        if store.is_readonly() {
-            let _ = later_via_host_tmux(&to.id, RETRY_SECS, &["--retry"]);
-        } else {
-            later(&to.id, RETRY_SECS, &["--retry"]);
-        }
+        schedule_hold_retry(&to.id, store.is_readonly());
         let e = clip(e.trim(), 300);
         Sent::Held(tr!("无法送达({e}),{RETRY_SECS} 秒后重试一次", "couldn't deliver it ({e}); trying once more in {RETRY_SECS} seconds"))
     });
@@ -4277,10 +4469,20 @@ pub fn watch_cmd() -> i32 {
     0
 }
 
-/// `aca inbox deliver <id> [--after secs] [--at time] [--retry] [--check id,…]`: the follow-up hooks and commands leave,
-/// delivering once after a while. `--at`: a scheduled one is delivered at this moment. `--check`: the doorbell was rung and
-/// these still weren't taken = this run of Claude didn't connect the doorbell, so use typing from now on
-pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String]) -> i32 {
+/// `aca inbox deliver <id> [--after secs] [--at time] [--retry] [--attempt n] [--expect-gen g] [--check id,…]`:
+/// the follow-up hooks and commands leave, delivering once after a while or running the single-locked capped backoff chain.
+pub fn deliver_cmd(
+    id: &str,
+    after: u64,
+    at: u64,
+    retry: bool,
+    check: &[String],
+    attempt: u32,
+    expect_gen: Option<u64>,
+) -> i32 {
+    if attempt >= 1 {
+        return run_retry_chain(id, after, check, attempt, expect_gen, paths::now());
+    }
     let mut rem = after;
     while rem > 0 {
         if !paths::run_file(id).exists() {
@@ -4303,6 +4505,72 @@ pub fn deliver_cmd(id: &str, after: u64, at: u64, retry: bool, check: &[String])
     let Ok(store) = Store::open() else { return 0 };
     let _ = deliver_inner(&store, &crate::config::load(), id, retry, check);
     0
+}
+
+fn run_retry_chain(
+    id: &str,
+    after: u64,
+    check: &[String],
+    attempt: u32,
+    expect_gen: Option<u64>,
+    started_at: u64,
+) -> i32 {
+    let target_gen = expect_gen.unwrap_or_else(|| runtime::load(id).run_gen);
+    let Some(_guard) = RetryLockGuard::acquire(id, target_gen, started_at) else {
+        return 0;
+    };
+    let mut cur_attempt = attempt;
+    let sleep_step_ok = |id: &str, target_gen: u64, started_at: u64| -> bool {
+        if !paths::run_file(id).exists() {
+            return false;
+        }
+        if paths::now().saturating_sub(started_at) >= MAX_RETRY_TTL_SECS {
+            record_retry_diag(id, "retry_ttl_expired");
+            return false;
+        }
+        let cur_r = runtime::load(id);
+        cur_r.run_gen == target_gen && cur_r.status != "ended" && cur_r.idle_stopped == 0
+    };
+    loop {
+        let wait_secs = if cur_attempt == attempt && after > 0 { after } else { retry_backoff_secs(cur_attempt) };
+        let mut rem = wait_secs;
+        while rem > 0 {
+            if !sleep_step_ok(id, target_gen, started_at) {
+                return 0;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            rem -= 1;
+        }
+        if !sleep_step_ok(id, target_gen, started_at) {
+            return 0;
+        }
+        let Ok(store) = Store::open() else { return 0 };
+        let Ok(Some(s)) = store.raw_get_exact(id) else { return 0 };
+        let cur_r = runtime::load(id);
+        if !target_likely_running(&s, &cur_r) || !wants_wake(id) {
+            return 0;
+        }
+        if !backend_blind_from_sandbox() && !matches!(crate::session::location::live(id), Ok(Some(_))) {
+            return 0;
+        }
+        RETRY_RESCHEDULE.with(|c| c.set(false));
+        let res = deliver_inner(&store, &crate::config::load(), id, true, check);
+        let rescheduled = RETRY_RESCHEDULE.with(|c| {
+            let v = c.get();
+            c.set(false);
+            v
+        });
+        match res {
+            Ok(Sent::Starting) | Ok(Sent::Unconfirmed) => return 0,
+            Ok(Sent::Held(_)) | Err(_) => {}
+            Ok(_) if rescheduled => {}
+            Ok(_) => return 0,
+        }
+        if !backend_blind_from_sandbox() && !matches!(crate::session::location::live(id), Ok(Some(_))) {
+            return 0;
+        }
+        cur_attempt = cur_attempt.saturating_add(1);
+    }
 }
 
 /// What `aca wait` ended on
@@ -6078,5 +6346,208 @@ mod tests {
         let m5 = all("par").unwrap().pop().unwrap();
         assert!(!m5.text.contains("sha256:") && !m5.text.contains("全文:\n") && !m5.text.contains("Full reply:\n"));
         assert!(!paths::notice_dir("par").exists(), "no snapshot may be created by any negative guard");
+    }
+
+    #[test]
+    fn idle_retry_backoff_schedule_lock_reentry_stop_ttl_and_cleanup() {
+        let name = "inbox::tests::idle_retry_backoff_schedule_lock_reentry_stop_ttl_and_cleanup";
+        let phase = std::env::var("ACA_TEST_IDLE_RETRY").unwrap_or_default();
+        if phase == "hold_ignore_term" {
+            // Child process holding retry lock and ignoring SIGTERM; must exit via 1s gen-bump check.
+            let id = std::env::var("ACA_TEST_RETRY_ID").unwrap();
+            let run_gen: u64 = std::env::var("ACA_TEST_RETRY_GEN").unwrap().parse().unwrap();
+            #[cfg(unix)]
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            }
+            let _ = deliver_cmd(&id, 10, 0, true, &[], 1, Some(run_gen));
+            return;
+        }
+        if phase == "hold_external" {
+            let id = std::env::var("ACA_TEST_RETRY_ID").unwrap();
+            let _g = RetryLockGuard::acquire(&id, 1, paths::now()).unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        if phase.is_empty() {
+            let dir = std::env::temp_dir().join(format!("aca-idle-retry-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_IDLE_RETRY", "main")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        // 1. Capped backoff schedule [5, 10, 20, 40, 60, 60]
+        let seq: Vec<u64> = (1..=7).map(retry_backoff_secs).collect();
+        assert_eq!(seq, vec![5, 10, 20, 40, 60, 60, 60]);
+        assert_eq!(MAX_RETRY_TTL_SECS, 1800);
+        assert_eq!(STOP_RETRY_WAIT_MS, 2000);
+
+        let store = Store::open().unwrap();
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let s = Session {
+            id: "rtry1".into(),
+            title: "rtry1".into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: ws.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        store.insert(&s).unwrap();
+        runtime::update(&s.id, |r| {
+            r.run_gen = 2;
+            r.started = paths::now();
+            r.status = "idle".into();
+        });
+
+        // 2. Single lock file + self-reentry guard (no self-SIGTERM, no deadlock, sets RETRY_RESCHEDULE)
+        {
+            let _g = RetryLockGuard::acquire(&s.id, 2, paths::now()).unwrap();
+            assert!(self_holds_retry_lock(&s.id));
+            assert!(RetryLockGuard::acquire(&s.id, 2, paths::now()).is_none(), "second concurrent holder must fail");
+            let t0 = Instant::now();
+            assert!(stop_retry_chain(&s.id).is_ok());
+            assert!(t0.elapsed() < Duration::from_millis(500), "re-entrant stop_retry_chain must return immediately");
+            RETRY_RESCHEDULE.with(|c| c.set(false));
+            schedule_hold_retry(&s.id, false);
+            assert!(RETRY_RESCHEDULE.with(|c| c.get()));
+            let lock_files: Vec<_> = std::fs::read_dir(paths::inbox_dir().join("retry")).unwrap().flatten().collect();
+            assert_eq!(lock_files.len(), 1, "must keep exactly one <sid>.lock file");
+        }
+        assert!(!self_holds_retry_lock(&s.id));
+
+        // 3. SIGTERM-ignoring holder exits within <= 1.5s once run_gen bumps
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("ACA_TEST_IDLE_RETRY", "hold_ignore_term")
+            .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("ACA_TEST_RETRY_GEN", "2")
+            .env("HOME", paths::home())
+            .env("ACA_HOME", paths::home())
+            .env("ACA_TMUX_SOCKET", std::env::var("ACA_TMUX_SOCKET").unwrap_or_default())
+            .spawn()
+            .unwrap();
+        let wait_locked = Instant::now();
+        while RetryLockGuard::acquire(&s.id, 2, paths::now()).is_some() {
+            if wait_locked.elapsed() > Duration::from_secs(3) {
+                let _ = child.kill();
+                panic!("child failed to acquire retry lock");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bump_t = Instant::now();
+        runtime::update(&s.id, |r| r.run_gen = 3);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if bump_t.elapsed() > Duration::from_millis(1800) {
+                let _ = child.kill();
+                panic!("SIGTERM-ignoring retry chain did not exit within 1.8s after gen bump");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert!(status.success());
+
+        // 4. SIGKILL of holder lets a new chain immediately take over
+        let mut killed = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("ACA_TEST_IDLE_RETRY", "hold_external")
+            .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("HOME", paths::home())
+            .env("ACA_HOME", paths::home())
+            .spawn()
+            .unwrap();
+        let wait_locked = Instant::now();
+        while RetryLockGuard::acquire(&s.id, 3, paths::now()).is_some() {
+            if wait_locked.elapsed() > Duration::from_secs(3) {
+                let _ = killed.kill();
+                panic!("hold_external child failed to acquire retry lock");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        killed.kill().unwrap();
+        let _ = killed.wait();
+        assert!(RetryLockGuard::acquire(&s.id, 3, paths::now()).is_some(), "new chain must take over after SIGKILL");
+
+        // 5. Unkillable non-aca holder triggers STOP_RETRY_WAIT_MS timeout diag and returns Ok(())
+        let mut blocker = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("ACA_TEST_IDLE_RETRY", "hold_external")
+            .env("ACA_TEST_RETRY_ID", &s.id)
+            .env("HOME", paths::home())
+            .env("ACA_HOME", paths::home())
+            .spawn()
+            .unwrap();
+        let wait_locked = Instant::now();
+        while RetryLockGuard::acquire(&s.id, 3, paths::now()).is_some() {
+            if wait_locked.elapsed() > Duration::from_secs(3) {
+                let _ = blocker.kill();
+                panic!("blocker child failed to acquire retry lock");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t_stop = Instant::now();
+        assert!(stop_retry_chain(&s.id).is_ok());
+        assert!(t_stop.elapsed() >= Duration::from_millis(STOP_RETRY_WAIT_MS.saturating_sub(200)));
+        let _ = blocker.kill();
+        let _ = blocker.wait();
+        let diag_raw = std::fs::read_to_string(diag_file(&s.id)).unwrap_or_default();
+        assert!(diag_raw.contains("stop_retry_timeout"), "expected stop_retry_timeout diag, got: {diag_raw}");
+
+        // 6. Real TTL expiry circuit breaker (`retry_ttl_expired`)
+        runtime::update(&s.id, |r| {
+            r.run_gen = 3;
+            r.status = "idle".into();
+        });
+        let t_ttl = Instant::now();
+        assert_eq!(run_retry_chain(&s.id, 5, &[], 1, Some(3), paths::now().saturating_sub(MAX_RETRY_TTL_SECS)), 0);
+        assert!(t_ttl.elapsed() < Duration::from_millis(500), "expired TTL must exit immediately");
+        let ttl_diag = std::fs::read_to_string(diag_file(&s.id)).unwrap_or_default();
+        assert!(ttl_diag.contains("retry_ttl_expired"), "expected retry_ttl_expired diag, got: {ttl_diag}");
+
+        // 7. Dead / missing live pane circuit breaker exits without entering next backoff round
+        let m_live = post(Msg { to: s.id.clone(), from: "you".into(), ..msg("", "msg", "no-pane") }).unwrap();
+        let t_dead = Instant::now();
+        assert_eq!(run_retry_chain(&s.id, 1, &[], 1, Some(3), paths::now()), 0);
+        assert!(t_dead.elapsed() < Duration::from_millis(2500), "dead/missing pane must exit promptly");
+
+        // 8. Stage::Unconfirmed never auto-retries
+        let mut l = ledger(&s.id).unwrap();
+        l.unconfirmed.push(m_live.id.clone());
+        save(&s.id, &l).unwrap();
+        assert!(!wants_wake(&s.id), "unconfirmed mail must not trigger wake");
+        let t_unc = Instant::now();
+        assert_eq!(run_retry_chain(&s.id, 1, &[], 1, Some(3), paths::now()), 0);
+        assert!(t_unc.elapsed() < Duration::from_millis(1500));
+        assert!(ledger(&s.id).unwrap().unconfirmed.contains(&m_live.id));
+
+        // 9. Directly verify deliver_cmd exits immediately on ended status without spinning
+        runtime::update(&s.id, |r| r.status = "ended".into());
+        let t_end = Instant::now();
+        assert_eq!(deliver_cmd(&s.id, 10, 0, true, &[], 1, Some(3)), 0);
+        assert!(t_end.elapsed() < Duration::from_millis(500), "ended session must exit retry loop immediately");
+
+        save_pending_notice(&s.id, 3, 1, "p", "hello");
+        std::fs::create_dir_all(paths::notice_dir(&s.id)).unwrap();
+        std::fs::write(paths::notice_dir(&s.id).join("m1.txt"), "snap").unwrap();
+        remove(&s.id);
+        assert!(!paths::retry_lock_file(&s.id).exists());
+        assert!(!paths::notice_dir(&s.id).exists());
+        assert!(!paths::notice_pending_file(&s.id).exists());
     }
 }

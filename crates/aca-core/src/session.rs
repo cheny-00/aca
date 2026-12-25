@@ -1044,7 +1044,10 @@ pub(crate) fn prepare_start(
         disconnect_legacy(id);
     }
     match prepared {
-        Ok((_, after, ())) => Ok(after),
+        Ok((_, after, ())) => {
+            let _ = crate::inbox::stop_retry_chain(id);
+            Ok(after)
+        }
         Err(e) => {
             rollback_start(key, id, store)?;
             Err(e)
@@ -1437,6 +1440,7 @@ fn record_stop(store: &Store, s: &Session, idle: Option<u64>) -> Res<()> {
         r.stopped_at = now;
         r.idle_stopped = if idle.is_some() { now } else { 0 };
     })?;
+    let _ = crate::inbox::stop_retry_chain(&s.id);
     try_sync_conv(store, s)?;
     event::emit("session.stopped", &s.id, idle.map_or_else(|| json!({}), |secs| json!({ "idle": secs })));
     Ok(())
@@ -2285,6 +2289,7 @@ fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
     })?;
     runtime::remove_mount_record(&s.id)?;
     runtime::remove(&s.id);
+    let _ = crate::inbox::stop_retry_chain(&s.id);
     crate::inbox::remove(&s.id);
     event::emit("session.removed", &s.id, json!({ "title": title }));
     let worktree = crate::worktree::note(Path::new(&s.dir)).map(|note| tr!("已保留 {note}", "kept {note}"));
@@ -2349,6 +2354,9 @@ pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
     }
     // A backend can refuse release (for example, a native runner that owns its block).
     revoke_mount(&s.id)?;
+    let _ = crate::inbox::stop_retry_chain(&s.id);
+    crate::inbox::remove_retry_lock(&s.id);
+    crate::inbox::remove_notice_artifacts(&s.id);
     disconnect_legacy(&s.id);
     crate::gateway::clear_off(&s.id)?;
     runtime::remove_mount_record(&s.id)?;

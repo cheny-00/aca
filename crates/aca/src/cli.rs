@@ -2737,7 +2737,9 @@ fn run(mut a: Args) -> Res<i32> {
                     let after = a.opt("--after")?.and_then(|n| n.parse().ok()).unwrap_or(0);
                     let at = a.opt("--at")?.and_then(|n| n.parse().ok()).unwrap_or(0);
                     let check: Vec<String> = a.opt("--check")?.map(|c| c.split(',').map(String::from).collect()).unwrap_or_default();
-                    inbox::deliver_cmd(&id, after, at, a.flag("--retry"), &check)
+                    let attempt = a.opt("--attempt")?.and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let expect_gen = a.opt("--expect-gen")?.and_then(|n| n.parse().ok());
+                    inbox::deliver_cmd(&id, after, at, a.flag("--retry"), &check, attempt, expect_gen)
                 }
             });
         }

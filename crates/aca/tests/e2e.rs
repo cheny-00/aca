@@ -17624,3 +17624,201 @@ fn notify_fulltext_e2e_snapshot_clean_workspace_and_rm() {
     sb.aca(&["rm", &worker, &parent]);
     assert!(!sb.home.join(format!("state/inbox/notices/{parent}")).exists());
 }
+
+#[test]
+fn idle_drain_single_lock_backoff_cleanup_and_release() {
+    use std::time::{Duration, Instant};
+
+    let Some(sb) = Sandbox::new("idledrn") else { return };
+    sb.screen_tools();
+    write(
+        &sb.home.join("fake_cc.sh"),
+        &format!(
+            "#!/bin/sh\nstty raw -echo\nprintf '❯ \\r\\n'\nppid=$$\n(\n  \
+             mf='{home}/cc-mode-'\"$ACA_SESSION_ID\"\n  \
+             while [ -d '{home}' ] && kill -0 \"$ppid\" 2>/dev/null; do\n    \
+               if [ -f \"$mf\" ]; then\n      \
+                 m=$(cat \"$mf\")\n      \
+                 rm -f \"$mf\"\n      \
+                 if [ \"$m\" = draft ]; then\n        \
+                   printf '\\033[2J\\033[H❯ UNSENT-DRAFT\\r\\n'\n      \
+                 else\n        \
+                   printf '\\033[2J\\033[H❯ \\r\\n'\n      \
+                 fi\n    \
+               fi\n    \
+               sleep 0.02\n  \
+             done\n\
+             ) &\nexec /bin/cat > '{home}/cc-typed-'\"$ACA_SESSION_ID\"\n",
+            home = sb.home.display()
+        ),
+    );
+    add_config(
+        &sb,
+        &format!("[tools.claude]\ncmd = [\"/bin/sh\", \"{}\"]\n", sb.home.join("fake_cc.sh").display()),
+    );
+    let set_cc_mode = |id: &str, mode: &str, pane: &str| {
+        write(&sb.home.join(format!("cc-mode-{id}")), mode);
+        if mode == "draft" {
+            assert!(sb.until(|| sb.tmux(&["capture-pane", "-p", "-t", pane]).contains("UNSENT-DRAFT")));
+        } else {
+            assert!(sb.until(|| !sb.tmux(&["capture-pane", "-p", "-t", pane]).contains("UNSENT-DRAFT")));
+        }
+    };
+
+    let proj = sb.proj();
+    let s = sb.aca(&["new", "claude", &proj, "-t", "drainer"]);
+    let pane = sb.pane(&s);
+    let typed = sb.home.join(format!("cc-typed-{s}"));
+    assert!(sb.until(|| typed.exists()));
+    set_cc_mode(&s, "draft", &pane);
+
+    // Send 3 messages while draft blocks typing -> held behind single retry/<sid>.lock
+    for i in 1..=3 {
+        sb.aca(&["msg", &s, &format!("HOLD-{i}")]);
+    }
+    let retry_dir = sb.home.join("state/inbox/retry");
+    assert!(sb.until(|| retry_dir.join(format!("{s}.lock")).is_file()), "retry lock not created");
+    let locks: Vec<_> = std::fs::read_dir(&retry_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&s))
+        .collect();
+    assert_eq!(locks.len(), 1, "must maintain at most 1 lock file per session: {locks:?}");
+
+    // Clearing the draft lets the single-locked retry chain drain all held messages automatically.
+    set_cc_mode(&s, "clean", &pane);
+    assert!(
+        sb.until(|| {
+            let body = std::fs::read_to_string(&typed).unwrap_or_default();
+            body.contains("HOLD-1") && body.contains("HOLD-2") && body.contains("HOLD-3")
+        }),
+        "retry chain did not drain held messages after draft cleared"
+    );
+
+    // Real external stop_retry_chain sends SIGTERM to an `aca inbox deliver` child and frees lock quickly.
+    let s2 = sb.aca(&["new", "claude", &proj, "-t", "stopper"]);
+    let s2_gen = sb.run_json(&s2)["run_gen"].as_u64().unwrap_or(0);
+    let mut holder = std::process::Command::new(env!("CARGO_BIN_EXE_aca"))
+        .args(["inbox", "deliver", &s2, "--after", "10", "--attempt", "1", "--expect-gen", &s2_gen.to_string()])
+        .env("ACA_HOME", &sb.home)
+        .env("HOME", &sb.home)
+        .env("ACA_TMUX_SOCKET", &sb.socket)
+        .env("ACA_LANG", "zh")
+        .spawn()
+        .unwrap();
+    let s2_lock = retry_dir.join(format!("{s2}.lock"));
+    assert!(
+        sb.until(|| {
+            std::fs::OpenOptions::new().read(true).write(true).open(&s2_lock).is_ok_and(|f| f.try_lock().is_err())
+        }),
+        "deliver child did not lock retry/<s2>.lock"
+    );
+    let stop_t = Instant::now();
+    sb.aca(&["stop", &s2]);
+    let status = loop {
+        if let Some(st) = holder.try_wait().unwrap() {
+            break st;
+        }
+        if stop_t.elapsed() > Duration::from_millis(1500) {
+            let _ = holder.kill();
+            panic!("aca stop did not terminate external retry holder within 1.5s");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(!status.success(), "expected external holder terminated by SIGTERM, got {status:?}");
+    let f2 = std::fs::OpenOptions::new().read(true).write(true).open(&s2_lock).unwrap();
+    assert!(f2.try_lock().is_ok(), "retry lock must be free after stop");
+    drop(f2);
+    sb.aca(&["rm", &s2]);
+    assert!(!s2_lock.exists(), "rm must remove retry lock");
+
+    // Seed notice & pending artifacts and verify `aca release` cleans lock, notices, pending, and cap.
+    let notice_dir = sb.home.join(format!("state/inbox/notices/{s}"));
+    std::fs::create_dir_all(&notice_dir).unwrap();
+    std::fs::write(notice_dir.join("snap.txt"), "snap").unwrap();
+    std::fs::write(sb.home.join(format!("state/inbox/notices/.pending-{s}.json")), "{}").unwrap();
+    let cap_dir = sb.home.join("state/peer-caps");
+    std::fs::create_dir_all(&cap_dir).unwrap();
+    std::fs::write(cap_dir.join(format!("{s}.cap")), "{}").unwrap();
+    sb.aca(&["release", &s]);
+    assert!(!retry_dir.join(format!("{s}.lock")).exists(), "release must remove retry lock");
+    assert!(!notice_dir.exists(), "release must remove notices dir");
+    assert!(!sb.home.join(format!("state/inbox/notices/.pending-{s}.json")).exists(), "release must remove pending notice");
+    assert!(!cap_dir.join(format!("{s}.cap")).exists(), "release must revoke cap");
+}
+
+#[test]
+fn idle_drain_in_chain_router_shift_wake_does_not_self_deadlock() {
+    let Some(sb) = Sandbox::new("idleshift") else { return };
+    let router = shift_fixture(&sb);
+    std::fs::remove_file(sb.home.join("manual-submit")).unwrap();
+    add_config(&sb, "[router]\nidle = \"1s\"\n");
+    sb.aca(&["msg", &router, "FIRST-SHIFT"]);
+    let first_conv = sb.json(&["show", &router, "--json"])["conv"].as_str().unwrap().to_owned();
+    let _ = shift_prompt(&sb, &first_conv);
+    assert!(sb.until(|| sb.event_names().iter().any(|n| n == "turn.done")));
+    // Wait out the 2s background `inbox deliver --after 2` scheduled by router.py's `inbox watch` on startup
+    // so our `--attempt 1` test process is the sole caller of `wake_shift`.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let old_gen = sb.run_json(&router)["run_gen"].as_u64().unwrap_or(0);
+
+    // Expire the live router shift in-place (status stays "done", pane stays alive) and seed a pending wake letter.
+    let run_path = sb.home.join(format!("state/run/{router}.json"));
+    let mut run_json: Value = serde_json::from_str(&std::fs::read_to_string(&run_path).unwrap()).unwrap();
+    let past = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(3600);
+    run_json["status"] = serde_json::json!("done");
+    run_json["started"] = serde_json::json!(past);
+    run_json["turn"] = serde_json::json!(past);
+    run_json["done"] = serde_json::json!(past);
+    run_json["ts"] = serde_json::json!(past);
+    run_json["active"] = serde_json::json!(past);
+    write(&run_path, &run_json.to_string());
+    let db = rusqlite::Connection::open(sb.home.join("data/aca.db")).unwrap();
+    db.execute("UPDATE sessions SET created_at = ?1 WHERE id = ?2", rusqlite::params![past as i64, &router]).unwrap();
+    drop(db);
+    let pending_line = serde_json::json!({
+        "id": "mwake1",
+        "ts": past,
+        "from": "you",
+        "who": "",
+        "to": router,
+        "kind": "msg",
+        "what": "",
+        "wake": true,
+        "text": "WAKE-SHIFT-MSG",
+        "at": 0,
+        "via": ""
+    });
+    write(&sb.home.join(format!("state/inbox/{router}.jsonl")), &format!("{pending_line}\n"));
+
+    // Run `inbox deliver <router> --attempt 1 --expect-gen <old_gen>` directly as the retry chain holder.
+    // This traverses deliver_inner -> wake_shift -> prepare_start -> stop_retry_chain (self-reentry guard).
+    let deliver = sb.run(&["inbox", "deliver", &router, "--after", "1", "--attempt", "1", "--expect-gen", &old_gen.to_string()]);
+    assert!(
+        deliver.status.success(),
+        "status={:?}\nstdout={}\nstderr={}\nafter={}",
+        deliver.status,
+        String::from_utf8_lossy(&deliver.stdout),
+        String::from_utf8_lossy(&deliver.stderr),
+        sb.run_json(&router)
+    );
+    let after = sb.run_json(&router);
+    let new_gen = after["run_gen"].as_u64().unwrap_or(0);
+    assert!(new_gen > old_gen, "expected router shift wake to advance run_gen ({old_gen} -> {new_gen})");
+    let mount_path = sb.home.join(format!("state/mounts/{router}.json"));
+    if mount_path.is_file() {
+        let mount: Value = serde_json::from_str(&std::fs::read_to_string(&mount_path).unwrap()).unwrap();
+        assert_eq!(mount["committed"]["run_gen"].as_u64(), Some(new_gen), "mount committed run_gen mismatch: {mount}");
+        assert!(mount["pending"].is_null(), "mount pending must be null after shift wake: {mount}");
+    }
+    let lock_path = sb.home.join(format!("state/inbox/retry/{router}.lock"));
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+    assert!(f.try_lock().is_ok(), "retry lock must be free after in-chain router shift wake");
+    drop(f);
+    sb.aca(&["rm", &router]);
+    assert!(!lock_path.exists());
+}
