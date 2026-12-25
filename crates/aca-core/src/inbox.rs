@@ -1044,7 +1044,9 @@ pub fn wants_wake(id: &str) -> bool {
 /// Puts a message into `m.to`'s inbox, filling in the id and time; if the same sender said too much within 10 minutes,
 /// it's stored without waking. Returns the message put in
 pub fn post(mut m: Msg) -> Res<Msg> {
-    m.id = format!("m{}", paths::short_id());
+    if m.id.is_empty() {
+        m.id = format!("m{}", paths::short_id());
+    }
     m.ts = paths::now();
     let braked = {
         let _l = lock(&m.to)?;
@@ -1455,8 +1457,270 @@ pub fn remove(id: &str) {
         remove_entry(paths::inbox_dir().join(format!("{id}.{ext}")));
     }
     remove_entry(kick_file(id));
+    remove_notice_artifacts(id);
     for ext in ["diag.lock", "lock"] {
         remove_entry(paths::inbox_dir().join(format!("{id}.{ext}")));
+    }
+}
+
+const NOTICE_INLINE_MAX_BYTES: usize = 4 * 1024;
+const NOTICE_SNAPSHOT_MAX_BYTES: usize = 1024 * 1024;
+const NOTICE_TRUNCATE_MARKER: &str = "\n[truncated at 1 MiB]";
+const NOTICE_ROTATE_MAX_FILES: usize = 64;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PendingNotice {
+    run_gen: u64,
+    turn: u64,
+    prompt_id: String,
+    text: String,
+}
+
+fn ensure_safe_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut built = PathBuf::new();
+    for comp in path.components() {
+        built.push(comp.as_os_str());
+        if built.as_os_str().is_empty() || built == std::path::Path::new("/") {
+            continue;
+        }
+        match std::fs::symlink_metadata(&built) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-directory"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().mode(0o700).create(&built)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(&built)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_notice_parent_dir(parent_sid: &str) -> std::io::Result<PathBuf> {
+    if runtime::check_id(parent_sid).is_err() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid parent session id"));
+    }
+    let root = paths::inbox_dir().join("notices");
+    ensure_safe_dir(&root)?;
+    let dir = root.join(parent_sid);
+    ensure_safe_dir(&dir)?;
+    Ok(dir)
+}
+
+fn write_private_nofollow(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    ensure_safe_dir(dir)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-regular target"));
+    }
+    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), paths::short_id()));
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "refusing symlink or non-regular target"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn cap_notice_snapshot(text: &str) -> String {
+    if text.len() <= NOTICE_SNAPSHOT_MAX_BYTES {
+        return text.to_string();
+    }
+    let limit = NOTICE_SNAPSHOT_MAX_BYTES.saturating_sub(NOTICE_TRUNCATE_MARKER.len());
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + NOTICE_TRUNCATE_MARKER.len());
+    out.push_str(&text[..end]);
+    out.push_str(NOTICE_TRUNCATE_MARKER);
+    out
+}
+
+fn protected_snapshot_names(parent_sid: &str, keep_name: &str) -> std::collections::HashSet<String> {
+    let mut keep = std::collections::HashSet::new();
+    keep.insert(keep_name.to_string());
+    let Ok(msgs) = all(parent_sid) else { return keep };
+    let l = ledger(parent_sid).unwrap_or_default();
+    let dir_prefix = paths::notice_dir(parent_sid).to_string_lossy().into_owned();
+    for m in msgs {
+        if m.kind != "notice" {
+            continue;
+        }
+        let st = stage(&l, &m);
+        if matches!(st, Stage::Pending | Stage::Unconfirmed) {
+            keep.insert(format!("{}.txt", m.id));
+            if let Some(idx) = m.text.find(&dir_prefix) {
+                let tail = &m.text[idx + dir_prefix.len()..];
+                if let Some(rest) = tail.strip_prefix('/') {
+                    let fname: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != '(' && *c != ')').collect();
+                    if fname.ends_with(".txt") && !fname.contains('/') {
+                        keep.insert(fname);
+                    }
+                }
+            }
+        }
+    }
+    keep
+}
+
+fn rotate_notice_snapshots(parent_sid: &str, dir: &std::path::Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = vec![];
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(String::from) else { continue };
+        if !name.ends_with(".txt") {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((mtime, name, path));
+    }
+    if files.len() <= NOTICE_ROTATE_MAX_FILES {
+        return;
+    }
+    let protected = protected_snapshot_names(parent_sid, keep_name);
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut remaining = files.len();
+    for (_, name, path) in files {
+        if remaining <= NOTICE_ROTATE_MAX_FILES {
+            break;
+        }
+        if protected.contains(&name) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining -= 1;
+        }
+    }
+}
+
+fn write_notice_snapshot(parent_sid: &str, msg_id: &str, full_text: &str) -> Option<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    let dir = ensure_notice_parent_dir(parent_sid).ok()?;
+    let path = dir.join(format!("{msg_id}.txt"));
+    let body = cap_notice_snapshot(full_text);
+    write_private_nofollow(&path, body.as_bytes()).ok()?;
+    let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
+    rotate_notice_snapshots(parent_sid, &dir, &format!("{msg_id}.txt"));
+    Some((path, sha256))
+}
+
+pub(crate) fn save_pending_notice(sid: &str, run_gen: u64, turn: u64, prompt_id: &str, text: &str) {
+    if runtime::check_id(sid).is_err() || text.trim().is_empty() || prompt_id.is_empty() {
+        return;
+    }
+    let payload = PendingNotice { run_gen, turn, prompt_id: prompt_id.to_string(), text: text.to_string() };
+    let Ok(encoded) = serde_json::to_string(&payload) else { return };
+    let _ = write_private_nofollow(&paths::notice_pending_file(sid), encoded.as_bytes());
+}
+
+pub(crate) fn take_pending_notice(sid: &str, run_gen: u64, turn: u64, prompt_id: &str) -> Option<String> {
+    if runtime::check_id(sid).is_err() {
+        return None;
+    }
+    let path = paths::notice_pending_file(sid);
+    let raw = read_regular_nonblocking(&path).ok().flatten();
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+    let pending: PendingNotice = serde_json::from_str(&raw?).ok()?;
+    if pending.run_gen != run_gen || pending.turn != turn || pending.prompt_id.is_empty() || pending.prompt_id != prompt_id {
+        return None;
+    }
+    (!pending.text.trim().is_empty()).then_some(pending.text)
+}
+
+pub(crate) fn clear_pending_notice(sid: &str) {
+    if runtime::check_id(sid).is_err() {
+        return;
+    }
+    let path = paths::notice_pending_file(sid);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Safely removes notice snapshot artifacts and pending notice file for `id` without `remove_dir_all`
+/// and without following symlinks.
+pub fn remove_notice_artifacts(id: &str) {
+    if runtime::check_id(id).is_err() {
+        return;
+    }
+    clear_pending_notice(id);
+    let dir = paths::notice_dir(id);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(emeta) = std::fs::symlink_metadata(&path) else { continue };
+            let is_txt = path.extension().and_then(|e| e.to_str()) == Some("txt");
+            if is_txt && emeta.file_type().is_file() && !emeta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
+fn extract_turn_bounded_fulltext(ev: &str, v: &Value, r: &Run) -> Option<String> {
+    let non_empty = |s: Option<&str>| s.filter(|x| !x.trim().is_empty()).map(String::from);
+    match ev {
+        "turn.done" => non_empty(v["last_assistant_message"].as_str()),
+        "turn.failed" => non_empty(v["last_assistant_message"].as_str())
+            .or_else(|| non_empty(v["error"].as_str()))
+            .or_else(|| non_empty(v["message"].as_str()))
+            .or_else(|| non_empty(Some(r.error.as_str()))),
+        "agent.waiting" => non_empty(v["message"].as_str()).or_else(|| non_empty(Some(r.ask.as_str()))),
+        _ => None,
     }
 }
 
@@ -1606,19 +1870,36 @@ fn wanted(own: &str, default: &[String], short: &str) -> bool {
 fn notice_text(id: &str, ev: &str, r: &Run) -> String {
     let one_line = |s: &str, n: usize| clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), n);
     match ev {
-        "turn.done" if r.last.trim().is_empty() => format!("全文:aca output {id}"),
-        "turn.done" => format!("最后一句:「{}」  全文:aca output {id}", one_line(&r.last, 120)),
-        "turn.failed" if r.error_kind.is_empty() => format!("原因:{}", one_line(&r.error, 200)),
-        "turn.failed" => format!("原因:{}({})", one_line(&r.error, 200), r.error_kind_said()),
-        "agent.exited" => "它的进程退出了".into(),
+        "turn.done" if r.last.trim().is_empty() => tr!("全文:aca output {id}", "Full reply: aca output {id}"),
+        "turn.done" => tr!(
+            "最后一句:「{}」  全文:aca output {id}",
+            "Last reply: \"{}\"  Full reply: aca output {id}",
+            one_line(&r.last, 120)
+        ),
+        "turn.failed" if r.error_kind.is_empty() => tr!("原因:{}", "Reason: {}", one_line(&r.error, 200)),
+        "turn.failed" => tr!("原因:{}({})", "Reason: {} ({})", one_line(&r.error, 200), r.error_kind_said()),
+        "agent.exited" => t!("它的进程退出了", "Its process exited").into(),
         _ => match r.ask_kind.as_str() {
-            "choice" if r.ask_multi => format!("在问:「{}」(一次问了好几题,得在它的界面里答)", r.ask),
+            "choice" if r.ask_multi => tr!(
+                "在问:「{}」(一次问了好几题,得在它的界面里答)",
+                "Asking: \"{}\" (multiple questions at once; answer in its pane)",
+                r.ask
+            ),
             "choice" => {
                 let opts: Vec<String> = r.ask_opts.iter().enumerate().map(|(i, o)| format!("{} {o}", i + 1)).collect();
-                format!("在问:「{}」\n选项:{}  回答:aca answer {id} <选项号>", r.ask, opts.join("  "))
+                tr!(
+                    "在问:「{}」\n选项:{}  回答:aca answer {id} <选项号>",
+                    "Asking: \"{}\"\nOptions: {}  Answer: aca answer {id} <option>",
+                    r.ask,
+                    opts.join("  ")
+                )
             }
-            "permission" => format!("要你同意:{}\n回答:aca answer {id} yes|no", r.ask),
-            _ => format!("在等你:{}", r.ask),
+            "permission" => tr!(
+                "要你同意:{}\n回答:aca answer {id} yes|no",
+                "Needs permission: {}\nAnswer: aca answer {id} yes|no",
+                r.ask
+            ),
+            _ => tr!("在等你:{}", "Waiting for you: {}", r.ask),
         },
     }
 }
@@ -1674,6 +1955,10 @@ fn notices(store: &Store, s: &Session, r: &Run, ev: &str, short: &str, cfg: &Con
 }
 
 pub fn notify(id: &str, ev: &str, cfg: &Config) {
+    notify_with_event(id, ev, cfg, &Value::Null, false);
+}
+
+pub fn notify_with_event(id: &str, ev: &str, cfg: &Config, v: &Value, turn_bounded: bool) {
     let short = match ev {
         "turn.done" => "done",
         "turn.failed" => "failed",
@@ -1683,10 +1968,31 @@ pub fn notify(id: &str, ev: &str, cfg: &Config) {
     };
     let Ok(store) = Store::open() else { return };
     let Ok(Some(s)) = store.raw_get_exact(id) else { return };
-    for mut msg in notices(&store, &s, &runtime::load(id), ev, short, cfg) {
+    let run = runtime::load(id);
+    let full_text = if turn_bounded { extract_turn_bounded_fulltext(ev, v, &run) } else { None };
+    for mut msg in notices(&store, &s, &run, ev, short, cfg) {
         let Ok(Some(to)) = store.raw_get_exact(&msg.to) else { continue };
         if bind_target(&store, cfg, &to, &mut msg).is_err() {
             continue;
+        }
+        if let Some(ref text) = full_text
+            && to.tool != "cursor"
+            && agent::tool(cfg, &to.tool).is_none_or(|t| t.kind != "cursor")
+        {
+            if text.len() <= NOTICE_INLINE_MAX_BYTES {
+                msg.text.push_str(&tr!("\n全文:\n{}", "\nFull reply:\n{}", text));
+            } else {
+                let mid = format!("m{}", paths::short_id());
+                if let Some((path, sha256)) = write_notice_snapshot(&to.id, &mid, text) {
+                    msg.id = mid;
+                    msg.text.push_str(&tr!(
+                        "\n全文快照:{} (sha256:{})",
+                        "\nFull reply snapshot: {} (sha256:{})",
+                        path.display(),
+                        sha256
+                    ));
+                }
+            }
         }
         match post(msg) {
             Ok(m) if m.wake => later(&m.to, 0, &[]),
@@ -5503,5 +5809,274 @@ mod tests {
             }
             other => panic!("unknown phase {other}"),
         }
+    }
+
+    #[test]
+    fn notify_fulltext_inline_snapshot_truncation_rotation_symlink_bilingual_and_remove() {
+        let name = "inbox::tests::notify_fulltext_inline_snapshot_truncation_rotation_symlink_bilingual_and_remove";
+        if std::env::var_os("ACA_TEST_F10").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-f10-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_F10", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use sha2::{Digest, Sha256};
+
+        // Bilingual notice_text assertions (preserve zh, add en).
+        let r_done = Run { last: "summary ok".into(), ..Default::default() };
+        let r_fail = Run { error: "boom".into(), ..Default::default() };
+        let r_ask = Run { ask: "pick".into(), ask_kind: "choice".into(), ask_opts: vec!["A".into(), "B".into()], ..Default::default() };
+        let r_perm = Run { ask: "run ls".into(), ask_kind: "permission".into(), ..Default::default() };
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert!(notice_text("w1", "turn.done", &r_done).contains("Last reply:"));
+            assert!(notice_text("w1", "turn.done", &r_done).contains("Full reply: aca output w1"));
+            assert!(notice_text("w1", "turn.failed", &r_fail).contains("Reason: boom"));
+            assert!(notice_text("w1", "agent.exited", &Run::default()).contains("Its process exited"));
+            assert!(notice_text("w1", "agent.waiting", &r_ask).contains("Options: 1 A  2 B"));
+            assert!(notice_text("w1", "agent.waiting", &r_perm).contains("Needs permission: run ls"));
+        });
+
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open().unwrap();
+        let mk = |id: &str, tool: &str, parent: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: tool.into(),
+            dir: ws.to_string_lossy().into_owned(),
+            parent: parent.into(),
+            ..Default::default()
+        };
+        store.insert(&mk("par", "claude", "")).unwrap();
+        store.insert(&mk("wrk", "claude", "par")).unwrap();
+        store.insert(&mk("curp", "cursor", "")).unwrap();
+        store.insert(&mk("curw", "cursor", "curp")).unwrap();
+        runtime::update("wrk", |r| r.notify = "all".into());
+        runtime::update("curw", |r| r.notify = "all".into());
+        let mut cfg = crate::config::load();
+        cfg.tools.insert("cursor".into(), crate::config::Tool { cmd: vec!["true".into()], ..Default::default() });
+
+        // 1. Inline <= 4 KiB
+        let short_body = "short-ok-".repeat(20);
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":short_body}),
+            true,
+        );
+        let m_short = all("par").unwrap().pop().unwrap();
+        assert!(m_short.text.contains(&short_body), "inline text missing: {}", m_short.text);
+        assert!(!paths::notice_dir("par").exists(), "inline reply should not create snapshot file");
+
+        // 2. Snapshot > 8,000 chars -> 0600 file under notices/par/<msg_id>.txt with matching sha256, zero workspace writes
+        let long_body = "L".repeat(8_500);
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+            true,
+        );
+        let m_long = all("par").unwrap().pop().unwrap();
+        let snap_path = paths::notice_dir("par").join(format!("{}.txt", m_long.id));
+        assert!(snap_path.is_file(), "snapshot missing: {}", snap_path.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let disk = std::fs::read_to_string(&snap_path).unwrap();
+        assert_eq!(disk, long_body);
+        let sha = format!("{:x}", Sha256::digest(disk.as_bytes()));
+        assert!(m_long.text.contains(&snap_path.display().to_string()), "{}", m_long.text);
+        assert!(m_long.text.contains(&sha), "{}", m_long.text);
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0, "workspace must stay untouched");
+
+        // 3. Cursor parent excluded from F10 snapshot/inline
+        notify_with_event(
+            "curw",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+            true,
+        );
+        assert!(!paths::notice_dir("curp").exists());
+        let m_cur = all("curp").unwrap().pop().unwrap();
+        assert!(!m_cur.text.contains(&long_body) && !m_cur.text.contains("sha256:"));
+
+        // 4. > 1 MiB truncated with marker and total <= 1 MiB
+        let huge = "H".repeat(NOTICE_SNAPSHOT_MAX_BYTES + 20_000);
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":huge}),
+            true,
+        );
+        let m_huge = all("par").unwrap().pop().unwrap();
+        let huge_path = paths::notice_dir("par").join(format!("{}.txt", m_huge.id));
+        let huge_disk = std::fs::read_to_string(&huge_path).unwrap();
+        assert!(huge_disk.len() <= NOTICE_SNAPSHOT_MAX_BYTES);
+        assert!(huge_disk.ends_with("[truncated at 1 MiB]"));
+
+        // 5. 64-file rotation protects Pending/Unconfirmed snapshot files
+        let mut l = ledger("par").unwrap();
+        l.got.push(m_huge.id.clone());
+        save("par", &l).unwrap();
+        let protected_name = format!("{}.txt", m_long.id);
+        let ndir = paths::notice_dir("par");
+        for i in 0..70 {
+            let p = ndir.join(format!("old-{i:03}.txt"));
+            std::fs::write(&p, "old").unwrap();
+        }
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+            true,
+        );
+        assert!(ndir.join(&protected_name).is_file(), "pending snapshot must be protected from rotation");
+        let count_after = std::fs::read_dir(&ndir).unwrap().count();
+        assert!(count_after <= NOTICE_ROTATE_MAX_FILES, "expected <= 64 files after rotation, got {count_after}");
+
+        // 6. Symlink dir/file refusal
+        let sym_target = paths::home().join("sym-target");
+        std::fs::create_dir_all(&sym_target).unwrap();
+        let sym_parent = "symp";
+        store.insert(&mk(sym_parent, "claude", "")).unwrap();
+        store.insert(&mk("symw", "claude", sym_parent)).unwrap();
+        runtime::update("symw", |r| r.notify = "all".into());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(paths::inbox_dir().join("notices")).unwrap();
+            std::os::unix::fs::symlink(&sym_target, paths::notice_dir(sym_parent)).unwrap();
+            notify_with_event(
+                "symw",
+                "turn.done",
+                &cfg,
+                &json!({"hook_event_name":"Stop","last_assistant_message":long_body}),
+                true,
+            );
+            assert_eq!(std::fs::read_dir(&sym_target).unwrap().count(), 0, "must not follow directory symlink");
+        }
+        // Remove must not delete symlink target
+        save_pending_notice("par", 1, 1, "p1", "pending");
+        assert!(paths::notice_pending_file("par").is_file());
+        remove("par");
+        assert!(!paths::notice_dir("par").exists(), "remove must clean notices/<id>/");
+        assert!(!paths::notice_pending_file("par").exists(), "remove must clean .pending-<id>.json");
+        remove(sym_parent);
+        assert!(sym_target.is_dir(), "remove must not touch symlink target dir");
+    }
+
+    #[test]
+    fn notify_fulltext_codex_relay_three_orderings_and_four_negative_guards() {
+        let name = "inbox::tests::notify_fulltext_codex_relay_three_orderings_and_four_negative_guards";
+        if std::env::var_os("ACA_TEST_F10_NEG").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-f10neg-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_F10_NEG", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let store = Store::open().unwrap();
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mk = |id: &str, tool: &str, parent: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: tool.into(),
+            dir: ws.to_string_lossy().into_owned(),
+            parent: parent.into(),
+            ..Default::default()
+        };
+        store.insert(&mk("par", "claude", "")).unwrap();
+        store.insert(&mk("wrk", "codex", "par")).unwrap();
+        runtime::update("wrk", |r| {
+            r.run_gen = 3;
+            r.turn = 100;
+            r.notify = "all".into();
+        });
+        let cfg = crate::config::load();
+        let old_long = "O".repeat(8_200);
+        let new_long = "N".repeat(8_300);
+
+        // Codex relay ordering 1: Stop arrives first -> saves .pending -> done consumes it & deletes .pending
+        save_pending_notice("wrk", 3, 100, "t1", &new_long);
+        assert!(paths::notice_pending_file("wrk").is_file());
+        let consumed = take_pending_notice("wrk", 3, 100, "t1");
+        assert_eq!(consumed.as_deref(), Some(new_long.as_str()));
+        assert!(!paths::notice_pending_file("wrk").exists());
+
+        // Three-key mismatch guards: wrong run_gen, wrong turn, wrong prompt_id all reject & delete .pending
+        for (rg, trn, pid) in [(2, 100, "t1"), (3, 99, "t1"), (3, 100, "other")] {
+            save_pending_notice("wrk", 3, 100, "t1", &old_long);
+            assert!(take_pending_notice("wrk", rg, trn, pid).is_none());
+            assert!(!paths::notice_pending_file("wrk").exists());
+        }
+
+        // Negative guard (i): turn.done with empty/missing last_assistant_message must NOT leak previous r.last (>8 KiB)
+        runtime::update("wrk", |r| r.last = old_long.clone());
+        notify_with_event("wrk", "turn.done", &cfg, &json!({"hook_event_name":"Stop","last_assistant_message":""}), true);
+        let m1 = all("par").unwrap().pop().unwrap();
+        assert!(!m1.text.contains("sha256:") && !m1.text.contains("全文:\n") && !m1.text.contains("Full reply:\n"));
+        notify_with_event("wrk", "turn.done", &cfg, &json!({"hook_event_name":"Stop"}), true);
+        let m2 = all("par").unwrap().pop().unwrap();
+        assert!(!m2.text.contains("sha256:") && !m2.text.contains("全文:\n") && !m2.text.contains("Full reply:\n"));
+
+        // Negative guard (ii): turn.failed with no output must NOT leak r.last
+        runtime::update("wrk", |r| r.error.clear());
+        notify_with_event("wrk", "turn.failed", &cfg, &json!({"hook_event_name":"StopFailure"}), true);
+        let m3 = all("par").unwrap().pop().unwrap();
+        assert!(!m3.text.contains("sha256:") && !m3.text.contains(&old_long));
+
+        // Negative guard (iii): agent.waiting with no long text must NOT leak r.last
+        runtime::update("wrk", |r| r.ask.clear());
+        notify_with_event("wrk", "agent.waiting", &cfg, &json!({"hook_event_name":"Notification"}), true);
+        let m4 = all("par").unwrap().pop().unwrap();
+        assert!(!m4.text.contains("sha256:") && !m4.text.contains(&old_long));
+
+        // Negative guard (iv): turn_bounded=false (sandbox_report) must NEVER emit F10 snapshot even if event carries >8 KiB
+        notify_with_event(
+            "wrk",
+            "turn.done",
+            &cfg,
+            &json!({"hook_event_name":"Stop","last_assistant_message":old_long}),
+            false,
+        );
+        let m5 = all("par").unwrap().pop().unwrap();
+        assert!(!m5.text.contains("sha256:") && !m5.text.contains("全文:\n") && !m5.text.contains("Full reply:\n"));
+        assert!(!paths::notice_dir("par").exists(), "no snapshot may be created by any negative guard");
     }
 }

@@ -17594,3 +17594,33 @@ fn agy_digitless_models_and_truncated_hints_are_recognized() {
         Some("composer_not_found"),
     );
 }
+
+#[test]
+fn notify_fulltext_e2e_snapshot_clean_workspace_and_rm() {
+    let Some(sb) = Sandbox::new("f10") else { return };
+    let proj = sb.proj();
+    let before_entries: Vec<_> = std::fs::read_dir(&proj).unwrap().flatten().map(|e| e.file_name()).collect();
+    let parent = sb.aca(&["new", "fake", &proj, "-t", "parent"]);
+    let worker = sb.aca(&["new", "fake", &proj, "-t", "worker", "--parent", &parent, "--notify", "all"]);
+    let long_reply = "S".repeat(8_200);
+    let payload = serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "conv-f10",
+        "last_assistant_message": long_reply,
+    });
+    sb.hook(&worker, &sb.pane(&worker), &payload.to_string());
+    assert!(sb.until(|| sb.json(&["inbox", &parent, "--json"]).as_array().is_some_and(|a| !a.is_empty())));
+    let inbox = sb.json(&["inbox", &parent, "--json"]);
+    let msg_id = inbox[0]["id"].as_str().unwrap();
+    let msg_text = inbox[0]["text"].as_str().unwrap();
+    let snap = sb.home.join(format!("state/inbox/notices/{parent}/{msg_id}.txt"));
+    assert!(snap.is_file(), "expected snapshot at {} (text={msg_text})", snap.display());
+    assert_eq!(std::fs::read_to_string(&snap).unwrap(), long_reply);
+    assert!(msg_text.contains(&snap.display().to_string()) && msg_text.contains("sha256:"));
+    let after_entries: Vec<_> = std::fs::read_dir(&proj).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(before_entries, after_entries, "workspace directory must remain untouched");
+
+    // Removing the parent cleans up notices/<parent>/ completely.
+    sb.aca(&["rm", &worker, &parent]);
+    assert!(!sb.home.join(format!("state/inbox/notices/{parent}")).exists());
+}
