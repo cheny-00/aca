@@ -4,7 +4,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use super::cap::constant_time_eq;
 use super::pointer::{validate_digest, verify_artifact};
@@ -466,6 +466,53 @@ pub(super) fn reply(
         Some(art.digest),
         Some(art.content),
     ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeTicket {
+    pub request_id: String,
+    pub sender_sid: String,
+    pub recipient_sid: String,
+    pub round: u64,
+    pub state: String,
+    pub binding_id: String,
+}
+
+/// Read a ticket by `request_id` in read-only mode without creating files or mutating schema.
+pub fn load_wake_ticket(request_id: &str) -> Result<Option<WakeTicket>, PeerError> {
+    let path = paths::peer_db();
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|e| PeerError::new("NOT_FOUND", format!("peer db unavailable: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(PeerError::new("INTERNAL_ERROR", "peer db is not a regular file"));
+    }
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .or_else(|_| Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX))
+        .map_err(db_err)?;
+    conn.busy_timeout(Duration::from_secs(3)).map_err(db_err)?;
+    conn.execute_batch("PRAGMA query_only = ON;").map_err(db_err)?;
+    if !conn.table_exists(None, "peer_requests").map_err(db_err)? {
+        return Ok(None);
+    }
+    let sql = if peer_requests_has_binding_id(&conn)? {
+        "select request_id, sender_sid, recipient_sid, round, state, coalesce(binding_id, '')
+           from peer_requests where request_id = ?1 order by id desc limit 1"
+    } else {
+        "select request_id, sender_sid, recipient_sid, round, state, ''
+           from peer_requests where request_id = ?1 order by id desc limit 1"
+    };
+    conn.query_row(sql, [request_id], |r| {
+        Ok(WakeTicket {
+            request_id: r.get(0)?,
+            sender_sid: r.get(1)?,
+            recipient_sid: r.get(2)?,
+            round: r.get::<_, i64>(3)?.max(0) as u64,
+            state: r.get(4)?,
+            binding_id: r.get(5)?,
+        })
+    })
+    .optional()
+    .map_err(db_err)
 }
 
 /// Read the stored `binding_id` for a ticket without mutating schema;

@@ -2728,10 +2728,19 @@ fn run(mut a: Args) -> Res<i32> {
         }
         // The two doorbell hooks (Claude's SessionStart, FileChanged) and the delivery fallback: like hook, they don't open the
         // registry and say nothing
-        "inbox" if matches!(a.0.first().map(String::as_str), Some("take" | "watch" | "deliver")) => {
+        "inbox" if matches!(a.0.first().map(String::as_str), Some("take" | "watch" | "deliver" | "peer-wake")) => {
             return Ok(match a.next(SUB)?.as_str() {
                 "take" => inbox::take_cmd(),
                 "watch" => inbox::watch_cmd(),
+                "peer-wake" => {
+                    let req_id = a.0.first().map(String::as_str).unwrap_or("");
+                    if a.0.len() != 1 || req_id.starts_with('-') {
+                        eprintln!("aca: peer-wake expects a single <request_id>");
+                        10
+                    } else {
+                        inbox::peer_wake_cmd(req_id)
+                    }
+                }
                 _ => {
                     let id = a.next(ID)?;
                     let after = a.opt("--after")?.and_then(|n| n.parse().ok()).unwrap_or(0);

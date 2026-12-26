@@ -593,6 +593,12 @@ fn try_record_session_diag(
     try_record_diag(session_id, &[entry])
 }
 
+/// Record a sanitized session-level peer wake diagnostic without emitting any plugin events.
+pub(crate) fn record_peer_wake_diag(session_id: &str, effect: &str, error_class: &str) -> Res<()> {
+    let attempt_id = format!("p{}", paths::short_id());
+    try_record_session_diag(session_id, &attempt_id, "peer", "wake", "failed", effect, Some(error_class))
+}
+
 /// Strictly read-only non-blocking diagnostic log reader (skips empty or truncated lines).
 pub fn read_diag(id: &str) -> Res<Vec<DeliveryDiag>> {
     let Some(text) = read_regular_nonblocking(&diag_file(id))? else { return Ok(vec![]) };
@@ -4646,6 +4652,120 @@ pub fn watch_cmd() -> i32 {
     0
 }
 
+/// `aca inbox peer-wake <request_id>`: derive the peer target from `peer.db` + active pair binding,
+/// enqueue a canonical peer doorbell, and trigger delivery. Returns exit code `0` or `10..=15`.
+pub fn peer_wake_cmd(request_id: &str) -> i32 {
+    peer_wake_with(request_id, |id| later(id, 0, &[]))
+}
+
+fn peer_wake_with<F: FnOnce(&str)>(request_id: &str, spawn_later: F) -> i32 {
+    if !is_lower_hex32(request_id) {
+        eprintln!("aca: peer-wake invalid request_id");
+        return 10;
+    }
+    let ticket = match crate::peer::store::load_wake_ticket(request_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            eprintln!("aca: peer-wake ticket not found: {request_id}");
+            return 10;
+        }
+        Err(err) => {
+            eprintln!("aca: peer-wake ticket db error: {}", err.message);
+            return 10;
+        }
+    };
+    let (from_sid, target_sid) = match ticket.state.as_str() {
+        "SUBMITTED" => (&ticket.sender_sid, &ticket.recipient_sid),
+        "REPLIED" => (&ticket.recipient_sid, &ticket.sender_sid),
+        _ => return 0,
+    };
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("aca: peer-wake registry unavailable: {err}");
+            return 11;
+        }
+    };
+    let target = match store.raw_get_exact(target_sid) {
+        Ok(Some(s)) if s.history == 0 && s.archived == 0 => s,
+        Ok(_) => {
+            eprintln!("aca: peer-wake target unavailable: {target_sid}");
+            return 12;
+        }
+        Err(err) => {
+            eprintln!("aca: peer-wake registry lookup failed: {err}");
+            return 11;
+        }
+    };
+    let policy = match store.visibility_policy() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("aca: peer-wake visibility policy error: {err}");
+            return 11;
+        }
+    };
+    let pair = match store.pair_for(&target.id) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            eprintln!("aca: peer-wake pair not active for {target_sid}");
+            return 12;
+        }
+        Err(err) => {
+            eprintln!("aca: peer-wake pair lookup failed: {err}");
+            return 12;
+        }
+    };
+    if ticket.binding_id.is_empty() || pair.binding_id.is_empty() || ticket.binding_id != pair.binding_id {
+        eprintln!("aca: peer-wake pair generation mismatch");
+        return 12;
+    }
+    let bell = PeerBell {
+        request_id: ticket.request_id.clone(),
+        round: ticket.round,
+        state: ticket.state.clone(),
+        binding_id: ticket.binding_id.clone(),
+    };
+    let canonical = format_peer_bell(&bell);
+    let mut msg = Msg {
+        from: from_sid.clone(),
+        who: PEER_WHO.to_string(),
+        to: target.id.clone(),
+        kind: PEER_KIND.to_string(),
+        wake: true,
+        text: canonical,
+        peer: Some(bell),
+        ..Default::default()
+    };
+    if !is_deliverable(&store, &policy, &target, &msg) {
+        eprintln!("aca: peer-wake pair authorization rejected");
+        return 12;
+    }
+    let cfg = crate::config::load();
+    if let Some((name, _)) = crate::sandbox::cage_of_session(&cfg, &target).filter(|(_, b)| !b.delegate)
+        && from_sid != &target.id
+    {
+        eprintln!("aca: peer-wake target {} is inside closed sandbox {name}", target.id);
+        return 13;
+    }
+    if let Err(err) = bind_target(&store, &cfg, &target, &mut msg) {
+        eprintln!("aca: peer-wake bind_target failed: {err}");
+        return 14;
+    }
+    if let Err(err) = post(msg) {
+        eprintln!("aca: peer-wake enqueue failed: {err}");
+        return 14;
+    }
+    if store.is_readonly() || backend_blind_from_sandbox() {
+        if let Err(err) = deliver(&store, &cfg, &target.id, false) {
+            eprintln!("aca: peer-wake inline delivery failed: {err}");
+            return 15;
+        }
+    } else {
+        spawn_later(&target.id);
+    }
+    0
+}
+
 /// `aca inbox deliver <id> [--after secs] [--at time] [--retry] [--attempt n] [--expect-gen g] [--check id,…]`:
 /// the follow-up hooks and commands leave, delivering once after a while or running the single-locked capped backoff chain.
 pub fn deliver_cmd(
@@ -4679,8 +4799,16 @@ pub fn deliver_cmd(
     if !paths::run_file(id).exists() {
         return 0;
     }
-    let Ok(store) = Store::open() else { return 0 };
-    let _ = deliver_inner(&store, &crate::config::load(), id, retry, check);
+    match Store::open() {
+        Ok(store) => {
+            if deliver_inner(&store, &crate::config::load(), id, retry, check).is_err() {
+                schedule_hold_retry(id, store.is_readonly());
+            }
+        }
+        Err(_) => {
+            schedule_hold_retry(id, false);
+        }
+    }
     0
 }
 
@@ -4699,6 +4827,18 @@ fn run_retry_chain(
     attempt: u32,
     expect_gen: Option<u64>,
     started_at: u64,
+) -> i32 {
+    run_retry_chain_with(id, after, check, attempt, expect_gen, started_at, retry_backoff_secs)
+}
+
+fn run_retry_chain_with<F: Fn(u32) -> u64>(
+    id: &str,
+    after: u64,
+    check: &[String],
+    attempt: u32,
+    expect_gen: Option<u64>,
+    started_at: u64,
+    backoff: F,
 ) -> i32 {
     let target_gen = expect_gen.unwrap_or_else(|| runtime::load(id).run_gen);
     let _guard = match RetryLockGuard::acquire_outcome(id, target_gen, started_at) {
@@ -4722,7 +4862,7 @@ fn run_retry_chain(
         cur_r.run_gen == target_gen && cur_r.status != "ended" && cur_r.idle_stopped == 0
     };
     loop {
-        let wait_secs = if cur_attempt == attempt && after > 0 { after } else { retry_backoff_secs(cur_attempt) };
+        let wait_secs = if cur_attempt == attempt && after > 0 { after } else { backoff(cur_attempt) };
         let mut rem = wait_secs;
         while rem > 0 {
             if !sleep_step_ok(id, target_gen, started_at) {
@@ -4734,8 +4874,21 @@ fn run_retry_chain(
         if !sleep_step_ok(id, target_gen, started_at) {
             return 0;
         }
-        let Ok(store) = Store::open() else { return 0 };
-        let Ok(Some(s)) = store.raw_get_exact(id) else { return 0 };
+        let store = match Store::open() {
+            Ok(store) => store,
+            Err(_) => {
+                cur_attempt = cur_attempt.saturating_add(1);
+                continue;
+            }
+        };
+        let s = match store.raw_get_exact(id) {
+            Ok(Some(s)) => s,
+            Ok(None) => return 0,
+            Err(_) => {
+                cur_attempt = cur_attempt.saturating_add(1);
+                continue;
+            }
+        };
         let cur_r = runtime::load(id);
         if !target_likely_running(&s, &cur_r) || !wants_wake(id) {
             return 0;
@@ -6823,14 +6976,26 @@ mod tests {
     }
 
     fn run_isolated_inbox_test(name: &str, env_key: &str, body: impl FnOnce()) {
+        run_isolated_inbox_test_env(name, env_key, &[], body);
+    }
+
+    fn run_isolated_inbox_test_env(name: &str, env_key: &str, extra_env: &[(&str, &str)], body: impl FnOnce()) {
         if std::env::var_os(env_key).is_none() {
             let dir = std::env::temp_dir().join(format!("aca-unit-peer-{}", paths::short_id()));
-            let out = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name, "--nocapture"])
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", name, "--nocapture"])
                 .env(env_key, "1")
                 .env("ACA_HOME", &dir)
-                .output()
-                .unwrap();
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("CODEX_SANDBOX")
+                .env_remove("SANDBOX_RUNTIME")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
             assert!(
                 out.status.success(),
@@ -7454,6 +7619,458 @@ mod tests {
                 assert!(ledger(&b.id).unwrap().batches.is_empty());
 
                 remove(&b.id);
+            },
+        );
+    }
+
+    fn seed_peer_ticket(
+        sender: &str,
+        recipient: &str,
+        request_id: &str,
+        round: u64,
+        state: &str,
+        binding_id: &str,
+    ) {
+        let dir = paths::peer_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(paths::peer_db()).unwrap();
+        conn.execute_batch(
+            "create table if not exists peer_requests(
+               id integer primary key autoincrement,
+               backend_ns text not null,
+               sender_sid text not null,
+               origin_dir text not null,
+               request_id text not null,
+               recipient_sid text not null,
+               pair_a text not null,
+               pair_b text not null,
+               round integer not null check(round >= 1),
+               origin_kind text not null check(origin_kind = 'peer_agent'),
+               state text not null check(state in ('SUBMITTED', 'ACKED', 'REPLIED')),
+               artifact_ref text not null,
+               digest text not null,
+               content text not null,
+               sender_role text not null,
+               sender_port text not null check(sender_port in ('mcp', 'cli')),
+               recipient_port text not null default '' check(recipient_port in ('', 'mcp', 'cli')),
+               acked_by text not null default '',
+               acked_gen integer not null default 0,
+               reply_artifact_ref text not null default '',
+               reply_digest text not null default '',
+               reply_content text not null default '',
+               binding_id text not null default '',
+               created_at integer not null,
+               updated_at integer not null,
+               unique(backend_ns, sender_sid, origin_dir, request_id)
+             );",
+        )
+        .unwrap();
+        let (lo, hi) = if sender < recipient { (sender, recipient) } else { (recipient, sender) };
+        conn.execute(
+            "insert or replace into peer_requests(
+               backend_ns, sender_sid, origin_dir, request_id, recipient_sid,
+               pair_a, pair_b, round, origin_kind, state,
+               artifact_ref, digest, content, sender_role, sender_port,
+               binding_id, created_at, updated_at
+             ) values('ns', ?1, '/w', ?2, ?3, ?4, ?5, ?6, 'peer_agent', ?7, 'a.md', 'd', 'body', 'exec', 'cli', ?8, 100, 100)",
+            rusqlite::params![sender, request_id, recipient, lo, hi, round as i64, state, binding_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn peer_wake_routes_submitted_to_recipient_and_replied_to_sender() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_routes_submitted_to_recipient_and_replied_to_sender",
+            "ACA_UNIT_PW_ROUTE",
+            || {
+                use crate::acl::Visibility;
+
+                let store = Store::open().unwrap();
+                let a = Session { id: "pw_rt_a".into(), title: "alpha".into(), group: "g_pw_a".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pw_rt_b".into(), title: "beta".into(), group: "g_pw_b".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                store.group_set_visibility("g_pw_a", Visibility::Private).unwrap();
+                store.group_set_visibility("g_pw_b", Visibility::Private).unwrap();
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+
+                let req = "a1000000000000000000000000000001";
+                seed_peer_ticket(&a.id, &b.id, req, 1, "SUBMITTED", &pair.binding_id);
+
+                let mut woken = Vec::new();
+                assert_eq!(peer_wake_with(req, |id| woken.push(id.to_string())), 0);
+                assert_eq!(woken, vec![b.id.clone()]);
+                assert!(all(&a.id).unwrap().is_empty());
+                let b_mail = all(&b.id).unwrap();
+                assert_eq!(b_mail.len(), 1);
+                assert_eq!(b_mail[0].from, a.id);
+                assert_eq!(b_mail[0].to, b.id);
+                assert_eq!(b_mail[0].kind, "peer");
+                assert_eq!(b_mail[0].who, "aca.peer");
+                assert_eq!(
+                    b_mail[0].text,
+                    format!("[aca.peer] origin_kind=peer_agent request_id={req} round=1 state=SUBMITTED action=peer_read")
+                );
+                assert_eq!(b_mail[0].peer.as_ref().unwrap().binding_id, pair.binding_id);
+
+                // Transition ticket to REPLIED -> wakes sender `a` instead of `b`.
+                seed_peer_ticket(&a.id, &b.id, req, 1, "REPLIED", &pair.binding_id);
+                woken.clear();
+                assert_eq!(peer_wake_with(req, |id| woken.push(id.to_string())), 0);
+                assert_eq!(woken, vec![a.id.clone()]);
+                let a_mail = all(&a.id).unwrap();
+                assert_eq!(a_mail.len(), 1);
+                assert_eq!(a_mail[0].from, b.id);
+                assert_eq!(a_mail[0].to, a.id);
+                assert_eq!(a_mail[0].peer.as_ref().unwrap().state, "REPLIED");
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_acked_is_noop_with_zero_inbox_writes() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_acked_is_noop_with_zero_inbox_writes",
+            "ACA_UNIT_PW_ACK",
+            || {
+                let store = Store::open().unwrap();
+                let a = Session { id: "pw_ack_a".into(), title: "a".into(), group: "g_pw_ack".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pw_ack_b".into(), title: "b".into(), group: "g_pw_ack".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+
+                let req = "a2000000000000000000000000000001";
+                seed_peer_ticket(&a.id, &b.id, req, 1, "ACKED", &pair.binding_id);
+
+                let mut woken = Vec::new();
+                assert_eq!(peer_wake_with(req, |id| woken.push(id.to_string())), 0);
+                assert!(woken.is_empty());
+                assert!(!file(&a.id).exists());
+                assert!(!file(&b.id).exists());
+                assert!(!diag_file(&a.id).exists());
+                assert!(!diag_file(&b.id).exists());
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_exit_10_on_missing_or_unreadable_ticket_db() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_exit_10_on_missing_or_unreadable_ticket_db",
+            "ACA_UNIT_PW_10",
+            || {
+                let req = "a3000000000000000000000000000001";
+                // Missing peer.db -> 10, must not create peer.db.
+                assert_eq!(peer_wake_with(req, |_| panic!("must not schedule")), 10);
+                assert!(!paths::peer_db().exists());
+                // Invalid request_id -> 10.
+                assert_eq!(peer_wake_with("not-hex", |_| panic!("must not schedule")), 10);
+
+                // Ticket not found -> 10.
+                seed_peer_ticket("pw10_a", "pw10_b", "a3000000000000000000000000000099", 1, "SUBMITTED", "11111111111111111111111111111111");
+                assert_eq!(peer_wake_with(req, |_| panic!("must not schedule")), 10);
+                assert!(!file("pw10_b").exists());
+
+                // Corrupt peer.db -> 10.
+                std::fs::write(paths::peer_db(), b"not a sqlite file").unwrap();
+                assert_eq!(peer_wake_with(req, |_| panic!("must not schedule")), 10);
+                assert!(!file("pw10_b").exists());
+                assert!(!diag_file("pw10_a").exists());
+                assert!(!diag_file("pw10_b").exists());
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_exit_11_on_unreadable_registry() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_exit_11_on_unreadable_registry",
+            "ACA_UNIT_PW_11",
+            || {
+                let req = "a4000000000000000000000000000001";
+                seed_peer_ticket("pw11_a", "pw11_b", req, 1, "SUBMITTED", "22222222222222222222222222222222");
+                // Make registry path a directory so Store::open() fails.
+                std::fs::create_dir_all(paths::db()).unwrap();
+
+                assert_eq!(peer_wake_with(req, |_| panic!("must not schedule")), 11);
+                assert!(!file("pw11_a").exists());
+                assert!(!file("pw11_b").exists());
+                assert!(!diag_file("pw11_a").exists());
+                assert!(!diag_file("pw11_b").exists());
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_exit_12_on_missing_target_or_revoked_pair() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_exit_12_on_missing_target_or_revoked_pair",
+            "ACA_UNIT_PW_12",
+            || {
+                let store = Store::open().unwrap();
+                let a = Session { id: "pw12_a".into(), title: "a".into(), group: "g_pw12".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pw12_b".into(), title: "b".into(), group: "g_pw12".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+
+                // Empty binding_id on legacy ticket -> 12, zero inbox writes.
+                let req_empty = "a5000000000000000000000000000001";
+                seed_peer_ticket(&a.id, &b.id, req_empty, 1, "SUBMITTED", "");
+                assert_eq!(peer_wake_with(req_empty, |_| panic!("must not schedule")), 12);
+                assert!(!file(&b.id).exists());
+
+                // Unbound pair -> 12, zero inbox writes.
+                let req_unbound = "a5000000000000000000000000000002";
+                seed_peer_ticket(&a.id, &b.id, req_unbound, 1, "SUBMITTED", &pair.binding_id);
+                store.unbind_pair(&a.id).unwrap();
+                assert_eq!(peer_wake_with(req_unbound, |_| panic!("must not schedule")), 12);
+                assert!(!file(&b.id).exists());
+
+                // Missing target session -> 12.
+                store.remove(&b.id).unwrap();
+                assert_eq!(peer_wake_with(req_unbound, |_| panic!("must not schedule")), 12);
+                assert!(!file(&b.id).exists());
+                assert!(!diag_file(&a.id).exists());
+                assert!(!diag_file(&b.id).exists());
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_exit_12_rejects_stale_replied_ticket_after_reset_and_rebind() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_exit_12_rejects_stale_replied_ticket_after_reset_and_rebind",
+            "ACA_UNIT_PW_STALE",
+            || {
+                let store = Store::open().unwrap();
+                let a = Session { id: "pwst_a".into(), title: "a".into(), group: "g_pwst".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pwst_b".into(), title: "b".into(), group: "g_pwst".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                let b1 = store.bind_pair(&a.id, &b.id, 3).unwrap();
+
+                let req = "a6000000000000000000000000000001";
+                seed_peer_ticket(&a.id, &b.id, req, 1, "REPLIED", &b1.binding_id);
+
+                // Reset pair (keeping REPLIED ticket) and immediately re-bind with a fresh generation.
+                store.unbind_pair(&a.id).unwrap();
+                crate::peer::reset_pair_state(&a.id, &b.id).unwrap();
+                let b2 = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                assert_ne!(b1.binding_id, b2.binding_id);
+
+                // Calling peer-wake on the old REPLIED ticket must fail with 12 and write zero inbox entries.
+                assert_eq!(peer_wake_with(req, |_| panic!("must not schedule")), 12);
+                assert!(!file(&a.id).exists());
+                assert!(!file(&b.id).exists());
+                assert!(!diag_file(&a.id).exists());
+                assert!(!diag_file(&b.id).exists());
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_exit_13_on_closed_cage_with_zero_inbox_writes() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_exit_13_on_closed_cage_with_zero_inbox_writes",
+            "ACA_UNIT_PW_13",
+            || {
+                std::fs::create_dir_all(paths::config_dir()).unwrap();
+                std::fs::write(
+                    paths::config_dir().join("config.toml"),
+                    "[sandbox.box1]\nssh = \"user@box1\"\ndelegate = false\n\n[accounts.claude]\ncaged = { sandbox = \"box1\" }\n",
+                )
+                .unwrap();
+
+                let store = Store::open().unwrap();
+                let a = Session { id: "pw13_a".into(), title: "a".into(), group: "g_pw13".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session {
+                    id: "pw13_b".into(),
+                    title: "b".into(),
+                    group: "g_pw13".into(),
+                    tool: "claude".into(),
+                    account: "caged".into(),
+                    ..Default::default()
+                };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+
+                let req = "a7000000000000000000000000000001";
+                seed_peer_ticket(&a.id, &b.id, req, 1, "SUBMITTED", &pair.binding_id);
+
+                assert_eq!(peer_wake_with(req, |_| panic!("must not schedule")), 13);
+                assert!(!file(&b.id).exists());
+                assert!(!diag_file(&a.id).exists());
+                assert!(!diag_file(&b.id).exists());
+
+                // Opening the cage with `delegate = true` allows enqueue and returns 0.
+                std::fs::write(
+                    paths::config_dir().join("config.toml"),
+                    "[sandbox.box1]\nssh = \"user@box1\"\ndelegate = true\n\n[accounts.claude]\ncaged = { sandbox = \"box1\" }\n",
+                )
+                .unwrap();
+                let mut woken = Vec::new();
+                assert_eq!(peer_wake_with(req, |id| woken.push(id.to_string())), 0);
+                assert_eq!(woken, vec![b.id.clone()]);
+                assert_eq!(all(&b.id).unwrap().len(), 1);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_wake_readonly_registry_rings_bell_and_writes_zero_to_store() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_wake_readonly_registry_rings_bell_and_writes_zero_to_store",
+            "ACA_UNIT_PW_RO",
+            || {
+                use std::os::unix::fs::PermissionsExt;
+
+                let store = Store::open().unwrap();
+                let a = Session { id: "pwro_a".into(), title: "a".into(), group: "g_pwro".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pwro_b".into(), title: "b".into(), group: "g_pwro".into(), tool: "claude".into(), ..Default::default() };
+                let c = Session { id: "pwro_c".into(), title: "c".into(), group: "g_pwro".into(), tool: "codex".into(), ..Default::default() };
+                let d = Session { id: "pwro_d".into(), title: "d".into(), group: "g_pwro".into(), tool: "codex".into(), ..Default::default() };
+                for s in [&a, &b, &c, &d] {
+                    store.insert(s).unwrap();
+                }
+                let pair_bell = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                let pair_queue = store.bind_pair(&c.id, &d.id, 3).unwrap();
+                runtime::update(&b.id, |r| {
+                    r.started = paths::now();
+                    r.status = "idle".into();
+                    r.bell = true;
+                });
+                runtime::update(&d.id, |r| {
+                    r.started = paths::now();
+                    r.status = "idle".into();
+                    r.conv = "thr-ro-1".into();
+                });
+
+                let req_bell = "a8000000000000000000000000000001";
+                let req_queue = "a8000000000000000000000000000002";
+                seed_peer_ticket(&a.id, &b.id, req_bell, 1, "SUBMITTED", &pair_bell.binding_id);
+                seed_peer_ticket(&c.id, &d.id, req_queue, 1, "SUBMITTED", &pair_queue.binding_id);
+
+                // Checkpoint WAL and freeze data/ + aca.db read-only to prove zero Store writes.
+                {
+                    let raw = rusqlite::Connection::open(paths::db()).unwrap();
+                    let _: (i64, i64, i64) =
+                        raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+                }
+                drop(store);
+
+                let data_dir = paths::db().parent().unwrap().to_path_buf();
+                let db_path = paths::db();
+                let before_bytes = std::fs::read(&db_path).unwrap();
+                for entry in std::fs::read_dir(&data_dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444));
+                }
+                std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+                // Claude target under read-only registry rings `.bell` inline without calling `later`.
+                let mut later_called = false;
+                assert_eq!(peer_wake_with(req_bell, |_| later_called = true), 0);
+                assert!(!later_called, "read-only registry must deliver inline, not detach via later()");
+                assert!(bell(&b.id).exists(), "Claude target should receive inline .bell ring");
+                assert_eq!(all(&b.id).unwrap().len(), 1);
+
+                // Codex target under read-only registry writes pending kick inline without calling `later`.
+                assert_eq!(peer_wake_with(req_queue, |_| later_called = true), 0);
+                assert!(!later_called);
+                assert!(kick_file(&d.id).exists(), "Codex target should receive pending kick file");
+                assert_eq!(all(&d.id).unwrap().len(), 1);
+
+                // Verify zero writes to aca.db.
+                assert_eq!(std::fs::read(&db_path).unwrap(), before_bytes);
+
+                // Restore permissions so temp dir cleanup succeeds.
+                std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                for entry in std::fs::read_dir(&data_dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_retry_chain_recovers_after_store_open_failure_and_respects_ttl() {
+        run_isolated_inbox_test_env(
+            "inbox::tests::peer_wake_retry_chain_recovers_after_store_open_failure_and_respects_ttl",
+            "ACA_UNIT_PW_RETRY",
+            &[("SANDBOX_RUNTIME", "1")],
+            || {
+                let store = Store::open().unwrap();
+                let a = Session { id: "pwr_a".into(), title: "a".into(), group: "g_pwr".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pwr_b".into(), title: "b".into(), group: "g_pwr".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                runtime::update(&b.id, |r| {
+                    r.run_gen = 1;
+                    r.started = paths::now();
+                    r.status = "idle".into();
+                    r.bell = true;
+                });
+                let req = "a9000000000000000000000000000001";
+                post(peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", &pair.binding_id)).unwrap();
+                drop(store);
+
+                // Move real aca.db aside and place a directory at aca.db so Store::open() fails on attempt 1.
+                let db_path = paths::db();
+                let backup = db_path.with_extension("db.bak");
+                std::fs::rename(&db_path, &backup).unwrap();
+                std::fs::create_dir(&db_path).unwrap();
+
+                let db_restore = db_path.clone();
+                let bak_restore = backup.clone();
+                let restorer = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    std::fs::remove_dir(&db_restore).unwrap();
+                    std::fs::rename(&bak_restore, &db_restore).unwrap();
+                });
+
+                let rc = run_retry_chain_with(&b.id, 0, &[], 1, Some(1), paths::now(), |a| if a == 1 { 0 } else { 1 });
+                restorer.join().unwrap();
+                assert_eq!(rc, 0);
+                assert!(bell(&b.id).exists(), "retry chain must recover after Store::open failure and ring .bell");
+                let diag_text = std::fs::read_to_string(diag_file(&b.id)).unwrap_or_default();
+                assert!(diag_text.contains("\"phase\":\"rung\""), "expected rung diag, got: {diag_text}");
+
+                // Expired TTL must still terminate immediately even when Store::open() keeps failing.
+                std::fs::rename(&db_path, &backup).unwrap();
+                std::fs::create_dir(&db_path).unwrap();
+                let t0 = std::time::Instant::now();
+                let rc_ttl = run_retry_chain_with(
+                    &b.id,
+                    0,
+                    &[],
+                    1,
+                    Some(1),
+                    paths::now().saturating_sub(MAX_RETRY_TTL_SECS),
+                    |_| 1,
+                );
+                std::fs::remove_dir(&db_path).unwrap();
+                std::fs::rename(&backup, &db_path).unwrap();
+                assert_eq!(rc_ttl, 0);
+                assert!(t0.elapsed() < Duration::from_millis(500));
+                let diag_after = std::fs::read_to_string(diag_file(&b.id)).unwrap_or_default();
+                assert!(diag_after.contains("retry_ttl_expired"), "expected retry_ttl_expired: {diag_after}");
+
+                // Also verify exported session-level peer wake diagnostic writes without emitting events.
+                record_peer_wake_diag(&a.id, "none", "wake_pair_invalid").unwrap();
+                let a_diags = read_diag(&a.id).unwrap();
+                assert_eq!(a_diags.len(), 1);
+                assert_eq!(a_diags[0].channel, "peer");
+                assert_eq!(a_diags[0].phase, "wake");
+                assert_eq!(a_diags[0].outcome, "failed");
+                assert_eq!(a_diags[0].effect, "none");
+                assert_eq!(a_diags[0].error_class.as_deref(), Some("wake_pair_invalid"));
             },
         );
     }
