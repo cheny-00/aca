@@ -853,9 +853,10 @@ aca plugin peer reset <session>
 - **Named ACL exception across `private` groups and closed-cage boundary.** Active peer pairs may wake each
   other across `private` groups (`share <-> private` in both directions and between two different `private`
   groups) strictly for valid peer doorbells whose binding generation matches the live pair. Ordinary `aca msg`
-  and notices remain bound by standard group ACL rules; unbinding (`aca plugin peer reset`) or rebinding
-  revokes the exception immediately and rejects prior-generation tickets and queued doorbells. Closed
-  sandboxes with `delegate = false` are never bypassed.
+  and notices remain bound by standard group ACL rules. Only `aca plugin peer reset` revokes the exception;
+  running `aca plugin peer bind` again after `reset` mints a new binding generation so prior-generation
+  tickets and queued doorbells remain rejected, whereas re-running `bind` on the active pair keeps its
+  existing generation and does not revoke it. Closed sandboxes with `delegate = false` are never bypassed.
 - **Sibling degradation, session diagnostics, and upgrade re-bind.** `aca-peer` locates the sibling `aca`
   binary beside itself (never reading `ACA_BIN`) and waits up to 5 seconds for enqueue. If the sibling `aca`
   is missing, exits non-zero, or times out, the committed `submit`/`reply` still exits `0` with its unchanged

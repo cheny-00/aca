@@ -737,8 +737,9 @@ aca plugin peer reset <会话>
   并发出 `kind = "peer"` 的 `message.sent` 事件。由于受沙箱限制的 Codex 会话会通过 kick 文件延后由宿主冲刷投递,
   **Codex 在 `submit`/`reply` 后应立即结束本轮,由宿主 `Stop` hook 冲刷送出,严禁同轮轮询空等对端回复。**
 - **有效配对跨 `private` 分组具名例外与封闭笼禁边界。** 处于有效配对且绑定世代一致的双方,即使跨 `private` 分组(`share <-> private`
-  双向以及跨两个不同 `private` 分组)也可借门铃互相唤醒。普通 `aca msg` 与通知仍严格遵守既有分组 ACL 规则;执行
-  `aca plugin peer reset` 或重新绑定后该例外立即失效,旧门铃与旧世代票据一律拒绝。`delegate = false` 的封闭沙箱笼禁永不绕过。
+  双向以及跨两个不同 `private` 分组)也可借门铃互相唤醒。普通 `aca msg` 与通知仍严格遵守既有分组 ACL 规则;只有
+  `aca plugin peer reset` 会立即撤销该例外,`reset` 后再执行 `bind` 会生成新世代(旧门铃与旧世代票据仍被拒绝),
+  而对现行配对重跑 `aca plugin peer bind` 会沿用原世代,不会撤销。`delegate = false` 的封闭沙箱笼禁永不绕过。
 - **同级程序缺档降级、会话诊断与升级重绑。** `aca-peer` 仅定位同目录的兄弟程序 `aca`(绝不读取 `ACA_BIN`),并以 5 秒为上限等待入队。
   若同级 `aca` 缺失、返回非零退出码或超时,已提交的 `submit`/`reply` 仍保持原有 JSON 响应与退出码 `0`,同时向 `stderr` 输出一行诊断并在调用端会话记入一条诊断记录(`channel = "peer"`、`phase = "wake"`,可用 `aca inbox <调用端> --diag --json` 查看)。升级前已存在的配对因绑定世代为空不会自动唤醒,由所有者对同一对会话重跑一次 `aca plugin peer bind <会话A> <会话B>` 补齐世代后,自下一张票起生效。
 
