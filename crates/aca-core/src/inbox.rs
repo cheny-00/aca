@@ -85,6 +85,52 @@ pub struct Msg {
     pub target_launch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub type_target: Option<TypeTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerBell>,
+}
+
+/// Structured payload for an automatic peer doorbell message.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PeerBell {
+    pub request_id: String,
+    pub round: u64,
+    pub state: String,
+    pub binding_id: String,
+}
+
+pub(crate) const PEER_KIND: &str = "peer";
+pub(crate) const PEER_WHO: &str = "aca.peer";
+
+fn is_peer_msg(m: &Msg) -> bool {
+    m.kind == PEER_KIND || m.peer.is_some()
+}
+
+fn is_lower_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn valid_peer_bell(m: &Msg) -> Option<&PeerBell> {
+    if m.kind != PEER_KIND || m.who != PEER_WHO || m.from.is_empty() || m.from == "you" || m.from == m.to {
+        return None;
+    }
+    let p = m.peer.as_ref()?;
+    if !is_lower_hex32(&p.request_id)
+        || p.round < 1
+        || !matches!(p.state.as_str(), "SUBMITTED" | "REPLIED")
+        || p.binding_id.is_empty()
+        || !p.binding_id.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(p)
+}
+
+pub(crate) fn format_peer_bell(p: &PeerBell) -> String {
+    format!(
+        "[aca.peer] origin_kind=peer_agent request_id={} round={} state={} action=peer_read",
+        p.request_id, p.round, p.state
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -895,6 +941,9 @@ pub fn list_for(store: &Store, target: &Session) -> Res<Vec<(Msg, Stage)>> {
 }
 
 fn is_deliverable(store: &Store, policy: &crate::acl::GroupPolicy, target: &Session, m: &Msg) -> bool {
+    if is_peer_msg(m) && (valid_peer_bell(m).is_none() || m.from == target.id) {
+        return false;
+    }
     if m.from == "you" || m.from == target.id {
         return true;
     }
@@ -932,9 +981,10 @@ fn visible_parent(store: &Store, s: &Session) -> String {
     }
 }
 
-/// Not delivered yet: hasn't reached the other side and isn't queued; a scheduled one counts only once it's due
+/// Not delivered yet: hasn't reached the other side and isn't queued; a scheduled one counts only once it's due.
+/// Excludes peer bells so router handoff never mixes bells into ordinary opening mail.
 pub fn pending(id: &str) -> Vec<Msg> {
-    local_pending(id).unwrap_or_default()
+    local_pending(id).unwrap_or_default().into_iter().filter(|m| !is_peer_msg(m)).collect()
 }
 
 /// Queue mail is never released via bell, handoff or typing. Only wait may acknowledge a matching pending notice.
@@ -947,7 +997,7 @@ fn local_pending(id: &str) -> Res<Vec<Msg>> {
     if !matches!(agent::of(&crate::config::load(), &s)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
         return Ok(vec![]);
     }
-    eligible_with(&store, &s, Target::Local)
+    eligible_unisolated_with(&store, &s, Target::Local)
 }
 
 fn current_conversation(s: &Session) -> String {
@@ -986,7 +1036,7 @@ enum Target<'a> {
     Agy(&'a backend::Pane, String, Option<(String, u32, String)>),
 }
 
-fn eligible_with(store: &Store, s: &Session, target: Target<'_>) -> Res<Vec<Msg>> {
+fn eligible_unisolated_with(store: &Store, s: &Session, target: Target<'_>) -> Res<Vec<Msg>> {
     let mut mail = pending_deliverable(store, s)?;
     mail.retain(|m| {
         let local = m.target_thread.is_empty() && m.target_launch.is_empty();
@@ -1005,6 +1055,17 @@ fn eligible_with(store: &Store, s: &Session, target: Target<'_>) -> Res<Vec<Msg>
             }
     });
     Ok(mail)
+}
+
+fn eligible_with(store: &Store, s: &Session, target: Target<'_>) -> Res<Vec<Msg>> {
+    let mut mail = eligible_unisolated_with(store, s, target)?;
+    match mail.iter().position(|m| m.wake) {
+        Some(idx) if is_peer_msg(&mail[idx]) => Ok(vec![mail.remove(idx)]),
+        _ => {
+            mail.retain(|m| !is_peer_msg(m));
+            Ok(mail)
+        }
+    }
 }
 
 fn try_pending(id: &str) -> Res<Vec<Msg>> {
@@ -1048,17 +1109,36 @@ pub fn post(mut m: Msg) -> Res<Msg> {
         m.id = format!("m{}", paths::short_id());
     }
     m.ts = paths::now();
+    let is_peer = is_peer_msg(&m);
     let braked = {
         let _l = lock(&m.to)?;
         let msgs = all(&m.to)?;
+        if is_peer
+            && let Some(p) = m.peer.as_ref()
+            && !p.request_id.is_empty()
+            && !p.state.is_empty()
+            && let Some(existing) = msgs.iter().find(|x| {
+                is_peer_msg(x) && x.peer.as_ref().is_some_and(|ep| ep.request_id == p.request_id && ep.state == p.state)
+            })
+        {
+            return Ok(existing.clone());
+        }
         while msgs.iter().any(|existing| existing.id == m.id) {
             m.id = format!("m{}", paths::short_id());
         }
-        let recent = msgs.iter().filter(|x| x.from == m.from && m.ts.saturating_sub(x.ts) < BRAKE_SECS).count();
-        let braked = m.wake && recent >= BRAKE;
-        m.wake &= !braked;
-        append_locked(&m.to, msgs, std::slice::from_ref(&m))?;
-        braked && recent == BRAKE
+        if is_peer {
+            append_locked(&m.to, msgs, std::slice::from_ref(&m))?;
+            false
+        } else {
+            let recent = msgs
+                .iter()
+                .filter(|x| !is_peer_msg(x) && x.from == m.from && m.ts.saturating_sub(x.ts) < BRAKE_SECS)
+                .count();
+            let braked = m.wake && recent >= BRAKE;
+            m.wake &= !braked;
+            append_locked(&m.to, msgs, std::slice::from_ref(&m))?;
+            braked && recent == BRAKE
+        }
     };
     sent(&m);
     // The message that just hit the brake: tell you once (not again for the ones after)
@@ -1088,8 +1168,9 @@ fn append_locked(to: &str, mut msgs: Vec<Msg>, new: &[Msg]) -> Res<()> {
 fn sent(m: &Msg) {
     let or_null = |s: &str| if s.is_empty() { Value::Null } else { json!(s) };
     let at = if m.at == 0 { Value::Null } else { json!(m.at) };
+    let text = valid_peer_bell(m).map(format_peer_bell).unwrap_or_else(|| clip(&m.text, 200));
     let data = json!({
-        "id": m.id, "from": m.from, "kind": m.kind, "what": or_null(&m.what), "wake": m.wake, "text": clip(&m.text, 200), "at": at,
+        "id": m.id, "from": m.from, "kind": m.kind, "what": or_null(&m.what), "wake": m.wake, "text": text, "at": at,
         "via": or_null(&m.via),
     });
     event::emit("message.sent", &m.to, data);
@@ -1301,7 +1382,8 @@ pub fn mark(id: &str, ids: &[String], how: &str) -> Res<()> {
         if !matches!(agent::of(&crate::config::load(), &me)?.0.delivery(), Delivery::Bell | Delivery::Keep) {
             return Ok(());
         }
-        let matching: Vec<_> = eligible_with(&store, &me, Target::Local)?.into_iter().filter(|m| ids.contains(&m.id)).collect();
+        let matching: Vec<_> =
+            eligible_unisolated_with(&store, &me, Target::Local)?.into_iter().filter(|m| ids.contains(&m.id)).collect();
         if matching.is_empty() {
             return Ok(());
         }
@@ -1398,7 +1480,11 @@ fn promote_queue_checked(
     let mut l = ledger(&target.id)?;
     let ids: Vec<_> = msgs.iter().map(|m| m.id.clone()).collect();
     let tag = format!("[aca queue {} {}]", paths::uuid4(), ids.join(","));
-    let wire = format!("{input}\n{tag}");
+    let wire = if msgs.len() == 1 && is_peer_msg(&msgs[0]) {
+        format!("{input} {tag}")
+    } else {
+        format!("{input}\n{tag}")
+    };
     l.preparing_ids.clear();
     for id in &ids {
         if !l.unconfirmed.contains(id) {
@@ -2005,12 +2091,23 @@ pub fn render(msgs: &[Msg], now: u64, parent: &str, hears_done: bool) -> String 
 }
 
 fn render_bell(msgs: &[Msg], now: u64, parent: &str, hears_done: bool, router: bool) -> String {
+    if let [m] = msgs
+        && is_peer_msg(m)
+    {
+        return valid_peer_bell(m).map(format_peer_bell).unwrap_or_default();
+    }
     let ids: Vec<&str> = msgs.iter().map(|m| m.id.as_str()).collect();
     let mut out = format!("{} 条新消息({})", msgs.len(), ids.join(" "));
     if !router {
         out.push_str("· 全部:aca inbox");
     }
     for (i, m) in msgs.iter().enumerate() {
+        if is_peer_msg(m) {
+            if let Some(p) = valid_peer_bell(m) {
+                out += &format!("\n{}. {}", i + 1, format_peer_bell(p));
+            }
+            continue;
+        }
         let when = ago(now.saturating_sub(m.ts));
         let who = if m.from == "you" { "用户(在会话外面)".to_string() } else { m.who.clone() };
         if m.kind == "notice" {
@@ -2038,12 +2135,22 @@ fn render_bell(msgs: &[Msg], now: u64, parent: &str, hears_done: bool, router: b
 /// injection and won't comply; with just one line saying which session it's from, it complies (tested on 0.162). `parent`
 /// = the session that delegated the receiving session
 fn render_as_input(msgs: &[Msg], now: u64, parent: &str) -> String {
-    let one = |m: &Msg| match (m.kind.as_str(), m.from.as_str()) {
-        ("notice", _) => format!("[aca] {} {} · {}\n{}", m.who, what_said(&m.what), ago(now.saturating_sub(m.ts)), m.text),
-        (_, "you") => m.text.clone(),
-        (_, f) if f == m.to => format!("[aca] 定时到点了(你 {}定的):\n{}", ago(now.saturating_sub(m.ts)), m.text),
-        (_, f) if f == parent => format!("[aca] 派你干活的会话 {} 说:\n{}", m.who, m.text),
-        _ => format!("[aca] 来自会话 {}:\n{}", m.who, m.text),
+    if let [m] = msgs
+        && is_peer_msg(m)
+    {
+        return valid_peer_bell(m).map(format_peer_bell).unwrap_or_default();
+    }
+    let one = |m: &Msg| {
+        if is_peer_msg(m) {
+            return valid_peer_bell(m).map(format_peer_bell).unwrap_or_default();
+        }
+        match (m.kind.as_str(), m.from.as_str()) {
+            ("notice", _) => format!("[aca] {} {} · {}\n{}", m.who, what_said(&m.what), ago(now.saturating_sub(m.ts)), m.text),
+            (_, "you") => m.text.clone(),
+            (_, f) if f == m.to => format!("[aca] 定时到点了(你 {}定的):\n{}", ago(now.saturating_sub(m.ts)), m.text),
+            (_, f) if f == parent => format!("[aca] 派你干活的会话 {} 说:\n{}", m.who, m.text),
+            _ => format!("[aca] 来自会话 {}:\n{}", m.who, m.text),
+        }
     };
     msgs.iter().map(one).collect::<Vec<_>>().join("\n\n")
 }
@@ -2083,6 +2190,21 @@ fn queue_target(s: &Session, r: &Run, pane: &str) -> bool {
 }
 
 /// Match a complete ACA-generated queue input, never a substring or an untagged body.
+fn match_queued_batch(l: &Ledger, thread: &str, prompt: &str) -> Vec<String> {
+    l.batches
+        .iter()
+        .find(|b| {
+            b.thread == thread
+                && prompt
+                    .strip_suffix(&b.tag)
+                    .is_some_and(|prefix| prefix.ends_with('\n') || prefix.ends_with(' '))
+                && b.digest == digest_bytes(prompt)
+                && b.ids.iter().all(|x| l.queued.contains(x) || l.unconfirmed.contains(x))
+        })
+        .map(|b| b.ids.clone())
+        .unwrap_or_default()
+}
+
 fn queued_in(id: &str, thread: Option<&str>, prompt: &str) -> Vec<String> {
     let Some(thread) = thread.filter(|t| !t.is_empty()) else { return vec![] };
     let r = runtime::load(id);
@@ -2090,17 +2212,7 @@ fn queued_in(id: &str, thread: Option<&str>, prompt: &str) -> Vec<String> {
         return vec![];
     }
     let Ok(l) = ledger(id) else { return vec![] };
-    let tag = prompt.lines().last();
-    l.batches
-        .into_iter()
-        .find(|b| {
-            b.thread == thread
-                && tag == Some(&b.tag)
-                && b.digest == digest_bytes(prompt)
-                && b.ids.iter().all(|x| l.queued.contains(x) || l.unconfirmed.contains(x))
-        })
-        .map(|b| b.ids)
-        .unwrap_or_default()
+    match_queued_batch(&l, thread, prompt)
 }
 
 /// How the sender is shown to people: `ab12「修登录」claude:sub`
@@ -4766,7 +4878,7 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             {
                 return Ok(out);
             }
-            eligible_with(store, &me, Target::Queue(&r))?
+            eligible_unisolated_with(store, &me, Target::Queue(&r))?
         } else if me_agent.name() == "agy" && me_agent.delivery() == Delivery::Type {
             let r = runtime::load(&me.id);
             let before_conv = if before.conv.is_empty() { me.conv.as_str() } else { before.conv.as_str() };
@@ -4779,13 +4891,13 @@ pub fn wait(store: &Store, cfg: &Config, keys: &[String], any: bool, timeout: Op
             if r.run_gen != before.run_gen || now_conv != before_conv || !runtime::SourceGen::from_env_for(&me.id).matches(r.run_gen) {
                 return Ok(out);
             }
-            eligible_with(store, &me, Target::Agy(&pane, now_conv, r.type_first_conv))?
+            eligible_unisolated_with(store, &me, Target::Agy(&pane, now_conv, r.type_first_conv))?
         } else {
             let r = runtime::load(&me.id);
             if r.run_gen != before.run_gen || !runtime::SourceGen::from_env_for(&me.id).matches(r.run_gen) {
                 return Ok(out);
             }
-            eligible_with(store, &me, Target::Local)?
+            eligible_unisolated_with(store, &me, Target::Local)?
         };
         let mut matched: Vec<Msg> = vec![];
         for (worker, outcome) in &out {
@@ -4886,6 +4998,7 @@ mod tests {
             target_thread: String::new(),
             target_launch: String::new(),
             type_target: None,
+            peer: None,
         }
     }
 
@@ -6692,5 +6805,340 @@ mod tests {
         assert!(!paths::retry_lock_file(&s.id).exists());
         assert!(!paths::notice_dir(&s.id).exists());
         assert!(!paths::notice_pending_file(&s.id).exists());
+    }
+
+    fn peer_bell_sample(from: &str, to: &str, req_id: &str, round: u64, state: &str, binding_id: &str) -> Msg {
+        Msg {
+            id: String::new(),
+            ts: 100,
+            from: from.into(),
+            who: "aca.peer".into(),
+            to: to.into(),
+            kind: "peer".into(),
+            what: String::new(),
+            wake: true,
+            text: String::new(),
+            at: 0,
+            via: String::new(),
+            quoted: false,
+            target_thread: String::new(),
+            target_launch: String::new(),
+            type_target: None,
+            peer: Some(PeerBell {
+                request_id: req_id.into(),
+                round,
+                state: state.into(),
+                binding_id: binding_id.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn peer_bell_render_matches_canonical_literal_without_leaking_text_or_title() {
+        let req = "0123456789abcdef0123456789abcdef";
+        let bid = "fedcba9876543210fedcba9876543210";
+        let mut submitted = peer_bell_sample("pb_s1", "pb_s2", req, 2, "SUBMITTED", bid);
+        submitted.id = "mpeer001".into();
+        // Poison text with Chinese and shell command substitution to verify zero leakage.
+        submitted.text = "不应出现的中文正文 $(touch /tmp/pwn)".into();
+
+        let expected_submitted =
+            format!("[aca.peer] origin_kind=peer_agent request_id={req} round=2 state=SUBMITTED action=peer_read");
+        assert_eq!(render(std::slice::from_ref(&submitted), 200, "pb_s1", true), expected_submitted);
+        assert_eq!(render_bell(std::slice::from_ref(&submitted), 200, "pb_s1", false, false), expected_submitted);
+        assert_eq!(render_bell(std::slice::from_ref(&submitted), 200, "pb_s1", true, true), expected_submitted);
+        assert_eq!(render_as_input(std::slice::from_ref(&submitted), 200, "pb_s1"), expected_submitted);
+
+        let mut replied = peer_bell_sample("pb_s2", "pb_s1", req, 3, "REPLIED", bid);
+        replied.id = "mpeer002".into();
+        replied.text = "中文标题 $(x)".into();
+        let expected_replied =
+            format!("[aca.peer] origin_kind=peer_agent request_id={req} round=3 state=REPLIED action=peer_read");
+        assert_eq!(render_bell(std::slice::from_ref(&replied), 200, "", false, false), expected_replied);
+        assert_eq!(render_as_input(std::slice::from_ref(&replied), 200, ""), expected_replied);
+        for out in [&expected_submitted, &expected_replied] {
+            assert!(out.is_ascii() && !out.contains('\n') && !out.contains('\r'));
+            assert!(!out.contains("$(x)") && !out.contains("中文") && !out.contains("不应出现"));
+        }
+
+        // Even if a caller attaches a poisoned sender title in `who` on a malformed peer msg,
+        // rendering must never leak `who` or `text`.
+        let mut poisoned_who = submitted.clone();
+        poisoned_who.who = "pb_s1「中文标题 $(x)」claude".into();
+        for rendered in [
+            render_bell(std::slice::from_ref(&poisoned_who), 200, "pb_s1", false, false),
+            render_as_input(std::slice::from_ref(&poisoned_who), 200, "pb_s1"),
+        ] {
+            assert!(!rendered.contains("中文") && !rendered.contains("$(x)") && !rendered.contains("不应出现"), "{rendered}");
+        }
+
+        // Ordinary message rendering stays byte-for-byte unchanged.
+        let ordinary = msg("mord001", "msg", "hello");
+        assert_eq!(
+            render_bell(std::slice::from_ref(&ordinary), 100, "", false, true),
+            "1 条新消息(mord001)\n1. ef56「读文档」codex:labs · 发来一句话 · 刚刚\n   「hello」"
+        );
+        assert_eq!(
+            render_as_input(std::slice::from_ref(&ordinary), 100, ""),
+            "[aca] 来自会话 ef56「读文档」codex:labs:\nhello"
+        );
+    }
+
+    #[test]
+    fn peer_bell_requires_kind_who_and_valid_structured_fields() {
+        let store = Store::memory();
+        let a = Session { id: "pb_v_a".into(), title: "中文标题 $(x)".into(), group: "g_pb_v".into(), tool: "claude".into(), ..Default::default() };
+        let b = Session { id: "pb_v_b".into(), title: "target".into(), group: "g_pb_v".into(), tool: "claude".into(), ..Default::default() };
+        store.insert(&a).unwrap();
+        store.insert(&b).unwrap();
+        let policy = store.visibility_policy().unwrap();
+
+        let req = "abcdef0123456789abcdef0123456789";
+        let bid = "11112222333344445555666677778888";
+        let valid = peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", bid);
+        assert!(is_deliverable(&store, &policy, &b, &valid));
+
+        // Missing `peer` struct with kind="peer" -> undeliverable.
+        let mut missing_peer = valid.clone();
+        missing_peer.peer = None;
+        assert!(!is_deliverable(&store, &policy, &b, &missing_peer));
+
+        // Wrong `kind` with `peer` present -> undeliverable.
+        let mut wrong_kind = valid.clone();
+        wrong_kind.kind = "msg".into();
+        assert!(!is_deliverable(&store, &policy, &b, &wrong_kind));
+
+        // Wrong `who` -> undeliverable.
+        let mut wrong_who = valid.clone();
+        wrong_who.who = "pb_v_a「中文标题 $(x)」claude".into();
+        assert!(!is_deliverable(&store, &policy, &b, &wrong_who));
+
+        // `from = "you"` or self -> undeliverable.
+        let mut from_you = valid.clone();
+        from_you.from = "you".into();
+        assert!(!is_deliverable(&store, &policy, &b, &from_you));
+        let mut from_self = valid.clone();
+        from_self.from = b.id.clone();
+        assert!(!is_deliverable(&store, &policy, &b, &from_self));
+
+        // Invalid structured fields -> undeliverable.
+        let bad_cases = [
+            peer_bell_sample(&a.id, &b.id, "UPPER0123456789abcdef0123456789a", 1, "SUBMITTED", bid),
+            peer_bell_sample(&a.id, &b.id, "short", 1, "SUBMITTED", bid),
+            peer_bell_sample(&a.id, &b.id, req, 0, "SUBMITTED", bid),
+            peer_bell_sample(&a.id, &b.id, req, 1, "ACKED", bid),
+            peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", ""),
+        ];
+        for bad in &bad_cases {
+            assert!(!is_deliverable(&store, &policy, &b, bad), "expected undeliverable: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn peer_bell_eligible_isolates_interleaved_bells_and_ordinary_mail() {
+        let store = Store::open().unwrap();
+        let src = Session { id: "pb_iso_a".into(), title: "中文标题 $(x)".into(), group: "g_pb_iso".into(), tool: "claude".into(), ..Default::default() };
+        let dst = Session { id: "pb_iso_b".into(), title: "dst".into(), group: "g_pb_iso".into(), tool: "claude".into(), ..Default::default() };
+        store.insert(&src).unwrap();
+        store.insert(&dst).unwrap();
+        remove(&dst.id);
+
+        let bid = "aaaa1111bbbb2222cccc3333dddd4444";
+        let bell1 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000001", 1, "SUBMITTED", bid)).unwrap();
+        let ord1 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "first ordinary") }).unwrap();
+        let bell2 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000002", 2, "REPLIED", bid)).unwrap();
+        let ord2 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "second ordinary") }).unwrap();
+
+        // Batch 1: first waking message is bell1 -> isolated single bell only.
+        let b1 = eligible_with(&store, &dst, Target::Local).unwrap();
+        assert_eq!(b1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell1.id.as_str()]);
+
+        // After bell1 is delivered, Stop hook sees wants_wake == true; batch 2 takes ordinary messages without bell2.
+        mark(&dst.id, std::slice::from_ref(&bell1.id), "bell").unwrap();
+        assert!(wants_wake(&dst.id));
+        let b2 = eligible_with(&store, &dst, Target::Local).unwrap();
+        assert_eq!(b2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str(), ord2.id.as_str()]);
+
+        // After ordinary batch is delivered, Stop hook sees wants_wake == true; batch 3 takes bell2 alone.
+        mark(&dst.id, &[ord1.id.clone(), ord2.id.clone()], "bell").unwrap();
+        assert!(wants_wake(&dst.id));
+        let b3 = eligible_with(&store, &dst, Target::Local).unwrap();
+        assert_eq!(b3.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell2.id.as_str()]);
+        mark(&dst.id, std::slice::from_ref(&bell2.id), "bell").unwrap();
+        assert!(!wants_wake(&dst.id));
+
+        // Non-waking ordinary message ahead of a waking bell must not mix into the bell batch.
+        let quiet = post(Msg { from: src.id.clone(), to: dst.id.clone(), wake: false, ..msg("", "msg", "quiet") }).unwrap();
+        let bell3 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000003", 3, "SUBMITTED", bid)).unwrap();
+        let ord3 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "wake ord") }).unwrap();
+        let b4 = eligible_with(&store, &dst, Target::Local).unwrap();
+        assert_eq!(b4.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell3.id.as_str()]);
+        mark(&dst.id, std::slice::from_ref(&bell3.id), "bell").unwrap();
+        let b5 = eligible_with(&store, &dst, Target::Local).unwrap();
+        assert_eq!(b5.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![quiet.id.as_str(), ord3.id.as_str()]);
+
+        remove(&dst.id);
+    }
+
+    #[test]
+    fn peer_bell_pending_handoff_filters_bells_without_dropping_ordinary_mail() {
+        let store = Store::open().unwrap();
+        let src = Session { id: "pb_pnd_a".into(), title: "src".into(), group: "g_pb_pnd".into(), tool: "claude".into(), ..Default::default() };
+        let dst = Session { id: "pb_pnd_b".into(), title: "dst".into(), group: "g_pb_pnd".into(), tool: "claude".into(), ..Default::default() };
+        store.insert(&src).unwrap();
+        store.insert(&dst).unwrap();
+        remove(&dst.id);
+
+        let bid = "bbbb1111cccc2222dddd3333eeee4444";
+        let bell1 = post(peer_bell_sample(&src.id, &dst.id, "20000000000000000000000000000001", 1, "SUBMITTED", bid)).unwrap();
+        let ord1 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "ordinary one") }).unwrap();
+
+        // With [bell, ordinary], pending() must return exactly [ordinary].
+        let p = pending(&dst.id);
+        assert_eq!(p.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str()]);
+
+        // Add another bell and ordinary message: pending() keeps all ordinary mail in original order.
+        let bell2 = post(peer_bell_sample(&src.id, &dst.id, "20000000000000000000000000000002", 2, "REPLIED", bid)).unwrap();
+        let ord2 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "ordinary two") }).unwrap();
+        let p2 = pending(&dst.id);
+        assert_eq!(p2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str(), ord2.id.as_str()]);
+
+        // mark() uses unisolated selection so marking ordinary mail succeeds even while bell1 is first.
+        mark(&dst.id, &[ord1.id.clone(), ord2.id.clone()], "handoff").unwrap();
+        assert!(pending(&dst.id).is_empty());
+        // Both bells remain pending for delivery.
+        let rem = eligible_with(&store, &dst, Target::Local).unwrap();
+        assert_eq!(rem.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell1.id.as_str()]);
+        mark(&dst.id, std::slice::from_ref(&bell1.id), "bell").unwrap();
+        let rem2 = eligible_with(&store, &dst, Target::Local).unwrap();
+        assert_eq!(rem2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell2.id.as_str()]);
+
+        remove(&dst.id);
+    }
+
+    #[test]
+    fn peer_bell_queue_wire_is_single_line_ascii_and_matches_receipt() {
+        let store = Store::open().unwrap();
+        let src = Session { id: "pb_q_a".into(), title: "中文标题 $(x)".into(), group: "g_pb_q".into(), tool: "codex".into(), ..Default::default() };
+        let dst = Session { id: "pb_q_b".into(), title: "dst".into(), group: "g_pb_q".into(), tool: "codex".into(), ..Default::default() };
+        store.insert(&src).unwrap();
+        store.insert(&dst).unwrap();
+        remove(&dst.id);
+
+        let req = "30000000000000000000000000000001";
+        let bid = "cccc1111dddd2222eeee3333ffff4444";
+        let mut bell = peer_bell_sample(&src.id, &dst.id, req, 4, "SUBMITTED", bid);
+        bell.text = "不应泄露 $(x)".into();
+        bell.target_thread = "thr-peer-1".into();
+        let bell = post(bell).unwrap();
+
+        let rendered = render_as_input(std::slice::from_ref(&bell), paths::now(), "");
+        let expected_literal =
+            format!("[aca.peer] origin_kind=peer_agent request_id={req} round=4 state=SUBMITTED action=peer_read");
+        assert_eq!(rendered, expected_literal);
+
+        let (ids, wire) = promote_queue_checked(&dst, "", "thr-peer-1", std::slice::from_ref(&bell), &rendered).unwrap();
+        assert_eq!(ids, vec![bell.id.clone()]);
+        assert!(wire.is_ascii() && !wire.contains('\n') && !wire.contains('\r'), "wire must be single-line ASCII: {wire:?}");
+        let prefix = wire.strip_prefix(&format!("{expected_literal} [aca queue ")).expect("wire must follow canonical literal + space + queue tag");
+        assert!(prefix.ends_with(&format!(" {}]", bell.id)), "unexpected receipt suffix: {wire}");
+
+        let l = ledger(&dst.id).unwrap();
+        assert_eq!(match_queued_batch(&l, "thr-peer-1", &wire), vec![bell.id.clone()]);
+        // Tampering with body or changing space to newline must fail receipt digest match.
+        assert!(match_queued_batch(&l, "thr-peer-1", &wire.replacen(" [aca queue ", "\n[aca queue ", 1)).is_empty());
+        assert!(match_queued_batch(&l, "thr-peer-1", &wire.replace("round=4", "round=5")).is_empty());
+        assert!(match_queued_batch(&l, "thr-other", &wire).is_empty());
+
+        // Ordinary queue batch retains newline separator and still matches receipt.
+        let mut ord = Msg { from: src.id.clone(), to: dst.id.clone(), target_thread: "thr-peer-1".into(), ..msg("", "msg", "ordinary queue text") };
+        ord = post(ord).unwrap();
+        let ord_rendered = render_as_input(std::slice::from_ref(&ord), paths::now(), "");
+        let (ord_ids, ord_wire) = promote_queue_checked(&dst, "", "thr-peer-1", std::slice::from_ref(&ord), &ord_rendered).unwrap();
+        assert_eq!(ord_ids, vec![ord.id.clone()]);
+        assert!(ord_wire.starts_with(&format!("{ord_rendered}\n[aca queue ")), "ordinary wire changed: {ord_wire:?}");
+        let l2 = ledger(&dst.id).unwrap();
+        assert_eq!(match_queued_batch(&l2, "thr-peer-1", &ord_wire), vec![ord.id.clone()]);
+
+        remove(&dst.id);
+    }
+
+    #[test]
+    fn peer_bell_post_bypasses_brake_and_does_not_count_toward_ordinary_quota() {
+        let dst1 = "pb_brk_1";
+        let dst2 = "pb_brk_2";
+        remove(dst1);
+        remove(dst2);
+
+        let bid = "dddd1111eeee2222ffff333300001111";
+        // Fill ordinary quota with 20 messages, then send 21 peer bells: every bell stays wake=true.
+        for i in 0..BRAKE {
+            let m = post(Msg { from: "pb_src".into(), to: dst1.into(), ..msg("", "msg", &format!("ord {i}")) }).unwrap();
+            assert!(m.wake);
+        }
+        for i in 1..=(BRAKE + 1) {
+            let req = format!("{i:032x}");
+            let b = post(peer_bell_sample("pb_src", dst1, &req, i as u64, "SUBMITTED", bid)).unwrap();
+            assert!(b.wake, "peer bell #{i} must stay wake=true even past brake limit");
+        }
+
+        // Send 20 peer bells first to dst2, then 1 ordinary message: ordinary message must stay wake=true.
+        for i in 1..=BRAKE {
+            let req = format!("a{i:031x}");
+            let b = post(peer_bell_sample("pb_src", dst2, &req, i as u64, "SUBMITTED", bid)).unwrap();
+            assert!(b.wake);
+        }
+        let ord_after_bells = post(Msg { from: "pb_src".into(), to: dst2.into(), ..msg("", "msg", "still wakes") }).unwrap();
+        assert!(ord_after_bells.wake, "peer bells must not consume ordinary sender brake quota");
+
+        remove(dst1);
+        remove(dst2);
+    }
+
+    #[test]
+    fn peer_bell_post_deduplicates_same_request_id_and_state() {
+        let dst = "pb_dup_1";
+        remove(dst);
+
+        let req = "40000000000000000000000000000001";
+        let bid = "eeee1111ffff22220000333311112222";
+        let first = post(peer_bell_sample("pb_src", dst, req, 1, "SUBMITTED", bid)).unwrap();
+        let second = post(peer_bell_sample("pb_src", dst, req, 1, "SUBMITTED", bid)).unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(all(dst).unwrap().len(), 1);
+
+        // Same request_id with different state (REPLIED) is allowed as a distinct message.
+        let replied = post(peer_bell_sample("pb_src", dst, req, 1, "REPLIED", bid)).unwrap();
+        assert_ne!(replied.id, first.id);
+        assert_eq!(all(dst).unwrap().len(), 2);
+
+        // Duplicate REPLIED does not append a third message.
+        let replied_dup = post(peer_bell_sample("pb_src", dst, req, 1, "REPLIED", bid)).unwrap();
+        assert_eq!(replied_dup.id, replied.id);
+        assert_eq!(all(dst).unwrap().len(), 2);
+
+        remove(dst);
+    }
+
+    #[test]
+    fn peer_bell_legacy_inbox_without_peer_field_remains_readable() {
+        let dst = "pb_leg_1";
+        remove(dst);
+        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+        let legacy_line = r#"{"id":"mlegacy01","ts":1700000000,"from":"you","who":"user","to":"pb_leg_1","kind":"msg","what":"","wake":true,"text":"legacy body","at":0}"#;
+        std::fs::write(file(dst), format!("{legacy_line}\n")).unwrap();
+
+        let items = list(dst).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0.id, "mlegacy01");
+        assert_eq!(items[0].0.text, "legacy body");
+        assert_eq!(items[0].0.peer, None);
+        assert_eq!(items[0].1, Stage::Pending);
+
+        // Serializing an ordinary message omits the optional `peer` field.
+        let serialized = serde_json::to_string(&items[0].0).unwrap();
+        assert!(!serialized.contains("\"peer\""), "{serialized}");
+
+        remove(dst);
     }
 }
