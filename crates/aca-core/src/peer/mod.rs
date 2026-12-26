@@ -8,6 +8,7 @@ pub mod cap;
 pub mod mcp;
 pub mod pointer;
 pub mod store;
+mod wake;
 
 use std::path::Path;
 use std::process::Command;
@@ -238,8 +239,13 @@ pub fn submit_with_env(
     artifact_ref: &str,
     digest: &str,
 ) -> PeerResponse {
-    match verify_caller(env_sid, env_gen, env_token).and_then(|(c, b)| store::submit(&c, &b, port, artifact_ref, digest)) {
-        Ok(r) => r,
+    match verify_caller(env_sid, env_gen, env_token)
+        .and_then(|(c, b)| store::submit(&c, &b, port, artifact_ref, digest).map(|r| (c.sid, r)))
+    {
+        Ok((caller_sid, r)) => {
+            wake::notify(&caller_sid, &r.request_id);
+            r
+        }
         Err(e) => PeerResponse::err(e, ""),
     }
 }
@@ -280,8 +286,13 @@ pub fn reply_with_env(
     artifact_ref: &str,
     digest: &str,
 ) -> PeerResponse {
-    match verify_caller(env_sid, env_gen, env_token).and_then(|(c, b)| store::reply(&c, &b, port, request_id, artifact_ref, digest)) {
-        Ok(r) => r,
+    match verify_caller(env_sid, env_gen, env_token)
+        .and_then(|(c, b)| store::reply(&c, &b, port, request_id, artifact_ref, digest).map(|r| (c.sid, r)))
+    {
+        Ok((caller_sid, r)) => {
+            wake::notify(&caller_sid, &r.request_id);
+            r
+        }
         Err(e) => PeerResponse::err(e, request_id),
     }
 }
