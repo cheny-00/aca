@@ -1644,3 +1644,164 @@ fn peer_wake_basic_help_mentions_auto_delivery_and_hides_internal_subcommand() {
         assert!(!text.contains("peer-wake"), "peer-wake must stay hidden from help: {text}");
     }
 }
+
+#[test]
+fn peer_wake_basic_cli_survives_broken_stderr_pipe_with_missing_bin() {
+    let Some(sb) = PeerSandbox::new("wake-basic-epipe-cli") else { return };
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "epipe-cli-a");
+    let sid_b = sb.new_session("claude", "epipe-cli-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let body = "cli broken stderr payload\n";
+    fs::write(sb.proj.join("epipe-cli.md"), body).unwrap();
+    let dig = sha256_hex(body.as_bytes());
+
+    let solo_dir = sb.root.join("solo-epipe-cli");
+    fs::create_dir_all(&solo_dir).unwrap();
+    let solo_peer = solo_dir.join("aca-peer");
+    fs::copy(&sb.peer_bin, &solo_peer).unwrap();
+    fs::set_permissions(&solo_peer, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Close the read end of stderr BEFORE exec so any write to stderr triggers EPIPE immediately.
+    let (stderr_rx, stderr_tx) = std::io::pipe().unwrap();
+    drop(stderr_rx);
+
+    let out = sb
+        .cmd_for(&solo_peer)
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .env("ACA_INSTANCE_TOKEN", &tok_a)
+        .args(["submit", "epipe-cli.md", &dig, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_tx))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "CLI submit must not panic on broken stderr pipe; status={:?}, stdout={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).expect("stdout must contain full G2 JSON");
+    assert_g2_fields(&val);
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["state"], "SUBMITTED");
+
+    let diags = diag_events_for_session(&sb, &sid_a);
+    assert!(
+        diags.iter().any(|e| {
+            e["channel"] == "peer"
+                && e["phase"] == "wake"
+                && e["outcome"] == "failed"
+                && e["effect"] == "none"
+                && e["error_class"] == "wake_missing_bin"
+        }),
+        "expected wake_missing_bin diag even with broken stderr, got: {diags:?}"
+    );
+}
+
+#[test]
+fn peer_wake_basic_mcp_survives_broken_stderr_pipe_with_missing_bin() {
+    let Some(sb) = PeerSandbox::new("wake-basic-epipe-mcp") else { return };
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "epipe-mcp-a");
+    let sid_b = sb.new_session("claude", "epipe-mcp-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let body = "mcp broken stderr payload\n";
+    fs::write(sb.proj.join("epipe-mcp.md"), body).unwrap();
+    let dig = sha256_hex(body.as_bytes());
+
+    let solo_dir = sb.root.join("solo-epipe-mcp");
+    fs::create_dir_all(&solo_dir).unwrap();
+    let solo_peer = solo_dir.join("aca-peer");
+    fs::copy(&sb.peer_bin, &solo_peer).unwrap();
+    fs::set_permissions(&solo_peer, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Close the read end of stderr BEFORE spawning MCP server so wake failure hits EPIPE.
+    let (stderr_rx, stderr_tx) = std::io::pipe().unwrap();
+    drop(stderr_rx);
+
+    let mut child = sb
+        .cmd_for(&solo_peer)
+        .arg("mcp")
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .env("ACA_INSTANCE_TOKEN", &tok_a)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_tx))
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "MCP server terminated unexpectedly after broken stderr pipe");
+        let v: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("non-JSON-RPC line from MCP server: {e}\nline={line:?}"));
+        assert_eq!(v["jsonrpc"], "2.0");
+        v
+    };
+
+    let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    assert!(init["result"].is_object());
+
+    // Submit with missing sibling `aca` and broken stderr -> must succeed with full G2 ten fields.
+    let sub_resp = rpc(json!({
+        "jsonrpc":"2.0",
+        "id":2,
+        "method":"tools/call",
+        "params":{"name":"peer_submit","arguments":{"artifact_ref":"epipe-mcp.md","digest":dig}}
+    }));
+    let sub_payload: Value =
+        serde_json::from_str(sub_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_g2_fields(&sub_payload);
+    assert_eq!(sub_payload["ok"], true);
+    assert_eq!(sub_payload["state"], "SUBMITTED");
+    let rid = sub_payload["request_id"].as_str().unwrap().to_string();
+
+    // MCP server must remain alive and serve subsequent requests cleanly on the same connection.
+    let list_resp = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}));
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 4);
+
+    let read_resp = rpc(json!({
+        "jsonrpc":"2.0",
+        "id":4,
+        "method":"tools/call",
+        "params":{"name":"peer_read","arguments":{"request_id":rid}}
+    }));
+    let read_payload: Value =
+        serde_json::from_str(read_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_g2_fields(&read_payload);
+    assert_eq!(read_payload["ok"], true);
+    assert_eq!(read_payload["content"], body);
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "MCP server must exit 0 cleanly, got {status:?}");
+
+    let diags = diag_events_for_session(&sb, &sid_a);
+    assert!(
+        diags.iter().any(|e| {
+            e["channel"] == "peer"
+                && e["phase"] == "wake"
+                && e["outcome"] == "failed"
+                && e["effect"] == "none"
+                && e["error_class"] == "wake_missing_bin"
+        }),
+        "expected wake_missing_bin diag from MCP server, got: {diags:?}"
+    );
+}

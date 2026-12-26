@@ -1793,6 +1793,34 @@ pub fn stop_retry_chain(id: &str) -> Res<()> {
     }
 }
 
+fn retry_lock_held_externally(id: &str) -> bool {
+    if runtime::check_id(id).is_err() || self_holds_retry_lock(id) {
+        return false;
+    }
+    let path = paths::retry_lock_file(id);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    let open = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+    };
+    #[cfg(not(unix))]
+    let open = std::fs::OpenOptions::new().read(true).write(true).open(&path);
+    match open {
+        Ok(f) => matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        Err(_) => false,
+    }
+}
+
 fn schedule_hold_retry(id: &str, sandbox_ro: bool) {
     schedule_hold_retry_after(id, None, sandbox_ro);
 }
@@ -4777,6 +4805,19 @@ pub fn deliver_cmd(
     attempt: u32,
     expect_gen: Option<u64>,
 ) -> i32 {
+    deliver_cmd_with(id, after, at, retry, check, attempt, expect_gen, schedule_hold_retry)
+}
+
+fn deliver_cmd_with<F: FnOnce(&str, bool)>(
+    id: &str,
+    after: u64,
+    at: u64,
+    retry: bool,
+    check: &[String],
+    attempt: u32,
+    expect_gen: Option<u64>,
+    schedule_retry: F,
+) -> i32 {
     if attempt >= 1 {
         return run_retry_chain(id, after, check, attempt, expect_gen, paths::now());
     }
@@ -4801,12 +4842,16 @@ pub fn deliver_cmd(
     }
     match Store::open() {
         Ok(store) => {
-            if deliver_inner(&store, &crate::config::load(), id, retry, check).is_err() {
-                schedule_hold_retry(id, store.is_readonly());
+            if deliver_inner(&store, &crate::config::load(), id, retry, check).is_err()
+                && !retry_lock_held_externally(id)
+            {
+                schedule_retry(id, store.is_readonly());
             }
         }
         Err(_) => {
-            schedule_hold_retry(id, false);
+            if !retry_lock_held_externally(id) {
+                schedule_retry(id, false);
+            }
         }
     }
     0
@@ -8071,6 +8116,98 @@ mod tests {
                 assert_eq!(a_diags[0].outcome, "failed");
                 assert_eq!(a_diags[0].effect, "none");
                 assert_eq!(a_diags[0].error_class.as_deref(), Some("wake_pair_invalid"));
+            },
+        );
+    }
+
+    #[test]
+    fn peer_wake_deliver_cmd_schedules_retry_on_store_open_failure_and_recovers() {
+        run_isolated_inbox_test_env(
+            "inbox::tests::peer_wake_deliver_cmd_schedules_retry_on_store_open_failure_and_recovers",
+            "ACA_UNIT_PW_DCMD",
+            &[("SANDBOX_RUNTIME", "1")],
+            || {
+                let store = Store::open().unwrap();
+                let a = Session { id: "pwdc_a".into(), title: "a".into(), group: "g_pwdc".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pwdc_b".into(), title: "b".into(), group: "g_pwdc".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                runtime::update(&b.id, |r| {
+                    r.run_gen = 1;
+                    r.started = paths::now();
+                    r.status = "idle".into();
+                    r.bell = true;
+                });
+                let req = "aa000000000000000000000000000001";
+                post(peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", &pair.binding_id)).unwrap();
+                drop(store);
+
+                // Break aca.db so Store::open() fails at the deliver_cmd entry point.
+                let db_path = paths::db();
+                let backup = db_path.with_extension("db.bak");
+                std::fs::rename(&db_path, &backup).unwrap();
+                std::fs::create_dir(&db_path).unwrap();
+
+                // 1) Directly invoke public `deliver_cmd` while holding the in-process retry guard:
+                //    proves `deliver_cmd` routes `Store::open()` errors into `schedule_hold_retry`
+                //    (removing `schedule_hold_retry` from `deliver_cmd` turns this assertion red).
+                {
+                    let _guard = RetryLockGuard::acquire(&b.id, 1, paths::now()).unwrap();
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(deliver_cmd(&b.id, 0, 0, false, &[], 0, None), 0);
+                    assert!(
+                        RETRY_RESCHEDULE.with(|c| c.get()),
+                        "deliver_cmd must invoke schedule_hold_retry when Store::open() fails"
+                    );
+                }
+
+                // 2) When an external retry chain already holds `retry/<id>.lock`, `deliver_cmd`
+                //    must NOT spawn a duplicate retry process.
+                {
+                    let lock_path = paths::retry_lock_file(&b.id);
+                    let ext_lock = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&lock_path)
+                        .unwrap();
+                    ext_lock.try_lock().unwrap();
+                    let mut duplicate_scheduled = false;
+                    assert_eq!(
+                        deliver_cmd_with(&b.id, 0, 0, false, &[], 0, None, |_, _| duplicate_scheduled = true),
+                        0
+                    );
+                    assert!(
+                        !duplicate_scheduled,
+                        "deliver_cmd must not spawn duplicate retry chain while retry lock is already held"
+                    );
+                    drop(ext_lock);
+                }
+
+                // 3) With no existing retry lock, `deliver_cmd_with` schedules the single-lock retry
+                //    chain, which survives Store::open() failure and rings `.bell` once aca.db recovers.
+                let db_restore = db_path.clone();
+                let bak_restore = backup.clone();
+                let restorer = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    std::fs::remove_dir(&db_restore).unwrap();
+                    std::fs::rename(&bak_restore, &db_restore).unwrap();
+                });
+
+                let mut scheduled_for = Vec::new();
+                assert_eq!(
+                    deliver_cmd_with(&b.id, 0, 0, false, &[], 0, None, |sid, _| {
+                        scheduled_for.push(sid.to_string());
+                        let rc = run_retry_chain_with(sid, 0, &[], 1, Some(1), paths::now(), |a| if a == 1 { 0 } else { 1 });
+                        assert_eq!(rc, 0);
+                    }),
+                    0
+                );
+                restorer.join().unwrap();
+                assert_eq!(scheduled_for, vec![b.id.clone()]);
+                assert!(bell(&b.id).exists(), "retry scheduled by deliver_cmd must ring .bell after recovery");
             },
         );
     }
