@@ -405,7 +405,7 @@ plugins.toml 里不用写它(sync 不会安装它,也不会删除它);要关闭�
 | `agent.status` | `state`(idle / working / done / blocked / error / 空 = 它清掉了自己的状态)`kind`(blocked 时:permission / question / auth / 空)`msg`(它自己写的一行说明) | agent 自己报告了状态(OSC 7501;只有支持这个协议、经 aca 中转启动的 agent 才有),变了才发 |
 | `agent.exited` | `reason` | agent 进程退出 |
 | `conversation.changed` | `conv` `from` | 对话 id 变了(/clear) |
-| `message.sent` | `id`(这条消息的)`from` `kind`(msg / notice)`what`(工作会话的事件或任务单消息,见表下说明,其余为 null)`wake` `text` `at`(定时的到点时刻,秒;不是定时的为 null)`via`(`claude` = 用 Claude 自带的 SendMessage 发来的;别的名字 = 用户这句话是从 aca 外面哪个渠道来的,就是 `aca msg --via` 给的那个;其余为 null)| 往这个会话的收件箱放了一条消息(`aca msg`,或者它派出去的 worker 自动发的通知)。别的 Claude 会话用 SendMessage 发来的,在一轮结束时从对话记录里记下,随即算作已送达(`how` = native)。定时的(`aca msg --in`)放进去时就发这一条,送达的那条要等到点 |
+| `message.sent` | `id`(这条消息的)`from` `kind`(msg / notice / peer)`what`(工作会话的事件或任务单消息,见表下说明,其余为 null)`wake` `text` `at`(定时的到点时刻,秒;不是定时的为 null)`via`(`claude` = 用 Claude 自带的 SendMessage 发来的;别的名字 = 用户这句话是从 aca 外面哪个渠道来的,就是 `aca msg --via` 给的那个;其余为 null)| 往这个会话的收件箱放了一条消息(`aca msg`,它派出去的 worker 自动发的通知,或 `aca.peer` 提交后自动发送的 `kind = "peer"` 门铃)。别的 Claude 会话用 SendMessage 发来的,在一轮结束时从对话记录里记下,随即算作已送达(`how` = native)。定时的(`aca msg --in`)放进去时就发这一条,送达的那条要等到点 |
 | `message.delivered` | `id` `how`(bell / queue / type / wait / native / handoff)。native 表示 Claude 自己送达,handoff 表示 Claude router 已确认收到交接首句中的消息 | 那条消息已送达 |
 | `message.throttled` | `from` `count` `secs` | 同一个会话发送过于频繁,之后的只保存、不唤醒 |
 | `ask.answered` | `by`(谁代为回答;`you` = 在外部回答,包括在列表里按 `s`)`answer` `ask` `kind`(choice / permission;启动时的确认框是 `gate`) | `aca answer` 或列表里的 `s` 代为回答了确认框 |
@@ -726,6 +726,21 @@ aca plugin peer reset <会话>
   `--settings`,agy 用 `--add-dir <ACA_HOME>/cache/peer-agy` 与 `--settings`,Codex 用临时 `-c` `writable_roots`),绝不修改
   `~/.claude*`、`~/.codex*`、`~/.gemini*` 或工作区配置。`aca plugin remove` 与 `unlink` 会安全清理
   `<ACA_HOME>/cache/peer-agy/`。
+- **提交后自动门铃与 Codex 停轮约定。** `submit` 或 `reply`(CLI 与 MCP 均同)成功提交后,自动向配对对端投递一条固定格式的纯 ASCII 单行门铃:
+
+  ```text
+  [aca.peer] origin_kind=peer_agent request_id=<32-lowercase-hex> round=<n> state=<SUBMITTED|REPLIED> action=peer_read
+  ```
+
+  Claude 与 agy 收到的即为该字面原文;Codex 队列原始消息在同一行末尾加一个空格并附收据尾标(`[aca queue <uuid> <msg-id>]`),
+  同样不含换行。门铃按单封隔离投递(不与普通消息或 router 交接混批),绕过 20 条普通消息限流,按 `(request_id, state)` 去重,
+  并发出 `kind = "peer"` 的 `message.sent` 事件。由于受沙箱限制的 Codex 会话会通过 kick 文件延后由宿主冲刷投递,
+  **Codex 在 `submit`/`reply` 后应立即结束本轮,由宿主 `Stop` hook 冲刷送出,严禁同轮轮询空等对端回复。**
+- **有效配对跨 `private` 分组具名例外与封闭笼禁边界。** 处于有效配对且绑定世代一致的双方,即使跨 `private` 分组(`share <-> private`
+  双向以及跨两个不同 `private` 分组)也可借门铃互相唤醒。普通 `aca msg` 与通知仍严格遵守既有分组 ACL 规则;执行
+  `aca plugin peer reset` 或重新绑定后该例外立即失效,旧门铃与旧世代票据一律拒绝。`delegate = false` 的封闭沙箱笼禁永不绕过。
+- **同级程序缺档降级、会话诊断与升级重绑。** `aca-peer` 仅定位同目录的兄弟程序 `aca`(绝不读取 `ACA_BIN`),并以 5 秒为上限等待入队。
+  若同级 `aca` 缺失、返回非零退出码或超时,已提交的 `submit`/`reply` 仍保持原有 JSON 响应与退出码 `0`,同时向 `stderr` 输出一行诊断并在调用端会话记入一条诊断记录(`channel = "peer"`、`phase = "wake"`,可用 `aca inbox <调用端> --diag --json` 查看)。升级前已存在的配对因绑定世代为空不会自动唤醒,由所有者对同一对会话重跑一次 `aca plugin peer bind <会话A> <会话B>` 补齐世代后,自下一张票起生效。
 
 ## plugins.toml:要用哪些插件
 
