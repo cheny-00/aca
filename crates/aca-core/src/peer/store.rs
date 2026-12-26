@@ -36,6 +36,7 @@ create table if not exists peer_requests(
   reply_artifact_ref text not null default '',
   reply_digest text not null default '',
   reply_content text not null default '',
+  binding_id text not null default '',
   created_at integer not null,
   updated_at integer not null,
   unique(backend_ns, sender_sid, origin_dir, request_id)
@@ -85,6 +86,32 @@ fn db_err(err: rusqlite::Error) -> PeerError {
     PeerError::new("INTERNAL_ERROR", format!("peer db error: {err}"))
 }
 
+fn is_duplicate_col_err(err: &rusqlite::Error) -> bool {
+    err.to_string().to_ascii_lowercase().contains("duplicate column name")
+}
+
+fn peer_requests_has_binding_id(conn: &Connection) -> Result<bool, PeerError> {
+    let has: i64 = conn
+        .query_row(
+            "select exists(select 1 from pragma_table_info('peer_requests') where name = 'binding_id')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(has != 0)
+}
+
+fn ensure_peer_requests_binding_id(conn: &Connection) -> Result<(), PeerError> {
+    if peer_requests_has_binding_id(conn)? {
+        return Ok(());
+    }
+    match conn.execute("alter table peer_requests add column binding_id text not null default ''", []) {
+        Ok(_) => Ok(()),
+        Err(err) if is_duplicate_col_err(&err) => Ok(()),
+        Err(err) => Err(db_err(err)),
+    }
+}
+
 fn open_db() -> Result<Connection, PeerError> {
     let dir = paths::peer_dir();
     if let Ok(meta) = fs::symlink_metadata(&dir) {
@@ -103,6 +130,7 @@ fn open_db() -> Result<Connection, PeerError> {
     conn.busy_timeout(Duration::from_secs(3)).map_err(db_err)?;
     let _ = conn.execute_batch("pragma journal_mode = wal;");
     conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
+    ensure_peer_requests_binding_id(&conn)?;
     Ok(conn)
 }
 
@@ -174,6 +202,7 @@ pub(super) fn submit(caller: &Caller, binding: &PairBinding, port: Port, artifac
     let now = paths::now() as i64;
     let mut conn = open_db()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+    ensure_peer_requests_binding_id(&tx)?;
     let in_flight: Option<String> = tx
         .query_row(
             "select request_id from peer_requests where pair_a = ?1 and pair_b = ?2 and state <> 'REPLIED' limit 1",
@@ -212,8 +241,8 @@ pub(super) fn submit(caller: &Caller, binding: &PairBinding, port: Port, artifac
            backend_ns, sender_sid, origin_dir, request_id, recipient_sid,
            pair_a, pair_b, round, origin_kind, state,
            artifact_ref, digest, content, sender_role, sender_port,
-           created_at, updated_at
-         ) values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'peer_agent', 'SUBMITTED', ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+           binding_id, created_at, updated_at
+         ) values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'peer_agent', 'SUBMITTED', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
         params![
             caller.backend_ns,
             caller.sid,
@@ -228,6 +257,7 @@ pub(super) fn submit(caller: &Caller, binding: &PairBinding, port: Port, artifac
             art.content,
             caller.sender_role,
             port.as_str(),
+            binding.binding_id,
             now,
         ],
     )
@@ -438,6 +468,20 @@ pub(super) fn reply(
     ))
 }
 
+/// Read the stored `binding_id` for a ticket without mutating schema;
+/// returns an empty string on legacy databases that lack the column (safe under `PRAGMA query_only = ON`).
+pub fn request_binding_id_on(conn: &Connection, request_id: &str) -> Result<Option<String>, PeerError> {
+    if !conn.table_exists(None, "peer_requests").map_err(db_err)? {
+        return Ok(None);
+    }
+    let sql = if peer_requests_has_binding_id(conn)? {
+        "select coalesce(binding_id, '') from peer_requests where request_id = ?1 limit 1"
+    } else {
+        "select '' from peer_requests where request_id = ?1 limit 1"
+    };
+    conn.query_row(sql, [request_id], |r| r.get(0)).optional().map_err(db_err)
+}
+
 pub fn reset_pair_state(a: &str, b: &str) -> crate::paths::Res<()> {
     let db = paths::peer_db();
     if !db.exists() {
@@ -453,4 +497,159 @@ pub fn reset_pair_state(a: &str, b: &str) -> crate::paths::Res<()> {
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    const LEGACY_PEER_REQUESTS_SQL: &str = "
+    create table peer_requests(
+      id integer primary key autoincrement,
+      backend_ns text not null,
+      sender_sid text not null,
+      origin_dir text not null,
+      request_id text not null,
+      recipient_sid text not null,
+      pair_a text not null,
+      pair_b text not null,
+      round integer not null check(round >= 1),
+      origin_kind text not null check(origin_kind = 'peer_agent'),
+      state text not null check(state in ('SUBMITTED', 'ACKED', 'REPLIED')),
+      artifact_ref text not null,
+      digest text not null,
+      content text not null,
+      sender_role text not null,
+      sender_port text not null check(sender_port in ('mcp', 'cli')),
+      recipient_port text not null default '' check(recipient_port in ('', 'mcp', 'cli')),
+      acked_by text not null default '',
+      acked_gen integer not null default 0,
+      reply_artifact_ref text not null default '',
+      reply_digest text not null default '',
+      reply_content text not null default '',
+      created_at integer not null,
+      updated_at integer not null,
+      unique(backend_ns, sender_sid, origin_dir, request_id)
+    );";
+
+    #[test]
+    fn peer_acl_legacy_peer_requests_reads_empty_on_readonly_and_adds_column_concurrently() {
+        let root = std::env::temp_dir().join(format!("aca-peer-req-leg-{}", paths::short_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("peer.db");
+        let req_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(LEGACY_PEER_REQUESTS_SQL).unwrap();
+            conn.execute(
+                "insert into peer_requests(
+                   backend_ns, sender_sid, origin_dir, request_id, recipient_sid,
+                   pair_a, pair_b, round, origin_kind, state,
+                   artifact_ref, digest, content, sender_role, sender_port,
+                   created_at, updated_at
+                 ) values('ns', 's1', '/w', ?1, 's2', 's1', 's2', 1, 'peer_agent', 'SUBMITTED', 'a.md', 'd', 'body', 'exec', 'cli', 1, 1)",
+                [req_id],
+            )
+            .unwrap();
+        }
+
+        // Read-only connection (`PRAGMA query_only = ON`) must safely read empty string without ALTER TABLE.
+        {
+            let ro = Connection::open(&db_path).unwrap();
+            ro.execute_batch("PRAGMA query_only = ON;").unwrap();
+            assert_eq!(request_binding_id_on(&ro, req_id).unwrap(), Some(String::new()));
+            let has_col: i64 = ro
+                .query_row("select exists(select 1 from pragma_table_info('peer_requests') where name = 'binding_id')", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(has_col, 0, "read-only query must never alter schema");
+        }
+
+        // Concurrent schema migration across multiple connections must succeed without errors.
+        let n = 4;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::new();
+        for _ in 0..n {
+            let p = db_path.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open(&p).unwrap();
+                conn.busy_timeout(Duration::from_secs(3)).unwrap();
+                bar.wait();
+                ensure_peer_requests_binding_id(&conn)
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().expect("concurrent peer_requests add column must succeed");
+        }
+        let check = Connection::open(&db_path).unwrap();
+        assert_eq!(request_binding_id_on(&check, req_id).unwrap(), Some(String::new()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_acl_peer_requests_submit_records_binding_id_and_reply_preserves_it() {
+        use sha2::{Digest, Sha256};
+
+        let _g = super::super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = super::super::test_home();
+        let work = std::env::temp_dir().join(format!("aca-peer-req-sub-{}", paths::short_id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let art_path = work.join("patch.txt");
+        let rep_path = work.join("review.txt");
+        std::fs::write(&art_path, "proposal body\n").unwrap();
+        std::fs::write(&rep_path, "review body\n").unwrap();
+        let art_dig = format!("{:x}", Sha256::digest(b"proposal body\n"));
+        let rep_dig = format!("{:x}", Sha256::digest(b"review body\n"));
+
+        let gen1 = "0123456789abcdef0123456789abcdef".to_string();
+        let gen2 = "fedcba9876543210fedcba9876543210".to_string();
+        let binding = PairBinding {
+            session_a: "pr_sub_a".into(),
+            session_b: "pr_sub_b".into(),
+            max_rounds: 3,
+            created_at: 100,
+            updated_at: 100,
+            binding_id: gen1.clone(),
+        };
+        let caller_a = Caller {
+            sid: "pr_sub_a".into(),
+            run_gen: 1,
+            dir: work.to_string_lossy().into_owned(),
+            origin_dir: work.to_string_lossy().into_owned(),
+            backend_ns: "ns-test".into(),
+            sender_role: "executor".into(),
+        };
+        let caller_b = Caller {
+            sid: "pr_sub_b".into(),
+            run_gen: 1,
+            dir: work.to_string_lossy().into_owned(),
+            origin_dir: work.to_string_lossy().into_owned(),
+            backend_ns: "ns-test".into(),
+            sender_role: "reviewer".into(),
+        };
+        let _ = reset_pair_state("pr_sub_a", "pr_sub_b");
+
+        let submitted = submit(&caller_a, &binding, Port::Cli, "patch.txt", &art_dig).unwrap();
+        let conn = open_db().unwrap();
+        assert_eq!(request_binding_id_on(&conn, &submitted.request_id).unwrap(), Some(gen1.clone()));
+        let col_type: String = conn
+            .query_row("select typeof(binding_id) from peer_requests where request_id = ?1", [&submitted.request_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(col_type, "text");
+
+        // Ack and reply even with a different binding_id passed in -> reply must NOT overwrite stored binding_id.
+        let mut binding_changed = binding.clone();
+        binding_changed.binding_id = gen2;
+        ack(&caller_b, &binding_changed, Port::Cli, &submitted.request_id, &art_dig).unwrap();
+        reply(&caller_b, &binding_changed, Port::Cli, &submitted.request_id, "review.txt", &rep_dig).unwrap();
+        assert_eq!(request_binding_id_on(&conn, &submitted.request_id).unwrap(), Some(gen1.clone()));
+
+        // Resetting pair state keeps REPLIED ticket with its original binding_id intact.
+        reset_pair_state("pr_sub_a", "pr_sub_b").unwrap();
+        assert_eq!(request_binding_id_on(&conn, &submitted.request_id).unwrap(), Some(gen1));
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }

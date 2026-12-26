@@ -940,9 +940,24 @@ pub fn list_for(store: &Store, target: &Session) -> Res<Vec<(Msg, Stage)>> {
     Ok(items)
 }
 
-fn is_deliverable(store: &Store, policy: &crate::acl::GroupPolicy, target: &Session, m: &Msg) -> bool {
-    if is_peer_msg(m) && (valid_peer_bell(m).is_none() || m.from == target.id) {
+fn peer_bell_deliverable(store: &Store, target: &Session, m: &Msg) -> bool {
+    let Some(bell) = valid_peer_bell(m) else {
         return false;
+    };
+    if m.to != target.id || m.from == target.id {
+        return false;
+    }
+    let Ok(Some(pair)) = store.pair_for(&target.id) else {
+        return false;
+    };
+    let matches_pair =
+        (pair.session_a == m.from && pair.session_b == target.id) || (pair.session_a == target.id && pair.session_b == m.from);
+    matches_pair && !pair.binding_id.is_empty() && pair.binding_id == bell.binding_id
+}
+
+pub(crate) fn is_deliverable(store: &Store, policy: &crate::acl::GroupPolicy, target: &Session, m: &Msg) -> bool {
+    if is_peer_msg(m) {
+        return peer_bell_deliverable(store, target, m);
     }
     if m.from == "you" || m.from == target.id {
         return true;
@@ -6807,6 +6822,27 @@ mod tests {
         assert!(!paths::notice_pending_file(&s.id).exists());
     }
 
+    fn run_isolated_inbox_test(name: &str, env_key: &str, body: impl FnOnce()) {
+        if std::env::var_os(env_key).is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-peer-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(env_key, "1")
+                .env("ACA_HOME", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        body();
+    }
+
     fn peer_bell_sample(from: &str, to: &str, req_id: &str, round: u64, state: &str, binding_id: &str) -> Msg {
         Msg {
             id: String::new(),
@@ -6891,10 +6927,11 @@ mod tests {
         let b = Session { id: "pb_v_b".into(), title: "target".into(), group: "g_pb_v".into(), tool: "claude".into(), ..Default::default() };
         store.insert(&a).unwrap();
         store.insert(&b).unwrap();
+        let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
         let policy = store.visibility_policy().unwrap();
 
         let req = "abcdef0123456789abcdef0123456789";
-        let bid = "11112222333344445555666677778888";
+        let bid = pair.binding_id.as_str();
         let valid = peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", bid);
         assert!(is_deliverable(&store, &policy, &b, &valid));
 
@@ -6936,209 +6973,488 @@ mod tests {
 
     #[test]
     fn peer_bell_eligible_isolates_interleaved_bells_and_ordinary_mail() {
-        let store = Store::open().unwrap();
-        let src = Session { id: "pb_iso_a".into(), title: "中文标题 $(x)".into(), group: "g_pb_iso".into(), tool: "claude".into(), ..Default::default() };
-        let dst = Session { id: "pb_iso_b".into(), title: "dst".into(), group: "g_pb_iso".into(), tool: "claude".into(), ..Default::default() };
-        store.insert(&src).unwrap();
-        store.insert(&dst).unwrap();
-        remove(&dst.id);
+        run_isolated_inbox_test(
+            "inbox::tests::peer_bell_eligible_isolates_interleaved_bells_and_ordinary_mail",
+            "ACA_UNIT_PB_ISO",
+            || {
+                let store = Store::open().unwrap();
+                let src = Session { id: "pb_iso_a".into(), title: "中文标题 $(x)".into(), group: "g_pb_iso".into(), tool: "claude".into(), ..Default::default() };
+                let dst = Session { id: "pb_iso_b".into(), title: "dst".into(), group: "g_pb_iso".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&src).unwrap();
+                store.insert(&dst).unwrap();
+                let pair = store.bind_pair(&src.id, &dst.id, 5).unwrap();
+                remove(&dst.id);
 
-        let bid = "aaaa1111bbbb2222cccc3333dddd4444";
-        let bell1 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000001", 1, "SUBMITTED", bid)).unwrap();
-        let ord1 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "first ordinary") }).unwrap();
-        let bell2 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000002", 2, "REPLIED", bid)).unwrap();
-        let ord2 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "second ordinary") }).unwrap();
+                let bid = pair.binding_id.as_str();
+                let bell1 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000001", 1, "SUBMITTED", bid)).unwrap();
+                let ord1 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "first ordinary") }).unwrap();
+                let bell2 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000002", 2, "REPLIED", bid)).unwrap();
+                let ord2 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "second ordinary") }).unwrap();
 
-        // Batch 1: first waking message is bell1 -> isolated single bell only.
-        let b1 = eligible_with(&store, &dst, Target::Local).unwrap();
-        assert_eq!(b1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell1.id.as_str()]);
+                // Batch 1: first waking message is bell1 -> isolated single bell only.
+                let b1 = eligible_with(&store, &dst, Target::Local).unwrap();
+                assert_eq!(b1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell1.id.as_str()]);
 
-        // After bell1 is delivered, Stop hook sees wants_wake == true; batch 2 takes ordinary messages without bell2.
-        mark(&dst.id, std::slice::from_ref(&bell1.id), "bell").unwrap();
-        assert!(wants_wake(&dst.id));
-        let b2 = eligible_with(&store, &dst, Target::Local).unwrap();
-        assert_eq!(b2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str(), ord2.id.as_str()]);
+                // After bell1 is delivered, Stop hook sees wants_wake == true; batch 2 takes ordinary messages without bell2.
+                mark(&dst.id, std::slice::from_ref(&bell1.id), "bell").unwrap();
+                assert!(wants_wake(&dst.id));
+                let b2 = eligible_with(&store, &dst, Target::Local).unwrap();
+                assert_eq!(b2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str(), ord2.id.as_str()]);
 
-        // After ordinary batch is delivered, Stop hook sees wants_wake == true; batch 3 takes bell2 alone.
-        mark(&dst.id, &[ord1.id.clone(), ord2.id.clone()], "bell").unwrap();
-        assert!(wants_wake(&dst.id));
-        let b3 = eligible_with(&store, &dst, Target::Local).unwrap();
-        assert_eq!(b3.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell2.id.as_str()]);
-        mark(&dst.id, std::slice::from_ref(&bell2.id), "bell").unwrap();
-        assert!(!wants_wake(&dst.id));
+                // After ordinary batch is delivered, Stop hook sees wants_wake == true; batch 3 takes bell2 alone.
+                mark(&dst.id, &[ord1.id.clone(), ord2.id.clone()], "bell").unwrap();
+                assert!(wants_wake(&dst.id));
+                let b3 = eligible_with(&store, &dst, Target::Local).unwrap();
+                assert_eq!(b3.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell2.id.as_str()]);
+                mark(&dst.id, std::slice::from_ref(&bell2.id), "bell").unwrap();
+                assert!(!wants_wake(&dst.id));
 
-        // Non-waking ordinary message ahead of a waking bell must not mix into the bell batch.
-        let quiet = post(Msg { from: src.id.clone(), to: dst.id.clone(), wake: false, ..msg("", "msg", "quiet") }).unwrap();
-        let bell3 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000003", 3, "SUBMITTED", bid)).unwrap();
-        let ord3 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "wake ord") }).unwrap();
-        let b4 = eligible_with(&store, &dst, Target::Local).unwrap();
-        assert_eq!(b4.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell3.id.as_str()]);
-        mark(&dst.id, std::slice::from_ref(&bell3.id), "bell").unwrap();
-        let b5 = eligible_with(&store, &dst, Target::Local).unwrap();
-        assert_eq!(b5.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![quiet.id.as_str(), ord3.id.as_str()]);
+                // Non-waking ordinary message ahead of a waking bell must not mix into the bell batch.
+                let quiet = post(Msg { from: src.id.clone(), to: dst.id.clone(), wake: false, ..msg("", "msg", "quiet") }).unwrap();
+                let bell3 = post(peer_bell_sample(&src.id, &dst.id, "10000000000000000000000000000003", 3, "SUBMITTED", bid)).unwrap();
+                let ord3 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "wake ord") }).unwrap();
+                let b4 = eligible_with(&store, &dst, Target::Local).unwrap();
+                assert_eq!(b4.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell3.id.as_str()]);
+                mark(&dst.id, std::slice::from_ref(&bell3.id), "bell").unwrap();
+                let b5 = eligible_with(&store, &dst, Target::Local).unwrap();
+                assert_eq!(b5.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![quiet.id.as_str(), ord3.id.as_str()]);
 
-        remove(&dst.id);
+                let _ = store.unbind_pair(&src.id);
+                remove(&dst.id);
+            },
+        );
     }
 
     #[test]
     fn peer_bell_pending_handoff_filters_bells_without_dropping_ordinary_mail() {
-        let store = Store::open().unwrap();
-        let src = Session { id: "pb_pnd_a".into(), title: "src".into(), group: "g_pb_pnd".into(), tool: "claude".into(), ..Default::default() };
-        let dst = Session { id: "pb_pnd_b".into(), title: "dst".into(), group: "g_pb_pnd".into(), tool: "claude".into(), ..Default::default() };
-        store.insert(&src).unwrap();
-        store.insert(&dst).unwrap();
-        remove(&dst.id);
+        run_isolated_inbox_test(
+            "inbox::tests::peer_bell_pending_handoff_filters_bells_without_dropping_ordinary_mail",
+            "ACA_UNIT_PB_PND",
+            || {
+                let store = Store::open().unwrap();
+                let src = Session { id: "pb_pnd_a".into(), title: "src".into(), group: "g_pb_pnd".into(), tool: "claude".into(), ..Default::default() };
+                let dst = Session { id: "pb_pnd_b".into(), title: "dst".into(), group: "g_pb_pnd".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&src).unwrap();
+                store.insert(&dst).unwrap();
+                let pair = store.bind_pair(&src.id, &dst.id, 5).unwrap();
+                remove(&dst.id);
 
-        let bid = "bbbb1111cccc2222dddd3333eeee4444";
-        let bell1 = post(peer_bell_sample(&src.id, &dst.id, "20000000000000000000000000000001", 1, "SUBMITTED", bid)).unwrap();
-        let ord1 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "ordinary one") }).unwrap();
+                let bid = pair.binding_id.as_str();
+                let bell1 = post(peer_bell_sample(&src.id, &dst.id, "20000000000000000000000000000001", 1, "SUBMITTED", bid)).unwrap();
+                let ord1 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "ordinary one") }).unwrap();
 
-        // With [bell, ordinary], pending() must return exactly [ordinary].
-        let p = pending(&dst.id);
-        assert_eq!(p.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str()]);
+                // With [bell, ordinary], pending() must return exactly [ordinary].
+                let p = pending(&dst.id);
+                assert_eq!(p.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str()]);
 
-        // Add another bell and ordinary message: pending() keeps all ordinary mail in original order.
-        let bell2 = post(peer_bell_sample(&src.id, &dst.id, "20000000000000000000000000000002", 2, "REPLIED", bid)).unwrap();
-        let ord2 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "ordinary two") }).unwrap();
-        let p2 = pending(&dst.id);
-        assert_eq!(p2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str(), ord2.id.as_str()]);
+                // Add another bell and ordinary message: pending() keeps all ordinary mail in original order.
+                let bell2 = post(peer_bell_sample(&src.id, &dst.id, "20000000000000000000000000000002", 2, "REPLIED", bid)).unwrap();
+                let ord2 = post(Msg { from: src.id.clone(), to: dst.id.clone(), ..msg("", "msg", "ordinary two") }).unwrap();
+                let p2 = pending(&dst.id);
+                assert_eq!(p2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![ord1.id.as_str(), ord2.id.as_str()]);
 
-        // mark() uses unisolated selection so marking ordinary mail succeeds even while bell1 is first.
-        mark(&dst.id, &[ord1.id.clone(), ord2.id.clone()], "handoff").unwrap();
-        assert!(pending(&dst.id).is_empty());
-        // Both bells remain pending for delivery.
-        let rem = eligible_with(&store, &dst, Target::Local).unwrap();
-        assert_eq!(rem.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell1.id.as_str()]);
-        mark(&dst.id, std::slice::from_ref(&bell1.id), "bell").unwrap();
-        let rem2 = eligible_with(&store, &dst, Target::Local).unwrap();
-        assert_eq!(rem2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell2.id.as_str()]);
+                // mark() uses unisolated selection so marking ordinary mail succeeds even while bell1 is first.
+                mark(&dst.id, &[ord1.id.clone(), ord2.id.clone()], "handoff").unwrap();
+                assert!(pending(&dst.id).is_empty());
+                // Both bells remain pending for delivery.
+                let rem = eligible_with(&store, &dst, Target::Local).unwrap();
+                assert_eq!(rem.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell1.id.as_str()]);
+                mark(&dst.id, std::slice::from_ref(&bell1.id), "bell").unwrap();
+                let rem2 = eligible_with(&store, &dst, Target::Local).unwrap();
+                assert_eq!(rem2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell2.id.as_str()]);
 
-        remove(&dst.id);
+                let _ = store.unbind_pair(&src.id);
+                remove(&dst.id);
+            },
+        );
     }
 
     #[test]
     fn peer_bell_queue_wire_is_single_line_ascii_and_matches_receipt() {
-        let store = Store::open().unwrap();
-        let src = Session { id: "pb_q_a".into(), title: "中文标题 $(x)".into(), group: "g_pb_q".into(), tool: "codex".into(), ..Default::default() };
-        let dst = Session { id: "pb_q_b".into(), title: "dst".into(), group: "g_pb_q".into(), tool: "codex".into(), ..Default::default() };
-        store.insert(&src).unwrap();
-        store.insert(&dst).unwrap();
-        remove(&dst.id);
+        run_isolated_inbox_test(
+            "inbox::tests::peer_bell_queue_wire_is_single_line_ascii_and_matches_receipt",
+            "ACA_UNIT_PB_Q",
+            || {
+                let store = Store::open().unwrap();
+                let src = Session { id: "pb_q_a".into(), title: "中文标题 $(x)".into(), group: "g_pb_q".into(), tool: "codex".into(), ..Default::default() };
+                let dst = Session { id: "pb_q_b".into(), title: "dst".into(), group: "g_pb_q".into(), tool: "codex".into(), ..Default::default() };
+                store.insert(&src).unwrap();
+                store.insert(&dst).unwrap();
+                let pair = store.bind_pair(&src.id, &dst.id, 5).unwrap();
+                remove(&dst.id);
 
-        let req = "30000000000000000000000000000001";
-        let bid = "cccc1111dddd2222eeee3333ffff4444";
-        let mut bell = peer_bell_sample(&src.id, &dst.id, req, 4, "SUBMITTED", bid);
-        bell.text = "不应泄露 $(x)".into();
-        bell.target_thread = "thr-peer-1".into();
-        let bell = post(bell).unwrap();
+                let req = "30000000000000000000000000000001";
+                let bid = pair.binding_id.as_str();
+                let mut bell = peer_bell_sample(&src.id, &dst.id, req, 4, "SUBMITTED", bid);
+                bell.text = "不应泄露 $(x)".into();
+                bell.target_thread = "thr-peer-1".into();
+                let bell = post(bell).unwrap();
 
-        let rendered = render_as_input(std::slice::from_ref(&bell), paths::now(), "");
-        let expected_literal =
-            format!("[aca.peer] origin_kind=peer_agent request_id={req} round=4 state=SUBMITTED action=peer_read");
-        assert_eq!(rendered, expected_literal);
+                let rendered = render_as_input(std::slice::from_ref(&bell), paths::now(), "");
+                let expected_literal =
+                    format!("[aca.peer] origin_kind=peer_agent request_id={req} round=4 state=SUBMITTED action=peer_read");
+                assert_eq!(rendered, expected_literal);
 
-        let (ids, wire) = promote_queue_checked(&dst, "", "thr-peer-1", std::slice::from_ref(&bell), &rendered).unwrap();
-        assert_eq!(ids, vec![bell.id.clone()]);
-        assert!(wire.is_ascii() && !wire.contains('\n') && !wire.contains('\r'), "wire must be single-line ASCII: {wire:?}");
-        let prefix = wire.strip_prefix(&format!("{expected_literal} [aca queue ")).expect("wire must follow canonical literal + space + queue tag");
-        assert!(prefix.ends_with(&format!(" {}]", bell.id)), "unexpected receipt suffix: {wire}");
+                let (ids, wire) = promote_queue_checked(&dst, "", "thr-peer-1", std::slice::from_ref(&bell), &rendered).unwrap();
+                assert_eq!(ids, vec![bell.id.clone()]);
+                assert!(wire.is_ascii() && !wire.contains('\n') && !wire.contains('\r'), "wire must be single-line ASCII: {wire:?}");
+                let prefix = wire.strip_prefix(&format!("{expected_literal} [aca queue ")).expect("wire must follow canonical literal + space + queue tag");
+                assert!(prefix.ends_with(&format!(" {}]", bell.id)), "unexpected receipt suffix: {wire}");
 
-        let l = ledger(&dst.id).unwrap();
-        assert_eq!(match_queued_batch(&l, "thr-peer-1", &wire), vec![bell.id.clone()]);
-        // Tampering with body or changing space to newline must fail receipt digest match.
-        assert!(match_queued_batch(&l, "thr-peer-1", &wire.replacen(" [aca queue ", "\n[aca queue ", 1)).is_empty());
-        assert!(match_queued_batch(&l, "thr-peer-1", &wire.replace("round=4", "round=5")).is_empty());
-        assert!(match_queued_batch(&l, "thr-other", &wire).is_empty());
+                let l = ledger(&dst.id).unwrap();
+                assert_eq!(match_queued_batch(&l, "thr-peer-1", &wire), vec![bell.id.clone()]);
+                // Tampering with body or changing space to newline must fail receipt digest match.
+                assert!(match_queued_batch(&l, "thr-peer-1", &wire.replacen(" [aca queue ", "\n[aca queue ", 1)).is_empty());
+                assert!(match_queued_batch(&l, "thr-peer-1", &wire.replace("round=4", "round=5")).is_empty());
+                assert!(match_queued_batch(&l, "thr-other", &wire).is_empty());
 
-        // Ordinary queue batch retains newline separator and still matches receipt.
-        let mut ord = Msg { from: src.id.clone(), to: dst.id.clone(), target_thread: "thr-peer-1".into(), ..msg("", "msg", "ordinary queue text") };
-        ord = post(ord).unwrap();
-        let ord_rendered = render_as_input(std::slice::from_ref(&ord), paths::now(), "");
-        let (ord_ids, ord_wire) = promote_queue_checked(&dst, "", "thr-peer-1", std::slice::from_ref(&ord), &ord_rendered).unwrap();
-        assert_eq!(ord_ids, vec![ord.id.clone()]);
-        assert!(ord_wire.starts_with(&format!("{ord_rendered}\n[aca queue ")), "ordinary wire changed: {ord_wire:?}");
-        let l2 = ledger(&dst.id).unwrap();
-        assert_eq!(match_queued_batch(&l2, "thr-peer-1", &ord_wire), vec![ord.id.clone()]);
+                // Ordinary queue batch retains newline separator and still matches receipt.
+                let mut ord = Msg { from: src.id.clone(), to: dst.id.clone(), target_thread: "thr-peer-1".into(), ..msg("", "msg", "ordinary queue text") };
+                ord = post(ord).unwrap();
+                let ord_rendered = render_as_input(std::slice::from_ref(&ord), paths::now(), "");
+                let (ord_ids, ord_wire) = promote_queue_checked(&dst, "", "thr-peer-1", std::slice::from_ref(&ord), &ord_rendered).unwrap();
+                assert_eq!(ord_ids, vec![ord.id.clone()]);
+                assert!(ord_wire.starts_with(&format!("{ord_rendered}\n[aca queue ")), "ordinary wire changed: {ord_wire:?}");
+                let l2 = ledger(&dst.id).unwrap();
+                assert_eq!(match_queued_batch(&l2, "thr-peer-1", &ord_wire), vec![ord.id.clone()]);
 
-        remove(&dst.id);
+                let _ = store.unbind_pair(&src.id);
+                remove(&dst.id);
+            },
+        );
     }
 
     #[test]
     fn peer_bell_post_bypasses_brake_and_does_not_count_toward_ordinary_quota() {
-        let dst1 = "pb_brk_1";
-        let dst2 = "pb_brk_2";
-        remove(dst1);
-        remove(dst2);
+        run_isolated_inbox_test(
+            "inbox::tests::peer_bell_post_bypasses_brake_and_does_not_count_toward_ordinary_quota",
+            "ACA_UNIT_PB_BRK",
+            || {
+                let dst1 = "pb_brk_1";
+                let dst2 = "pb_brk_2";
+                remove(dst1);
+                remove(dst2);
 
-        let bid = "dddd1111eeee2222ffff333300001111";
-        // Fill ordinary quota with 20 messages, then send 21 peer bells: every bell stays wake=true.
-        for i in 0..BRAKE {
-            let m = post(Msg { from: "pb_src".into(), to: dst1.into(), ..msg("", "msg", &format!("ord {i}")) }).unwrap();
-            assert!(m.wake);
-        }
-        for i in 1..=(BRAKE + 1) {
-            let req = format!("{i:032x}");
-            let b = post(peer_bell_sample("pb_src", dst1, &req, i as u64, "SUBMITTED", bid)).unwrap();
-            assert!(b.wake, "peer bell #{i} must stay wake=true even past brake limit");
-        }
+                let bid = "dddd1111eeee2222ffff333300001111";
+                // Fill ordinary quota with 20 messages, then send 21 peer bells: every bell stays wake=true.
+                for i in 0..BRAKE {
+                    let m = post(Msg { from: "pb_src".into(), to: dst1.into(), ..msg("", "msg", &format!("ord {i}")) }).unwrap();
+                    assert!(m.wake);
+                }
+                for i in 1..=(BRAKE + 1) {
+                    let req = format!("{i:032x}");
+                    let b = post(peer_bell_sample("pb_src", dst1, &req, i as u64, "SUBMITTED", bid)).unwrap();
+                    assert!(b.wake, "peer bell #{i} must stay wake=true even past brake limit");
+                }
 
-        // Send 20 peer bells first to dst2, then 1 ordinary message: ordinary message must stay wake=true.
-        for i in 1..=BRAKE {
-            let req = format!("a{i:031x}");
-            let b = post(peer_bell_sample("pb_src", dst2, &req, i as u64, "SUBMITTED", bid)).unwrap();
-            assert!(b.wake);
-        }
-        let ord_after_bells = post(Msg { from: "pb_src".into(), to: dst2.into(), ..msg("", "msg", "still wakes") }).unwrap();
-        assert!(ord_after_bells.wake, "peer bells must not consume ordinary sender brake quota");
+                // Send 20 peer bells first to dst2, then 1 ordinary message: ordinary message must stay wake=true.
+                for i in 1..=BRAKE {
+                    let req = format!("a{i:031x}");
+                    let b = post(peer_bell_sample("pb_src", dst2, &req, i as u64, "SUBMITTED", bid)).unwrap();
+                    assert!(b.wake);
+                }
+                let ord_after_bells = post(Msg { from: "pb_src".into(), to: dst2.into(), ..msg("", "msg", "still wakes") }).unwrap();
+                assert!(ord_after_bells.wake, "peer bells must not consume ordinary sender brake quota");
 
-        remove(dst1);
-        remove(dst2);
+                remove(dst1);
+                remove(dst2);
+            },
+        );
     }
 
     #[test]
     fn peer_bell_post_deduplicates_same_request_id_and_state() {
-        let dst = "pb_dup_1";
-        remove(dst);
+        run_isolated_inbox_test(
+            "inbox::tests::peer_bell_post_deduplicates_same_request_id_and_state",
+            "ACA_UNIT_PB_DUP",
+            || {
+                let dst = "pb_dup_1";
+                remove(dst);
 
-        let req = "40000000000000000000000000000001";
-        let bid = "eeee1111ffff22220000333311112222";
-        let first = post(peer_bell_sample("pb_src", dst, req, 1, "SUBMITTED", bid)).unwrap();
-        let second = post(peer_bell_sample("pb_src", dst, req, 1, "SUBMITTED", bid)).unwrap();
-        assert_eq!(second.id, first.id);
-        assert_eq!(all(dst).unwrap().len(), 1);
+                let req = "40000000000000000000000000000001";
+                let bid = "eeee1111ffff22220000333311112222";
+                let first = post(peer_bell_sample("pb_src", dst, req, 1, "SUBMITTED", bid)).unwrap();
+                let second = post(peer_bell_sample("pb_src", dst, req, 1, "SUBMITTED", bid)).unwrap();
+                assert_eq!(second.id, first.id);
+                assert_eq!(all(dst).unwrap().len(), 1);
 
-        // Same request_id with different state (REPLIED) is allowed as a distinct message.
-        let replied = post(peer_bell_sample("pb_src", dst, req, 1, "REPLIED", bid)).unwrap();
-        assert_ne!(replied.id, first.id);
-        assert_eq!(all(dst).unwrap().len(), 2);
+                // Same request_id with different state (REPLIED) is allowed as a distinct message.
+                let replied = post(peer_bell_sample("pb_src", dst, req, 1, "REPLIED", bid)).unwrap();
+                assert_ne!(replied.id, first.id);
+                assert_eq!(all(dst).unwrap().len(), 2);
 
-        // Duplicate REPLIED does not append a third message.
-        let replied_dup = post(peer_bell_sample("pb_src", dst, req, 1, "REPLIED", bid)).unwrap();
-        assert_eq!(replied_dup.id, replied.id);
-        assert_eq!(all(dst).unwrap().len(), 2);
+                // Duplicate REPLIED does not append a third message.
+                let replied_dup = post(peer_bell_sample("pb_src", dst, req, 1, "REPLIED", bid)).unwrap();
+                assert_eq!(replied_dup.id, replied.id);
+                assert_eq!(all(dst).unwrap().len(), 2);
 
-        remove(dst);
+                remove(dst);
+            },
+        );
     }
 
     #[test]
     fn peer_bell_legacy_inbox_without_peer_field_remains_readable() {
-        let dst = "pb_leg_1";
-        remove(dst);
-        std::fs::create_dir_all(paths::inbox_dir()).unwrap();
-        let legacy_line = r#"{"id":"mlegacy01","ts":1700000000,"from":"you","who":"user","to":"pb_leg_1","kind":"msg","what":"","wake":true,"text":"legacy body","at":0}"#;
-        std::fs::write(file(dst), format!("{legacy_line}\n")).unwrap();
+        run_isolated_inbox_test(
+            "inbox::tests::peer_bell_legacy_inbox_without_peer_field_remains_readable",
+            "ACA_UNIT_PB_LEG",
+            || {
+                let dst = "pb_leg_1";
+                remove(dst);
+                std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+                let legacy_line = r#"{"id":"mlegacy01","ts":1700000000,"from":"you","who":"user","to":"pb_leg_1","kind":"msg","what":"","wake":true,"text":"legacy body","at":0}"#;
+                std::fs::write(file(dst), format!("{legacy_line}\n")).unwrap();
 
-        let items = list(dst).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].0.id, "mlegacy01");
-        assert_eq!(items[0].0.text, "legacy body");
-        assert_eq!(items[0].0.peer, None);
-        assert_eq!(items[0].1, Stage::Pending);
+                let items = list(dst).unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].0.id, "mlegacy01");
+                assert_eq!(items[0].0.text, "legacy body");
+                assert_eq!(items[0].0.peer, None);
+                assert_eq!(items[0].1, Stage::Pending);
 
-        // Serializing an ordinary message omits the optional `peer` field.
-        let serialized = serde_json::to_string(&items[0].0).unwrap();
-        assert!(!serialized.contains("\"peer\""), "{serialized}");
+                // Serializing an ordinary message omits the optional `peer` field.
+                let serialized = serde_json::to_string(&items[0].0).unwrap();
+                assert!(!serialized.contains("\"peer\""), "{serialized}");
 
-        remove(dst);
+                remove(dst);
+            },
+        );
+    }
+
+    #[test]
+    fn peer_acl_cross_group_pairs_allow_bell_and_still_block_ordinary_mail() {
+        use crate::acl::Visibility;
+
+        let store = Store::memory();
+        let sh = Session { id: "pa_sh".into(), title: "share".into(), group: "g_share".into(), tool: "claude".into(), ..Default::default() };
+        let p1 = Session { id: "pa_p1".into(), title: "priv1".into(), group: "g_priv1".into(), tool: "claude".into(), ..Default::default() };
+        let p2 = Session { id: "pa_p2".into(), title: "priv2".into(), group: "g_priv2".into(), tool: "claude".into(), ..Default::default() };
+        let p3 = Session { id: "pa_p3".into(), title: "priv3".into(), group: "g_priv3".into(), tool: "claude".into(), ..Default::default() };
+        for s in [&sh, &p1, &p2, &p3] {
+            store.insert(s).unwrap();
+        }
+        store.group_set_visibility("g_priv1", Visibility::Private).unwrap();
+        store.group_set_visibility("g_priv2", Visibility::Private).unwrap();
+        store.group_set_visibility("g_priv3", Visibility::Private).unwrap();
+
+        let pair_sp = store.bind_pair(&sh.id, &p1.id, 3).unwrap();
+        let pair_pp = store.bind_pair(&p2.id, &p3.id, 3).unwrap();
+        let policy = store.visibility_policy().unwrap();
+        let req = "50000000000000000000000000000001";
+
+        // 1) share -> private: peer bell allowed, ordinary message still blocked.
+        let bell_s_to_p = peer_bell_sample(&sh.id, &p1.id, req, 1, "SUBMITTED", &pair_sp.binding_id);
+        let ord_s_to_p = Msg { from: sh.id.clone(), to: p1.id.clone(), kind: "msg".into(), wake: true, ..Msg::default() };
+        assert!(is_deliverable(&store, &policy, &p1, &bell_s_to_p));
+        assert!(!is_deliverable(&store, &policy, &p1, &ord_s_to_p));
+
+        // 2) private -> share: peer bell allowed, ordinary notice still blocked.
+        let bell_p_to_s = peer_bell_sample(&p1.id, &sh.id, req, 1, "REPLIED", &pair_sp.binding_id);
+        let notice_p_to_s = Msg { from: p1.id.clone(), to: sh.id.clone(), kind: "notice".into(), wake: true, ..Msg::default() };
+        assert!(is_deliverable(&store, &policy, &sh, &bell_p_to_s));
+        assert!(!is_deliverable(&store, &policy, &sh, &notice_p_to_s));
+
+        // 3) private <-> private (two distinct private groups): peer bells allowed both ways,
+        //    ordinary messages and notices still blocked both ways.
+        let bell_p2_to_p3 = peer_bell_sample(&p2.id, &p3.id, req, 1, "SUBMITTED", &pair_pp.binding_id);
+        let bell_p3_to_p2 = peer_bell_sample(&p3.id, &p2.id, req, 1, "REPLIED", &pair_pp.binding_id);
+        let ord_p2_to_p3 = Msg { from: p2.id.clone(), to: p3.id.clone(), kind: "msg".into(), wake: true, ..Msg::default() };
+        let ord_p3_to_p2 = Msg { from: p3.id.clone(), to: p2.id.clone(), kind: "msg".into(), wake: true, ..Msg::default() };
+        assert!(is_deliverable(&store, &policy, &p3, &bell_p2_to_p3));
+        assert!(is_deliverable(&store, &policy, &p2, &bell_p3_to_p2));
+        assert!(!is_deliverable(&store, &policy, &p3, &ord_p2_to_p3));
+        assert!(!is_deliverable(&store, &policy, &p2, &ord_p3_to_p2));
+    }
+
+    #[test]
+    fn peer_acl_reset_and_same_second_rebind_reject_stale_bell_and_leave_inbox_silent() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_acl_reset_and_same_second_rebind_reject_stale_bell_and_leave_inbox_silent",
+            "ACA_UNIT_PA_RST",
+            || {
+                use crate::acl::Visibility;
+
+                let store = Store::open().unwrap();
+                let a = Session { id: "pa_rst_a".into(), title: "a".into(), group: "g_pa_rst_a".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pa_rst_b".into(), title: "b".into(), group: "g_pa_rst_b".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                store.group_set_visibility("g_pa_rst_a", Visibility::Private).unwrap();
+                store.group_set_visibility("g_pa_rst_b", Visibility::Private).unwrap();
+                remove(&b.id);
+
+                let b1 = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                let req1 = "60000000000000000000000000000001";
+                let bell1 = post(peer_bell_sample(&a.id, &b.id, req1, 1, "SUBMITTED", &b1.binding_id)).unwrap();
+                assert!(wants_wake(&b.id));
+                assert_eq!(eligible_with(&store, &b, Target::Local).unwrap().len(), 1);
+
+                // Unbind (reset): stale bell stays in inbox file but is no longer deliverable or waking.
+                store.unbind_pair(&a.id).unwrap();
+                let policy = store.visibility_policy().unwrap();
+                assert!(!is_deliverable(&store, &policy, &b, &bell1));
+                assert!(eligible_with(&store, &b, Target::Local).unwrap().is_empty());
+                assert!(!wants_wake(&b.id));
+                assert_eq!(all(&b.id).unwrap().len(), 1, "stale bell remains stored without waking anyone");
+
+                // Immediate reset + rebind without waiting (and force identical created_at even across a second boundary):
+                // new generation must differ and still reject the old bell.
+                let b2 = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                let raw = rusqlite::Connection::open(paths::db()).unwrap();
+                raw.execute(
+                    "update pair_bindings set created_at = ?1, updated_at = ?1 where session_a = ?2 and session_b = ?3",
+                    rusqlite::params![b1.created_at as i64, b2.session_a, b2.session_b],
+                )
+                .unwrap();
+                let b2_same_sec = store.pair_for(&b.id).unwrap().unwrap();
+                assert_eq!(b2_same_sec.created_at, b1.created_at);
+                assert_ne!(b2_same_sec.binding_id, b1.binding_id);
+
+                assert!(!is_deliverable(&store, &policy, &b, &bell1));
+                assert!(eligible_with(&store, &b, Target::Local).unwrap().is_empty());
+                assert!(!wants_wake(&b.id));
+
+                // A bell carrying the new generation is deliverable.
+                let req2 = "60000000000000000000000000000002";
+                let bell2 = post(peer_bell_sample(&a.id, &b.id, req2, 1, "SUBMITTED", &b2_same_sec.binding_id)).unwrap();
+                assert!(is_deliverable(&store, &policy, &b, &bell2));
+                let sel = eligible_with(&store, &b, Target::Local).unwrap();
+                assert_eq!(sel.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell2.id.as_str()]);
+
+                let _ = store.unbind_pair(&a.id);
+                remove(&b.id);
+            },
+        );
+    }
+
+    #[test]
+    fn peer_acl_rejects_forged_from_missing_fields_and_empty_generation() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_acl_rejects_forged_from_missing_fields_and_empty_generation",
+            "ACA_UNIT_PA_FG",
+            || {
+                use crate::acl::Visibility;
+
+                let store = Store::memory();
+                let a = Session { id: "pa_fg_a".into(), title: "a".into(), group: "g_fg_a".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pa_fg_b".into(), title: "b".into(), group: "g_fg_b".into(), tool: "claude".into(), ..Default::default() };
+                let c = Session { id: "pa_fg_c".into(), title: "c".into(), group: "g_fg_b".into(), tool: "claude".into(), ..Default::default() };
+                for s in [&a, &b, &c] {
+                    store.insert(s).unwrap();
+                }
+                store.group_set_visibility("g_fg_a", Visibility::Private).unwrap();
+                store.group_set_visibility("g_fg_b", Visibility::Private).unwrap();
+
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                let policy = store.visibility_policy().unwrap();
+                let req = "70000000000000000000000000000001";
+                let valid = peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", &pair.binding_id);
+                assert!(is_deliverable(&store, &policy, &b, &valid));
+
+                // Forged sender `c` (even in same private group as `b`) -> rejected.
+                let forged_c = peer_bell_sample(&c.id, &b.id, req, 1, "SUBMITTED", &pair.binding_id);
+                assert!(!is_deliverable(&store, &policy, &b, &forged_c));
+
+                // Forged sender `"you"` -> rejected BEFORE `from == "you"` branch.
+                let mut forged_you = valid.clone();
+                forged_you.from = "you".into();
+                assert!(!is_deliverable(&store, &policy, &b, &forged_you));
+
+                // Forged self sender -> rejected BEFORE `from == target.id` branch.
+                let mut forged_self = valid.clone();
+                forged_self.from = b.id.clone();
+                assert!(!is_deliverable(&store, &policy, &b, &forged_self));
+
+                // Mismatched `to` -> rejected.
+                let mut wrong_to = valid.clone();
+                wrong_to.to = c.id.clone();
+                assert!(!is_deliverable(&store, &policy, &b, &wrong_to));
+
+                // Missing peer field, wrong kind, wrong who, empty generation, mismatched generation -> all rejected.
+                let mut no_peer = valid.clone();
+                no_peer.peer = None;
+                let mut bad_kind = valid.clone();
+                bad_kind.kind = "msg".into();
+                let mut bad_who = valid.clone();
+                bad_who.who = "pa_fg_a「a」claude".into();
+                let empty_gen = peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", "");
+                let wrong_gen = peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", "99999999999999999999999999999999");
+                for m in [&no_peer, &bad_kind, &bad_who, &empty_gen, &wrong_gen] {
+                    assert!(!is_deliverable(&store, &policy, &b, m), "expected rejection: {m:?}");
+                }
+
+                // Legacy empty `binding_id` stored in DB (simulated on disk via empty generation) -> also rejected.
+                let disk_store = Store::open().unwrap();
+                let la = Session { id: "pa_emp_a".into(), title: "a".into(), group: "g_emp_a".into(), tool: "claude".into(), ..Default::default() };
+                let lb = Session { id: "pa_emp_b".into(), title: "b".into(), group: "g_emp_b".into(), tool: "claude".into(), ..Default::default() };
+                disk_store.insert(&la).unwrap();
+                disk_store.insert(&lb).unwrap();
+                let p_emp = disk_store.bind_pair(&la.id, &lb.id, 3).unwrap();
+                let raw = rusqlite::Connection::open(paths::db()).unwrap();
+                raw.execute(
+                    "update pair_bindings set binding_id = '' where session_a = ?1 and session_b = ?2",
+                    rusqlite::params![p_emp.session_a, p_emp.session_b],
+                )
+                .unwrap();
+                let disk_policy = disk_store.visibility_policy().unwrap();
+                let bell_vs_empty_db = peer_bell_sample(&la.id, &lb.id, req, 1, "SUBMITTED", &p_emp.binding_id);
+                assert!(!is_deliverable(&disk_store, &disk_policy, &lb, &bell_vs_empty_db));
+                let bell_both_empty = peer_bell_sample(&la.id, &lb.id, req, 1, "SUBMITTED", "");
+                assert!(!is_deliverable(&disk_store, &disk_policy, &lb, &bell_both_empty));
+                let _ = disk_store.unbind_pair(&la.id);
+            },
+        );
+    }
+
+    #[test]
+    fn peer_acl_unbind_after_selection_aborts_in_tx_with_zero_paste() {
+        run_isolated_inbox_test(
+            "inbox::tests::peer_acl_unbind_after_selection_aborts_in_tx_with_zero_paste",
+            "ACA_UNIT_PA_TX",
+            || {
+                use crate::acl::Visibility;
+
+                let store = Store::open().unwrap();
+                let a = Session { id: "pa_tx_a".into(), title: "a".into(), group: "g_pa_tx_a".into(), tool: "claude".into(), ..Default::default() };
+                let b = Session { id: "pa_tx_b".into(), title: "b".into(), group: "g_pa_tx_b".into(), tool: "claude".into(), ..Default::default() };
+                store.insert(&a).unwrap();
+                store.insert(&b).unwrap();
+                store.group_set_visibility("g_pa_tx_a", Visibility::Private).unwrap();
+                store.group_set_visibility("g_pa_tx_b", Visibility::Private).unwrap();
+                remove(&b.id);
+
+                let pair = store.bind_pair(&a.id, &b.id, 3).unwrap();
+                let req = "80000000000000000000000000000001";
+                let bell = post(peer_bell_sample(&a.id, &b.id, req, 1, "SUBMITTED", &pair.binding_id)).unwrap();
+
+                // Step 1: selection succeeds while pair is active.
+                let selected = eligible_with(&store, &b, Target::Local).unwrap();
+                assert_eq!(selected.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec![bell.id.as_str()]);
+
+                // Step 2: unbind occurs AFTER selection and BEFORE output-boundary SQLite tx.
+                store.unbind_pair(&b.id).unwrap();
+
+                // Step 3: output-boundary SQLite write tx (`save_checked` + `verify_batch_acl(tx_store, ...)`)
+                // must reject the batch and abort before any paste can run (0 pastes, 0 unconfirmed).
+                let mut pasted = false;
+                let mut next = ledger(&b.id).unwrap();
+                next.unconfirmed.push(bell.id.clone());
+                let tx_res = save_checked(&b.id, &next, |tx_store| verify_batch_acl(tx_store, &b, Some(""), &selected));
+                if tx_res.is_ok() {
+                    pasted = true;
+                }
+                assert!(is_acl_revoked(&tx_res.unwrap_err()));
+                assert!(!pasted, "paste must never execute after tx ACL abort");
+                assert!(ledger(&b.id).unwrap().unconfirmed.is_empty());
+
+                // Also verify queue output-boundary tx rejects after unbind.
+                let rendered = render_as_input(&selected, paths::now(), "");
+                let q_err = promote_queue_checked(&b, "", "thr-tx-1", &selected, &rendered).unwrap_err();
+                assert!(is_acl_revoked(&q_err));
+                assert!(ledger(&b.id).unwrap().batches.is_empty());
+
+                remove(&b.id);
+            },
+        );
     }
 }
