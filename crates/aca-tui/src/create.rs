@@ -13,8 +13,9 @@ use std::thread;
 
 use aca_core::agent::{self, ModelChoice};
 use aca_core::i18n::Tr;
-use aca_core::session;
+use aca_core::session::{self, Refused};
 use aca_core::store::Store;
+use aca_core::store::naming::Naming;
 use aca_core::{t, tr};
 use aca_records::words::tilde;
 use unicode_width::UnicodeWidthStr;
@@ -940,16 +941,17 @@ pub fn start_backend_for(id: &str) -> aca_core::backend::Kind {
 
 /// Start a registered session (⏎ / ^Z / undo): resumes on its recorded backend when known, else the active host's default.
 pub fn start(id: &str) -> Result<(), String> {
-    start_on(id, Some(start_backend_for(id)))
+    start_on_as(id, Some(start_backend_for(id)), &Naming::Refuse).map_err(|e| e.said(&format!("aca start {id}")))
 }
 
-/// Start a registered session on an explicit target backend when given (or the default backend when None).
-pub fn start_on(id: &str, target: Option<aca_core::backend::Kind>) -> Result<(), String> {
+/// Start a registered session on an explicit target backend when given (or the default backend when None), under the name
+/// `naming` gives.
+pub fn start_on_as(id: &str, target: Option<aca_core::backend::Kind>, naming: &Naming) -> Result<(), Refused> {
     let store = Store::open_scoped()?;
     let cfg = aca_core::config::load();
     match target {
-        Some(k) => session::start_on(&store, &cfg, id, k).map(drop),
-        None => session::start(&store, &cfg, id).map(drop),
+        Some(k) => session::start_on_as(&store, &cfg, id, k, naming).map(drop),
+        None => session::start_as(&store, &cfg, id, naming).map(drop),
     }
 }
 

@@ -2,6 +2,8 @@
 //! lands, and ctrl-z.
 
 use super::*;
+use super::confirm::Blocked;
+use aca_core::store::naming::Clash;
 
 /// A row confirmed with d and hidden ahead of time (removing a group: everything in it is hidden)
 #[derive(Debug)]
@@ -40,7 +42,7 @@ pub(super) fn target_of(s: &Session) -> Target {
 /// the title lock was on before the rename
 fn undo_of(job: &Job, locked: bool, out: &Outcome) -> Option<Undo> {
     let Outcome::Done(msg) = out else { return None };
-    match job {
+    match job.inner() {
         // A closed pane / plain tmux session: can't be undone, but still recorded as a step (see undo.rs)
         Job::Remove { t, .. } => Some(Undo::Gone { title: t.title.clone() }),
         Job::Stop { t } => Some(Undo::Stop { t: t.clone() }),
@@ -57,6 +59,15 @@ fn undo_of(job: &Job, locked: bool, out: &Outcome) -> Option<Undo> {
         }
         Job::Group(a) => a.undo().map(Undo::Group),
         _ => None,
+    }
+}
+
+/// The one session a job brings back (its own name is no obstacle to it)
+fn job_session(job: &Job) -> Option<String> {
+    match job {
+        Job::Start { id, .. } | Job::StartMain { id, .. } | Job::PutBack { id, .. } => Some(id.clone()),
+        Job::FromHistory { entries } => entries.first().map(|(t, ..)| t.id.clone()),
+        job => job.target().map(|t| t.id.clone()),
     }
 }
 
@@ -173,7 +184,18 @@ impl App {
         {
             self.group_renamed(group, to);
         }
-        if let Some((_, u, msg)) = self.reverting.take_if(|(j, ..)| j == job) {
+        let undone = self.reverting.take_if(|(j, ..)| j == job).map(|(_, u, msg)| (u, msg));
+        let out = match out {
+            Outcome::TitleConflict(clash) => {
+                self.set_sessions(fresh);
+                let typed = if let Job::Named { to, .. } = job { Some(to.clone()) } else { None };
+                return self.ask_another_name(Blocked::Job(Box::new(job.inner().clone())), undone, typed, &clash);
+            }
+            out => out,
+        };
+        // From here on only what was done counts, not the name it was done under
+        let job = job.inner();
+        if let Some((u, msg)) = undone {
             return self.reverted(job, u, msg, out, fresh);
         }
         let locked = self
@@ -280,7 +302,7 @@ impl App {
         match out {
             Outcome::Done(m) | Outcome::Failed(m) if !m.is_empty() => self.flash(&m),
             Outcome::Done(_) | Outcome::Failed(_) => {}
-            Outcome::Historied { .. } | Outcome::GroupDeleted { .. } => unreachable!(),
+            Outcome::Historied { .. } | Outcome::GroupDeleted { .. } | Outcome::TitleConflict(_) => unreachable!(),
             Outcome::Many(outs) => {
                 if let Job::Many(jobs) = job {
                     self.flash(&ops::many_msg(jobs, &outs));
@@ -586,6 +608,59 @@ impl App {
         self.rebuild();
     }
 
+    /// Another session has the name: ask for another one, filled in with a free one (or with what was typed, when that is
+    /// taken too), and go on from there. Nothing was done yet, so leaving the box leaves everything as it is
+    pub(super) fn ask_another_name(
+        &mut self,
+        blocked: Blocked,
+        undo: Option<(Undo, Option<String>)>,
+        typed: Option<String>,
+        clash: &Clash,
+    ) {
+        if self.prompt.is_some() {
+            // Something is being typed in another box meanwhile: that isn't thrown away for this
+            self.undo.extend(undo.map(|(u, _)| u));
+            return self.flash(&clash.message());
+        }
+        let text = typed.unwrap_or_else(|| clash.suggested.clone());
+        self.prompt = Some(Prompt { ask: Ask::ResolveConflict { blocked, undo }, text, hint: clash.message() });
+    }
+
+    /// Enter in that box
+    pub(super) fn another_name_given(&mut self, blocked: Blocked, undo: Option<(Undo, Option<String>)>, text: String) {
+        let id = match &blocked {
+            Blocked::Open(t) => Some(t.id.clone()),
+            Blocked::Job(job) => job_session(job),
+        };
+        if let Err(hint) = (self.title_check)(&text, id.as_deref()) {
+            self.prompt = Some(Prompt { ask: Ask::ResolveConflict { blocked, undo }, text, hint });
+            return;
+        }
+        let to = text.trim().to_string();
+        match blocked {
+            Blocked::Open(t) => (self.start, self.start_name) = (Some(t), Some(to)),
+            Blocked::Job(job) => {
+                let job = Job::Named { to, job };
+                self.reverting = undo.map(|(u, msg)| (job.clone(), u, msg));
+                self.job = Some(job);
+            }
+        }
+    }
+
+    /// Enter on a stopped session, started by the run loop: go in once it is up. Returns the id of the one that is
+    pub fn started(&mut self, t: Target, typed: Option<String>, got: Result<(), aca_core::session::Refused>) -> Option<String> {
+        use aca_core::session::Refused;
+        match got {
+            Ok(()) => {
+                self.attach = Some(t.name);
+                return Some(t.id);
+            }
+            Err(Refused::Title(clash)) => self.ask_another_name(Blocked::Open(t), None, typed, &clash),
+            Err(Refused::Other(e)) => self.flash(&tr!("启动失败:{e}", "start failed: {e}")),
+        }
+        None
+    }
+
     /// Undo work done in the background: queue it, `reverted` finishes up when done
     fn revert(&mut self, job: Job, u: Undo, msg: Option<String>) {
         self.reverting = Some((job.clone(), u, msg));
@@ -642,6 +717,7 @@ impl App {
             | Outcome::Handed { msg, .. }
             | Outcome::GroupDeleted { msg, .. }
             | Outcome::Historied { msg, .. } => msg,
+            Outcome::TitleConflict(c) => c.message(),
         };
         self.set_sessions(fresh);
         self.flash(&m);
@@ -698,5 +774,314 @@ mod tests {
             let _ = std::fs::remove_file(aca_core::gateway::dir().join("off").join(format!("{id}.{ext}")));
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    use crate::ui::tests::{ctrl, fixture, keys, press, reader_rows, select, sessions, shows, target, typ};
+    use aca_core::session::{HopSource, Refused};
+    use aca_core::store::{Session as Row, Store};
+
+    fn clash(title: &str) -> Clash {
+        Clash {
+            title: title.into(),
+            holder_id: Some("holder00".into()),
+            holder_place: Some(aca_core::store::naming::Place::History),
+            suggested: format!("{title} (2)"),
+        }
+    }
+
+    fn taken(app: &mut App, job: &Job, title: &str) {
+        app.job = Some(job.clone());
+        assert_eq!(app.take_job().as_ref(), Some(job));
+        app.job_done(job, Outcome::TitleConflict(clash(title)), sessions());
+    }
+
+    fn typed(app: &App) -> Option<&str> {
+        app.prompt.as_ref().filter(|p| matches!(p.ask, Ask::ResolveConflict { .. })).map(|p| p.text.as_str())
+    }
+
+    fn entry(title: &str) -> Job {
+        Job::FromHistory { entries: vec![(target(title), false, "token".into())] }
+    }
+
+    /// Sessions of their own in the shared test registry, all by one name; gone again at the end
+    struct Twins(Store, Vec<String>, String);
+
+    impl Twins {
+        fn new(history: &[u64]) -> Self {
+            // The first App decides where the tests' registry is
+            App::new(String::new(), vec![]);
+            let st = Store::open().unwrap();
+            let title = format!("twin {}", aca_core::paths::uuid4());
+            let ids = history.iter().map(|at| {
+                let id = aca_core::paths::uuid4();
+                let row = Row { id: id.clone(), title: title.clone(), title_locked: true, tool: "claude".into(), history: *at, ..Default::default() };
+                st.insert(&row).unwrap();
+                id
+            });
+            let ids = ids.collect();
+            Twins(st, ids, title)
+        }
+    }
+
+    impl Drop for Twins {
+        fn drop(&mut self) {
+            for id in &self.1 {
+                let _ = self.0.remove(id);
+                aca_core::runtime::remove(id);
+            }
+        }
+    }
+
+    #[test]
+    fn title_clash_opens_the_box_for_every_job_that_brings_one_back() {
+        let (id, title) = ("id-闲".to_string(), "闲".to_string());
+        let from = HopSource { kind: aca_core::backend::Kind::Tmux, live_pane: None };
+        for job in [
+            Job::Restart { t: target("闲"), force: false },
+            Job::Rehome { t: target("闲"), to: "claude:b".into(), label: "b".into() },
+            Job::Hop { t: target("闲"), from, to: aca_core::backend::Kind::Tern },
+            Job::Start { id: id.clone(), title: title.clone() },
+            Job::StartMain { id: id.clone(), title: title.clone() },
+            Job::PutBack { id, title },
+            Job::Revive { t: target("闲") },
+            entry("闲"),
+        ] {
+            let mut app = fixture();
+            taken(&mut app, &job, "闲");
+            assert_eq!(typed(&app), Some("闲 (2)"), "{job:?}");
+            assert!(app.prompt.as_ref().unwrap().hint.contains("holder00") && app.busy.is_none(), "{job:?}");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.take_job(), Some(Job::Named { to: "闲 (2)".into(), job: Box::new(job.clone()) }));
+            assert!(app.prompt.is_none() && app.undo.is_empty(), "{job:?}");
+        }
+    }
+
+    #[test]
+    fn title_clash_again_keeps_what_was_typed() {
+        let mut app = fixture();
+        let job = Job::Restart { t: target("闲"), force: false };
+        taken(&mut app, &job, "闲");
+        ctrl(&mut app, 'u');
+        typ(&mut app, "跑");
+        press(&mut app, KeyCode::Enter);
+        let named = app.take_job().unwrap();
+        app.job_done(&named, Outcome::TitleConflict(clash("跑")), sessions());
+        assert_eq!(typed(&app), Some("跑"));
+        // One that can't be a name at all doesn't leave the box either
+        app.title_check = |title, id| if title == "跑" && id == Some("id-闲") { Err("no good".into()) } else { Ok(()) };
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((typed(&app), app.prompt.as_ref().unwrap().hint.as_str(), app.job.is_none()), (Some("跑"), "no good", true));
+        typ(&mut app, "2");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.take_job(), Some(Job::Named { to: "跑2".into(), job: Box::new(job) }));
+    }
+
+    #[test]
+    fn title_clash_left_with_esc_changes_nothing() {
+        let mut app = fixture();
+        select(&mut app, "闲");
+        let (at, all) = (app.selected.clone(), app.all.len());
+        taken(&mut app, &Job::Restart { t: target("闲"), force: false }, "闲");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.prompt.is_none() && app.job.is_none() && app.start.is_none() && app.reverting.is_none() && app.undo.is_empty());
+        assert_eq!((app.selected.clone(), app.all.len()), (at, all));
+    }
+
+    #[test]
+    fn title_clash_in_a_batch_is_listed_and_opens_no_box() {
+        let twins = Twins::new(&[0, 5, 6]);
+        let job = Job::Many(twins.1[1..].iter().map(|id| Job::PutBack { id: id.clone(), title: twins.2.clone() }).collect());
+        let out = ops::run(&job);
+        let Outcome::Many(outs) = &out else { panic!("{out:?}") };
+        assert!(outs.iter().all(|o| matches!(o, Outcome::Failed(e) if e.contains(&twins.2))), "{outs:?}");
+        let mut app = fixture();
+        app.job_done(&job, out, sessions());
+        assert!(app.prompt.is_none() && app.msg.is_some());
+        let entries = twins.1[1..].iter().map(|id| (Target { id: id.clone(), ..target("x") }, false, String::new())).collect();
+        assert!(matches!(ops::run(&Job::FromHistory { entries }), Outcome::Failed(_)));
+        assert_eq!(twins.0.get(&twins.1[1]).unwrap().history, 5);
+    }
+
+    #[test]
+    fn title_clash_comes_from_the_registry_and_the_new_name_goes_through() {
+        let twins = Twins::new(&[0, 5]);
+        let back = Job::PutBack { id: twins.1[1].clone(), title: twins.2.clone() };
+        let Outcome::TitleConflict(c) = ops::run(&back) else { panic!() };
+        assert_eq!((c.holder_id.as_deref(), c.suggested.clone()), (Some(twins.1[0].as_str()), format!("{} (2)", twins.2)));
+        assert_eq!(twins.0.get(&twins.1[1]).unwrap().history, 5);
+        let out = ops::run(&Job::Named { to: c.suggested.clone(), job: Box::new(back) });
+        assert!(matches!(&out, Outcome::Done(m) if m.contains("(2)")), "{out:?}");
+        let s = twins.0.get(&twins.1[1]).unwrap();
+        assert_eq!((s.title, s.history), (c.suggested, 0));
+    }
+
+    #[test]
+    fn title_clash_is_not_asked_about_when_it_cannot_be_done_anyway() {
+        let twins = Twins::new(&[0, 0]);
+        let t = Target { id: twins.1[1].clone(), ..target("x") };
+        // On that account already; not in History any more
+        for job in [
+            Job::Rehome { t, to: "claude".into(), label: "claude".into() },
+            Job::Start { id: twins.1[1].clone(), title: String::new() },
+        ] {
+            let out = ops::run(&job);
+            assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+            let mut app = fixture();
+            app.job_done(&job, out, sessions());
+            assert!(app.prompt.is_none() && app.msg.is_some());
+        }
+    }
+
+    #[test]
+    fn title_clash_resolved_selects_the_session_under_its_new_name() {
+        for job in [Job::StartMain { id: "id-闲".into(), title: "闲".into() }, Job::Revive { t: target("闲") }] {
+            let mut app = fixture();
+            select(&mut app, "跑");
+            taken(&mut app, &job, "闲");
+            press(&mut app, KeyCode::Enter);
+            let named = app.take_job().unwrap();
+            assert_eq!((named.doing(), named.target()), (job.doing(), job.target()));
+            let mut fresh = sessions();
+            fresh.iter_mut().find(|s| s.title == "闲").unwrap().title = "闲 (2)".into();
+            app.job_done(&named, Outcome::Done("up".into()), fresh);
+            assert!(app.busy.is_none() && app.prompt.is_none());
+            if matches!(job, Job::StartMain { .. }) {
+                assert_eq!(app.current().unwrap().title, "闲 (2)");
+            }
+        }
+        // A restarted one is followed when tmux knows it by another key
+        let mut app = fixture();
+        select(&mut app, "闲");
+        taken(&mut app, &Job::Restart { t: target("闲"), force: false }, "闲");
+        press(&mut app, KeyCode::Enter);
+        let named = app.take_job().unwrap();
+        let mut fresh = sessions();
+        let s = fresh.iter_mut().find(|s| s.title == "闲").unwrap();
+        (s.title, s.name) = ("闲 (2)".into(), "other key".into());
+        app.job_done(&named, Outcome::Done(String::new()), fresh);
+        assert_eq!(app.selected.as_deref(), Some("other key"));
+    }
+
+    #[test]
+    fn title_clash_while_undoing_gives_the_step_back_on_esc() {
+        let mut app = fixture();
+        app.remember(Undo::ToHistory { entries: vec![(target("闲"), false, "token".into())] });
+        app.undo_last();
+        let job = app.take_job().unwrap();
+        assert!(app.undo.is_empty());
+        app.job_done(&job, Outcome::TitleConflict(clash("闲")), sessions());
+        assert!(app.reverting.is_none() && app.undo.is_empty());
+        assert_eq!(typed(&app), Some("闲 (2)"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.undo.len(), 1);
+        app.undo_last();
+        assert_eq!(app.take_job(), Some(job));
+    }
+
+    #[test]
+    fn title_clash_while_undoing_finishes_the_undo_under_the_new_name() {
+        let mut app = fixture();
+        app.remember(Undo::ToHistory { entries: vec![(target("闲"), false, "token".into())] });
+        app.undo_last();
+        let job = app.take_job().unwrap();
+        app.job_done(&job, Outcome::TitleConflict(clash("闲")), sessions());
+        press(&mut app, KeyCode::Enter);
+        let named = app.take_job().unwrap();
+        assert!(app.reverting.as_ref().is_some_and(|(j, ..)| *j == named));
+        app.job_done(&named, Outcome::Done("restored".into()), sessions());
+        assert!(app.reverting.is_none() && app.undo.is_empty() && app.prompt.is_none());
+        assert_eq!(app.selected.as_deref(), Some("闲"));
+        // It fails for another reason: the step is there to try again
+        app.remember(Undo::ToHistory { entries: vec![(target("闲"), false, "token".into())] });
+        app.undo_last();
+        let job = app.take_job().unwrap();
+        app.job_done(&job, Outcome::TitleConflict(clash("闲")), sessions());
+        press(&mut app, KeyCode::Enter);
+        let named = app.take_job().unwrap();
+        app.job_done(&named, Outcome::Failed("no".into()), sessions());
+        assert_eq!(app.undo.len(), 1);
+    }
+
+    #[test]
+    fn title_clash_on_enter_in_the_list_goes_into_the_session_once_renamed() {
+        let mut app = fixture();
+        assert_eq!(app.started(target("闲"), None, Err(Refused::Title(clash("闲")))), None);
+        assert!(app.attach.is_none() && app.start.is_none());
+        assert_eq!(typed(&app), Some("闲 (2)"));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.job.is_none() && app.prompt.is_none());
+        let (t, name) = (app.start.take().unwrap(), app.start_name.take());
+        assert_eq!((&t, name.as_deref()), (&target("闲"), Some("闲 (2)")));
+        assert_eq!(app.started(t, name, Ok(())).as_deref(), Some("id-闲"));
+        assert_eq!(app.attach.as_deref(), Some("闲"));
+        // Anything else is only said
+        app.attach = None;
+        assert_eq!(app.started(target("闲"), None, Err(Refused::Other("broken".into()))), None);
+        assert!(app.prompt.is_none() && app.attach.is_none() && app.msg.is_some());
+    }
+
+    #[test]
+    fn title_clash_is_told_in_the_rename_box_and_the_text_stays() {
+        let mut app = fixture();
+        app.title_check = |title, id| match (title, id) {
+            ("跑", Some("id-闲")) => Err("taken".into()),
+            _ => Ok(()),
+        };
+        select(&mut app, "闲");
+        press(&mut app, KeyCode::Char('r'));
+        ctrl(&mut app, 'u');
+        typ(&mut app, "跑");
+        press(&mut app, KeyCode::Enter);
+        let p = app.prompt.as_ref().unwrap();
+        assert_eq!((p.text.as_str(), p.hint.as_str(), app.job.is_none()), ("跑", "taken", true));
+        typ(&mut app, "2");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.take_job(), Some(Job::Rename { t: target("闲"), to: "跑2".into(), unlock: false }));
+    }
+
+    #[test]
+    fn title_clash_of_the_offered_fork_name_is_left_to_the_registry() {
+        let mut app = fixture();
+        // Everything is taken: only a name typed by hand is held up by it
+        app.title_check = |_, _| Err("taken".into());
+        for _ in 0..2 {
+            select(&mut app, "闲");
+            keys(&mut app, "f⏎");
+            assert!(matches!(app.take_job(), Some(Job::Fork { title: None, .. })));
+            app.busy = None;
+        }
+        select(&mut app, "闲");
+        press(&mut app, KeyCode::Char('f'));
+        typ(&mut app, "x");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.job.is_none() && app.prompt.as_ref().is_some_and(|p| p.hint == "taken" && p.text.ends_with('x')));
+    }
+
+    #[test]
+    fn title_clash_does_not_take_the_place_of_a_box_being_typed_in() {
+        let mut app = fixture();
+        app.remember(Undo::Stop { t: target("闲") });
+        let u = app.undo.pop().unwrap();
+        let job = Job::Revive { t: target("闲") };
+        app.revert(job.clone(), u, None);
+        app.take_job();
+        app.prompt = Some(Prompt { ask: Ask::GroupDir, text: "half typed".into(), hint: String::new() });
+        app.job_done(&job, Outcome::TitleConflict(clash("闲")), sessions());
+        assert!(app.prompt.as_ref().is_some_and(|p| matches!(p.ask, Ask::GroupDir) && p.text == "half typed"));
+        assert!(app.undo.len() == 1 && app.msg.is_some());
+    }
+
+    #[test]
+    fn title_clash_box_shows_why_and_nothing_about_a_hidden_holder() {
+        let mut app = fixture();
+        let job = Job::Restart { t: target("闲"), force: false };
+        app.job_done(&job, Outcome::TitleConflict(clash("闲")), sessions());
+        shows(&reader_rows(&mut app, 100, 30), &["名称已被占用", "闲 (2)", "holder00", "改名并继续"]);
+        app.prompt = None;
+        let hidden = Clash { holder_id: None, holder_place: None, ..clash("闲") };
+        app.job_done(&job, Outcome::TitleConflict(hidden), sessions());
+        let rows = reader_rows(&mut app, 100, 30);
+        shows(&rows, &["无法使用标题 闲"]);
+        assert!(!rows.iter().any(|r| r.contains("holder00") || r.contains("历史)")), "{rows:#?}");
     }
 }
