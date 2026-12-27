@@ -720,7 +720,7 @@ fn ls_shows_active_sessions_by_default_numbered_and_counts_the_other_kinds() {
 
     // Too long for one message: as many lines as fit, then how many more, then the counts; the numbers go on past what's shown
     for title in ["停了", "睡了"] {
-        sb.aca(&["rename", &made[title], &"长".repeat(950)]);
+        sb.legacy_title(&made[title], &"长".repeat(950));
     }
     let (text, _) = ls(10, &[("show", json!("all"))]);
     assert!(text.chars().count() <= 2000, "{text}");

@@ -20,6 +20,7 @@ use crate::paths::{self, Res};
 use crate::proc;
 use crate::runtime::{self, Attempt, Confirmation, Run};
 use crate::status::{self, State};
+use crate::store::naming::{Naming, TitleError};
 use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
 use crate::{t, tr};
@@ -292,6 +293,12 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
     if !n.group.is_empty() && requested_group != BY_DIR {
         store.can_create_in_group(requested_group)?;
     }
+    // A name you gave that is taken is refused before anything is made for it: no worktree, no group. A router isn't given its
+    // name by hand ([`Store::register_router`])
+    let naming = if n.title.trim().is_empty() || n.router { Naming::Auto } else { Naming::Refuse };
+    if naming == Naming::Refuse {
+        store.check_title(&n.title, None, true).map_err(TitleError::into_string)?;
+    }
     let dir = if n.worktree.is_empty() { dir } else { crate::worktree::make(&dir, n.worktree.trim())? };
     // Created from inside a session: becomes its child and joins the same group
     let parent = match n.parent.as_str() {
@@ -315,7 +322,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         store.can_create_in_group(&group)?;
     }
     let title = n.title.trim();
-    let s = Session {
+    let mut s = Session {
         id: fresh_id(store),
         title: if title.is_empty() {
             dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "aca".into())
@@ -338,7 +345,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
     };
     // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
     let guard = crate::router::lock_shift(&s.id)?;
-    store.insert(&s)?;
+    if n.router { store.register_router(&mut s) } else { store.register(&mut s, &naming) }?;
     if n.router {
         if let Err(e) = store.claim_router(&s) {
             store.remove(&s.id)?;
@@ -2047,7 +2054,9 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
     if !agent.can_fork() || conv.is_empty() {
         return Err(t!("该会话没有可分叉的对话", "this session has no conversation to fork").into());
     }
-    let s = Session {
+    // The name offered is numbered when it's taken; one you typed is refused
+    let naming = if title.trim().is_empty() { Naming::Auto } else { Naming::Refuse };
+    let mut s = Session {
         id: fresh_id(store),
         title: if title.trim().is_empty() { tr!("{} (分叉)", "{} (fork)", status::title(&from, &r)) } else { title.trim().to_string() },
         title_locked: !title.trim().is_empty(),
@@ -2062,7 +2071,7 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
     };
     // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
     let _guard = crate::router::lock_shift(&s.id)?;
-    store.insert(&s)?;
+    store.register(&mut s, &naming)?;
     // If placing fails it doesn't matter: it stays at the end of the group and starts all the same
     let _ = store.place_after(&s.id, &after.id);
     runtime::update(&s.id, |r| {
@@ -2090,7 +2099,7 @@ pub fn rename(store: &Store, key: &str, title: &str) -> Res<String> {
     }
     let (s, title) = store.edit(|| {
         let s = store.get(key)?;
-        let title = store.check_title(&norm, Some(&s.id), true).map_err(crate::store::naming::TitleError::into_string)?;
+        let title = store.check_title(&norm, Some(&s.id), true).map_err(TitleError::into_string)?;
         store.set_title(&s.id, &title, true)?;
         Ok((s, title))
     })?;

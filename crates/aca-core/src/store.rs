@@ -1092,11 +1092,14 @@ impl Store {
         self.conn.busy_timeout(wait).map_err(e)
     }
 
-    pub(crate) fn attach_import(&self, previous: &Session, s: &Session) -> Res<()> {
-        let tx = self.conn.unchecked_transaction().map_err(e)?;
+    /// Takes back a registered session found running outside aca; `s.title` is the name it got
+    pub(crate) fn attach_import(&self, previous: &Session, s: &mut Session, naming: &naming::Naming) -> Res<()> {
+        let tx = self.write_tx()?;
         if &self.get(&s.id)? != previous {
             return Err(t!("接管目标已改变", "adoption target changed").into());
         }
+        s.title = self.pick_title(&s.title, Some(&s.id), naming).map_err(naming::TitleError::into_string)?;
+        self.set_title(&s.id, &s.title, s.title_locked)?;
         self.set_account(&s.id, &s.tool, &s.account)?;
         self.set_conv(&s.id, &s.conv)?;
         self.set_args(&s.id, &s.args)?;

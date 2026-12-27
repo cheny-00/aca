@@ -15,6 +15,7 @@ mod discord_threads;
 mod gateway_auth;
 mod mounts;
 mod services;
+mod titles;
 mod x1_context;
 mod x2_basket;
 
@@ -150,6 +151,13 @@ impl Sandbox {
     fn tmux(&self, args: &[&str]) -> String {
         let o = self.command("tmux").args(["-u", "-L", &self.socket]).args(args).output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// Give a session a name the way an older aca could have left it: one another session has, too long, or like an id
+    fn legacy_title(&self, id: &str, title: &str) {
+        let c = rusqlite::Connection::open(self.home.join("data/aca.db")).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(c.execute("update sessions set title = ?2, title_locked = 1 where id = ?1", [id, title]).unwrap(), 1);
     }
 
     fn proj(&self) -> String {
@@ -9971,7 +9979,11 @@ esac"#,
 #[test]
 fn rm_freezes_ambiguous_names_before_removing_any_session() {
     let Some(sb) = Sandbox::new("rm-ambiguous") else { return };
-    let held = || sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "duplicate"]);
+    let held = || {
+        let id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+        sb.legacy_title(&id, "duplicate");
+        id
+    };
     let a = held();
     let b = held();
     let o = sb.run(&["rm", &a, "duplicate"]);
@@ -9984,7 +9996,8 @@ fn rm_freezes_ambiguous_names_before_removing_any_session() {
 fn rm_freezes_duplicate_ids_even_if_another_title_matches() {
     let Some(sb) = Sandbox::new("rm-twice") else { return };
     let a = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", "first"]);
-    let b = sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &a]);
+    let b = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    sb.legacy_title(&b, &a);
     let o = sb.run(&["rm", &a, &a]);
     assert!(!o.status.success());
     assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 1);
@@ -10100,9 +10113,11 @@ fn compatibility_lookups_require_exact_unambiguous_identity_and_reject_sends() {
     assert!(!lookup(&["session", "current"], title).status.success());
     assert!(!lookup(&["session", "show", &id[..4]], "").status.success());
     assert!(!lookup(&["session", "send", &id, "no"], "").status.success());
-    sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", title]);
+    let twin = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    sb.legacy_title(&twin, title);
     assert!(!lookup(&["session", "show", title], "").status.success());
-    sb.aca(&["new", "shell", &sb.proj(), "--hold", "-t", &id]);
+    let named_as_id = sb.aca(&["new", "shell", &sb.proj(), "--hold"]);
+    sb.legacy_title(&named_as_id, &id);
     assert!(!lookup(&["session", "show", &id], "").status.success());
 }
 
@@ -10881,7 +10896,11 @@ fn v03_ui_ctl_routes_owner_receipts_and_denies_private_probes() {
     use aca_tui::host::control::{ControlEvent, ControlServer, EndpointKey, Status};
 
     let Some(sb) = Sandbox::new("ctl") else { return };
-    let held = |group| sb.aca(&["new", "fake", &sb.proj(), "--hold", "-g", group, "-t", "Twin"]);
+    let held = |group| {
+        let id = sb.aca(&["new", "fake", &sb.proj(), "--hold", "-g", group]);
+        sb.legacy_title(&id, "Twin");
+        id
+    };
     let private = held("secret");
     let caller = held("public");
     sb.aca(&["group", "visibility", "secret", "private"]);
@@ -11183,7 +11202,8 @@ fn v03_a1_private_hidden() {
     // `priv_held` stays `--hold` to verify rejected outsider ops neither start, deliver to, nor delete it.
     let outsider = sb.aca(&["new", "fake", &dir, "-g", "pub", "-t", "shared-observer"]);
     let shared_twin = sb.aca(&["new", "fake", &dir, "-g", "pub", "-t", "TwinAlpha"]);
-    let priv_twin = sb.aca(&["new", "fake", &dir, "-g", "secret", "-t", "TwinAlpha"]);
+    let priv_twin = sb.aca(&["new", "fake", &dir, "-g", "secret", "-t", "TwinAlphaOther"]);
+    sb.legacy_title(&priv_twin, "TwinAlpha");
     let priv_peer = sb.aca(&["new", "fake", &dir, "-g", "secret", "-t", "SecretPeer"]);
     let priv_held = sb.aca(&["new", "fake", &dir, "-g", "secret", "-t", "TwinAlphaSecret", "--hold"]);
     let (outsider_s, shared_s, priv_twin_s, priv_peer_s, priv_held_s) =

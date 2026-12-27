@@ -33,6 +33,7 @@ use crate::config::{self, Account, Config};
 use crate::import::{self, Record};
 use crate::paths::{self, Res};
 use crate::proc::{self, Image, Kids};
+use crate::store::naming::{Naming, TitleError, normalize_title};
 use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
 use crate::{event, runtime, session, status};
@@ -69,6 +70,8 @@ pub struct Plan {
     pub transcript: String,
     /// The title the agent set itself (shown when the name isn't locked)
     pub auto_title: String,
+    /// The name was given by hand (`-t`): refused when it's taken, where any other is numbered
+    pub title_given: bool,
     /// agent-deck has it registered: (profile, id)
     pub deck: Option<(String, String)>,
     /// For telling people: what wasn't recognized, what to watch out for afterwards
@@ -459,6 +462,7 @@ fn plan_in(store: &Store, cfg: &Config, kind: backend::Kind, w: &World, target: 
         auto_title: agent
             .live_title(&runtime::Run { cwd: s.dir.clone(), ..Default::default() }, &pane.title)
             .unwrap_or(live.title),
+        title_given: !opts.title.trim().is_empty(),
         deck: record.map(|r| (r.profile, r.s.id)),
         notes,
         s,
@@ -551,11 +555,23 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     {
         return Err(t!("接管目标已改变", "adoption target changed").into());
     }
+    // What the agent calls itself is the name shown when nobody gave one: that is the one that has to be free
+    let auto = normalize_title(&p.auto_title);
+    let naming = if p.title_given { Naming::Refuse } else { Naming::Auto };
+    if p.title_given {
+        store.check_title(&s.title, Some(&s.id), true).map_err(TitleError::into_string)?;
+    } else if !s.title_locked {
+        s.title = match &p.previous {
+            _ if !auto.is_empty() => auto.clone(),
+            Some(previous) => store.effective_title(previous),
+            None => s.title,
+        };
+    }
     b.mark_checked(&p.sid, target, &s.id, p.pid, proc::matches_agent)
         .map_err(|e| tr!("无法记下接管:{e}", "can't mark it as adopted: {e}"))?;
     let updated = match &p.previous {
-        Some(previous) => store.attach_import(previous, &s),
-        None => by_dir(store, &mut s).and_then(|()| store.insert(&s)),
+        Some(previous) => store.attach_import(previous, &mut s, &naming),
+        None => by_dir(store, &mut s).and_then(|()| store.register(&mut s, &naming)),
     };
     if let Err(e) = updated {
         let _ = b.unmark(&p.sid, target, backend::Unmark::Undo);
@@ -573,8 +589,13 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
         if r.cwd.is_empty() {
             r.cwd = s.dir.clone();
         }
-        if !p.auto_title.is_empty() {
-            r.auto_title = p.auto_title.clone();
+        if !auto.is_empty() {
+            r.auto_title_raw.clone_from(&auto);
+        }
+        if !s.title_locked && !(auto.is_empty() && r.auto_title.is_empty()) {
+            r.auto_title.clone_from(&s.title);
+        } else if !auto.is_empty() {
+            r.auto_title.clone_from(&auto);
         }
         // Don't keep the marks from when it was stopped: it's running now
         r.clear_error();
@@ -746,6 +767,7 @@ mod tests {
             pid: 1,
             transcript: String::new(),
             auto_title: auto.into(),
+            title_given: false,
             deck: None,
             notes: vec![],
         };

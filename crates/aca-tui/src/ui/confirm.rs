@@ -2448,6 +2448,7 @@ mod tests {
             pid: 1,
             transcript: String::new(),
             auto_title: "修登录".into(),
+            title_given: false,
             deck: Some(("default".into(), "ad-1".into())),
             notes: vec![],
         })

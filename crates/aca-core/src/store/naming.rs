@@ -228,6 +228,41 @@ impl Store {
         Ok(norm)
     }
 
+    /// Name `s` as `naming` says and add it to the registry, in one transaction. `s.title` is the name it got afterwards.
+    /// ([`Store::insert`] by itself checks nothing.)
+    pub fn register(&self, s: &mut Session, naming: &Naming) -> Res<()> {
+        self.edit(|| self.register_in(s, naming))
+    }
+
+    /// [`Store::register`] for a group's router: named after the last level of the group's path, then after the whole path
+    /// when another group's router has that name, and only then numbered. The desk has one name to try
+    pub fn register_router(&self, s: &mut Session) -> Res<()> {
+        self.edit(|| {
+            if s.title == crate::router::title(&s.group) {
+                let full = format!("{} router", s.group);
+                if self.free_title(&s.title, None)? != normalize_title(&s.title) && self.free_title(&full, None)? == normalize_title(&full) {
+                    s.title = full;
+                }
+            }
+            self.register_in(s, &Naming::Auto)
+        })
+    }
+
+    fn register_in(&self, s: &mut Session, naming: &Naming) -> Res<()> {
+        s.title = self.pick_title(&s.title, None, naming).map_err(TitleError::into_string)?;
+        s.title_locked |= matches!(naming, Naming::As(_));
+        self.insert(s)
+    }
+
+    /// The name to write for a session now going by `now`; call it in the transaction that writes it
+    pub(crate) fn pick_title(&self, now: &str, id: Option<&str>, naming: &Naming) -> Result<String, TitleError> {
+        match naming {
+            Naming::Refuse => self.check_title(now, id, id.is_none()),
+            Naming::As(title) => self.check_title(title, id, true),
+            Naming::Auto => self.free_title(now, id).map_err(TitleError::Invalid),
+        }
+    }
+
     /// Return `raw` (normalized) if unoccupied by any other session, else `<base> (n)` from `n = 2` within [`TITLE_MAX`] chars.
     pub fn free_title(&self, raw: &str, exclude_id: Option<&str>) -> Res<String> {
         let base = normalize_title(raw);
@@ -623,5 +658,135 @@ mod tests {
         runtime::remove(&id_pub);
         runtime::remove(&id_priv);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn held(title: &str, group: &str) -> session::New {
+        session::New {
+            tool: "claude".into(),
+            dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            title: title.into(),
+            group: group.into(),
+            parent: "-".into(),
+            by_you: true,
+            hold: true,
+            ..Default::default()
+        }
+    }
+
+    fn drop_all(st: &Store) {
+        for s in st.raw_sessions(true).unwrap() {
+            runtime::remove(&s.id);
+            let _ = runtime::remove_mount_record(&s.id);
+        }
+    }
+
+    #[test]
+    fn title_new_in_the_same_directory_is_numbered_and_stays_unlocked() {
+        let (st, cfg) = (Store::memory(), crate::config::Config::default());
+        let dir = temp_dir("same-dir");
+        let base = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let new = || session::New { dir: dir.to_string_lossy().into_owned(), ..held("", "") };
+        let made: Vec<Session> = (0..3).map(|_| session::create(&st, &cfg, new()).unwrap()).collect();
+        assert_eq!(made.iter().map(|s| s.title.clone()).collect::<Vec<_>>(), [base.clone(), format!("{base} (2)"), format!("{base} (3)")]);
+        assert!(made.iter().all(|s| !s.title_locked && st.get(&s.id).unwrap().title == s.title));
+        drop_all(&st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_new_given_by_hand_is_refused_before_any_side_effect() {
+        let (st, cfg) = (Store::memory(), crate::config::Config::default());
+        st.insert(&Session { history: 5, ..mk("0a0a0001", "taken", "g") }).unwrap();
+        // This directory is no git repository: making the worktree first would be the error reported
+        let n = session::New { worktree: "topic".into(), ..held(" taken ", session::BY_DIR) };
+        let why = session::create(&st, &cfg, n).unwrap_err();
+        assert!(why.contains("0a0a0001"), "{why}");
+        assert_eq!(st.raw_groups().unwrap().len(), 1, "a group was claimed");
+        assert_eq!(st.raw_sessions(true).unwrap().len(), 1);
+        for bad in ["ab12", "0a0a0001"] {
+            assert!(session::create(&st, &cfg, held(bad, "")).is_err(), "{bad}");
+        }
+        let s = session::create(&st, &cfg, held("  my\tname ", "")).unwrap();
+        assert_eq!((s.title.as_str(), s.title_locked), ("my name", true));
+        drop_all(&st);
+    }
+
+    #[test]
+    fn title_new_routers_of_groups_with_the_same_last_level_take_the_whole_path() {
+        let (st, cfg) = (Store::memory(), crate::config::Config::default());
+        let router = |group: &str| {
+            let n = session::New { router: true, ..held(&crate::router::title(group), group) };
+            let s = session::create(&st, &cfg, n).unwrap();
+            assert!(s.title_locked);
+            s.title
+        };
+        assert_eq!(router("app/api"), "api router");
+        assert_eq!(router("web/api"), "web/api router");
+        st.insert(&mk("0a0a0002", "ops/api router", "")).unwrap();
+        assert_eq!(router("ops/api"), "api router (2)");
+        // At the top the two names are the same one
+        assert_eq!(router("api"), "api router (3)");
+        drop_all(&st);
+    }
+
+    #[test]
+    fn title_new_desk_is_numbered_at_once() {
+        let (st, cfg) = (Store::memory(), crate::config::Config::default());
+        let desk = crate::router::desk_title();
+        st.insert(&Session { archived: 9, ..mk("0a0a0003", &desk, "") }).unwrap();
+        let s = session::create(&st, &cfg, session::New { router: true, ..held(&desk, "scratch") }).unwrap();
+        assert_eq!(s.title, format!("{desk} (2)"));
+        drop_all(&st);
+    }
+
+    #[test]
+    fn title_new_removed_again_frees_its_name() {
+        let st = Store::memory();
+        let mut s = mk("0a0a0004", "once", "g");
+        st.register(&mut s, &Naming::Refuse).unwrap();
+        assert!(st.register(&mut mk("0a0a0005", "once", "g"), &Naming::Refuse).is_err());
+        assert!(!st.raw_session_exists("0a0a0005").unwrap());
+        st.remove(&s.id).unwrap();
+        st.register(&mut mk("0a0a0005", "once", "g"), &Naming::Refuse).unwrap();
+    }
+
+    #[test]
+    fn title_new_registered_from_two_connections_at_once_goes_to_one() {
+        let dir = temp_dir("register");
+        let db = dir.join("aca.db");
+        drop(Store::open_at(&db).unwrap());
+        let race = |naming: Naming, title: &str| {
+            let bar = std::sync::Barrier::new(2);
+            std::thread::scope(|sc| {
+                let run = || {
+                    let st = Store::open_at(&db).unwrap();
+                    let mut s = mk(&paths::short_id(), title, "");
+                    bar.wait();
+                    st.register(&mut s, &naming).map(|()| s.title)
+                };
+                let (a, b) = (sc.spawn(run), sc.spawn(run));
+                [a.join().unwrap(), b.join().unwrap()]
+            })
+        };
+        assert_eq!(race(Naming::Refuse, "one").iter().filter(|r| r.is_ok()).count(), 1);
+        let mut both = race(Naming::Auto, "two").map(Result::unwrap);
+        both.sort();
+        assert_eq!(both, ["two", "two (2)"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_new_name_for_an_adopted_registration_is_written_with_the_rest() {
+        let st = Store::memory();
+        st.insert(&mk("0a0a0006", "agent title", "")).unwrap();
+        let row = Session { history: 4, ..mk("0a0a0007", "stopped", "") };
+        st.insert(&row).unwrap();
+        let back = |title: &str| Session { title: title.into(), history: 0, conv: "c-9".into(), ..row.clone() };
+        assert!(st.attach_import(&row, &mut back("agent title"), &Naming::Refuse).is_err());
+        assert_eq!(st.raw_get_exact(&row.id).unwrap().unwrap(), row, "a refused adoption changed the row");
+        let mut s = back("agent title");
+        st.attach_import(&row, &mut s, &Naming::Auto).unwrap();
+        assert_eq!(s.title, "agent title (2)");
+        assert_eq!(st.raw_get_exact(&row.id).unwrap().unwrap(), s);
     }
 }

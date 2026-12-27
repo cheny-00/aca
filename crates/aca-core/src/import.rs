@@ -17,6 +17,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::config::Config;
 use crate::paths::{self, Res};
 use crate::runtime;
+use crate::store::naming::Naming;
 use crate::store::{Session, Store};
 use crate::{t, tr};
 
@@ -190,7 +191,7 @@ pub fn agent_deck(store: &Store, cfg: &Config, apply: bool, all: bool) -> Res<()
                 store.group_order(path, *order)?;
             }
         }
-        for f in found {
+        for mut f in found {
             let why = match (&f.skip, store.get(&f.s.id).is_ok(), f.alive && !all) {
                 (Some(w), _, _) => Some(w.clone()),
                 (_, true, _) => Some(t!("已导入", "already imported").into()),
@@ -221,7 +222,11 @@ pub fn agent_deck(store: &Store, cfg: &Config, apply: bool, all: bool) -> Res<()
             }
             took += 1;
             if apply {
-                store.insert(&f.s)?;
+                let title = f.s.title.clone();
+                store.register(&mut f.s, &Naming::Auto)?;
+                if f.s.title != title {
+                    println!("    {}", tr!("名称已被占用,改为 {}", "that name is taken, so it's called {}", f.s.title));
+                }
                 runtime::update(&f.s.id, |r| {
                     r.locked = f.s.title_locked;
                     r.note_conv(&f.s.conv);

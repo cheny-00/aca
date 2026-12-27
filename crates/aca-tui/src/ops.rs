@@ -521,7 +521,7 @@ pub fn run(job: &Job) -> Outcome {
                 msg: tr!(
                     "已接管「{}」 · R 重启后才能识别任务完成",
                     "adopted “{}” · restart (R) so aca can tell when it finishes",
-                    short(plan.title())
+                    short(&s.title)
                 ),
                 id: s.id,
             },

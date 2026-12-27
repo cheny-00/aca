@@ -72,7 +72,7 @@ fn sync_title(
 ) -> Option<(Run, Events)> {
     let current = |r: &Run| source_gen.matches(r.run_gen) && (!check_shift || r.current_shift());
     let picked = |r: &Run| pick(r).map(|t| normalize_title(&t)).filter(|t| !t.is_empty());
-    let run = runtime::try_load(id).ok().filter(&current)?;
+    let run = runtime::try_load(id).ok().filter(current)?;
     let Some(raw) = picked(&run).filter(|t| *t != run.auto_title_raw) else { return Some((run, vec![])) };
     let unchanged = |r: &Run| current(r) && picked(r).as_ref() == Some(&raw);
     if run.locked {

@@ -1655,10 +1655,10 @@ fn adopt_cmd(store: &Store, cfg: &config::Config, mut a: Args, args: Option<Vec<
         let (s, name) = adopt::apply(store, p)?;
         if json_out {
             // The group is decided only at registration (-g .): write it as registered
-            out.push(adopt_json(&adopt::Plan { s: s.clone(), ..p.clone() }, &name));
+            out.push(adopt_json(&adopt::Plan { s: s.clone(), auto_title: String::new(), ..p.clone() }, &name));
             continue;
         }
-        println!("{}", tr!("已接管「{}」 {}  {}", "adopted “{}” {}  {}", p.title(), s.id, p.who()));
+        println!("{}", tr!("已接管「{}」 {}  {}", "adopted “{}” {}  {}", s.title, s.id, p.who()));
         if name != p.tmux {
             println!("{}", tr!("  {what}名:{} → {name}", "  {what} name: {} → {name}", p.tmux));
         }

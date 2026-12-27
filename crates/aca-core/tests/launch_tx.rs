@@ -146,6 +146,7 @@ remote = {{ sandbox = "remote" }}
         pid: 42,
         transcript: String::new(),
         auto_title: String::new(),
+        title_given: false,
         deck: None,
         notes: vec![],
     };
