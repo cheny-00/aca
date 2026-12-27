@@ -1146,14 +1146,29 @@ fn is_history_prompt_start(raw_line: &str) -> bool {
         && !is_numbered_menu_item(rest_trimmed)
 }
 
-/// Whether `lines[raw_k]` is the full-width flush-left single/heavy horizontal rule agy 1.6.1
-/// renders immediately below a historical user prompt (single-line or wrapped multi-line,
-/// with no intervening blank line, divider, history boundary, or UI/menu line).
+/// Whether `lines[raw_k]` is a flush-left single/heavy horizontal rule that agy draws next to a historical
+/// user prompt: directly below it (1.6.1) or directly above it (1.6.4), rather than a dialog edge.
 fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str) -> bool {
+    is_card_top_border(&lines[raw_k], trimmed_k)
+        && (is_rule_below_history_prompt(lines, raw_k) || is_rule_above_history_prompt(lines, raw_k))
+}
+
+/// agy 1.6.4 layout: the row right below the rule starts a historical prompt. The rule may be the first captured
+/// row, and the prompt may have any length. A menu hint in the rows attached to the prompt means it is really the
+/// selected option of a dialog.
+fn is_rule_above_history_prompt(lines: &[String], raw_k: usize) -> bool {
+    lines.get(raw_k + 1).is_some_and(|l| is_history_prompt_start(l))
+        && !lines[raw_k + 2..]
+            .iter()
+            .take_while(|l| !l.trim().is_empty() && !is_horizontal_border_line(l, l.trim()))
+            .any(|l| is_modal_line(l.trim()))
+}
+
+/// agy 1.6.1 layout: the rule closes a historical prompt (single-line or wrapped multi-line, with no intervening
+/// blank line, divider, history boundary, or UI/menu line). A prompt that already has its own 1.6.4 rule above
+/// has none below, so the rule under it is a dialog edge.
+fn is_rule_below_history_prompt(lines: &[String], raw_k: usize) -> bool {
     const MAX_HISTORY_PROMPT_LINES: usize = 16;
-    if raw_k == 0 || !is_card_top_border(&lines[raw_k], trimmed_k) {
-        return false;
-    }
     let start = raw_k.saturating_sub(MAX_HISTORY_PROMPT_LINES);
     for idx in (start..raw_k).rev() {
         let raw = &lines[idx];
@@ -1162,7 +1177,9 @@ fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str) ->
             return false;
         }
         if is_history_prompt_start(raw) {
-            return true;
+            let has_own_rule_above =
+                idx > 0 && is_card_top_border(&lines[idx - 1], lines[idx - 1].trim()) && !is_rule_below_history_prompt(lines, idx - 1);
+            return !has_own_rule_above;
         }
         if raw.starts_with('>')
             || trimmed == ">"
@@ -1182,8 +1199,8 @@ fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str) ->
 
 /// Check for a double-bordered modal/auth/busy dialog above `top_pos` across the full captured terminal screen height:
 /// if any outer horizontal box-drawing border sits above `top_pos` and encloses auth/modal/busy/numbered-menu lines,
-/// classify and block, while a single top border with normal conversation history above it — including agy 1.6.1
-/// full-width single/heavy dividers placed directly beneath historical user prompts — stays Ready.
+/// classify and block, while a single top border with normal conversation history above it — including the
+/// single/heavy dividers agy draws directly beneath (1.6.1) or above (1.6.4) historical user prompts — stays Ready.
 fn check_sandwich_above_top_border(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> Option<ComposerCheck> {
     if top_pos == 0 {
         return None;
@@ -3031,6 +3048,83 @@ mod tests {
                 assert_eq!(check_composer(&s), expected, "{label} must be {expected:?} (plain)");
                 assert!(!Agy.composer_visible(&s), "{label} must not be visible");
             }
+        }
+    }
+
+    #[test]
+    fn composer_ignores_history_rules_drawn_above_prompts_while_blocking_real_dialogs() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        // agy 1.6.4 draws a 60-column rule directly above each historical prompt; the composer rule spans the pane.
+        let hist = "─".repeat(60);
+        let top = "─".repeat(120);
+        let ctx = format!("{} ctx 12% ──", "─".repeat(109));
+        let foot = "? for shortcuts      auto · Gemini Neon · xhigh · ▅ 58%(4d)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+        let card = format!("{top}\n>\n{ctx}\n{foot}\n");
+        let reply = "▸ Thought for 7s, 1.2k tokens\n\n  Two items are still open:\n\n  1. First item\n  2. Second item\n";
+        let long_prompt = (2..=40).map(|i| format!("  prompt row {i}\n")).collect::<String>();
+
+        for (label, screen) in [
+            ("rule-after-banner", format!("Welcome banner\n\n{hist}\n> /review-notes\n\n{reply}\n{card}")),
+            ("rule-on-first-row", format!("{hist}\n> /review-notes\n\n{reply}\n{card}")),
+            (
+                "reply-quotes-ui-text",
+                format!("\n{hist}\n> explain the dialogs\n\n  1. Run this command? asks first\n  2. Login required\n{card}"),
+            ),
+            ("wrapped-prompt", format!("\n{hist}\n> first row\n  second row\n  1. quoted item\n\n{reply}{card}")),
+            ("prompt-with-blank-rows", format!("\n{hist}\n> first paragraph\n\n  second paragraph\n\n{reply}{card}")),
+            ("prompt-over-16-rows", format!("\n{hist}\n> prompt row 1\n{long_prompt}\n{reply}{card}")),
+            ("two-turns", format!("\n{hist}\n> first turn\n\n{reply}\n{hist}\n> second turn\n\n{reply}{card}")),
+            ("adjacent-prompts", format!("\n{hist}\n> first turn\n{hist}\n> second turn\n\n{reply}{card}")),
+            ("short-footer", format!("\n{hist}\n> summarize\n\n{reply}{top}\n>\n{ctx}\n{short_foot}\n")),
+            (
+                "ansi",
+                format!(
+                    "\n\x1b[90m{hist}\x1b[39m\n\x1b[1m\x1b[34m> summarize\x1b[0m\n\n{reply}\x1b[90m{top}\x1b[39m\n\x1b[94m>\x1b[39m\n{ctx}\n{foot}\n"
+                ),
+            ),
+            // agy 1.6.1 layout (rule below each prompt), including a prompt that directly follows the previous rule.
+            ("legacy-consecutive-prompts", format!("> first turn\n{top}\n> second turn\n{top}\n{reply}{card}")),
+        ] {
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "{label} must be Ready");
+            assert_eq!(Agy.composer_draft(&s), Some(false), "{label} must not be draft");
+        }
+
+        let draft = format!("{hist}\n> /review-notes\n\n{reply}{top}\n> unfinished reply\n{ctx}\n{foot}\n");
+        assert_eq!(Agy.composer_check_ansi(&lines(&draft)), ComposerCheck::Draft);
+        assert_eq!(Agy.composer_draft(&lines(&draft)), Some(true));
+
+        let turn = format!("{hist}\n> run the checks\n\n{reply}");
+        for (label, screen, expected) in [
+            (
+                "command-dialog",
+                format!("{turn}{top}\nRequesting permission for:\n  ls\nRun this command?\n> 1. Yes, run command\n{card}"),
+                ComposerCheck::Modal,
+            ),
+            ("model-menu", format!("{turn}{top}\nSelect model\n1. Gemini Neon\n2. Gemini Flash\n{card}"), ComposerCheck::Modal),
+            ("numbered-menu", format!("{turn}{top}\n1. Option A\n2. Option B\n{card}"), ComposerCheck::Modal),
+            ("rounded-box", format!("{turn}╭──── Options ────╮\n1. Option A\n2. Option B\n{card}"), ComposerCheck::Modal),
+            ("auth-dialog", format!("{turn}{top}\nLogin required\n{card}"), ComposerCheck::Auth),
+            ("busy-dialog", format!("{turn}{top}\n○ Running (esc to cancel)\n{card}"), ComposerCheck::Busy),
+            // The rule under a prompt that already has its own rule above is a dialog edge, not history.
+            ("dialog-touching-prompt", format!("{hist}\n> pick one\n{top}\n1. Option A\n2. Option B\n{card}"), ComposerCheck::Modal),
+            (
+                "dialog-touching-adjacent-prompts",
+                format!("{hist}\n> first\n{hist}\n> second\n{top}\n1. Option A\n2. Option B\n{card}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "cursor-on-unnumbered-option",
+                format!("{top}\n> Option A\n  Option B\n↑/↓ Navigate · Enter to select\n{card}"),
+                ComposerCheck::Modal,
+            ),
+            ("cursor-on-numbered-option", format!("{top}\n> 1. Option A\n  2. Option B\n{card}"), ComposerCheck::Modal),
+            ("bare-prompt-under-rule", format!("{hist}\n>\n1. Option A\n2. Option B\n{card}"), ComposerCheck::Modal),
+        ] {
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), expected, "{label} must be {expected:?}");
+            assert!(!Agy.composer_visible(&s), "{label} must not be visible");
         }
     }
 
