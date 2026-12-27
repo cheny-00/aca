@@ -120,6 +120,7 @@ const FREE: &[&str] = &[
     "关键词",
     "客户端",
     "标题",
+    "新名",
     "话",
     "给 agent 的参数…",
     "每次启动带的参数…",
@@ -923,7 +924,8 @@ mod tests {
         }
         assert!(has("history add a ", "session", "<会话>"));
         assert!(has("history restore a ", "session", "<会话>"));
-        assert!(got("history add -").is_empty() && got("history restore -").is_empty());
+        assert!(got("history add -").is_empty());
+        assert_eq!(got("history restore a -"), [("flag".into(), "-t".into())]);
     }
 
     #[test]

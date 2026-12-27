@@ -19,6 +19,7 @@ use aca_core::plugin::{self, Context};
 use aca_core::runtime::{self, Token};
 use aca_core::session::{self, New};
 use aca_core::status::{self, Row};
+use aca_core::store::naming::Naming;
 use aca_core::store::{Store, Task, TaskState};
 use aca_core::backend::{self, Going, Here, Target, Viewer};
 use aca_core::{adopt, agent, answer, config, gateway, hook, import, inbox, t, task, tr};
@@ -1047,6 +1048,11 @@ fn history_add(store: &Store, cfg: &config::Config, key: &str) -> Res<String> {
     Ok(tr!("{id} 已移入历史", "moved {id} to history"))
 }
 
+/// `-t NAME`: come back under this name, for when another session has its own
+fn renaming(a: &mut Args) -> Res<Naming> {
+    Ok(a.opt("-t")?.map_or(Naming::Refuse, Naming::As))
+}
+
 fn history_cmd(store: &Store, cfg: &config::Config, mut a: Args, json_out: bool) -> Res<i32> {
     let sub = if a.0.first().is_some_and(|w| !w.starts_with('-')) { a.next(SUB)? } else { "ls".into() };
     match sub.as_str() {
@@ -1058,21 +1064,27 @@ fn history_cmd(store: &Store, cfg: &config::Config, mut a: Args, json_out: bool)
             Ok(0)
         }
         "add" | "restore" => {
+            let naming = if sub == "restore" { renaming(&mut a)? } else { Naming::Refuse };
             if json_out || a.0.iter().any(|k| k.starts_with('-')) {
                 return Err(tr!("history {sub} 只接受会话 id", "history {sub} takes only session ids"));
             }
             let first = a.next(ID)?;
+            if naming != Naming::Refuse && !a.0.is_empty() {
+                return Err(t!("-t 一次只能用于一个会话", "-t names one session at a time").into());
+            }
             let mut code = 0;
             for key in std::iter::once(first).chain(a.0) {
                 let result = if sub == "add" {
                     history_add(store, cfg, &key)
                 } else {
-                    session::from_history(store, &key, None).map(|()| {
-                        tr!(
-                            "{key} 已恢复到主列表,用 aca start {key} 继续对话",
-                            "restored {key} to the main list, use aca start {key} to continue"
-                        )
-                    })
+                    session::from_history_as(store, &key, None, &naming).map_err(|e| e.said(&format!("aca history restore {key}"))).map(
+                        |()| {
+                            tr!(
+                                "{key} 已恢复到主列表,用 aca start {key} 继续对话",
+                                "restored {key} to the main list, use aca start {key} to continue"
+                            )
+                        },
+                    )
                 };
                 match result {
                     Ok(line) => println!("{line}"),
@@ -2834,8 +2846,15 @@ fn run(mut a: Args) -> Res<i32> {
         }
         // Brought to the backend in use from the one it runs under (let go of there only when nothing is lost by it), or
         // started when it runs nowhere: what `aca tern hop` runs under tmux to send a session there from Tern
-        "start" if a.flag("--take") => println!("{}", session::take(&store, &cfg, &a.next(ID)?)?),
-        "start" => println!("{}", session::start(&store, &cfg, &a.next(ID)?)?),
+        "start" => {
+            let (take, naming) = (a.flag("--take"), renaming(&mut a)?);
+            let key = a.next(ID)?;
+            let said = match take {
+                true => session::take_as(&store, &cfg, &key, &naming).map_err(|e| e.said(&format!("aca start --take {key}"))),
+                false => session::start_as(&store, &cfg, &key, &naming).map_err(|e| e.said(&format!("aca start {key}"))),
+            };
+            println!("{}", said?);
+        }
         "restore" => restore(&store, &cfg, a, json_out)?,
         // What `aca take` runs under the backend a session is in: stopped only if nothing is lost by it, its pane gone too
         "stop" if a.flag("--hand-over") => {
@@ -2868,6 +2887,7 @@ fn run(mut a: Args) -> Res<i32> {
         "restart" => {
             let fresh = a.flag("--fresh");
             let to = a.opt("--as")?;
+            let naming = renaming(&mut a)?;
             // A limit for the whole command: waiting for the agent to stop and for it to start again end there
             if let Some(w) = a.opt("--wait")? {
                 let w = w.parse::<u64>().map_err(|_| tr!("--wait 应为秒数", "--wait takes seconds"))?;
@@ -2879,7 +2899,8 @@ fn run(mut a: Args) -> Res<i32> {
                     return Err(t!("--as 和 --fresh 只能选一个", "choose one of --as and --fresh").into());
                 }
                 Some(to) => {
-                    let r = session::rehome(&store, &cfg, &key, &to)?;
+                    let again = format!("aca restart {key} --as {}", aca_core::agent::sh_quote(&to));
+                    let r = session::rehome_as(&store, &cfg, &key, &to, &naming).map_err(|e| e.said(&again))?;
                     match r.copied {
                         0 => println!("{}", tr!("已切换到 {},已原地重启", "moved to {}, restarted in place", r.to)),
                         n => println!(
@@ -2895,7 +2916,10 @@ fn run(mut a: Args) -> Res<i32> {
                         println!("{}", r.note);
                     }
                 }
-                None => session::restart(&store, &cfg, &key, fresh)?,
+                None => {
+                    let again = format!("aca restart {key}{}", if fresh { " --fresh" } else { "" });
+                    session::restart_as(&store, &cfg, &key, fresh, &naming).map_err(|e| e.said(&again))?
+                }
             }
         }
         "fork" => {
@@ -2960,7 +2984,11 @@ fn run(mut a: Args) -> Res<i32> {
         }
         "history" => return history_cmd(&store, &cfg, a, json_out),
         "archive" => session::archive(&store, &a.next(ID)?, true)?,
-        "unarchive" => session::archive(&store, &a.next(ID)?, false)?,
+        "unarchive" => {
+            let naming = renaming(&mut a)?;
+            let key = a.next(ID)?;
+            session::unarchive_as(&store, &key, &naming).map_err(|e| e.said(&format!("aca unarchive {key}")))?;
+        }
         "rm" => {
             // Several at once: their agents are stopped side by side (see session::remove_all); one that can't be deleted
             // doesn't hold up the rest, and the command fails naming it

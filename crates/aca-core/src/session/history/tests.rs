@@ -327,3 +327,276 @@ fn failed_probes_and_unreleased_panes_keep_the_registration() {
     assert!(drop_history(&st, &cfg, id).is_err());
     assert!(st.get(id).unwrap().history > 0);
 }
+
+/// A live pane whose process is a real one, to see that nothing stopped it
+struct Running(std::process::Child);
+
+impl Running {
+    fn new(id: &str) -> Self {
+        let child = Command::new("sleep").arg("600").spawn().unwrap();
+        let row = format!("{id}\t1\t$1\tname\t%9\t{}\tsleep\t0\t0\t0\t0\t1\t0\t/\t0\t1\tname\t\ttitle\n", child.id());
+        fs::write(paths::home().join("panes"), row).unwrap();
+        Running(child)
+    }
+
+    fn untouched(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none() && paths::home().join("panes").exists()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Two sessions an older aca left with one name; the second one is to come back
+fn twins(st: &Store) -> Session {
+    session(st, "holder00");
+    session(st, "second00");
+    st.set_title("holder00", "same", true).unwrap();
+    st.set_title("second00", "same", false).unwrap();
+    runtime::update("second00", |r| r.auto_title = "same".into());
+    st.get("second00").unwrap()
+}
+
+fn clash(r: Result<impl std::fmt::Debug, Refused>) -> Clash {
+    match r {
+        Err(Refused::Title(c)) => c,
+        other => panic!("expected a name clash: {other:?}"),
+    }
+}
+
+fn named(title: &str) -> Naming {
+    Naming::As(title.into())
+}
+
+fn names(st: &Store, id: &str) -> (String, bool, String, bool) {
+    let (s, r) = (st.get(id).unwrap(), runtime::load(id));
+    (s.title, s.title_locked, r.auto_title, r.locked)
+}
+
+#[test]
+fn title_gate_refuses_a_restart_before_the_agent_is_stopped() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    let was = twins(&st);
+    let mut agent = Running::new("second00");
+    let c = clash(restart_as(&st, &cfg, "second00", false, &Naming::Refuse));
+    assert_eq!((c.holder_id.as_deref(), c.suggested.as_str()), (Some("holder00"), "same (2)"));
+    let said = restart(&st, &cfg, "second00", false).unwrap_err();
+    assert!(said.contains("aca restart second00 -t 'same (2)'"), "{said}");
+    // Another name that is taken as well is no better
+    clash(restart_as(&st, &cfg, "second00", false, &named("same")));
+    assert!(agent.untouched() && !paths::home().join("spawned").exists());
+    assert_eq!(st.get("second00").unwrap(), was);
+}
+
+#[test]
+fn title_gate_refuses_another_account_before_anything_is_stopped_or_copied() {
+    if isolated() {
+        return;
+    }
+    let st = Store::open().unwrap();
+    let home = paths::home();
+    let cfg: Config =
+        toml::from_str(&format!("[accounts.claude]\na = {:?}\nb = {:?}\n", home.join("ca").display().to_string(), home.join("cb").display().to_string()))
+            .unwrap();
+    twins(&st);
+    st.set_account("second00", "claude", "a").unwrap();
+    let was = st.get("second00").unwrap();
+    let mut agent = Running::new("second00");
+    clash(rehome_as(&st, &cfg, "second00", "b", &Naming::Refuse));
+    assert!(agent.untouched());
+    assert_eq!(st.get("second00").unwrap(), was);
+    assert!(!home.join("cb").exists());
+    // What rules it out anyway is said first, not the name
+    assert!(matches!(rehome_as(&st, &cfg, "second00", "a", &Naming::Refuse), Err(Refused::Other(_))));
+}
+
+#[test]
+fn title_gate_refuses_another_backend_before_the_source_is_stopped() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    twins(&st);
+    fs::write(paths::home().join("world"), r#"{"sessions":[]}"#).unwrap();
+    let mut agent = Running::new("second00");
+    // A shell has no conversation to bring over: that is said, not the name
+    assert!(matches!(hop_checked_as(&st, &cfg, "second00", None, Kind::Tern, &Naming::Refuse), Err(Refused::Other(_))));
+    st.set_account("second00", "claude", "").unwrap();
+    let record = paths::home().join("original.jsonl");
+    fs::write(&record, "{\"type\":\"user\"}\n").unwrap();
+    runtime::update("second00", |r| (r.conv, r.transcript) = ("original".into(), record.display().to_string()));
+    let was = (st.get("second00").unwrap(), runtime::load("second00"));
+    clash(hop_checked_as(&st, &cfg, "second00", None, Kind::Tern, &Naming::Refuse));
+    assert!(agent.untouched());
+    assert_eq!((st.get("second00").unwrap(), runtime::load("second00")), was);
+}
+
+#[test]
+fn title_gate_starts_a_stopped_one_only_under_a_free_name() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    let was = twins(&st);
+    clash(start_as(&st, &cfg, "second00", &Naming::Refuse));
+    assert!(!paths::home().join("spawned").exists());
+    assert_eq!(st.get("second00").unwrap(), was);
+    assert!(matches!(start_as(&st, &cfg, "second00", &named("ab12")), Err(Refused::Other(_))), "a name like an id");
+    start_as(&st, &cfg, "second00", &named(" new  name ")).unwrap();
+    assert!(paths::home().join("spawned").exists());
+    assert_eq!(names(&st, "second00"), ("new name".into(), true, "same".into(), true));
+    // The other one keeps the name and starts as ever
+    start(&st, &cfg, "holder00").unwrap();
+}
+
+#[test]
+fn title_gate_leaves_a_running_one_alone() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    let was = twins(&st);
+    let mut agent = Running::new("second00");
+    start_as(&st, &cfg, "second00", &Naming::Refuse).unwrap();
+    let Err(Refused::Other(why)) = start_as(&st, &cfg, "second00", &named("other")) else { panic!() };
+    assert!(why.contains("aca rename second00"), "{why}");
+    assert!(agent.untouched());
+    assert_eq!(st.get("second00").unwrap(), was);
+}
+
+#[test]
+fn title_gate_keeps_an_archived_one_from_starting() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    session(&st, "archived");
+    st.set_archived("archived", 7).unwrap();
+    for why in [
+        start(&st, &cfg, "archived").unwrap_err(),
+        restart(&st, &cfg, "archived", false).unwrap_err(),
+        start_as(&st, &cfg, "archived", &named("free")).unwrap_err().said(""),
+        start_as(&st, &cfg, "archived", &Naming::Auto).unwrap_err().said(""),
+        // The last line, for whatever gets past the others
+        launch_on(&st, &cfg, &st.get("archived").unwrap(), None, How::Fresh, Kind::Tmux).unwrap_err(),
+    ] {
+        assert!(why.contains("aca unarchive archived"), "{why}");
+    }
+    assert!(!paths::home().join("spawned").exists());
+    assert_eq!((st.get("archived").unwrap().archived, st.get("archived").unwrap().title), (7, "archived".into()));
+}
+
+#[test]
+fn title_gate_brings_one_back_from_history_with_its_name_or_not_at_all() {
+    if isolated() {
+        return;
+    }
+    let st = Store::open().unwrap();
+    twins(&st);
+    st.set_history("second00", 5).unwrap();
+    runtime::update("second00", |r| r.history_token = "token".into());
+    let was = (st.get("second00").unwrap(), runtime::load("second00"));
+    let still = || (st.get("second00").unwrap(), runtime::load("second00")) == was;
+    clash(from_history_as(&st, "second00", Some("token"), &Naming::Refuse));
+    assert!(still());
+    // The name was fine; the step after it fails, and takes the name back with it
+    assert!(matches!(from_history_as(&st, "second00", Some("stale"), &named("free")), Err(Refused::Other(_))));
+    assert!(still());
+    from_history_as(&st, "second00", Some("token"), &named("free")).unwrap();
+    assert_eq!(names(&st, "second00"), ("free".into(), true, "same".into(), true));
+    assert_eq!((st.get("second00").unwrap().history, runtime::load("second00").history_token), (0, String::new()));
+}
+
+#[test]
+fn title_gate_unarchives_under_a_free_name() {
+    if isolated() {
+        return;
+    }
+    let st = Store::open().unwrap();
+    twins(&st);
+    // In the list already: nothing to do, whatever its name
+    archive(&st, "second00", false).unwrap();
+    assert!(matches!(unarchive_as(&st, "second00", &named("other")), Err(Refused::Other(_))));
+    st.set_archived("second00", 5).unwrap();
+    let was = st.get("second00").unwrap();
+    let said = archive(&st, "second00", false).unwrap_err();
+    assert!(said.contains("aca unarchive second00 -t 'same (2)'"), "{said}");
+    assert_eq!(st.get("second00").unwrap(), was);
+    unarchive_as(&st, "second00", &named("other")).unwrap();
+    assert_eq!((names(&st, "second00"), st.get("second00").unwrap().archived), (("other".into(), true, "same".into(), true), 0));
+}
+
+#[test]
+fn title_gate_numbers_the_name_when_nobody_is_there_to_ask() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    twins(&st);
+    // A native runner starting its agent again
+    let again = relaunch(&cfg, &st, "second00").unwrap();
+    drop(again);
+    assert_eq!(names(&st, "second00"), ("same (2)".into(), false, "same (2)".into(), false));
+    let log = fs::read_to_string(crate::plugin::log_file("aca.session")).unwrap();
+    assert!(log.contains("second00") && log.contains("same (2)"), "{log}");
+    let events = fs::read_to_string(paths::events_log()).unwrap();
+    assert!(events.lines().any(|l| l.contains("session.renamed") && l.contains("same (2)")), "{events}");
+}
+
+#[test]
+fn title_gate_numbers_a_routers_name_only_when_its_shift_changes() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    let s = twins(&st);
+    runtime::update("second00", |r| r.started = paths::now());
+    // Up, and its shift isn't over: left as it is
+    let mut agent = Running::new("second00");
+    assert!(!wake_shift(&st, &cfg, &s).unwrap());
+    assert!(agent.untouched());
+    assert_eq!(st.get("second00").unwrap(), s);
+    drop(agent);
+    fs::remove_file(paths::home().join("panes")).unwrap();
+    assert!(wake_shift(&st, &cfg, &s).unwrap());
+    assert!(paths::home().join("spawned").exists());
+    assert_eq!(names(&st, "second00").0, "same (2)");
+}
+
+#[test]
+fn title_gate_reports_each_one_brought_back_after_a_restart() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    twins(&st);
+    session(&st, "third000");
+    let mut said = vec![];
+    crate::boot::start(&st, &cfg, &["second00".into(), "third000".into()], &mut |id, r| said.push((id.to_string(), r.map(drop))));
+    assert!(said[0].1.as_ref().is_err_and(|e| e.contains("aca start second00 -t 'same (2)'")), "{said:?}");
+    assert_eq!(said[1], ("third000".to_string(), Ok(())));
+}
+
+#[test]
+fn title_gate_says_nothing_about_a_hidden_holder() {
+    if isolated() {
+        return;
+    }
+    let (st, cfg) = (Store::open().unwrap(), Config::default());
+    twins(&st);
+    st.insert(&Session { id: "caller00".into(), title: "caller".into(), group: "project".into(), ..Default::default() }).unwrap();
+    st.set_group("holder00", "vault").unwrap();
+    st.group_set_visibility("vault", crate::acl::Visibility::Private).unwrap();
+    let scoped = Store::open().unwrap().scoped_to_session("caller00").unwrap();
+    let c = clash(start_as(&scoped, &cfg, "second00", &Naming::Refuse));
+    assert_eq!((&c.holder_id, &c.holder_place), (&None, &None));
+    let said = Refused::Title(c).said("aca start second00");
+    assert!(!said.contains("holder00") && !said.contains("vault"), "{said}");
+}

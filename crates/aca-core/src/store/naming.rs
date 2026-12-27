@@ -234,15 +234,12 @@ impl Store {
         self.edit(|| self.register_in(s, naming))
     }
 
-    /// [`Store::register`] for a group's router: named after the last level of the group's path, then after the whole path
-    /// when another group's router has that name, and only then numbered. The desk has one name to try
-    pub fn register_router(&self, s: &mut Session) -> Res<()> {
+    /// [`Store::register`] with a second name to try when the first is taken, before numbering the first
+    pub fn register_or(&self, s: &mut Session, second: &str) -> Res<()> {
         self.edit(|| {
-            if s.title == crate::router::title(&s.group) {
-                let full = format!("{} router", s.group);
-                if self.free_title(&s.title, None)? != normalize_title(&s.title) && self.free_title(&full, None)? == normalize_title(&full) {
-                    s.title = full;
-                }
+            let free = |title: &str| Ok::<_, String>(self.free_title(title, None)? == normalize_title(title));
+            if !free(&s.title)? && free(second)? {
+                s.title = second.to_string();
             }
             self.register_in(s, &Naming::Auto)
         })

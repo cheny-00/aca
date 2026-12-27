@@ -33,7 +33,7 @@ use crate::config::{self, Account, Config};
 use crate::import::{self, Record};
 use crate::paths::{self, Res};
 use crate::proc::{self, Image, Kids};
-use crate::store::naming::{Naming, TitleError, normalize_title};
+use crate::store::naming::{Naming, normalize_title};
 use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
 use crate::{event, runtime, session, status};
@@ -406,7 +406,19 @@ fn plan_in(store: &Store, cfg: &Config, kind: backend::Kind, w: &World, target: 
         if opts.spec.is_empty() && o.tool != "shell" {
             s.tool.clone_from(&o.tool);
         }
-        s = Session { tool: s.tool, account: s.account, conv: s.conv, args: s.args, archived: 0, history: 0, ..o.clone() };
+        let (title, title_locked) =
+            if opts.title.trim().is_empty() { (o.title.clone(), o.title_locked) } else { (s.title, true) };
+        s = Session {
+            title,
+            title_locked,
+            tool: s.tool,
+            account: s.account,
+            conv: s.conv,
+            args: s.args,
+            archived: 0,
+            history: 0,
+            ..o.clone()
+        };
     } else {
         s.id = hooked.clone().or_else(|| record.as_ref().map(|r| r.s.id.clone())).unwrap_or_else(|| session::fresh_id(store));
         if rows.iter().any(|o| o.id == s.id) || store.raw_session_exists(&s.id)? {
@@ -557,9 +569,11 @@ pub fn apply(store: &Store, p: &Plan) -> Res<(Session, String)> {
     }
     // What the agent calls itself is the name shown when nobody gave one: that is the one that has to be free
     let auto = normalize_title(&p.auto_title);
-    let naming = if p.title_given { Naming::Refuse } else { Naming::Auto };
-    if p.title_given {
-        store.check_title(&s.title, Some(&s.id), true).map_err(TitleError::into_string)?;
+    let naming = if p.title_given || p.previous.is_some() && s.title_locked { Naming::Refuse } else { Naming::Auto };
+    if naming == Naming::Refuse {
+        store
+            .check_title(&s.title, Some(&s.id), p.title_given)
+            .map_err(|e| session::Refused::from(e).said(&format!("aca adopt {}", agent::sh_quote(&p.pane))))?;
     } else if !s.title_locked {
         s.title = match &p.previous {
             _ if !auto.is_empty() => auto.clone(),

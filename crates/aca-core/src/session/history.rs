@@ -249,24 +249,36 @@ pub fn to_history(store: &Store, cfg: &Config, key: &str, mode: HistoryMode) -> 
 }
 
 pub fn from_history(store: &Store, key: &str, expected_token: Option<&str>) -> Res<()> {
+    from_history_as(store, key, expected_token, &Naming::Refuse).map_err(|e| e.said(&format!("aca history restore {key}")))
+}
+
+/// [`from_history`], under the name `naming` gives
+pub fn from_history_as(store: &Store, key: &str, expected_token: Option<&str>, naming: &Naming) -> Result<(), Refused> {
     let (_guard, s) = lock_registered(store, key)?;
     if s.history == 0 || s.archived != 0 {
-        return Err(not_in_history(&s.id));
+        return Err(not_in_history(&s.id).into());
     }
-    store.edit(|| {
+    let named = edit_named(store, || {
+        let named = name_in(store, &s.id, naming)?;
         runtime::try_update_with(&s.id, |r| {
             if expected_token.is_some_and(|token| token != r.history_token) {
                 return Err(t!("历史记录已改变,无法撤回", "history entry has changed, can't undo").into());
             }
             store.set_history(&s.id, 0)?;
+            if let Some(n) = &named {
+                n.apply(r);
+            }
             let now = paths::now();
             r.stopped_at = now;
             r.restored = now;
             r.history_token.clear();
             Ok(())
         })?;
-        Ok(())
+        Ok(named)
     })?;
+    if let Some(n) = named {
+        event::emit("session.renamed", &s.id, json!({ "title": n.title, "tmux": "" }));
+    }
     event::emit("session.restored", &s.id, json!({}));
     Ok(())
 }
