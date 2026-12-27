@@ -59,16 +59,40 @@ impl App {
             Ok(Some(Picked::Edit(dir))) => d.set_dir(&dir),
             Ok(Some(Picked::Open(dir))) => {
                 d.set_dir(&dir);
-                match d.finish() {
-                    Ok(r) => {
-                        self.create = Some(r);
-                        self.new_draft = None;
-                    }
-                    Err(e) => d.hint = e,
-                }
+                self.send_draft();
             }
             Ok(None) => {}
             Err(e) => d.hint = e,
+        }
+    }
+
+    /// Enter in the box, or in its fzf: the run loop makes the session. The draft is kept until it is there
+    fn send_draft(&mut self) {
+        let Some(d) = self.new_draft.as_mut() else { return };
+        match d.finish_named(self.title_check) {
+            Ok(r) => {
+                self.create = Some(r);
+                self.sent_draft = self.new_draft.take();
+                self.recall.draft = None;
+            }
+            Err(e) => *d = d.clone().failed(&e),
+        }
+    }
+
+    pub(super) fn create_done(&mut self) {
+        self.sent_draft = None;
+        self.recall.sent = None;
+    }
+
+    /// It couldn't be made: whatever was filled in is back, with the reason. `reference`: what the new session was to start from
+    pub(super) fn create_failed(&mut self, why: &str, reference: Option<(String, String)>) {
+        self.flash(&tr!("新建失败:{why}", "creating failed: {why}"));
+        if let Some(d) = self.sent_draft.take() {
+            self.new_draft = Some(d.failed(why));
+        }
+        if reference.is_some() {
+            self.recall.draft = reference;
+            self.recall.dialog = self.recall.sent.take();
         }
     }
 
@@ -155,15 +179,13 @@ impl App {
             return;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let named = d.title.clone();
         match k.code {
-            KeyCode::Enter => match d.finish() {
-                Ok(r) => {
-                    self.create = Some(r);
-                    self.new_draft = None;
-                }
-                Err(e) => d.hint = e,
-            },
+            KeyCode::Enter => self.send_draft(),
             KeyCode::Esc => self.new_draft = None,
+            KeyCode::Char('r') if ctrl => d.swap_field(),
+            // Completion is for the path
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Right if d.naming => {}
             KeyCode::Tab => d.complete(),
             KeyCode::BackTab => d.complete_back(),
             KeyCode::Right => d.accept(),
@@ -195,6 +217,9 @@ impl App {
             KeyCode::Char('t') if ctrl => {}
             KeyCode::Char(c) if !ctrl => d.push(c),
             _ => {}
+        }
+        if let Some(d) = self.new_draft.as_mut().filter(|d| d.title != named) {
+            d.name_edited(self.title_check);
         }
     }
 }
@@ -365,11 +390,31 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
         }
         out.push(Line::from(group_line));
         out.push(backend_line(d.effective_backend(), w));
-        out.push(Line::raw(""));
         let field = w.saturating_sub(7);
-        let mut input = input_row(&d.text, mark, field);
-        input.spans.insert(0, lab(t!("目录", "dir")));
-        out.push(input);
+        // The box the cursor is in, and the other one as plain text
+        let row = |label: &str, text: &str, right: Vec<Span<'static>>, here: bool| {
+            let mut line = if here {
+                input_row(text, right, field)
+            } else {
+                let room = field.saturating_sub(2 + right.iter().map(|s| s.content.width() + 2).sum::<usize>());
+                spread(vec![Span::raw(format!("  {}", clip_left(text, room)))], right, field)
+            };
+            line.spans.insert(0, lab(label));
+            line
+        };
+        if !d.router {
+            let key = Span::styled(if d.naming { t!("^R 目录", "^R dir") } else { t!("^R 命名", "^R name") }, dim());
+            let line = match d.title.is_empty() && !d.naming {
+                true => spread(vec![lab(t!("名称", "name")), Span::styled(t!("自动", "automatic"), dim())], vec![key], w),
+                false => row(t!("名称", "name"), &d.title, vec![key], d.naming),
+            };
+            out.push(line);
+        }
+        // The path, the line under it and the keys come before this one on a small screen
+        if out.len() + 4 <= room {
+            out.push(Line::raw(""));
+        }
+        out.push(row(t!("目录", "dir"), &d.text, mark, !d.naming));
         out.push(Line::from(vec![Span::raw(" ".repeat(7)), Span::styled("─".repeat(field), dim())]));
         if !d.menu.is_empty() {
             let sel = d.sel.unwrap_or(0);
@@ -791,5 +836,201 @@ mod tests {
         let p = app.dir_pick_from(vec![("/p/fun".into(), Src::Known), ("/p/work".into(), Src::Known)], 40, 16).unwrap();
         assert!(p.rows[0].sessions.is_empty() && p.rows[0].mark == '◇', "{:?}", p.rows[0].sessions);
         assert!(p.rows[1].sessions.iter().any(|(_, t)| t == "工作"));
+    }
+
+    fn only_free(title: &str, _: Option<&str>) -> Result<(), String> {
+        if title == "taken" { Err("that name is taken".into()) } else { Ok(()) }
+    }
+
+    fn naming() -> App {
+        let mut app = fixture();
+        app.title_check = only_free;
+        select(&mut app, "跑");
+        press(&mut app, KeyCode::Char('N'));
+        app
+    }
+
+    fn draft(app: &App) -> &Draft {
+        app.new_draft.as_ref().expect("the box is open")
+    }
+
+    #[test]
+    fn draft_name_left_empty_takes_no_more_keys_than_before() {
+        for start in ["N", "n1"] {
+            let mut app = fixture().with_tools(|| Ok(vec![tool("Claude", "claude", "", Agent::Claude)]));
+            // Not even asked about
+            app.title_check = |_, _| Err("asked".into());
+            select(&mut app, "跑");
+            keys(&mut app, start);
+            // Another one like it, but not by its name
+            assert_eq!((draft(&app).title.as_str(), draft(&app).naming), ("", false));
+            press(&mut app, KeyCode::Enter);
+            let r = app.create.take().unwrap();
+            assert_eq!((r.title.as_str(), r.dir.as_str()), ("", "/p/work"));
+        }
+    }
+
+    #[test]
+    fn draft_name_is_typed_and_edited_apart_from_the_path() {
+        let mut app = naming();
+        ctrl(&mut app, 'r');
+        typ(&mut app, "fix the login pagex");
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(draft(&app).title, "fix the login page");
+        ctrl(&mut app, 'w');
+        assert_eq!(draft(&app).title, "fix the login ");
+        // Completion belongs to the path
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        ctrl(&mut app, 'u');
+        assert_eq!((draft(&app).title.as_str(), draft(&app).text.as_str()), ("", "/p/work"));
+        typ(&mut app, "修 登录");
+        ctrl(&mut app, 'w');
+        assert_eq!(draft(&app).title, "修 ");
+        ctrl(&mut app, 'r');
+        typ(&mut app, "/sub");
+        press(&mut app, KeyCode::Enter);
+        let r = app.create.take().unwrap();
+        assert_eq!((r.title.as_str(), r.dir.as_str()), ("修", "/p/work/sub"));
+    }
+
+    #[test]
+    fn draft_name_that_is_taken_is_told_while_typing_and_not_sent() {
+        let mut app = naming();
+        ctrl(&mut app, 'r');
+        typ(&mut app, "take");
+        assert_eq!(draft(&app).hint, "");
+        typ(&mut app, "n");
+        assert_eq!(draft(&app).hint, "that name is taken");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.create.is_none());
+        assert_eq!((draft(&app).title.as_str(), draft(&app).hint.as_str()), ("taken", "that name is taken"));
+        typ(&mut app, "2");
+        assert_eq!(draft(&app).hint, "");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.create.take().unwrap().title, "taken2");
+    }
+
+    #[test]
+    fn draft_name_is_looked_at_again_on_enter_after_the_path_changed() {
+        let mut app = naming();
+        ctrl(&mut app, 'r');
+        typ(&mut app, "taken");
+        ctrl(&mut app, 'r');
+        // Editing the path clears what was said below it
+        typ(&mut app, "/x");
+        assert_eq!(draft(&app).hint, "");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.create.is_none());
+        // Where it has to be changed is where the cursor is
+        assert!(draft(&app).naming && draft(&app).hint == "that name is taken" && draft(&app).text == "/p/work/x");
+    }
+
+    #[test]
+    fn draft_name_is_looked_at_again_when_fzf_opens_a_directory() {
+        let mut app = naming();
+        ctrl(&mut app, 'r');
+        typ(&mut app, "taken");
+        app.picked(Ok(Some(Picked::Open("/p/fun".into()))));
+        assert!(app.create.is_none());
+        assert_eq!((draft(&app).text.as_str(), draft(&app).hint.as_str()), ("/p/fun/", "that name is taken"));
+        typ(&mut app, "2");
+        app.picked(Ok(Some(Picked::Open("/p/fun".into()))));
+        let r = app.create.take().unwrap();
+        assert_eq!((r.title.as_str(), r.dir.as_str()), ("taken2", "/p/fun"));
+    }
+
+    #[test]
+    fn draft_name_stays_through_the_other_choices() {
+        let mut app = naming();
+        ctrl(&mut app, 'r');
+        typ(&mut app, "mine");
+        app.new_draft.as_mut().unwrap().load_model(&aca_core::config::parse("[tools.claude]\nargs=['--model','opus']"));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(draft(&app).model_override.is_some());
+        app.picked(Ok(Some(Picked::Edit("~/code".into()))));
+        app.picked(Ok(None));
+        ctrl(&mut app, 't');
+        ctrl(&mut app, 't');
+        ctrl(&mut app, 'r');
+        ctrl(&mut app, 'u');
+        typ(&mut app, "/q");
+        assert_eq!(draft(&app).title, "mine");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.create.take().unwrap().title, "mine");
+    }
+
+    #[test]
+    fn draft_name_is_not_offered_for_a_router() {
+        let mut app = fixture();
+        app.title_check = |_, _| Err("asked".into());
+        keys(&mut app, "hjo");
+        assert!(draft(&app).router);
+        ctrl(&mut app, 'r');
+        assert!(!draft(&app).naming);
+        assert!(!reader_rows(&mut app, 100, 30).iter().any(|r| r.contains("名称") || r.contains("^R")));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.create.take().unwrap().title, "");
+    }
+
+    #[test]
+    fn draft_name_and_all_come_back_when_the_session_cannot_be_made() {
+        for fzf in [false, true] {
+            let mut app = naming();
+            ctrl(&mut app, 'r');
+            typ(&mut app, "mine");
+            match fzf {
+                true => app.picked(Ok(Some(Picked::Open("/p/fun".into())))),
+                false => press(&mut app, KeyCode::Enter),
+            }
+            let sent = app.create.take().unwrap();
+            assert!(app.new_draft.is_none());
+            app.create_failed("no such tool", None);
+            assert_eq!((draft(&app).title.as_str(), draft(&app).hint.as_str()), ("mine", "no such tool"));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.create.take(), Some(sent));
+            // Made: nothing left to come back
+            app.create_done();
+            app.create_failed("something else", None);
+            assert!(app.new_draft.is_none());
+        }
+        // The reference a new session was to start from isn't lost either, and doesn't go to the next one made with N
+        let mut app = naming();
+        app.create_failed("gone", Some(("id-x".into(), "text".into())));
+        assert_eq!(app.recall.draft, Some(("id-x".into(), "text".into())));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.create.is_some() && app.recall.draft.is_none());
+    }
+
+    #[test]
+    fn draft_name_taken_meanwhile_leaves_no_directory_behind() {
+        App::new(String::new(), vec![]);
+        let st = aca_core::store::Store::open().unwrap();
+        let (id, title) = (aca_core::paths::uuid4(), format!("held {}", aca_core::paths::uuid4()));
+        st.insert(&aca_core::store::Session { id: id.clone(), title: title.clone(), title_locked: true, history: 5, ..Default::default() })
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("aca-draft-{}", aca_core::paths::uuid4()));
+        let mut d = Draft::from(None, crate::data::GroupHints::default);
+        (d.text, d.title) = (dir.display().to_string(), title.clone());
+        let req = d.finish().unwrap();
+        assert!(req.create_dir);
+        let why = create::create(&req).unwrap_err();
+        assert!(why.contains(&id) && !dir.exists(), "{why}");
+        assert_eq!(ops::check_title(&title, None), Err(why));
+        assert_eq!(ops::check_title(&title, Some(&id)), Ok(()));
+        st.remove(&id).unwrap();
+    }
+
+    #[test]
+    fn draft_name_row_fits_and_reads_in_both_languages() {
+        let mut app = naming();
+        shows(&reader_rows(&mut app, 44, 30), &["名称", "自动", "^R 命名"]);
+        ctrl(&mut app, 'r');
+        typ(&mut app, "taken");
+        shows(&reader_rows(&mut app, 44, 30), &["> taken▏", "^R 目录", "that name is taken", "⏎ 新建"]);
+        let en = i18n::with(Lang::En, || reader_rows(&mut app, 32, 14));
+        shows(&en, &["name", "> taken▏", "^R dir", "that name is taken"]);
     }
 }

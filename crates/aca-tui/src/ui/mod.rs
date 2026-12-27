@@ -575,6 +575,8 @@ pub struct App {
     pub reader_load: bool,
     /// N pressed, editing the new session's path
     new_draft: Option<Draft>,
+    /// The one just sent, until the new session is there: back in its box when it can't be made
+    sent_draft: Option<Draft>,
     list_area: Rect,
     preview_area: Rect,
     /// Preview scrolled back: how many lines, for which session, the most possible (computed when drawing); a new session goes to latest
@@ -814,6 +816,7 @@ impl App {
             agents_open: HashSet::new(),
             reader_load: false,
             new_draft: None,
+            sent_draft: None,
             list_area: Rect::default(),
             preview_area: Rect::default(),
             preview_up: 0,

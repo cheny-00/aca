@@ -152,9 +152,13 @@ Creating, taking over
             The current host supplies the default backend. In the directory field, press ← to choose a backend
             for this session only. Move with ↑↓, press Enter to apply or Esc to go back.
             ↑ picks a model for this Claude / Codex session and keeps it across restarts.
+            ^R names it: the cursor moves between the directory and the name. Left empty, it is named automatically
+            as usual; a name you type stays. One that is taken is pointed out at once and nothing is created.
+            No two sessions share a name, in the main list, History or the archive. When restarting, restoring or
+            undoing meets a taken name, a box asks for another one and then goes on.
   n         new: choose a tool and account (digits pick directly), then fill the path.
             Press ← in the tool menu or directory field to choose a backend for this session only.
-            ↑ picks a model for this Claude / Codex session and keeps it across restarts. The menu
+            ↑ picks a model for this Claude / Codex session and keeps it across restarts, ^R names it. The menu
             lists accounts registered in config.toml (named by account, Claude first then Codex; a harness with no
             account registered is listed by itself), one row each: name, tool, logged in or not, quota (the same row
             wherever accounts are listed), then tools you

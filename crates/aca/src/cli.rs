@@ -1048,6 +1048,14 @@ fn history_add(store: &Store, cfg: &config::Config, key: &str) -> Res<String> {
     Ok(tr!("{id} 已移入历史", "moved {id} to history"))
 }
 
+/// What was typed for a session, as it can be typed again: quoted unless it is a plain id
+fn word(key: &str) -> String {
+    match key.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+        true => key.to_string(),
+        false => aca_core::agent::sh_quote(key),
+    }
+}
+
 /// `-t NAME`: come back under this name, for when another session has its own
 fn renaming(a: &mut Args) -> Res<Naming> {
     Ok(a.opt("-t")?.map_or(Naming::Refuse, Naming::As))
@@ -1077,7 +1085,7 @@ fn history_cmd(store: &Store, cfg: &config::Config, mut a: Args, json_out: bool)
                 let result = if sub == "add" {
                     history_add(store, cfg, &key)
                 } else {
-                    session::from_history_as(store, &key, None, &naming).map_err(|e| e.said(&format!("aca history restore {key}"))).map(
+                    session::from_history_as(store, &key, None, &naming).map_err(|e| e.said(&format!("aca history restore {}", word(&key)))).map(
                         |()| {
                             tr!(
                                 "{key} 已恢复到主列表,用 aca start {key} 继续对话",
@@ -2850,8 +2858,8 @@ fn run(mut a: Args) -> Res<i32> {
             let (take, naming) = (a.flag("--take"), renaming(&mut a)?);
             let key = a.next(ID)?;
             let said = match take {
-                true => session::take_as(&store, &cfg, &key, &naming).map_err(|e| e.said(&format!("aca start --take {key}"))),
-                false => session::start_as(&store, &cfg, &key, &naming).map_err(|e| e.said(&format!("aca start {key}"))),
+                true => session::take_as(&store, &cfg, &key, &naming).map_err(|e| e.said(&format!("aca start --take {}", word(&key)))),
+                false => session::start_as(&store, &cfg, &key, &naming).map_err(|e| e.said(&format!("aca start {}", word(&key)))),
             };
             println!("{}", said?);
         }
@@ -2899,7 +2907,7 @@ fn run(mut a: Args) -> Res<i32> {
                     return Err(t!("--as 和 --fresh 只能选一个", "choose one of --as and --fresh").into());
                 }
                 Some(to) => {
-                    let again = format!("aca restart {key} --as {}", aca_core::agent::sh_quote(&to));
+                    let again = format!("aca restart {} --as {}", word(&key), aca_core::agent::sh_quote(&to));
                     let r = session::rehome_as(&store, &cfg, &key, &to, &naming).map_err(|e| e.said(&again))?;
                     match r.copied {
                         0 => println!("{}", tr!("已切换到 {},已原地重启", "moved to {}, restarted in place", r.to)),
@@ -2917,7 +2925,7 @@ fn run(mut a: Args) -> Res<i32> {
                     }
                 }
                 None => {
-                    let again = format!("aca restart {key}{}", if fresh { " --fresh" } else { "" });
+                    let again = format!("aca restart {}{}", word(&key), if fresh { " --fresh" } else { "" });
                     session::restart_as(&store, &cfg, &key, fresh, &naming).map_err(|e| e.said(&again))?
                 }
             }
@@ -2987,7 +2995,7 @@ fn run(mut a: Args) -> Res<i32> {
         "unarchive" => {
             let naming = renaming(&mut a)?;
             let key = a.next(ID)?;
-            session::unarchive_as(&store, &key, &naming).map_err(|e| e.said(&format!("aca unarchive {key}")))?;
+            session::unarchive_as(&store, &key, &naming).map_err(|e| e.said(&format!("aca unarchive {}", word(&key))))?;
         }
         "rm" => {
             // Several at once: their agents are stopped side by side (see session::remove_all); one that can't be deleted

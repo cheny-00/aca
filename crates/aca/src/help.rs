@@ -193,7 +193,8 @@ For an ACA-managed agent, use aca new codex . --backend rex -g app.",
   rex            在 Rex 分组中创建标签页和终端窗格
   tern           在 Tern 中创建标签页
   tmux           在 tmux 中创建会话
-  -t 标题        默认为目录名,之后跟随 agent 自己起的标题;指定了就锁定,不再跟随
+  -t 标题        默认为目录名,之后跟随 agent 自己起的标题;指定了就锁定,不再跟随。
+                 名称不能与其他会话重复(含历史和归档):指定的重名会报错,自动起的会加编号,如「app (2)」
   -g 分组        可以带层级(work/app),不存在时自动创建。写 . 表示按目录定(见 aca help group)。
                  不写时:在某个会话里新建的进入它所在的组,否则不分组
   -w 分支        在这个分支的 git worktree 里启动:仓库的 .worktrees/<分支>(已写入 .git/info/exclude,主仓库的
@@ -227,7 +228,9 @@ Prints the new session's id (the only line on standard output).
   rex             open a tab with a terminal block in Rex
   tern            open a tab in Tern
   tmux            start a tmux session
-  -t TITLE        default: the directory name, then it follows the title the agent gives itself; given: locked
+  -t TITLE        default: the directory name, then it follows the title the agent gives itself; given: locked.
+                  No two sessions share a name (history and archive included): a given one that is taken is
+                  refused, an automatic one is numbered, like \"app (2)\"
   -g GROUP        can be nested (work/app), created if missing. . = decided by directory (see aca help group).
                   Default: run inside a session, the same group as that session; otherwise no group
   -w BRANCH       start in a git worktree on this branch: the repo's .worktrees/<BRANCH> (listed in .git/info/exclude,

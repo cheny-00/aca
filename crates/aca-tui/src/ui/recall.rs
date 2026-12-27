@@ -12,6 +12,8 @@ pub(super) struct Recall {
     pub dialog: Option<Dialog>,
     pub back: Option<Box<Bookmark>>,
     pub draft: Option<(String, String)>,
+    /// The box `draft` was sent from, while the new session is being made: back when that fails
+    pub sent: Option<Dialog>,
     pub stay: bool,
 }
 

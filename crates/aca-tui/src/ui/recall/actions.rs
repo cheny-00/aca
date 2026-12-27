@@ -265,7 +265,9 @@ impl App {
                     by_dir: false,
                     router: false,
                     backend: None,
+                    title: String::new(),
                 });
+                self.recall.sent = Some(d);
                 return;
             }
             'X' => Job::Rehome { t, to: crate::tools::spec(tool, account), label: account.to_owned() },

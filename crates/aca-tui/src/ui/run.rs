@@ -1305,6 +1305,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 };
                 match result {
                     Ok(made) => {
+                        app.create_done();
                         app.adopt(&made.id);
                         app.created(&req, &made);
                         if let Some((_, text)) = draft {
@@ -1314,7 +1315,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                             app.attach = Some(made.id);
                         }
                     }
-                    Err(e) => app.flash(&tr!("新建失败:{e}", "creating failed: {e}")),
+                    Err(e) => app.create_failed(&e, draft),
                 }
                 // Keys held up while waiting weren't meant for the new session
                 while input_ready()? {

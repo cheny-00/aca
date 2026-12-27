@@ -24,6 +24,12 @@ aca cost                                  # 用量和花费
 aca help                                  # 一屏列出所有命令;aca help <命令> 查看某个命令的详细说明
 ```
 
+会话名称不能重复,主列表、历史和归档一起算。自己指定的名称(`-t`、`aca rename`)重名时会报错,自动起的会加编号,如 `app (2)`。会话原来的名称被占用后,要换个名称才能恢复:`aca start`、`aca restart`、`aca history restore`、`aca unarchive` 都支持 `-t`。
+
+```sh
+aca history restore 3f2a -t "登录页旧版"
+```
+
 对 Claude router,`aca start <id>` 和 `aca restart <id>` 都开一段新对话,第一句话是交接。
 `aca msg <id> '…'` 可以叫醒停着的 Claude router。`aca stop --idle 3h` 对它用 `[router] idle` 的时限。
 Codex router 空闲时不停,停着时来话暂存,启动时继续原对话。
@@ -55,7 +61,7 @@ Rex 服务失联或窗格归属冲突时，列表显示 `state: "unknown"`，ACA
 在 `aca ui` 里，同一个工作区的已登记会话共用一份列表。普通终端仍遵循当前总览的可见范围。按 `F` 后用 `r`、`t`、`m` 筛选 Rex、Tern、tmux，按 `Esc` 清除筛选。
 
 - **进入**　按 `Enter` 跳到会话所在的后端。在 Rex 常驻总览里进入 tmux 时，ACA 会新建或复用专用的 Rex 查看窗格，按 `Ctrl+Q` 返回总览。从其他终端跳到 Rex 时，请只连接一个 Rex.app 客户端，并开启 Remote Control。
-- **新建**　按 `n` 或 `N` 新建会话，默认使用当前总览所在的后端。需要调整时，在工具菜单或目录输入框按 `←`，用 `↑↓` 选择，回车确定，`Esc` 保留原选择。只影响本次新建。
+- **新建**　按 `n` 或 `N` 新建会话，默认使用当前总览所在的后端。需要调整时，在工具菜单或目录输入框按 `←`，用 `↑↓` 选择，回车确定，`Esc` 保留原选择。只影响本次新建。在目录输入框按 `Ctrl+R` 可以给会话命名，不填就自动命名。
 - **迁移**　选中已登记会话，按 `B`，用 `↑↓` 或 `Tab` 选择目标，再按 `y` 确认。运行中的会话需要空闲且有可恢复的对话。ACA 在目标后端恢复对话，保留原会话 ID。命令行可用 `ACA_BACKEND=rex aca start --take <id>` 迁入 Rex。
 - **接管**　在 Rex 总览里选中手动启动了受支持 agent 的普通窗格，按 `A` 核对识别结果，按 `y` 登记。用 `aca release <id>` 解除接管，agent 会继续运行。停止接管的 agent 会保留启动它的 shell。
 
