@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{self, Agent, Delivery, Events};
 use crate::runtime::{CodexTurn, Program, Run, SourceGen};
+use crate::store::naming::normalize_title;
 use crate::store::{Session, Store};
 use crate::backend;
 use crate::{config, event, inbox, paths, proc, runtime};
@@ -51,22 +52,41 @@ fn turn_ended(v: &Value) -> bool {
 }
 
 /// Records the title the agent made up (`pick` says which one it is now); if the name isn't locked, renames the tmux
-/// session to match. Returns the updated run and the events to send
-pub(crate) fn retitle(id: &str, pick: impl FnOnce(&Run) -> Option<String>) -> (Run, Events) {
-    retitle_gen(id, SourceGen::Legacy, false, pick).unwrap_or_else(|| (runtime::load(id), vec![]))
+/// session to match. Returns the events to send
+pub(crate) fn retitle(id: &str, pick: impl Fn(&Run) -> Option<String>) -> Events {
+    retitle_gen(id, SourceGen::Legacy, false, pick).map(|(_, events)| events).unwrap_or_default()
 }
 
-fn retitle_gen(id: &str, source_gen: SourceGen, check_shift: bool, pick: impl FnOnce(&Run) -> Option<String>) -> Option<(Run, Events)> {
-    let (_, after, title) = commit(id, source_gen, check_shift, |r| {
+fn retitle_gen(id: &str, source_gen: SourceGen, check_shift: bool, pick: impl Fn(&Run) -> Option<String>) -> Option<(Run, Events)> {
+    sync_title(Store::open, id, source_gen, check_shift, pick)
+}
+
+/// The registry and the runtime state take the title together or not at all. Whatever is in the way (another writer, a
+/// read-only registry in a sandbox) isn't waited for: the next hook or list refresh tries again. `None` = a stale source
+fn sync_title(
+    open: impl FnOnce() -> paths::Res<Store>,
+    id: &str,
+    source_gen: SourceGen,
+    check_shift: bool,
+    pick: impl Fn(&Run) -> Option<String>,
+) -> Option<(Run, Events)> {
+    let current = |r: &Run| source_gen.matches(r.run_gen) && (!check_shift || r.current_shift());
+    let picked = |r: &Run| pick(r).map(|t| normalize_title(&t)).filter(|t| !t.is_empty());
+    let run = runtime::try_load(id).ok().filter(&current)?;
+    let Some(raw) = picked(&run).filter(|t| *t != run.auto_title_raw) else { return Some((run, vec![])) };
+    let unchanged = |r: &Run| current(r) && picked(r).as_ref() == Some(&raw);
+    if run.locked {
         // A name set by a person is still recorded, just not used to rename the session (so it's ready the moment the lock is
         // released)
-        if let Some(t) = pick(r).filter(|t| *t != r.auto_title) {
-            r.auto_title = t.clone();
-            return (!r.locked).then_some(t);
-        }
-        None
-    })
-    .ok()??;
+        let saved = runtime::try_update(id, |r| {
+            if r.locked && unchanged(r) {
+                r.auto_title.clone_from(&raw);
+                r.auto_title_raw.clone_from(&raw);
+            }
+        });
+        return Some((saved.map_or(run, |(_, after)| after), vec![]));
+    }
+    let Ok((after, title)) = record_title(open, id, &raw, unchanged) else { return Some((run, vec![])) };
     let events = match title {
         Some(t) => {
             let owner = after.backend.as_ref().and_then(|b| backend::Kind::parse(&b.kind)).unwrap_or_else(backend::current_kind);
@@ -79,6 +99,40 @@ fn retitle_gen(id: &str, source_gen: SourceGen, check_shift: bool, pick: impl Fn
         None => vec![],
     };
     Some((after, events))
+}
+
+/// Returns the title shown from now on when it changed. The session lock isn't held here, so inside the transaction the run
+/// lock may only be tried, never waited for: `aca start` takes the two in the opposite order.
+fn record_title(
+    open: impl FnOnce() -> paths::Res<Store>,
+    id: &str,
+    raw: &str,
+    unchanged: impl Fn(&Run) -> bool,
+) -> paths::Res<(Run, Option<String>)> {
+    let store = open()?;
+    store.wait_at_most(Duration::from_millis(150))?;
+    let retry = || crate::t!("标题稍后再同步", "the title will be synced later").to_string();
+    store.edit(|| {
+        let s = store.raw_get_exact(id)?.ok_or_else(retry)?;
+        let title = match s.title_locked {
+            true => None,
+            false => {
+                let title = store.free_title(raw, Some(id))?;
+                store.follow_title(id, &title)?;
+                Some(title)
+            }
+        };
+        let (before, after, ()) = runtime::try_update_nonblocking(id, |r| {
+            if !unchanged(r) || (title.is_some() && r.locked) {
+                return Err(retry());
+            }
+            r.auto_title = title.clone().unwrap_or_else(|| raw.to_string());
+            r.auto_title_raw = raw.to_string();
+            Ok(())
+        })?
+        .ok_or_else(retry)?;
+        Ok((after, title.filter(|t| *t != before.auto_title)))
+    })
 }
 
 pub fn run(tool: &str) -> i32 {
@@ -748,5 +802,196 @@ mod tests {
         assert_eq!(name_for(&s("aca", false), &r("Fix login", "Fix login"), "我起的"), None);
         // After /clear the new conversation has no name yet: it keeps the old one
         assert_eq!(name_for(&s("aca", false), &r("Fix login", "Fix login"), "").as_deref(), Some("Fix login"));
+    }
+
+    /// A registry of its own on disk, with sessions the runtime state of which is removed again at the end
+    struct Lab(std::path::PathBuf, Vec<String>);
+
+    impl Lab {
+        fn new() -> Self {
+            Lab(std::env::temp_dir().join(format!("aca-title-sync-{}", paths::short_id())), vec![])
+        }
+
+        fn open(&self) -> Store {
+            Store::open_at(&self.0.join("aca.db")).unwrap()
+        }
+
+        fn add(&mut self, title: &str) -> String {
+            let id = paths::short_id();
+            let s = Session { id: id.clone(), title: title.into(), tool: "claude".into(), dir: "/work".into(), created: 1, ..Default::default() };
+            self.open().insert(&s).unwrap();
+            self.1.push(id.clone());
+            id
+        }
+
+        fn sync(&self, id: &str, raw: &str) -> Vec<String> {
+            let found = sync_title(|| Ok(self.open()), id, SourceGen::Legacy, false, |_| Some(raw.to_string()));
+            found.unwrap().1.iter().map(|(name, v)| format!("{name} {}", v["title"].as_str().unwrap())).collect()
+        }
+
+        /// (registry title, locked), (shown title, raw title)
+        fn both(&self, id: &str) -> ((String, bool), (String, String)) {
+            let (s, r) = (self.open().get(id).unwrap(), runtime::load(id));
+            ((s.title, s.title_locked), (r.auto_title, r.auto_title_raw))
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            self.1.iter().for_each(|id| runtime::remove(id));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn layers(title: &str, locked: bool, auto: &str, raw: &str) -> ((String, bool), (String, String)) {
+        ((title.into(), locked), (auto.into(), raw.into()))
+    }
+
+    #[test]
+    fn title_sync_writes_both_layers_once_for_the_same_raw_title() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        assert_eq!(lab.sync(&id, "  Fix\tlogin "), ["session.titled Fix login"]);
+        assert_eq!(lab.both(&id), layers("Fix login", false, "Fix login", "Fix login"));
+        let never = || -> paths::Res<Store> { panic!("the registry was opened for an unchanged title") };
+        let (_, events) = sync_title(never, &id, SourceGen::Legacy, false, |_| Some("Fix login".into())).unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn title_sync_numbers_a_taken_title_and_does_not_stack_when_it_is_reported_back() {
+        let mut lab = Lab::new();
+        let (a, b) = (lab.add("one"), lab.add("two"));
+        lab.sync(&a, "t");
+        assert_eq!(lab.sync(&b, "t"), ["session.titled t (2)"]);
+        assert_eq!(lab.both(&b), layers("t (2)", false, "t (2)", "t"));
+        // Handed to the agent as its name, it comes back as the agent's own title: nothing is renamed again
+        assert!(lab.sync(&b, "t (2)").is_empty());
+        assert_eq!(lab.both(&b), layers("t (2)", false, "t (2)", "t (2)"));
+        assert!(lab.sync(&b, "t").is_empty());
+        assert_eq!(lab.both(&b), layers("t (2)", false, "t (2)", "t"));
+    }
+
+    #[test]
+    fn title_sync_between_the_two_steps_of_a_rename_keeps_the_persons_name() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        lab.open().set_title(&id, "mine", true).unwrap();
+        assert!(lab.sync(&id, "agent title").is_empty());
+        assert_eq!(lab.both(&id), layers("mine", true, "agent title", "agent title"));
+        assert!(!runtime::load(&id).locked);
+    }
+
+    #[test]
+    fn title_sync_of_a_renamed_session_only_records_the_title_in_the_runtime_state() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        crate::session::rename(&lab.open(), &id, "mine").unwrap();
+        let never = || -> paths::Res<Store> { panic!("the registry was opened for a renamed session") };
+        let (after, events) = sync_title(never, &id, SourceGen::Legacy, false, |_| Some("agent title".into())).unwrap();
+        assert!(events.is_empty() && after.locked);
+        assert_eq!(lab.both(&id), layers("mine", true, "agent title", "agent title"));
+    }
+
+    #[test]
+    fn title_sync_never_waits_for_the_run_lock_and_succeeds_once_it_is_free() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        let (held, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                runtime::update(&id, |_| {
+                    held.wait();
+                    release.wait();
+                })
+            });
+            held.wait();
+            let start = Instant::now();
+            let events = lab.sync(&id, "busy");
+            let took = start.elapsed();
+            let seen = lab.both(&id);
+            release.wait();
+            assert!(events.is_empty());
+            assert!(took < Duration::from_secs(1), "waited {took:?}");
+            assert_eq!(seen, layers("app", false, "", ""));
+        });
+        assert_eq!(lab.sync(&id, "busy"), ["session.titled busy"]);
+        assert_eq!(lab.both(&id), layers("busy", false, "busy", "busy"));
+    }
+
+    #[test]
+    fn title_sync_gives_up_soon_when_the_registry_is_busy_or_the_session_is_gone() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        let other = lab.open();
+        other
+            .edit(|| {
+                let start = Instant::now();
+                assert!(lab.sync(&id, "busy").is_empty());
+                assert!(start.elapsed() < Duration::from_secs(2));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(lab.both(&id), layers("app", false, "", ""));
+        let gone = paths::short_id();
+        assert!(lab.sync(&gone, "ghost").is_empty());
+        assert_eq!(runtime::load(&gone), Run::default());
+        runtime::remove(&gone);
+    }
+
+    #[test]
+    fn title_sync_leaves_the_runtime_state_alone_when_the_registry_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        let db = lab.0.join("aca.db");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root writes to it all the same
+        if std::fs::OpenOptions::new().write(true).open(&db).is_err() {
+            assert!(lab.sync(&id, "no way").is_empty());
+            assert_eq!(runtime::load(&id), Run::default());
+        }
+        // SQLite's side files took on the mode of the registry
+        for f in std::fs::read_dir(&lab.0).unwrap() {
+            std::fs::set_permissions(f.unwrap().path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(lab.sync(&id, "no way"), ["session.titled no way"]);
+    }
+
+    #[test]
+    fn title_sync_fills_in_a_title_recorded_before_the_raw_one_was_kept_once() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        runtime::update(&id, |r| r.auto_title = "old title".into());
+        // The name shown doesn't change, so nothing is announced
+        assert!(lab.sync(&id, "old title").is_empty());
+        assert_eq!(lab.both(&id), layers("old title", false, "old title", "old title"));
+        let never = || -> paths::Res<Store> { panic!("filled in twice") };
+        assert!(sync_title(never, &id, SourceGen::Legacy, false, |_| Some("old title".into())).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn title_sync_ignores_blank_titles_and_stale_sources() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        let never = || -> paths::Res<Store> { panic!("the registry was opened") };
+        for blank in ["", " \t\n ", "\u{1b}\u{7}"] {
+            assert!(sync_title(never, &id, SourceGen::Legacy, false, |_| Some(blank.into())).unwrap().1.is_empty());
+        }
+        assert!(sync_title(never, &id, SourceGen::Gen(7), false, |_| Some("late".into())).is_none());
+        assert_eq!(lab.both(&id), layers("app", false, "", ""));
+    }
+
+    #[test]
+    fn title_sync_drops_a_title_that_changed_before_the_lock_was_taken() {
+        let mut lab = Lab::new();
+        let id = lab.add("app");
+        let asked = std::cell::Cell::new(0);
+        let pick = |_: &Run| {
+            asked.set(asked.get() + 1);
+            Some(format!("title {}", asked.get()))
+        };
+        assert!(sync_title(|| Ok(lab.open()), &id, SourceGen::Legacy, false, pick).unwrap().1.is_empty());
+        assert_eq!((asked.get(), lab.both(&id)), (2, layers("app", false, "", "")));
     }
 }

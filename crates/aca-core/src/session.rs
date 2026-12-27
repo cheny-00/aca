@@ -2108,14 +2108,49 @@ pub fn rename(store: &Store, key: &str, title: &str) -> Res<String> {
 
 /// Releases the rename lock: the title follows the agent's own again
 pub fn unlock(store: &Store, key: &str) -> Res<()> {
-    let s = store.get(key)?;
-    store.set_title(&s.id, &s.title, false)?;
-    let (_, r) = runtime::update(&s.id, |r| r.locked = false);
-    if !r.auto_title.is_empty() {
-        let kind = locate_live(&s.id).ok().flatten().map_or_else(backend::current_kind, |(k, _)| k);
-        backend::of(kind).rename(&s.id, &r.auto_title);
+    let id = store.get(key)?.id;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let released = loop {
+        let mut busy = false;
+        store.wait_at_most(deadline.saturating_duration_since(Instant::now()))?;
+        let tried = store.edit(|| unlock_once(store, &id, &mut busy));
+        if !busy || Instant::now() >= deadline {
+            break tried;
+        }
+        // Outside the transaction: whoever holds the run lock may be waiting for the registry
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    store.wait_at_most(Duration::from_secs(3))?;
+    if let Some(title) = released? {
+        let kind = locate_live(&id).ok().flatten().map_or_else(backend::current_kind, |(k, _)| k);
+        backend::of(kind).rename(&id, &title);
     }
     Ok(())
+}
+
+/// One try at [`unlock`], inside its transaction; `busy` = the runtime state is being changed right now, worth another try.
+/// Returns the name to give the backend, if it may have changed
+fn unlock_once(store: &Store, id: &str, busy: &mut bool) -> Res<Option<String>> {
+    let s = store.get(id)?;
+    let auto = runtime::try_load(id)?.auto_title;
+    let own = crate::store::naming::normalize_title(&auto);
+    let title = store.free_title(if own.is_empty() { &s.title } else { &own }, Some(id))?;
+    store.set_title(id, &title, false)?;
+    let written = runtime::try_update_nonblocking(id, |r| {
+        if r.auto_title != auto {
+            return Ok(false);
+        }
+        r.locked = false;
+        if !own.is_empty() {
+            r.auto_title.clone_from(&title);
+        }
+        Ok(true)
+    })?;
+    if !written.is_some_and(|(_, _, done)| done) {
+        *busy = true;
+        return Err(tr!("{id} 的运行状态正忙,请重试", "the runtime state of {id} is busy, try again"));
+    }
+    Ok((!own.is_empty() || title != s.title).then_some(title))
 }
 
 /// Moves it to another group (created if missing); `.` means the group picked from its directory (see [`BY_DIR`]).
@@ -2897,6 +2932,74 @@ pub fn seen(store: &Store, key: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn title_lab(titles: [&str; 2]) -> (std::path::PathBuf, Store, [String; 2]) {
+        let dir = std::env::temp_dir().join(format!("aca-unlock-{}", paths::short_id()));
+        let st = Store::open_at(&dir.join("aca.db")).unwrap();
+        let ids = titles.map(|title| {
+            let s = Session { id: paths::short_id(), title: title.into(), tool: "claude".into(), dir: "/work".into(), created: 1, ..Default::default() };
+            st.insert(&s).unwrap();
+            s.id
+        });
+        (dir, st, ids)
+    }
+
+    fn title_lab_done(dir: &Path, ids: &[String]) {
+        ids.iter().for_each(|id| runtime::remove(id));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_sync_unlocking_into_a_taken_name_numbers_it() {
+        let (dir, st, ids) = title_lab(["shared", "mine"]);
+        let [_, id] = &ids;
+        // The agent's title is on record already
+        rename(&st, id, "kept").unwrap();
+        runtime::update(id, |r| (r.auto_title, r.auto_title_raw) = ("shared".into(), "shared".into()));
+        unlock(&st, id).unwrap();
+        let (s, r) = (st.get(id).unwrap(), runtime::load(id));
+        assert_eq!((s.title.as_str(), s.title_locked, r.locked), ("shared (2)", false, false));
+        assert_eq!((r.auto_title.as_str(), r.auto_title_raw.as_str()), ("shared (2)", "shared"));
+
+        // It never had one: the name it has is what it goes by, and two that ended up the same are told apart
+        runtime::update(id, |r| *r = runtime::Run { locked: true, ..Default::default() });
+        st.set_title(id, "shared", true).unwrap();
+        unlock(&st, id).unwrap();
+        let (s, r) = (st.get(id).unwrap(), runtime::load(id));
+        assert_eq!((s.title.as_str(), s.title_locked, r.locked, r.auto_title.as_str()), ("shared (2)", false, false, ""));
+        title_lab_done(&dir, &ids);
+    }
+
+    #[test]
+    fn title_sync_unlocking_waits_outside_the_registry_and_changes_nothing_when_it_gives_up() {
+        let (dir, st, ids) = title_lab(["other", "app"]);
+        let [other, id] = &ids;
+        rename(&st, id, "mine").unwrap();
+        let (held, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                runtime::update(id, |_| {
+                    held.wait();
+                    release.wait();
+                })
+            });
+            held.wait();
+            let start = Instant::now();
+            let trying = sc.spawn(|| unlock(&Store::open_at(&dir.join("aca.db")).unwrap(), id));
+            std::thread::sleep(Duration::from_millis(200));
+            let wrote = st.set_order(other, 7);
+            let wrote_in = start.elapsed();
+            let gave_up = trying.join().unwrap();
+            let took = start.elapsed();
+            release.wait();
+            assert!(wrote.is_ok() && wrote_in < Duration::from_millis(900), "{wrote:?} after {wrote_in:?}");
+            assert!(gave_up.is_err() && took < Duration::from_secs(5), "{gave_up:?} after {took:?}");
+        });
+        assert_eq!((st.get(id).unwrap().title_locked, runtime::load(id).locked), (true, true));
+        unlock(&st, id).unwrap();
+        assert_eq!((st.get(id).unwrap().title_locked, runtime::load(id).locked), (false, false));
+        title_lab_done(&dir, &ids);
+    }
 
     #[test]
     fn tern_focus_verification_checks_front_instance_block_and_ownership() {

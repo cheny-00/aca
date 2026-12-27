@@ -1078,6 +1078,20 @@ impl Store {
         if n == 1 { Ok(()) } else { Err(tr!("没有会话 {id}", "no session {id}")) }
     }
 
+    /// Records the title the agent gave itself; fails when a person has named the session meanwhile.
+    pub(crate) fn follow_title(&self, id: &str, title: &str) -> Res<()> {
+        let n = self
+            .conn
+            .execute("update sessions set title = ?2 where id = ?1 and title_locked = 0", params![id, title])
+            .map_err(e)?;
+        if n == 1 { Ok(()) } else { Err(tr!("没有会话 {id}", "no session {id}")) }
+    }
+
+    /// How long this connection waits for another writer (3 seconds unless changed)
+    pub(crate) fn wait_at_most(&self, wait: std::time::Duration) -> Res<()> {
+        self.conn.busy_timeout(wait).map_err(e)
+    }
+
     pub(crate) fn attach_import(&self, previous: &Session, s: &Session) -> Res<()> {
         let tx = self.conn.unchecked_transaction().map_err(e)?;
         if &self.get(&s.id)? != previous {
