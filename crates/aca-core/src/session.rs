@@ -207,6 +207,21 @@ pub struct New {
 }
 
 pub(crate) fn fresh_id(store: &Store) -> String {
+    let titles = store.all_effective_titles().unwrap_or_default();
+    let mut fallback = None;
+    for _ in 0..64 {
+        let id = paths::short_id();
+        if store.raw_session_exists(&id).unwrap_or(false) {
+            continue;
+        }
+        if !titles.iter().any(|t| id.starts_with(t.as_str())) {
+            return id;
+        }
+        fallback = Some(id);
+    }
+    if let Some(id) = fallback {
+        return id;
+    }
     loop {
         let id = paths::short_id();
         match store.raw_session_exists(&id) {
@@ -2069,20 +2084,24 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
 /// Rename: the registry, the tmux session name and the window name change together; it no longer follows the agent's own
 /// title
 pub fn rename(store: &Store, key: &str, title: &str) -> Res<String> {
-    let title = title.trim();
-    if title.is_empty() {
+    let norm = crate::store::naming::normalize_title(title);
+    if norm.is_empty() {
         return Err(t!("名称不能为空", "the name can't be empty").into());
     }
-    let s = store.get(key)?;
-    store.set_title(&s.id, title, true)?;
+    let (s, title) = store.edit(|| {
+        let s = store.get(key)?;
+        let title = store.check_title(&norm, Some(&s.id), true).map_err(crate::store::naming::TitleError::into_string)?;
+        store.set_title(&s.id, &title, true)?;
+        Ok((s, title))
+    })?;
     runtime::update(&s.id, |r| {
         r.locked = true;
         if r.agy.is_some() {
-            r.named = title.to_string();
+            r.named = title.clone();
         }
     });
     let kind = locate_live(&s.id).ok().flatten().map_or_else(backend::current_kind, |(k, _)| k);
-    let name = backend::of(kind).rename(&s.id, title).unwrap_or_default();
+    let name = backend::of(kind).rename(&s.id, &title).unwrap_or_default();
     event::emit("session.renamed", &s.id, json!({ "title": title, "tmux": name }));
     Ok(name)
 }
