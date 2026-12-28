@@ -79,6 +79,10 @@ pub struct Msg {
     /// The router prefixed this message with the user's words for this recipient.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quoted: bool,
+    /// Sender's group snapshot at enqueue time, kept only for `notice` and final `task.done`
+    /// (both pass `can_deliver_notice` before enqueue) so ordinary messages never expose private group names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_group: Option<String>,
     /// Never retarget pending mail after a Codex thread change.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub target_thread: String,
@@ -321,15 +325,47 @@ pub fn list_for(store: &Store, target: &Session) -> Res<Vec<(Msg, Stage)>> {
     Ok(items)
 }
 
+fn is_notice_like(m: &Msg) -> bool {
+    m.kind == "notice" || m.what == "task.done"
+}
+
+fn source_gone(store: &Store, target: &Session, m: &Msg) -> bool {
+    is_notice_like(m) && m.from != "you" && m.from != target.id && matches!(store.raw_get_exact(&m.from), Ok(None))
+}
+
+fn snapshot_group_exists(store: &Store, snap: &str) -> Res<bool> {
+    if snap.is_empty() {
+        return Ok(true);
+    }
+    let norm = crate::acl::normalize_group(snap);
+    if norm.is_empty() {
+        return Ok(false);
+    }
+    Ok(store.raw_groups()?.iter().any(|g| crate::acl::normalize_group(&g.path).eq_ignore_ascii_case(&norm)))
+}
+
+fn gone_notice_deliverable(store: &Store, policy: &crate::acl::GroupPolicy, target: &Session, m: &Msg) -> bool {
+    if !source_gone(store, target, m) {
+        return false;
+    }
+    let Some(snap) = m.from_group.as_deref() else {
+        return false;
+    };
+    snapshot_group_exists(store, snap).unwrap_or(false) && policy.can_deliver_notice(&target.group, snap)
+}
+
 fn is_deliverable(store: &Store, policy: &crate::acl::GroupPolicy, target: &Session, m: &Msg) -> bool {
     if m.from == "you" || m.from == target.id {
         return true;
     }
-    let src = store.raw_get_exact(&m.from).ok().flatten();
-    if m.kind == "notice" || m.what == "task.done" {
-        return src.is_some_and(|s| policy.can_deliver_notice(&target.group, &s.group));
+    if is_notice_like(m) {
+        return match store.raw_get_exact(&m.from) {
+            Ok(Some(s)) => policy.can_deliver_notice(&target.group, &s.group),
+            Ok(None) => gone_notice_deliverable(store, policy, target, m),
+            Err(_) => false,
+        };
     }
-    match src {
+    match store.raw_get_exact(&m.from).ok().flatten() {
         Some(s) => policy.can_deliver_message(Some(&s.group), &target.group),
         None => policy.effective_visibility(&target.group) == crate::acl::Visibility::Share,
     }
@@ -832,6 +868,7 @@ fn notices(store: &Store, s: &Session, r: &Run, ev: &str, short: &str, cfg: &Con
         what: what.into(),
         wake: true,
         text,
+        from_group: Some(s.group.clone()),
         ..Default::default()
     };
     let mut out = vec![];
@@ -1457,7 +1494,8 @@ pub(crate) fn send_message(store: &Store, cfg: &Config, me: Option<Session>, to_
     }
     bind_target(cfg, &to, &mut msg)?;
     let what = if !msg.what.is_empty() && crate::task::is_router(store, &to) { msg.what } else { String::new() };
-    let m = post(Msg { from, who, to: to.id.clone(), kind: "msg".into(), wake: true, what, ..msg })?;
+    let from_group = (what == "task.done").then(|| me.as_ref().map(|m| m.group.clone())).flatten();
+    let m = post(Msg { from, who, to: to.id.clone(), kind: "msg".into(), wake: true, what, from_group, ..msg })?;
     if m.wake && at > paths::now() {
         later_at(&to.id, at);
         return Ok((m, Sent::Scheduled(at)));
@@ -1841,6 +1879,7 @@ mod tests {
             at: 0,
             via: String::new(),
             quoted: false,
+            from_group: None,
             target_thread: String::new(),
             target_launch: String::new(),
         }
@@ -2245,5 +2284,352 @@ mod tests {
         assert!(is_deliverable(&store, &policy, &b1, &self_sched));
         assert!(is_deliverable(&store, &policy, &b1, &intra));
         assert!(is_deliverable(&store, &policy, &a1, &one_way));
+    }
+
+    fn notice_pair(from: &str, to: &str, from_group: Option<&str>) -> [Msg; 2] {
+        let snap = from_group.map(str::to_string);
+        [
+            Msg { from: from.into(), to: to.into(), kind: "notice".into(), what: "turn.done".into(), wake: true, from_group: snap.clone(), ..Msg::default() },
+            Msg { from: from.into(), to: to.into(), kind: "msg".into(), what: "task.done".into(), wake: true, from_group: snap, ..Msg::default() },
+        ]
+    }
+
+    fn run_isolated_inbox_test(name: &str, env_flag: &str, body: impl FnOnce()) {
+        if std::env::var_os(env_flag).is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-inbox-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(env_flag, "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        body();
+    }
+
+    #[test]
+    fn gone_source_rule_allows_same_group_for_notice_and_task_done() {
+        let store = Store::memory();
+        store.group_create("alpha", "").unwrap();
+        let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+        let worker = Session { id: "w1".into(), group: "alpha".into(), parent: "p1".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&parent).unwrap();
+        store.insert(&worker).unwrap();
+        store.remove("w1").unwrap();
+
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("w1", "p1", Some("alpha")) {
+            assert!(is_deliverable(&store, &policy, &parent, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_allows_ungrouped_snapshot_for_notice_and_task_done() {
+        let store = Store::memory();
+        let parent = Session { id: "p1".into(), group: "".into(), tool: "shell".into(), ..Session::default() };
+        let worker = Session { id: "w1".into(), group: "".into(), parent: "p1".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&parent).unwrap();
+        store.insert(&worker).unwrap();
+        store.remove("w1").unwrap();
+
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("w1", "p1", Some("")) {
+            assert!(is_deliverable(&store, &policy, &parent, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_allows_case_only_group_rename_for_notice_and_task_done() {
+        let store = Store::memory();
+        store.group_create("Work", "").unwrap();
+        store.group_create("Secret", "").unwrap();
+        store.group_set_visibility("Secret", crate::acl::Visibility::Private).unwrap();
+
+        let pub_parent = Session { id: "p1".into(), group: "Work".into(), tool: "shell".into(), ..Session::default() };
+        let pub_worker = Session { id: "w1".into(), group: "Work".into(), parent: "p1".into(), tool: "shell".into(), ..Session::default() };
+        let priv_parent = Session { id: "p2".into(), group: "Secret".into(), tool: "shell".into(), ..Session::default() };
+        let priv_worker = Session { id: "w2".into(), group: "Secret".into(), parent: "p2".into(), tool: "shell".into(), ..Session::default() };
+        for s in [&pub_parent, &pub_worker, &priv_parent, &priv_worker] {
+            store.insert(s).unwrap();
+        }
+        store.remove("w1").unwrap();
+        store.remove("w2").unwrap();
+        store.group_rename("Work", "work").unwrap();
+        store.group_rename("Secret", "secret").unwrap();
+
+        let pub_parent = store.get("p1").unwrap();
+        let priv_parent = store.get("p2").unwrap();
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("w1", "p1", Some("Work")) {
+            assert!(is_deliverable(&store, &policy, &pub_parent, &m), "{m:?}");
+        }
+        for m in notice_pair("w2", "p2", Some("Secret")) {
+            assert!(is_deliverable(&store, &policy, &priv_parent, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_allows_recipient_inside_private_snapshot_group() {
+        let store = Store::memory();
+        store.group_create("vault", "").unwrap();
+        store.group_create("vault/sub", "").unwrap();
+        store.group_create("pub", "").unwrap();
+        store.group_set_visibility("vault", crate::acl::Visibility::Private).unwrap();
+
+        let in_vault = Session { id: "v1".into(), group: "vault".into(), tool: "shell".into(), ..Session::default() };
+        let in_sub = Session { id: "v2".into(), group: "vault/sub".into(), tool: "shell".into(), ..Session::default() };
+        let outsider = Session { id: "o1".into(), group: "pub".into(), tool: "shell".into(), ..Session::default() };
+        for s in [&in_vault, &in_sub, &outsider] {
+            store.insert(s).unwrap();
+        }
+
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("gone-w", "v1", Some("vault")) {
+            assert!(is_deliverable(&store, &policy, &in_vault, &m), "{m:?}");
+        }
+        for m in notice_pair("gone-w", "v2", Some("vault")) {
+            assert!(is_deliverable(&store, &policy, &in_sub, &m), "{m:?}");
+        }
+        for m in notice_pair("gone-w", "o1", Some("vault")) {
+            assert!(!is_deliverable(&store, &policy, &outsider, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_rejects_legacy_without_snapshot() {
+        let store = Store::memory();
+        store.group_create("alpha", "").unwrap();
+        let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&parent).unwrap();
+
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("gone-legacy", "p1", None) {
+            assert!(!is_deliverable(&store, &policy, &parent, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_rejects_when_snapshot_group_turns_private_or_recipient_leaves() {
+        let store = Store::memory();
+        store.group_create("alpha", "").unwrap();
+        store.group_create("beta", "").unwrap();
+        store.group_create("vault", "").unwrap();
+        store.group_set_visibility("vault", crate::acl::Visibility::Private).unwrap();
+
+        let outsider = Session { id: "o1".into(), group: "beta".into(), tool: "shell".into(), ..Session::default() };
+        let moved_parent = Session { id: "p1".into(), group: "vault".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&outsider).unwrap();
+        store.insert(&moved_parent).unwrap();
+
+        // Snapshot group later turns private while recipient is outside.
+        store.group_set_visibility("alpha", crate::acl::Visibility::Private).unwrap();
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("gone-a", "o1", Some("alpha")) {
+            assert!(!is_deliverable(&store, &policy, &outsider, &m), "{m:?}");
+        }
+
+        // Recipient leaves the private snapshot group after enqueue.
+        store.set_group("p1", "beta").unwrap();
+        let moved_parent = store.get("p1").unwrap();
+        for m in notice_pair("gone-v", "p1", Some("vault")) {
+            assert!(!is_deliverable(&store, &policy, &moved_parent, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_rejects_when_group_renamed_or_deleted() {
+        let store = Store::memory();
+        store.group_create("vault", "").unwrap();
+        store.group_set_visibility("vault", crate::acl::Visibility::Private).unwrap();
+        store.group_create("temp", "").unwrap();
+
+        let p_vault = Session { id: "pv".into(), group: "vault".into(), tool: "shell".into(), ..Session::default() };
+        let p_temp = Session { id: "pt".into(), group: "".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&p_vault).unwrap();
+        store.insert(&p_temp).unwrap();
+
+        // Private group renamed to a different name.
+        store.group_rename("vault", "vault-new").unwrap();
+        let p_vault = store.get("pv").unwrap();
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("gone-v", "pv", Some("vault")) {
+            assert!(!is_deliverable(&store, &policy, &p_vault, &m), "{m:?}");
+        }
+
+        // Group removed completely.
+        store.group_remove("temp").unwrap();
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("gone-t", "pt", Some("temp")) {
+            assert!(!is_deliverable(&store, &policy, &p_temp, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_prefers_live_source_group_over_snapshot() {
+        let store = Store::memory();
+        store.group_create("pub", "").unwrap();
+        store.group_create("vault", "").unwrap();
+        store.group_set_visibility("vault", crate::acl::Visibility::Private).unwrap();
+
+        let parent = Session { id: "p1".into(), group: "pub".into(), tool: "shell".into(), ..Session::default() };
+        let worker = Session { id: "w1".into(), group: "vault".into(), parent: "p1".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&parent).unwrap();
+        store.insert(&worker).unwrap();
+
+        // Worker is still registered in private `vault`, so stale `pub` snapshot must not override live group.
+        let policy = store.visibility_policy().unwrap();
+        for m in notice_pair("w1", "p1", Some("pub")) {
+            assert!(!is_deliverable(&store, &policy, &parent, &m), "{m:?}");
+        }
+
+        // Scoped non-owner viewer must still resolve existing groups via raw_groups.
+        store.remove("w1").unwrap();
+        let scoped = store.scoped_to_session("p1").unwrap();
+        for m in notice_pair("w1", "p1", Some("pub")) {
+            assert!(is_deliverable(&scoped, &policy, &parent, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn gone_source_rule_serde_and_enqueue_snapshot_scope() {
+        // Serde: legacy line without from_group, None omitted, Some("") and Some("proj") round-trip.
+        let legacy = r#"{"id":"m1","from":"w1","kind":"notice","what":"turn.done","wake":true,"text":"ok"}"#;
+        let parsed: Msg = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.from_group, None);
+        assert!(serde_json::to_value(&parsed).unwrap().get("from_group").is_none());
+
+        for snap in ["", "proj"] {
+            let mut with_snap = parsed.clone();
+            with_snap.from_group = Some(snap.into());
+            let v = serde_json::to_value(&with_snap).unwrap();
+            assert_eq!(v["from_group"], snap);
+            assert_eq!(serde_json::from_value::<Msg>(v).unwrap(), with_snap);
+        }
+
+        // notices(): both watched ticket notice and parent notice record Some(worker.group).
+        let mem = Store::memory();
+        mem.group_create("proj", "").unwrap();
+        let parent = Session { id: "p1".into(), group: "proj".into(), tool: "shell".into(), ..Session::default() };
+        let desk = Session { id: "d1".into(), group: "proj".into(), tool: "shell".into(), ..Session::default() };
+        let worker = Session { id: "w1".into(), group: "proj".into(), parent: "p1".into(), tool: "shell".into(), ..Session::default() };
+        for s in [&parent, &desk, &worker] {
+            mem.insert(s).unwrap();
+        }
+        let t = mem
+            .task_add(&crate::store::Task { group: "proj".into(), given_by: "d1".into(), session: "w1".into(), ..Default::default() })
+            .unwrap();
+        mem.with_watch(t.n, Some(true), || Ok(())).unwrap();
+        let run = Run { notify: "done".into(), last: "all good".into(), ..Run::default() };
+        let out = notices(&mem, &worker, &run, "turn.done", "done", &Config::default());
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out.iter().all(|m| m.from_group.as_deref() == Some("proj")), "{out:?}");
+
+        // send_message(): only final what == "task.done" with a sender session records from_group.
+        run_isolated_inbox_test("inbox::tests::gone_source_rule_serde_and_enqueue_snapshot_scope", "ACA_TEST_RULE_SCOPE", || {
+            let store = Store::open().unwrap();
+            store.group_create("pub", "").unwrap();
+            store.group_create("vault", "").unwrap();
+            store.group_set_visibility("vault", crate::acl::Visibility::Private).unwrap();
+
+            let router = Session { id: "r1".into(), group: "pub".into(), tool: "shell".into(), ..Session::default() };
+            let peer = Session { id: "p2".into(), group: "pub".into(), tool: "shell".into(), ..Session::default() };
+            let pub_worker = Session { id: "w1".into(), group: "pub".into(), tool: "shell".into(), ..Session::default() };
+            let priv_worker = Session { id: "w2".into(), group: "vault".into(), tool: "shell".into(), ..Session::default() };
+            for s in [&router, &peer, &pub_worker, &priv_worker] {
+                store.insert(s).unwrap();
+            }
+            store.group_set_router("pub", "r1").unwrap();
+            let cfg = Config::default();
+
+            // Final task.done from session -> router gets snapshot.
+            let (m_done, _) = send_message(
+                &store,
+                &cfg,
+                Some(pub_worker.clone()),
+                "r1",
+                Msg { text: "done".into(), what: "task.done".into(), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(m_done.what, "task.done");
+            assert_eq!(m_done.from_group.as_deref(), Some("pub"));
+
+            // task.done sent to a non-router degrades what to "" -> must NOT record snapshot.
+            let (m_non_router, _) = send_message(
+                &store,
+                &cfg,
+                Some(pub_worker.clone()),
+                "p2",
+                Msg { text: "done".into(), what: "task.done".into(), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(m_non_router.what, "");
+            assert_eq!(m_non_router.from_group, None);
+
+            // Owner task.done (me = None) -> from_group stays None.
+            let (m_owner_done, _) = send_message(
+                &store,
+                &cfg,
+                None,
+                "r1",
+                Msg { text: "owner done".into(), what: "task.done".into(), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(m_owner_done.from, "you");
+            assert_eq!(m_owner_done.what, "task.done");
+            assert_eq!(m_owner_done.from_group, None);
+
+            // Ordinary msg from private -> public and non-task.done what -> must NOT record snapshot.
+            let (m_priv_msg, _) = send_message(
+                &store,
+                &cfg,
+                Some(priv_worker),
+                "p2",
+                Msg { text: "hello".into(), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(m_priv_msg.from_group, None);
+
+            let (m_task_other, _) = send_message(
+                &store,
+                &cfg,
+                Some(pub_worker),
+                "r1",
+                Msg { text: "new task".into(), what: "task".into(), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(m_task_other.from_group, None);
+        });
+    }
+
+    #[test]
+    fn gone_source_rule_denies_when_store_lookup_errors() {
+        run_isolated_inbox_test("inbox::tests::gone_source_rule_denies_when_store_lookup_errors", "ACA_TEST_RULE_DB_ERR", || {
+            let store = Store::open().unwrap();
+            store.group_create("alpha", "").unwrap();
+            let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+            store.insert(&parent).unwrap();
+            let policy = store.visibility_policy().unwrap();
+
+            // Break the sessions table so raw_get_exact returns Err rather than Ok(None).
+            let raw = rusqlite::Connection::open(paths::db()).unwrap();
+            raw.execute("drop table sessions", []).unwrap();
+            assert!(store.raw_get_exact("w1").is_err());
+
+            for m in notice_pair("w1", "p1", Some("alpha")) {
+                assert!(!is_deliverable(&store, &policy, &parent, &m), "{m:?}");
+            }
+        });
     }
 }
