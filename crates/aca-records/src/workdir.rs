@@ -74,16 +74,11 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
-/// How Claude turns a project directory into a folder name under projects: everything not alphanumeric becomes -
-fn project_key(dir: &str) -> String {
-    dir.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
-}
-
 static SID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""sessionId":"([^"]+)""#).unwrap());
 
 /// Claude's conversation record: first the current session id from sessions/<pid>.json (it changes after /clear, resume), else
 /// the registered one
-fn claude_log(conf: &Path, pid: u32, id: &str) -> Option<PathBuf> {
+fn claude_log(conf: &Path, pid: u32, id: &str, dir: &str) -> Option<PathBuf> {
     let reg = std::fs::read_to_string(conf.join("sessions").join(format!("{pid}.json"))).unwrap_or_default();
     let sid = SID.captures(&reg).map(|c| c[1].to_string()).filter(|_| pid > 0).unwrap_or_else(|| id.to_string());
     if sid.is_empty() || sid.contains('/') {
@@ -93,9 +88,21 @@ fn claude_log(conf: &Path, pid: u32, id: &str) -> Option<PathBuf> {
     let projects = conf.join("projects");
     // Usually in the folder for the start directory; when the name is too long Claude truncates it and adds a hash, so search
     // them one by one
-    let start = CWD.captures(&reg).map(|c| unescape(&c[1]));
-    if let Some(p) = start.map(|d| projects.join(project_key(&d)).join(&file)).filter(|p| p.is_file()) {
+    let start = CWD.captures(&reg).map(|c| unescape(&c[1])).filter(|_| pid > 0);
+    if let Some(p) = start.map(|d| projects.join(aca_core::agent::claude_project_key(&d)).join(&file)).filter(|p| p.is_file()) {
         return Some(p);
+    }
+    if !dir.is_empty() {
+        let p = projects.join(aca_core::agent::claude_project_key(dir)).join(&file);
+        if p.is_file() {
+            return Some(p);
+        }
+        if let Ok(canon) = std::fs::canonicalize(dir) {
+            let p = projects.join(aca_core::agent::claude_project_key(&canon.to_string_lossy())).join(&file);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
     }
     std::fs::read_dir(&projects).ok()?.flatten().map(|d| d.path().join(&file)).find(|p| p.is_file())
 }
@@ -129,7 +136,7 @@ pub fn codex_log(conf: &Path, id: &str) -> Option<PathBuf> {
 pub fn log_of(w: &Where, conf: &str) -> Option<PathBuf> {
     let dir = |d: &str| if conf.is_empty() { home().join(d) } else { PathBuf::from(conf) };
     match w.agent {
-        Agent::Claude => claude_log(&dir(".claude"), w.pid, &w.id),
+        Agent::Claude => claude_log(&dir(".claude"), w.pid, &w.id, &w.dir),
         Agent::Codex => codex_log(&dir(".codex"), &w.id),
         _ => None,
     }
@@ -171,7 +178,7 @@ fn proc_cwd(pid: u32) -> Option<String> {
 pub fn find_in(w: &Where, conf: Option<&str>) -> Found {
     let registered = || Found { dir: w.dir.clone(), how: "" };
     let log = match w.agent {
-        Agent::Claude => claude_log(&conf.map_or_else(|| home().join(".claude"), PathBuf::from), w.pid, &w.id),
+        Agent::Claude => claude_log(&conf.map_or_else(|| home().join(".claude"), PathBuf::from), w.pid, &w.id, &w.dir),
         Agent::Codex => codex_log(&conf.map_or_else(|| home().join(".codex"), PathBuf::from), &w.id),
         _ => None,
     };
@@ -271,7 +278,7 @@ mod tests {
         // sessions/<pid>.json: the current session id and start directory
         std::fs::create_dir_all(conf.join("sessions")).unwrap();
         std::fs::write(conf.join("sessions/42.json"), format!(r#"{{"pid":42,"sessionId":"s-new","cwd":"{top_s}"}}"#)).unwrap();
-        let proj = conf.join("projects").join(project_key(top_s));
+        let proj = conf.join("projects").join(aca_core::agent::claude_project_key(top_s));
         std::fs::create_dir_all(&proj).unwrap();
         let line = |cwd: &Path| format!("{{\"type\":\"user\",\"cwd\":\"{}\"}}\n", cwd.display());
         let w = Where { dir: top_s.into(), pid: 42, agent: Agent::Claude, id: "s-old".into() };
@@ -315,6 +322,25 @@ mod tests {
 "#;
         std::fs::write(&log, text).unwrap();
         assert_eq!(read_log(&log, Agent::Codex), (Some("/ws".into()), Some("/ws/app/src/a.rs".into())));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moved_dir_workdir_log_of_stopped_dual_files_picks_new_dir() {
+        let root = scratch("moved-dual");
+        let conf = root.join("conf");
+        let old_dir = root.join("aaa-old");
+        let new_dir = root.join("zzz-new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_proj = conf.join("projects").join(aca_core::agent::claude_project_key(old_dir.to_str().unwrap()));
+        let new_proj = conf.join("projects").join(aca_core::agent::claude_project_key(new_dir.to_str().unwrap()));
+        std::fs::create_dir_all(&old_proj).unwrap();
+        std::fs::create_dir_all(&new_proj).unwrap();
+        std::fs::write(old_proj.join("c-1.jsonl"), "{\"type\":\"user\",\"cwd\":\"old\"}\n").unwrap();
+        std::fs::write(new_proj.join("c-1.jsonl"), "{\"type\":\"user\",\"cwd\":\"new\"}\n").unwrap();
+        let w = Where { dir: new_dir.to_string_lossy().into_owned(), pid: 0, agent: Agent::Claude, id: "c-1".into() };
+        assert_eq!(log_of(&w, conf.to_str().unwrap()), Some(new_proj.join("c-1.jsonl")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

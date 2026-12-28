@@ -444,9 +444,14 @@ fn said_in(content: &Value) -> String {
     }
 }
 
-/// Claude turns the project directory into a folder name under projects: every non-alphanumeric character becomes -
-fn project_key(dir: &str) -> String {
-    dir.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+/// Claude turns the project directory into a folder name under projects: every non-alphanumeric UTF-16 code unit becomes -
+pub fn project_key(dir: &str) -> String {
+    dir.encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() => b as char,
+            _ => '-',
+        })
+        .collect()
 }
 
 /// On the command line: the "which conversation to resume" arguments, plus the hooks, mod and aca plugin directories aca

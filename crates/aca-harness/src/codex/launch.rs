@@ -93,8 +93,12 @@ pub fn launch_argv(plan: &LaunchPlan<'_>) -> Vec<String> {
     let mut argv = plan.base.to_vec();
     match plan.mode {
         StartMode::Fresh => {}
-        StartMode::Resume(conv) => argv.extend(["resume".to_string(), conv.to_string()]),
-        StartMode::Fork(from) => argv.extend(["fork".to_string(), from.to_string()]),
+        StartMode::Resume(conv) => {
+            argv.extend(["resume".to_string(), conv.to_string(), "-c".to_string(), r#"tui.resume_cwd="current""#.to_string()]);
+        }
+        StartMode::Fork(from) => {
+            argv.extend(["fork".to_string(), from.to_string(), "-c".to_string(), r#"tui.resume_cwd="current""#.to_string()]);
+        }
     }
     // Inside a sandbox: only its own arguments, none of what follows is there
     if plan.bare {
@@ -182,7 +186,7 @@ mod tests {
             plugins: &plugins,
             extra_args: &extra,
         });
-        assert_eq!(argv[..3], ["codex", "resume", "th-1"]);
+        assert_eq!(argv[..5], ["codex", "resume", "th-1", "-c", r#"tui.resume_cwd="current""#]);
         assert_eq!(argv.iter().filter(|a| a.starts_with("hooks.")).count(), HOOK_EVENTS.len());
         let start_flag = argv.iter().find(|a| a.starts_with("hooks.SessionStart=")).unwrap();
         let (_, val) = start_flag.split_once('=').unwrap();
@@ -210,6 +214,6 @@ mod tests {
             plugins: &plugins,
             extra_args: &extra,
         });
-        assert_eq!(bare, ["codex", "fork", "th-2", "--search"]);
+        assert_eq!(bare, ["codex", "fork", "th-2", "-c", r#"tui.resume_cwd="current""#, "--search"]);
     }
 }

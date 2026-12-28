@@ -530,6 +530,9 @@ pub struct Run {
     /// directories; billing uses this to assign them back to the original one
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<Move>,
+    /// Previous registered directories kept so moved conversations remain attributable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_dirs: Vec<String>,
     /// What the agent last reported about itself over the program status protocol, relayed by `aca pty` ([`crate::relay`]); None =
     /// nothing ever reported
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -722,6 +725,12 @@ impl Run {
             self.convs.push(conv.to_string());
         }
         self.conv = conv.to_string();
+    }
+
+    pub fn note_former_dir(&mut self, dir: &str) {
+        if !dir.is_empty() && !self.former_dirs.iter().any(|d| d == dir) {
+            self.former_dirs.push(dir.to_string());
+        }
     }
 
     /// Whether this runtime state has been migrated to sequence-based read/unread tracking.

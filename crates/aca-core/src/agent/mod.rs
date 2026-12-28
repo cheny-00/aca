@@ -31,6 +31,7 @@ pub use agy::Limits as AgyLimits;
 pub(crate) use agy::configure_router as configure_agy_router;
 pub use agy::transcript_of as agy_transcript;
 mod claude;
+pub use claude::project_key as claude_project_key;
 pub(crate) use claude::{BELL_SUMMARY, configure_router, paste_text};
 pub mod claude_mod;
 mod codex;
