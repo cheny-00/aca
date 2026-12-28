@@ -844,8 +844,8 @@ impl ParentFacts {
     }
 }
 
-pub fn parent_facts() -> ParentFacts {
-    let sessions = Store::open_scoped().and_then(|s| s.sessions(true)).unwrap_or_default();
+pub fn parent_facts_from(store: &Store) -> ParentFacts {
+    let sessions = store.sessions(true).unwrap_or_default();
     let mut parents = HashMap::with_capacity(sessions.len());
     let mut notifies = HashMap::with_capacity(sessions.len());
     for s in sessions {
@@ -854,6 +854,10 @@ pub fn parent_facts() -> ParentFacts {
         notifies.insert(s.id, notify);
     }
     ParentFacts { parents, notifies }
+}
+
+pub fn parent_facts() -> ParentFacts {
+    Store::open_scoped().map(|s| parent_facts_from(&s)).unwrap_or_default()
 }
 
 /// group's siblings (those under the same parent, itself included), in list order; None = no such group.

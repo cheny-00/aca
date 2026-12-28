@@ -692,18 +692,8 @@ fn many(jobs: &[Job]) -> Outcome {
         });
         return history_result(HistoryMode::Manual, results);
     }
-    // Plugin switches share the registry and plugins.toml, so write them in order.
-    if jobs.iter().any(|j| {
-        matches!(
-            j,
-            Job::Move { .. }
-                | Job::Parent { .. }
-                | Job::Plugins(_)
-                | Job::PutBack { .. }
-                | Job::DropHistory { .. }
-                | Job::SessionMcpOff { .. }
-        )
-    }) {
+    // Jobs that share the registry or plugins.toml must run sequentially in order.
+    if runs_sequentially(jobs) {
         return Outcome::Many(jobs.iter().map(run).collect());
     }
     Outcome::Many(std::thread::scope(|sc| {
@@ -986,6 +976,32 @@ fn group_lines(rows: &[GroupRow]) -> Vec<String> {
 
 fn notify_shown(n: &str) -> &str {
     if n.is_empty() { "default" } else { n }
+}
+
+pub(crate) fn runs_sequentially(jobs: &[Job]) -> bool {
+    jobs.iter().any(|j| {
+        matches!(
+            j,
+            Job::Move { .. }
+                | Job::Parent { .. }
+                | Job::Plugins(_)
+                | Job::PutBack { .. }
+                | Job::DropHistory { .. }
+                | Job::SessionMcpOff { .. }
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn run_parent_job_in(store: &Store, cfg: &aca_core::config::Config, job: &Job) -> Outcome {
+    match job {
+        Job::Parent { t, to, notify, from_parent, .. } => run_parent(store, cfg, t, to, notify.as_deref(), from_parent),
+        Job::Many(jobs) => {
+            assert!(runs_sequentially(jobs), "Job::Many(Parent) must run sequentially");
+            Outcome::Many(jobs.iter().map(|j| run_parent_job_in(store, cfg, j)).collect())
+        }
+        other => panic!("expected Job::Parent or Job::Many(Parent), got {other:?}"),
+    }
 }
 
 pub(crate) fn run_parent(
