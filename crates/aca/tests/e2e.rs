@@ -8788,11 +8788,11 @@ fn v03_h1_codex_parity() {
     }
     let resume = agent.resume("th1", &Run::default());
     let resumed = start(&tool, resume);
-    assert_eq!(resumed[..3], ["/bin/test codex", "resume", "th1"]);
-    assert_eq!(resumed[3..], fresh[1..]);
+    assert_eq!(resumed[..5], ["/bin/test codex", "resume", "th1", "-c", r#"tui.resume_cwd="current""#]);
+    assert_eq!(resumed[5..], fresh[1..]);
     tool.hook_trust = "bypass".into();
     let fork = start(&tool, How::Fork("th1".into()));
-    assert_eq!(fork[..3], ["/bin/test codex", "fork", "th1"]);
+    assert_eq!(fork[..5], ["/bin/test codex", "fork", "th1", "-c", r#"tui.resume_cwd="current""#]);
     assert_eq!(fork.iter().filter(|a| *a == "--dangerously-bypass-hook-trust").count(), 1);
     tool.bare = true;
     assert_eq!(start(&tool, How::Fresh), ["/bin/test codex", "--search", "-m", "new", "-c", "model_reasoning_effort=high"]);
