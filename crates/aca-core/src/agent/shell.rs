@@ -12,6 +12,10 @@ impl Agent for Shell {
         "shell"
     }
 
+    fn chdir_conv(&self) -> super::ChdirConv {
+        super::ChdirConv::None
+    }
+
     fn program(&self) -> String {
         std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())
     }

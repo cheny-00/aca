@@ -317,6 +317,10 @@ impl Agent for Codex {
         Some("~/.codex")
     }
 
+    fn chdir_conv(&self) -> super::ChdirConv {
+        super::ChdirConv::Global
+    }
+
     /// The conversation record `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`
     fn conv_files(&self, home: &Path, conv: &str) -> Vec<PathBuf> {
         if conv.is_empty() || conv.contains('/') {

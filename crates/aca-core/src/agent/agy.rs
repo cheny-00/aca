@@ -268,6 +268,10 @@ impl Agent for Agy {
         "agy"
     }
 
+    fn chdir_conv(&self) -> super::ChdirConv {
+        super::ChdirConv::Global
+    }
+
     fn argv(&self, tool: &Tool, s: &Session, how: &How, aca: &str) -> Res<Vec<String>> {
         let mut argv = super::base(tool, self.name());
         if let How::Resume(id) = how {
