@@ -278,8 +278,8 @@ impl App {
         self.reload_overlays();
         self.reload_settings();
         match out {
-            Outcome::Done(m) | Outcome::Failed(m) if !m.is_empty() => self.flash(&m),
-            Outcome::Done(_) | Outcome::Failed(_) => {}
+            Outcome::Done(m) | Outcome::Partly(m) | Outcome::Failed(m) if !m.is_empty() => self.flash(&m),
+            Outcome::Done(_) | Outcome::Partly(_) | Outcome::Failed(_) => {}
             Outcome::Historied { .. } | Outcome::GroupDeleted { .. } => unreachable!(),
             Outcome::Many(outs) => {
                 if let Job::Many(jobs) = job {
@@ -621,6 +621,14 @@ impl App {
                 }
                 msg.unwrap_or(m)
             }
+            Outcome::Partly(m) => {
+                if let Some(t) = u.target()
+                    && let Some(s) = fresh.iter().find(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile)
+                {
+                    self.selected = Some(s.name.clone());
+                }
+                m
+            }
             // Undo failed: put this step back, ^Z can be pressed again
             Outcome::Failed(m) => {
                 self.undo.push(u);
@@ -629,7 +637,7 @@ impl App {
             // Undone together: put back only if none succeeded; a partial undo is reported as it is
             Outcome::Many(outs) => {
                 let jobs = if let Job::Many(v) = job { v.as_slice() } else { &[] };
-                let ok = outs.iter().filter(|o| matches!(o, Outcome::Done(_))).count();
+                let ok = outs.iter().filter(|o| matches!(o, Outcome::Done(_) | Outcome::Partly(_))).count();
                 if ok == 0 {
                     self.undo.push(u);
                 }

@@ -801,6 +801,61 @@ pub fn group_hints() -> GroupHints {
     GroupHints { groups: groups.into_iter().map(|g| (g.path, paths::real(&g.default_path))).collect() }
 }
 
+/// Full-registry parent links and runtime notify rules used by `U` (reparent) and `^Z` undo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParentFacts {
+    /// Registered session id -> stored `parent` id (empty when standalone).
+    pub parents: HashMap<String, String>,
+    /// Registered session id -> raw stored `Run::notify` (empty = default, `"none"` = silent, or event set).
+    pub notifies: HashMap<String, String>,
+}
+
+impl ParentFacts {
+    /// All strict descendants of `roots` across the whole registry (including cross-group rows), cycle-safe.
+    pub fn descendants(&self, roots: &[String]) -> HashSet<String> {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (id, parent) in &self.parents {
+            if !parent.is_empty() {
+                children.entry(parent.as_str()).or_default().push(id.as_str());
+            }
+        }
+        let mut seen: HashSet<&str> = roots.iter().map(String::as_str).collect();
+        let mut queue: std::collections::VecDeque<&str> = roots.iter().map(String::as_str).collect();
+        let mut out = HashSet::new();
+        while let Some(cur) = queue.pop_front() {
+            if let Some(kids) = children.get(cur) {
+                for &kid in kids {
+                    if seen.insert(kid) {
+                        out.insert(kid.to_string());
+                        queue.push_back(kid);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn parent_of(&self, id: &str) -> &str {
+        self.parents.get(id).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn notify_of(&self, id: &str) -> &str {
+        self.notifies.get(id).map(String::as_str).unwrap_or("")
+    }
+}
+
+pub fn parent_facts() -> ParentFacts {
+    let sessions = Store::open_scoped().and_then(|s| s.sessions(true)).unwrap_or_default();
+    let mut parents = HashMap::with_capacity(sessions.len());
+    let mut notifies = HashMap::with_capacity(sessions.len());
+    for s in sessions {
+        let notify = aca_core::runtime::load(&s.id).notify;
+        parents.insert(s.id.clone(), s.parent);
+        notifies.insert(s.id, notify);
+    }
+    ParentFacts { parents, notifies }
+}
+
 /// group's siblings (those under the same parent, itself included), in list order; None = no such group.
 /// ⇧↑ ⇧↓ moving a group counts positions by this
 pub fn group_siblings(group: &str) -> Option<Vec<String>> {

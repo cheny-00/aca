@@ -792,6 +792,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         .with_book(crate::book::Book::open_scoped().map_err(anyhow::Error::msg)?)
         .with_marks(reads, spaces)
         .with_group_hints(crate::data::group_hints)
+        .with_parent_facts(crate::data::parent_facts)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
         .with_scratch(crate::config::scratch_dir, scratch_group)
@@ -1383,6 +1384,12 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 resume(&mut terminal, &mut app, &mut controls)?;
             }
+            if let Some(p) = app.pick_parent.take() {
+                suspend(&mut controls)?;
+                let got = ops::pick_parent(&p.rows, &p.what(), &p.current, p.standalone_current);
+                app.parent_picked(p, got);
+                resume(&mut terminal, &mut app, &mut controls)?;
+            }
             if let Some(r) = app.term_req.take() {
                 let dir = aca_records::workdir::find(&r.w).dir;
                 if std::path::Path::new(&dir).is_dir() {
@@ -1573,6 +1580,7 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         .with_book(crate::book::Book::copy_from(&store))
         .with_marks(Reads::open(Reads::default_path()).detached(), Spaces::open(Spaces::default_path()).detached())
         .with_group_hints(crate::data::group_hints)
+        .with_parent_facts(crate::data::parent_facts)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
         // Read only: a scratch directory with no group yet doesn't get one made here
@@ -1665,6 +1673,10 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
     if let Some(p) = &app.pick_group {
         let groups: Vec<&str> = p.rows.iter().map(|r| r.group.as_str()).collect();
         out.push_str(&format!("[挑分组 → {}]\n", groups.join(" ")));
+    }
+    if let Some(p) = &app.pick_parent {
+        let ids: Vec<&str> = std::iter::once("-").chain(p.rows.iter().map(|r| r.id.as_str())).collect();
+        out.push_str(&format!("[改挂上层 → {}]\n", ids.join(" ")));
     }
     // Print only, don't really create
     if let Some(r) = app.create {

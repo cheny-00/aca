@@ -141,6 +141,8 @@ pub(super) enum Ask {
     GroupHome { group: String, to: String, was: String },
     /// Tab on a new name in `m`'s list: the directory the new group `to` works in, before it's created and `pick` moved into it
     MoveHome { pick: Box<GroupPick>, to: String },
+    /// `→` in `U`'s list: edit the notify rule for `targets` while applying new parent `to` (empty input keeps current notify)
+    ParentNotify { targets: Vec<Target>, to: String },
     /// `n` / `e` on a group's tasks page: a ticket's title — a new one in `group`, or ticket `n`'s rewritten; after Enter, go
     /// on to what counts as done
     TaskTitle { n: Option<i64>, group: String },
@@ -195,6 +197,26 @@ impl GroupPick {
     /// The top of fzf says what's being moved
     pub fn what(&self) -> String {
         ops::named(&self.t.title, 1 + self.more.len())
+    }
+}
+
+/// What `U` needs to pick a new parent session in fzf
+pub struct ParentPick {
+    pub targets: Vec<Target>,
+    /// Current parent label shown in fzf header
+    pub current: String,
+    /// True when all targets are currently standalone (no parent)
+    pub standalone_current: bool,
+    /// Candidate main-list registered sessions (excluding targets and all their descendants)
+    pub rows: Vec<ops::ParentRow>,
+}
+
+impl ParentPick {
+    pub fn what(&self) -> String {
+        match self.targets.first() {
+            Some(t) => ops::named(&t.title, self.targets.len()),
+            None => String::new(),
+        }
     }
 }
 
@@ -537,6 +559,125 @@ impl App {
         let Some(t) = self.deck_target(t!("移到分组", "move")) else { return };
         let (from, here) = self.current().map(|s| (s.group.clone(), s.dir.clone())).unwrap_or_default();
         self.pick_group = Some(self.group_pick(t, from, here, vec![]));
+    }
+
+    /// U: pick a new parent session (or standalone) in fzf; `→` also edits notify rules without restarting
+    pub(super) fn ask_parent(&mut self) {
+        let Some(t) = self.deck_target(t!("改挂上层", "reparent")) else { return };
+        self.pick_parent = Some(self.parent_pick(vec![t]));
+    }
+
+    /// Build the fzf candidate list for `U`: main-list registered sessions excluding targets and all their descendants
+    /// (including cross-group descendants computed from `parent_facts`).
+    pub(super) fn parent_pick(&self, targets: Vec<Target>) -> ParentPick {
+        let facts = (self.parent_facts)();
+        let target_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+        let mut excluded: HashSet<String> = facts.descendants(&target_ids);
+        excluded.extend(target_ids.iter().cloned());
+        let cur_parents: Vec<&str> = target_ids.iter().map(|id| facts.parent_of(id)).collect();
+        let shared = cur_parents.first().copied().filter(|&first| cur_parents.iter().all(|&p| p == first));
+        let standalone_current = shared == Some("");
+        let current = match shared {
+            Some("") => t!("独立（无上层）", "Standalone (no parent)").to_string(),
+            Some(p) => self.parent_label(p, &facts),
+            None => t!("多个不同上层", "multiple parents").to_string(),
+        };
+        let mut seen = HashSet::new();
+        let rows = self
+            .all
+            .iter()
+            .filter(|s| {
+                s.sub.is_none()
+                    && s.subagent.is_none()
+                    && !s.blank
+                    && !s.deck_id.is_empty()
+                    && !excluded.contains(&s.deck_id)
+                    && seen.insert(s.deck_id.as_str())
+            })
+            .map(|s| ops::ParentRow {
+                id: s.deck_id.clone(),
+                title: s.title.clone(),
+                group: s.group.clone(),
+                current: shared.is_some_and(|p| !p.is_empty() && p == s.deck_id),
+            })
+            .collect();
+        ParentPick { targets, current, standalone_current, rows }
+    }
+
+    fn parent_label(&self, parent_id: &str, facts: &crate::data::ParentFacts) -> String {
+        if let Some(s) = self.all.iter().find(|s| s.sub.is_none() && s.subagent.is_none() && !s.blank && s.deck_id == parent_id) {
+            return tr!("「{}」", "“{}”", clip(&s.title, 20).trim_end());
+        }
+        if facts.parents.contains_key(parent_id) {
+            parent_id.to_string()
+        } else {
+            t!("原上层已删除", "original parent deleted").to_string()
+        }
+    }
+
+    fn notify_prefill(targets: &[Target], facts: &crate::data::ParentFacts) -> String {
+        fn shown(raw: &str) -> &str {
+            if raw.is_empty() { "default" } else { raw }
+        }
+        let Some(first) = targets.first() else { return String::new() };
+        let val = shown(facts.notify_of(&first.id));
+        if targets.iter().all(|t| shown(facts.notify_of(&t.id)) == val) { val.to_string() } else { String::new() }
+    }
+
+    /// Back from picking a new parent in fzf (`U`): `Enter` applies immediately, `→` opens the notify prompt.
+    pub fn parent_picked(&mut self, p: ParentPick, got: Result<Option<ops::ParentChoice>, String>) {
+        match got {
+            Ok(Some(choice)) if choice.edit_notify => {
+                let facts = (self.parent_facts)();
+                let text = Self::notify_prefill(&p.targets, &facts);
+                self.prompt = Some(Prompt {
+                    ask: Ask::ParentNotify { targets: p.targets, to: choice.to },
+                    text,
+                    hint: String::new(),
+                });
+            }
+            Ok(Some(choice)) => self.apply_parent(p.targets, choice.to, None),
+            Ok(None) => {}
+            Err(e) => self.flash(&e),
+        }
+    }
+
+    fn parent_notify_given(&mut self, targets: Vec<Target>, to: String, text: String) {
+        let trimmed = text.trim();
+        let notify = if trimmed.is_empty() {
+            None
+        } else {
+            match aca_core::runtime::parse_notify(trimmed) {
+                Ok(parsed) => Some(parsed),
+                Err(hint) => {
+                    self.prompt = Some(Prompt { ask: Ask::ParentNotify { targets, to }, text, hint });
+                    return;
+                }
+            }
+        };
+        self.apply_parent(targets, to, notify);
+    }
+
+    fn apply_parent(&mut self, targets: Vec<Target>, to: String, notify: Option<String>) {
+        let facts = (self.parent_facts)();
+        let mut jobs = Vec::new();
+        for t in targets {
+            let from_parent = facts.parent_of(&t.id).to_string();
+            let from_notify = facts.notify_of(&t.id).to_string();
+            let parent_changed = from_parent != to;
+            let next_notify = notify.as_ref().filter(|n| n.as_str() != from_notify).cloned();
+            if !parent_changed && next_notify.is_none() {
+                continue;
+            }
+            jobs.push(Job::Parent { t, to: to.clone(), notify: next_notify, from_parent, from_notify });
+        }
+        if jobs.is_empty() {
+            return self.flash(t!("上层与通知均未变化", "parent and notify unchanged"));
+        }
+        if self.picking() {
+            self.drop_picks();
+        }
+        self.job = Some(if jobs.len() == 1 { jobs.remove(0) } else { Job::Many(jobs) });
     }
 
     /// Groups m's fzf lists: if all moved ones are in one group, not that one; `here` is their shared directory (different = empty),
@@ -1190,6 +1331,7 @@ impl App {
             Ask::GroupName(group) => self.group_name_given(group, text),
             Ask::GroupHome { group, to, was } => self.group_home_given(group, to, was, text),
             Ask::MoveHome { pick, to } => self.move_home_given(pick, to, text),
+            Ask::ParentNotify { targets, to } => self.parent_notify_given(targets, to, text),
             Ask::TaskTitle { n, group } => {
                 let title = text.trim().to_string();
                 if title.is_empty() {
@@ -1673,6 +1815,13 @@ pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
             tr!("新分组 · {to} · 默认目录", "New group · {to} · default directory"),
             &[("⏎", t!("移过去", "move")), ("Tab", t!("补全", "complete")), ("^U", t!("清空 = 不设置", "empty = none"))],
         ),
+        Ask::ParentNotify { targets, .. } => {
+            let what = targets.first().map(|t| ops::named(&t.title, targets.len())).unwrap_or_default();
+            (
+                tr!("通知事件 · {what}", "Notify · {what}"),
+                &[("⏎", t!("确定", "ok")), ("^U", t!("清空 = 不改通知", "empty = keep current"))],
+            )
+        }
         Ask::TaskTitle { n: None, .. } => (t!("新任务", "New task").into(), &[("⏎", t!("下一步", "next"))]),
         Ask::TaskTitle { n: Some(n), .. } => (tr!("改任务 · #{n}", "Edit task · #{n}"), &[("⏎", t!("下一步", "next"))]),
         Ask::TaskCriteria { n, title, .. } => (
@@ -1706,6 +1855,12 @@ pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
         out.push(input_rule(w));
         if !p.hint.is_empty() {
             out.push(Line::styled(clip(&p.hint, w).trim_end().to_string(), theme::warn()));
+        } else if matches!(p.ask, Ask::ParentNotify { .. }) {
+            let guide = t!(
+                "done,failed,exited,waiting | all | none | default（留空不改）",
+                "done,failed,exited,waiting | all | none | default (empty = keep)"
+            );
+            out.push(Line::styled(clip(guide, w).trim_end().to_string(), dim()));
         }
         out.push(Line::raw(""));
         out.push(keys_line(keys, vec![], w));
@@ -3533,5 +3688,432 @@ mod tests {
         shows(&reader_rows(&mut app, 64, 16), &[other.as_str()]);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.job, Some(Job::Fork { backend, .. }) if backend == Some(other)), "{:?}", app.job);
+    }
+
+    thread_local! {
+        static TEST_PARENT_FACTS: std::cell::RefCell<crate::data::ParentFacts> = std::cell::RefCell::new(Default::default());
+    }
+
+    fn set_test_parent_facts(parents: &[(&str, &str)], notifies: &[(&str, &str)]) {
+        TEST_PARENT_FACTS.with(|slot| {
+            *slot.borrow_mut() = crate::data::ParentFacts {
+                parents: parents.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+                notifies: notifies.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            };
+        });
+    }
+
+    fn test_parent_facts() -> crate::data::ParentFacts {
+        TEST_PARENT_FACTS.with(|slot| slot.borrow().clone())
+    }
+
+    fn reg_session(id: &str, title: &str, group: &str) -> Session {
+        let mut s = mk(title, group, State::Idle, 10);
+        s.name = id.into();
+        s.deck_id = id.into();
+        s
+    }
+
+    #[test]
+    fn parent_key_standalone_row_zero_and_parse_enter_and_right() {
+        let rows = vec![
+            ops::ParentRow { id: "s1".into(), title: "tab\there\nline\r".into(), group: "work\tgrp\n".into(), current: false },
+            ops::ParentRow { id: "s2".into(), title: "boss".into(), group: "fun".into(), current: true },
+        ];
+        let lines = ops::parent_lines(&rows, false);
+        assert_eq!(lines.len(), 3);
+        // Row 0 is always standalone with `-` in col 1 (never empty, so fzf_with never treats it as cancel).
+        assert!(lines[0].starts_with("-\t"), "row 0 must start with -\\t: {:?}", lines[0]);
+        assert!(lines[0].contains("独立（无上层）"), "row 0 label: {:?}", lines[0]);
+        // Tab / newline / CR in title & group are replaced with spaces so fzf field columns stay intact.
+        assert_eq!(lines[1].split('\t').count(), 3, "exact 3 fzf columns: {:?}", lines[1]);
+        assert!(!lines[1].contains('\n') && !lines[1].contains('\r'));
+        assert!(lines[1].contains("tab here line ") && lines[1].contains("work grp "));
+        assert!(lines[2].contains("当前上层"));
+
+        // Enter & Right on row 0 (`-`) both parse as detach (`to == ""`), NOT None (cancel).
+        assert_eq!(ops::parse_parent_pick("\n-"), Some(ops::ParentChoice { to: String::new(), edit_notify: false }));
+        assert_eq!(ops::parse_parent_pick("right\n-"), Some(ops::ParentChoice { to: String::new(), edit_notify: true }));
+        assert_eq!(ops::parse_parent_pick("\ns1"), Some(ops::ParentChoice { to: "s1".into(), edit_notify: false }));
+        assert_eq!(ops::parse_parent_pick("right\ns1"), Some(ops::ParentChoice { to: "s1".into(), edit_notify: true }));
+        // Empty / cancel outputs parse as None.
+        assert_eq!(ops::parse_parent_pick(""), None);
+        assert_eq!(ops::parse_parent_pick("\n"), None);
+        assert_eq!(ops::parse_parent_pick("right\n"), None);
+        assert_eq!(ops::parse_parent_pick("right\n   "), None);
+    }
+
+    #[test]
+    fn parent_key_excludes_self_same_group_and_cross_group_descendants() {
+        let root = reg_session("id-root", "根", "fun");
+        let same_kid = reg_session("id-same", "同组子", "fun");
+        let cross_kid = reg_session("id-cross", "跨组孙", "work");
+        let other = reg_session("id-other", "无关", "work");
+        let mut plain = mk("普通", "fun", State::Idle, 20);
+        plain.deck_id.clear();
+        let mut win = mk("子窗", "fun", State::Idle, 30);
+        win.deck_id.clear();
+        win.sub = Some(Sub { parent: "id-root".into(), parent_title: "根".into(), win: 2, pane: 0, split: false });
+
+        // Also include a cycle in facts to prove descendants() is cycle-safe.
+        set_test_parent_facts(
+            &[
+                ("id-root", "id-gone"),
+                ("id-same", "id-root"),
+                ("id-cross", "id-same"),
+                ("id-cyc-a", "id-cyc-b"),
+                ("id-cyc-b", "id-cyc-a"),
+            ],
+            &[],
+        );
+        let mut app = App::new(String::new(), vec![root, same_kid, cross_kid, other, plain, win]).with_parent_facts(test_parent_facts);
+        select(&mut app, "根");
+        assert!(!app.modal_open());
+        press(&mut app, KeyCode::Char('U'));
+        assert!(app.modal_open(), "pick_parent must count as modal_open");
+        let pick = app.pick_parent.take().expect("U opens pick_parent");
+        assert!(!app.modal_open());
+        let ids: Vec<&str> = pick.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["id-other"], "must exclude self, same-group & cross-group descendants, plain tmux, and windows");
+        // Deleted original parent is shown clearly, and detaching still produces a job (`from_parent == "id-gone"` != "").
+        assert_eq!(pick.current, "原上层已删除");
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: String::new(), edit_notify: false })));
+        assert_eq!(
+            app.job,
+            Some(Job::Parent {
+                t: Target { name: "id-root".into(), title: "根".into(), profile: "default".into(), id: "id-root".into() },
+                to: String::new(),
+                notify: None,
+                from_parent: "id-gone".into(),
+                from_notify: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn parent_key_esc_has_zero_side_effects() {
+        let a = reg_session("id-a", "甲", "fun");
+        let b = reg_session("id-b", "乙", "fun");
+        set_test_parent_facts(&[("id-a", ""), ("id-b", "")], &[]);
+        let mut app = App::new(String::new(), vec![a, b]).with_parent_facts(test_parent_facts);
+        select(&mut app, "甲");
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(None));
+        assert!(app.job.is_none() && app.prompt.is_none() && app.msg.is_none());
+
+        // Right arrow opens notify prompt; Esc cancels cleanly with no job.
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-b".into(), edit_notify: true })));
+        assert!(matches!(app.prompt, Some(Prompt { ask: Ask::ParentNotify { .. }, .. })));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.prompt.is_none() && app.job.is_none());
+
+        // Multi-select Esc in fzf keeps selection intact and queues no job.
+        keys(&mut app, "vj");
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(None));
+        assert!(app.picking() && app.job.is_none());
+    }
+
+    #[test]
+    fn parent_key_right_arrow_prefill_empty_keeps_notify_and_invalid_stays() {
+        let a = reg_session("id-a", "甲", "fun");
+        let b = reg_session("id-b", "乙", "fun");
+        let p = reg_session("id-p", "父", "fun");
+        set_test_parent_facts(&[("id-a", ""), ("id-b", ""), ("id-p", "")], &[("id-a", ""), ("id-b", "done")]);
+        let mut app = App::new(String::new(), vec![a, b, p]).with_parent_facts(test_parent_facts);
+
+        // Single target with empty notify pre-fills "default"; clearing and submitting keeps notify unchanged (None).
+        select(&mut app, "甲");
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-p".into(), edit_notify: true })));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "default");
+        shows(&reader_rows(&mut app, 70, 16), &["通知事件", "default", "留空不改"]);
+        ctrl(&mut app, 'u');
+        press(&mut app, KeyCode::Enter);
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.take_job(),
+            Some(Job::Parent {
+                t: Target { name: "id-a".into(), title: "甲".into(), profile: "default".into(), id: "id-a".into() },
+                to: "id-p".into(),
+                notify: None,
+                from_parent: String::new(),
+                from_notify: String::new(),
+            })
+        );
+        app.busy = None;
+
+        // Invalid input preserves text and displays hint; fixing to valid input submits.
+        select(&mut app, "乙");
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-p".into(), edit_notify: true })));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "done");
+        typ(&mut app, ",none");
+        press(&mut app, KeyCode::Enter);
+        let pr = app.prompt.as_ref().expect("invalid notify keeps prompt open");
+        assert_eq!(pr.text, "done,none");
+        assert!(!pr.hint.is_empty());
+        ctrl(&mut app, 'u');
+        typ(&mut app, "failed");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.take_job(),
+            Some(Job::Parent {
+                t: Target { name: "id-b".into(), title: "乙".into(), profile: "default".into(), id: "id-b".into() },
+                to: "id-p".into(),
+                notify: Some("failed".into()),
+                from_parent: String::new(),
+                from_notify: "done".into(),
+            })
+        );
+        app.busy = None;
+
+        // Multi-select with differing notifies pre-fills empty string.
+        select(&mut app, "甲");
+        keys(&mut app, "vjU");
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-p".into(), edit_notify: true })));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "");
+    }
+
+    #[test]
+    fn parent_key_unchanged_skips_job_and_same_parent_right_changes_notify_only() {
+        let a = reg_session("id-a", "甲", "fun");
+        let p = reg_session("id-p", "父", "fun");
+        set_test_parent_facts(&[("id-a", "id-p"), ("id-p", "")], &[("id-a", "none")]);
+        let mut app = App::new(String::new(), vec![a, p]).with_parent_facts(test_parent_facts);
+        select(&mut app, "甲");
+
+        // Selecting current parent with Enter -> unchanged, no job queued.
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        assert!(pick.rows.iter().any(|r| r.id == "id-p" && r.current));
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-p".into(), edit_notify: false })));
+        assert!(app.job.is_none());
+        assert_eq!(said(&app), "上层与通知均未变化");
+
+        // Selecting current parent with Right and changing notify to "default" -> notify-only job (`to == from_parent`).
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-p".into(), edit_notify: true })));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "none");
+        ctrl(&mut app, 'u');
+        typ(&mut app, "default");
+        press(&mut app, KeyCode::Enter);
+        let job = app.take_job().expect("notify-only job");
+        assert_eq!(
+            job,
+            Job::Parent {
+                t: Target { name: "id-a".into(), title: "甲".into(), profile: "default".into(), id: "id-a".into() },
+                to: "id-p".into(),
+                notify: Some(String::new()),
+                from_parent: "id-p".into(),
+                from_notify: "none".into(),
+            }
+        );
+        assert_eq!(job.doing(), "正在修改「甲」的通知设置…");
+    }
+
+    #[test]
+    fn parent_key_multiselect_batch_doing_many_msg_and_partly_outcome() {
+        let a = reg_session("id-a", "甲", "fun");
+        let b = reg_session("id-b", "乙", "fun");
+        let p = reg_session("id-p", "父", "fun");
+        set_test_parent_facts(&[("id-a", ""), ("id-b", ""), ("id-p", "")], &[]);
+        let mut app = App::new(String::new(), vec![a.clone(), b.clone(), p.clone()]).with_parent_facts(test_parent_facts);
+
+        // `?` sheet lists U, and multi-select bottom bar shows `U 改挂上层`.
+        assert!(crate::acts::ACTS.iter().any(|act| act.key == "U" && act.fits("session") && !act.fits("group")));
+        select(&mut app, "甲");
+        keys(&mut app, "vj");
+        let foot = reader_rows(&mut app, 100, 20).pop().unwrap();
+        assert!(foot.contains(&caps("U 改挂")), "pick bar missing U: {foot}");
+
+        // Press U in multi-select mode (routed through pick.rs).
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().expect("multi-select U opens pick_parent");
+        assert_eq!(pick.targets.len(), 2);
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-p".into(), edit_notify: false })));
+        assert!(!app.picking(), "multi-select clears once job is queued");
+        let job = app.take_job().expect("Job::Many queued");
+        assert_eq!(job.doing(), "正在改挂 2 个的上层…");
+        let Job::Many(ref jobs) = job else { panic!("expected Job::Many, got {job:?}") };
+        assert_eq!(jobs.len(), 2);
+
+        // many_msg has dedicated reparent/detach/notify wording (never default "已移动") and counts Outcome::Partly in ok.
+        let done_msg = ops::many_msg(jobs, &[Outcome::Done("ok".into()), Outcome::Done("ok".into())]);
+        assert_eq!(done_msg, "已改挂 2 个的上层");
+        let partly_msg = ops::many_msg(jobs, &[Outcome::Done("ok".into()), Outcome::Partly("已将「乙」挂到「父」下，但通知未改:io".into())]);
+        assert_eq!(partly_msg, "已改挂 2 个的上层 · 已将「乙」挂到「父」下，但通知未改:io");
+        let mixed = ops::many_msg(jobs, &[Outcome::Partly("上层已改，但通知未改:io".into()), Outcome::Failed("改挂上层失败:cycle".into())]);
+        assert!(mixed.contains("已改挂 1 个的上层") && mixed.contains("通知未改:io") && mixed.contains("1 个失败:改挂上层失败:cycle"), "{mixed}");
+
+        // Detach batch & notify-only batch wording.
+        let detach_jobs = vec![
+            Job::Parent { t: target_of(&a), to: String::new(), notify: None, from_parent: "id-p".into(), from_notify: String::new() },
+            Job::Parent { t: target_of(&b), to: String::new(), notify: None, from_parent: "id-p".into(), from_notify: String::new() },
+        ];
+        assert_eq!(Job::Many(detach_jobs.clone()).doing(), "正在解绑 2 个的上层…");
+        assert_eq!(ops::many_msg(&detach_jobs, &[Outcome::Done("".into()), Outcome::Done("".into())]), "已解绑 2 个的上层");
+        let notify_jobs = vec![
+            Job::Parent { t: target_of(&a), to: "id-p".into(), notify: Some("done".into()), from_parent: "id-p".into(), from_notify: String::new() },
+            Job::Parent { t: target_of(&b), to: "id-p".into(), notify: Some("done".into()), from_parent: "id-p".into(), from_notify: String::new() },
+        ];
+        assert_eq!(Job::Many(notify_jobs.clone()).doing(), "正在修改 2 个的通知设置…");
+        assert_eq!(ops::many_msg(&notify_jobs, &[Outcome::Done("".into()), Outcome::Done("".into())]), "已修改 2 个的通知设置");
+
+        // Single Outcome::Partly flashes its message on job_done.
+        app.job_done(&jobs[0], Outcome::Partly("已将「甲」挂到「父」下，但通知未改:locked".into()), vec![a, b, p]);
+        assert_eq!(said(&app), "已将「甲」挂到「父」下，但通知未改:locked");
+    }
+
+    #[test]
+    fn parent_key_rejects_group_window_and_plain_tmux_rows_with_flash() {
+        let mut app = with_windows();
+        // Group heading row
+        let p = app.head_pos("fun").unwrap();
+        app.select_head(p);
+        press(&mut app, KeyCode::Char('U'));
+        assert!(app.pick_parent.is_none());
+        assert_eq!(said(&app), "不能对分组改挂上层");
+
+        // Extra window row (`sub.is_some()`)
+        let win_pos = app.view.iter().position(|&i| app.all[i].sub.is_some()).unwrap();
+        app.select(Some(win_pos));
+        press(&mut app, KeyCode::Char('U'));
+        assert!(app.pick_parent.is_none());
+        assert!(said(&app).contains("是窗口"), "{}", said(&app));
+
+        // Plain tmux session (`deck_id.is_empty()`)
+        let mut plain = mk("普通", "fun", State::Idle, 10);
+        plain.deck_id.clear();
+        let mut app = App::new(String::new(), vec![plain]);
+        select(&mut app, "普通");
+        press(&mut app, KeyCode::Char('U'));
+        assert!(app.pick_parent.is_none());
+        assert_eq!(said(&app), "普通 tmux 会话 · A 接管后才能改挂上层");
+    }
+
+    #[test]
+    fn parent_key_folded_new_parent_lands_cursor_on_folded_parent() {
+        let p = reg_session("id-p", "父", "fun");
+        let mut c1 = reg_session("id-c1", "旧子", "fun");
+        c1.up = Up::Under("id-p".into(), "父".into());
+        let a = reg_session("id-a", "待挂", "fun");
+        set_test_parent_facts(&[("id-p", ""), ("id-c1", "id-p"), ("id-a", "")], &[]);
+
+        let mut app = App::new(String::new(), vec![p.clone(), c1.clone(), a.clone()]).with_parent_facts(test_parent_facts);
+        // Fold `id-p` so its children are hidden.
+        select(&mut app, "父");
+        assert!(app.fold_branch(true));
+        assert!(!app.view.iter().any(|&i| app.all[i].name == "id-c1"));
+
+        // Reparent `id-a` under folded `id-p`.
+        select(&mut app, "待挂");
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Ok(Some(ops::ParentChoice { to: "id-p".into(), edit_notify: false })));
+        let job = app.take_job().unwrap();
+
+        let mut a_after = a;
+        a_after.up = Up::Under("id-p".into(), "父".into());
+        app.job_done(&job, Outcome::Done("已将「待挂」挂到「父」下".into()), vec![p, c1, a_after]);
+        // `id-a` is now hidden under folded `id-p`; cursor lands on `id-p` via `folded_ancestor`.
+        assert!(!app.view.iter().any(|&i| app.all[i].name == "id-a"));
+        assert_eq!(app.current().map(|s| s.name.as_str()), Some("id-p"));
+    }
+
+    #[test]
+    fn parent_key_missing_fzf_flashes_error() {
+        let a = reg_session("id-a", "甲", "fun");
+        let b = reg_session("id-b", "乙", "fun");
+        set_test_parent_facts(&[("id-a", ""), ("id-b", "")], &[]);
+        let mut app = App::new(String::new(), vec![a, b]).with_parent_facts(test_parent_facts);
+        select(&mut app, "甲");
+        press(&mut app, KeyCode::Char('U'));
+        let pick = app.pick_parent.take().unwrap();
+        app.parent_picked(pick, Err("未安装 fzf".into()));
+        assert!(app.job.is_none());
+        assert_eq!(said(&app), "未安装 fzf");
+    }
+
+    #[test]
+    fn parent_key_plugins_overlay_u_is_unaffected() {
+        struct CaptureU(bool);
+        impl crate::overlay::Overlay for CaptureU {
+            fn width(&self) -> u16 { 40 }
+            fn lines(&self, _w: usize) -> Vec<Line<'static>> { vec![] }
+            fn on_key(&mut self, k: KeyEvent, fx: &mut Fx) -> Flow {
+                if k.code == KeyCode::Char('U') {
+                    self.0 = true;
+                    fx.flash = Some("插件已检查更新".into());
+                    return Flow::Close;
+                }
+                Flow::Stay
+            }
+            fn sheet(&self) -> Option<Vec<crate::sheet::Key>> { None }
+        }
+        let a = reg_session("id-a", "甲", "fun");
+        let mut app = App::new(String::new(), vec![a]);
+        app.open(Box::new(CaptureU(false)));
+        press(&mut app, KeyCode::Char('U'));
+        assert!(app.pick_parent.is_none(), "overlay must consume U before main list");
+        assert_eq!(said(&app), "插件已检查更新");
+    }
+
+    #[test]
+    fn parent_key_run_parent_updates_store_returns_partly_and_blocks_non_owner() {
+        crate::test_home();
+        let store = aca_core::store::Store::memory();
+        let cfg = aca_core::config::Config::default();
+        let id_a = aca_core::paths::uuid4();
+        let id_p = aca_core::paths::uuid4();
+        let mk_reg = |id: &str, title: &str| aca_core::store::Session {
+            id: id.into(),
+            title: title.into(),
+            tool: "shell".into(),
+            group: "g".into(),
+            dir: "/tmp".into(),
+            ..Default::default()
+        };
+        store.insert(&mk_reg(&id_a, "甲")).unwrap();
+        store.insert(&mk_reg(&id_p, "父")).unwrap();
+        let t_a = Target { name: id_a.clone(), title: "甲".into(), profile: "default".into(), id: id_a.clone() };
+
+        // Non-owner is rejected by core for both reparent and notify-only.
+        let scoped = store.scoped_to_session(&id_a).unwrap();
+        assert!(matches!(ops::run_parent(&scoped, &cfg, &t_a, &id_p, None, ""), Outcome::Failed(_)));
+        assert!(matches!(ops::run_parent(&scoped, &cfg, &t_a, "", Some("done"), ""), Outcome::Failed(_)));
+        let store = scoped.with_actor(aca_core::acl::Actor::Owner);
+        assert_eq!(store.get(&id_a).unwrap().parent, "");
+
+        // Owner reparent + notify succeeds.
+        let out = ops::run_parent(&store, &cfg, &t_a, &id_p, Some("done"), "");
+        assert!(matches!(out, Outcome::Done(ref m) if m.contains("父") && m.contains("done")), "{out:?}");
+        assert_eq!(store.get(&id_a).unwrap().parent, id_p);
+        assert_eq!(aca_core::runtime::load(&id_a).notify, "done");
+
+        // Owner notify-only (`to == from_parent`) updates notify without touching parent.
+        let out = ops::run_parent(&store, &cfg, &t_a, &id_p, Some(""), &id_p);
+        assert!(matches!(out, Outcome::Done(ref m) if m.contains("default")), "{out:?}");
+        assert_eq!(store.get(&id_a).unwrap().parent, id_p);
+        assert_eq!(aca_core::runtime::load(&id_a).notify, "");
+
+        // Corrupt run file so reparent succeeds while set_notify fails -> Outcome::Partly.
+        let run_path = aca_core::paths::run_file(&id_a);
+        std::fs::write(&run_path, b"not-json").unwrap();
+        let out = ops::run_parent(&store, &cfg, &t_a, "", Some("none"), &id_p);
+        assert!(matches!(out, Outcome::Partly(ref m) if m.contains("通知未改")), "{out:?}");
+        assert_eq!(store.get(&id_a).unwrap().parent, "", "parent detach persisted despite notify failure");
+
+        let _ = std::fs::remove_file(&run_path);
+        let _ = std::fs::remove_file(run_path.with_extension("lock"));
     }
 }

@@ -1101,6 +1101,7 @@ fn pick_bar(app: &App, w: usize) -> Line<'static> {
         vec![
             ("d", t!("删除", "delete"), 0),
             ("m", t!("移到分组", "move"), 2),
+            ("U", t!("改挂", "reparent"), 2),
             ("D", t!("停止", "stop"), 3),
             ("u", read, 4),
             ("R", t!("重启", "restart"), 5),

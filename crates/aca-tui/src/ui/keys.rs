@@ -424,6 +424,7 @@ impl App {
             KeyCode::Char('R') => self.ask_restart(),
             KeyCode::Char('D') => self.ask_stop(),
             KeyCode::Char('m') => self.ask_move(),
+            KeyCode::Char('U') => self.ask_parent(),
             // F used to be "name it, then fork"; f does that now
             KeyCode::Char('f') => self.ask_fork(),
             KeyCode::Char('F') => self.open_only_menu(),
