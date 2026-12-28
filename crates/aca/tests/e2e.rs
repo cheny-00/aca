@@ -1835,6 +1835,136 @@ fn a_finished_worker_rings_its_parents_doorbell_and_claude_takes_the_notice_itse
     assert!(!Path::new(&bell).exists());
 }
 
+#[test]
+fn gone_source_e2e_parent_notice_delivers_after_worker_removed() {
+    let Some(sb) = Sandbox::new("gone-parent") else { return };
+    let lead = sb.aca(&["new", "fake", &sb.proj(), "-t", "lead"]);
+    let w = sb.aca(&["new", "fake", &sb.proj(), "-t", "worker", "--parent", &lead, "--notify", "done"]);
+    let o = sb.as_session(&lead, &["inbox", "watch"], r#"{"hook_event_name":"SessionStart","source":"startup"}"#);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let bell = v["hookSpecificOutput"]["watchPaths"][0].as_str().unwrap().to_string();
+    let before = std::fs::read_to_string(&bell).unwrap();
+
+    sb.hook(&w, &sb.pane(&w), r#"{"hook_event_name":"Stop","session_id":"c1","last_assistant_message":"all checks passed"}"#);
+    assert!(sb.until(|| std::fs::read_to_string(&bell).unwrap() != before), "doorbell did not ring");
+    let inbox = sb.json(&["inbox", &lead, "--json"]);
+    assert_eq!(
+        (inbox[0]["kind"].as_str(), inbox[0]["what"].as_str(), inbox[0]["from"].as_str(), inbox[0]["stage"].as_str()),
+        (Some("notice"), Some("turn.done"), Some(w.as_str()), Some("pending"))
+    );
+
+    // Remove the worker while its completion notice is still pending.
+    sb.aca(&["rm", &w]);
+
+    let take = || {
+        sb.as_session(&lead, &["inbox", "take"], &format!(r#"{{"hook_event_name":"FileChanged","file_path":"{bell}","event":"change"}}"#))
+    };
+    let o = take();
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(2), "{said}");
+    assert!(said.contains("all checks passed"), "{said}");
+    assert!(said.contains("(来源会话已移除,无法再用 aca output 或 look 查看它)"), "{said}");
+    assert_eq!(sb.json(&["inbox", &lead, "--json"])[0]["stage"], "got");
+
+    let second = take();
+    assert_eq!(second.status.code(), Some(0));
+    assert!(second.stderr.is_empty());
+}
+
+#[test]
+fn gone_source_e2e_task_done_delivers_to_router_after_worker_removed() {
+    let Some(sb) = Sandbox::new("gone-task") else { return };
+    let router = sb.aca(&["new", "fake", &sb.proj(), "-g", "probe", "-t", "router", "--parent", "-"]);
+    let worker = sb.aca(&["new", "fake", &sb.proj(), "-g", "probe", "-t", "worker", "--parent", "-"]);
+    assert_eq!(sb.aca(&["task", "add", "-g", "probe", "-t", "first job", "--to", &worker]), "#1");
+    // Keep another Todo ticket in the same group so task done notifies the group router.
+    assert_eq!(sb.aca(&["task", "add", "-g", "probe", "-t", "next job"]), "#2");
+    sb.aca(&["group", "router", "probe", &router]);
+
+    let o = sb.as_session(&router, &["inbox", "watch"], r#"{"hook_event_name":"SessionStart","source":"startup"}"#);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let bell = v["hookSpecificOutput"]["watchPaths"][0].as_str().unwrap().to_string();
+
+    let done_out = sb.as_session(&worker, &["task", "done", "1", "shipped cleanly"], "");
+    assert!(done_out.status.success(), "{}", String::from_utf8_lossy(&done_out.stderr));
+
+    let inbox = sb.json(&["inbox", &router, "--json"]);
+    let rows = inbox.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{inbox}");
+    assert_eq!(
+        (rows[0]["what"].as_str(), rows[0]["from"].as_str(), rows[0]["stage"].as_str()),
+        (Some("task.done"), Some(worker.as_str()), Some("pending"))
+    );
+
+    sb.aca(&["rm", &worker]);
+
+    let take = || {
+        sb.as_session(&router, &["inbox", "take"], &format!(r#"{{"hook_event_name":"FileChanged","file_path":"{bell}","event":"change"}}"#))
+    };
+    let o = take();
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(2), "{said}");
+    assert!(said.contains("first job") && said.contains("shipped cleanly"), "{said}");
+    assert!(said.contains("(来源会话已移除,无法再用 aca output 或 look 查看它)"), "{said}");
+    assert_eq!(sb.json(&["inbox", &router, "--json"])[0]["stage"], "got");
+
+    let second = take();
+    assert_eq!(second.status.code(), Some(0));
+    assert!(second.stderr.is_empty());
+}
+
+#[test]
+fn gone_source_e2e_legacy_notice_without_snapshot_blocked_and_explains_why() {
+    let Some(sb) = Sandbox::new("gone-legacy") else { return };
+    let lead = sb.aca(&["new", "fake", &sb.proj(), "-t", "lead"]);
+    let w = sb.aca(&["new", "fake", &sb.proj(), "-t", "worker", "--parent", &lead, "--notify", "done"]);
+    let o = sb.as_session(&lead, &["inbox", "watch"], r#"{"hook_event_name":"SessionStart","source":"startup"}"#);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let bell = v["hookSpecificOutput"]["watchPaths"][0].as_str().unwrap().to_string();
+    let before = std::fs::read_to_string(&bell).unwrap();
+
+    sb.hook(&w, &sb.pane(&w), r#"{"hook_event_name":"Stop","session_id":"c1","last_assistant_message":"legacy work"}"#);
+    assert!(sb.until(|| std::fs::read_to_string(&bell).unwrap() != before), "doorbell did not ring");
+    let inbox = sb.json(&["inbox", &lead, "--json"]);
+    assert_eq!(
+        (inbox[0]["kind"].as_str(), inbox[0]["from"].as_str(), inbox[0]["stage"].as_str()),
+        (Some("notice"), Some(w.as_str()), Some("pending"))
+    );
+
+    // Strip `from_group` from the inbox file to simulate a pre-upgrade legacy notice.
+    let inbox_file = sb.home.join("state/inbox").join(format!("{lead}.jsonl"));
+    let stripped: Vec<String> = std::fs::read_to_string(&inbox_file)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut obj: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
+            obj.remove("from_group");
+            serde_json::to_string(&obj).unwrap()
+        })
+        .collect();
+    std::fs::write(&inbox_file, format!("{}\n", stripped.join("\n"))).unwrap();
+    assert!(sb.json(&["inbox", &lead, "--json"])[0].get("from_group").is_none());
+
+    sb.aca(&["rm", &w]);
+
+    let take = sb.as_session(
+        &lead,
+        &["inbox", "take"],
+        &format!(r#"{{"hook_event_name":"FileChanged","file_path":"{bell}","event":"change"}}"#),
+    );
+    assert_eq!(take.status.code(), Some(0), "{}", String::from_utf8_lossy(&take.stderr));
+    assert!(take.stderr.is_empty());
+    assert_eq!(sb.json(&["inbox", &lead, "--json"])[0]["stage"], "pending");
+
+    let zh = sb.aca(&["inbox", &lead]);
+    assert!(zh.contains("[未送达(来源已移除,不会送达)]"), "{zh}");
+
+    let en_out = sb.cmd().env("ACA_LANG", "en").args(["inbox", &lead]).output().unwrap();
+    assert!(en_out.status.success(), "{}", String::from_utf8_lossy(&en_out.stderr));
+    let en = String::from_utf8_lossy(&en_out.stdout).to_string();
+    assert!(en.contains("[not delivered (source removed, won't be delivered)]"), "{en}");
+}
+
 /// A fork is another path you continue yourself: a peer of the original session (no parent; who it forked from is in fork_of),
 /// listed right after the original session's family;
 /// when it finishes it doesn't notify the original session, and the original session can't answer for it
