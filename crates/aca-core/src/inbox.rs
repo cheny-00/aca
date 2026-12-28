@@ -371,10 +371,58 @@ fn is_deliverable(store: &Store, policy: &crate::acl::GroupPolicy, target: &Sess
     }
 }
 
+fn gone_source_note() -> &'static str {
+    t!(
+        "(来源会话已移除,无法再用 aca output 或 look 查看它)",
+        "(the source session was removed; aca output and look no longer work for it)"
+    )
+}
+
 fn filter_deliverable(store: &Store, target: &Session, msgs: &mut Vec<Msg>) -> Res<()> {
     let policy = store.visibility_policy()?;
     msgs.retain(|m| is_deliverable(store, &policy, target, m));
+    let note = gone_source_note();
+    for m in msgs.iter_mut() {
+        if source_gone(store, target, m) {
+            if !m.text.is_empty() {
+                m.text.push('\n');
+            }
+            m.text.push_str(note);
+        }
+    }
     Ok(())
+}
+
+pub fn undelivered_why(store: &Store, target: &Session, m: &Msg, stage: Stage) -> Res<Option<&'static str>> {
+    if !matches!(stage, Stage::Pending | Stage::Scheduled) {
+        return Ok(None);
+    }
+    let policy = store.visibility_policy()?;
+    if is_deliverable(store, &policy, target, m) {
+        return Ok(None);
+    }
+    if source_gone(store, target, m) {
+        let Some(snap) = m.from_group.as_deref() else {
+            return Ok(Some(t!("来源已移除,不会送达", "source removed, won't be delivered")));
+        };
+        if !snapshot_group_exists(store, snap)? {
+            return Ok(Some(t!(
+                "来源已移除,原分组已删除或改名,不会送达",
+                "source removed and its group was deleted or renamed, won't be delivered"
+            )));
+        }
+        return Ok(Some(t!(
+            "来源已移除,当前分组可见性不允许送达",
+            "source removed; current group visibility blocks delivery"
+        )));
+    }
+    if store.raw_get_exact(&m.from)?.is_none() {
+        return Ok(Some(t!(
+            "来源已移除,当前分组可见性不允许送达",
+            "source removed; current group visibility blocks delivery"
+        )));
+    }
+    Ok(Some(t!("当前分组可见性不允许送达", "current group visibility blocks delivery")))
 }
 
 pub(crate) fn pending_deliverable(store: &Store, target: &Session) -> Res<Vec<Msg>> {
@@ -2630,6 +2678,303 @@ mod tests {
             for m in notice_pair("w1", "p1", Some("alpha")) {
                 assert!(!is_deliverable(&store, &policy, &parent, &m), "{m:?}");
             }
+        });
+    }
+
+    #[test]
+    fn gone_source_shown_note_appears_once_in_bell_and_input_render() {
+        let store = Store::memory();
+        store.group_create("alpha", "").unwrap();
+        let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&parent).unwrap();
+
+        for (lang, expected_note) in [
+            (crate::i18n::Lang::Zh, "(来源会话已移除,无法再用 aca output 或 look 查看它)"),
+            (crate::i18n::Lang::En, "(the source session was removed; aca output and look no longer work for it)"),
+        ] {
+            crate::i18n::with(lang, || {
+                let mut msgs = vec![
+                    Msg {
+                        id: "m1".into(),
+                        ts: 100,
+                        from: "gone-w".into(),
+                        who: "gone-w「worker」claude".into(),
+                        to: "p1".into(),
+                        kind: "notice".into(),
+                        what: "turn.done".into(),
+                        wake: true,
+                        text: "last reply".into(),
+                        from_group: Some("alpha".into()),
+                        ..Msg::default()
+                    },
+                    Msg {
+                        id: "m2".into(),
+                        ts: 100,
+                        from: "gone-w".into(),
+                        who: "gone-w「worker」claude".into(),
+                        to: "p1".into(),
+                        kind: "msg".into(),
+                        what: "task.done".into(),
+                        wake: true,
+                        text: "#1 done".into(),
+                        from_group: Some("alpha".into()),
+                        ..Msg::default()
+                    },
+                ];
+                filter_deliverable(&store, &parent, &mut msgs).unwrap();
+                assert_eq!(msgs.len(), 2);
+                for m in &msgs {
+                    let bell = render(std::slice::from_ref(m), 120, "", false);
+                    let input = render_as_input(std::slice::from_ref(m), 120, "");
+                    assert_eq!(bell.matches(expected_note).count(), 1, "{lang:?} bell: {bell}");
+                    assert_eq!(input.matches(expected_note).count(), 1, "{lang:?} input: {input}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn gone_source_shown_no_note_for_live_source_or_owner_task_done() {
+        let store = Store::memory();
+        store.group_create("alpha", "").unwrap();
+        let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+        let live_w = Session { id: "w1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&parent).unwrap();
+        store.insert(&live_w).unwrap();
+
+        let live_notice = Msg {
+            id: "m1".into(),
+            from: "w1".into(),
+            to: "p1".into(),
+            kind: "notice".into(),
+            what: "turn.done".into(),
+            wake: true,
+            text: "still alive".into(),
+            from_group: Some("alpha".into()),
+            ..Msg::default()
+        };
+        let owner_done = Msg {
+            id: "m2".into(),
+            from: "you".into(),
+            to: "p1".into(),
+            kind: "msg".into(),
+            what: "task.done".into(),
+            wake: true,
+            text: "#1 owner marked done".into(),
+            ..Msg::default()
+        };
+        let gone_plain = Msg {
+            id: "m3".into(),
+            from: "gone-w".into(),
+            to: "p1".into(),
+            kind: "msg".into(),
+            wake: true,
+            text: "plain chat".into(),
+            ..Msg::default()
+        };
+        let mut msgs = vec![live_notice, owner_done.clone(), gone_plain];
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            filter_deliverable(&store, &parent, &mut msgs).unwrap();
+            assert_eq!(msgs.len(), 3);
+            assert_eq!(msgs[0].text, "still alive");
+            assert_eq!(msgs[1].text, "#1 owner marked done");
+            assert_eq!(msgs[2].text, "plain chat");
+            assert_eq!(undelivered_why(&store, &parent, &owner_done, Stage::Pending).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn gone_source_shown_repeated_pending_deliverable_does_not_duplicate_or_mutate_file() {
+        run_isolated_inbox_test(
+            "inbox::tests::gone_source_shown_repeated_pending_deliverable_does_not_duplicate_or_mutate_file",
+            "ACA_TEST_SHOWN_REPEAT",
+            || {
+                let store = Store::open().unwrap();
+                store.group_create("alpha", "").unwrap();
+                let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "claude".into(), ..Session::default() };
+                store.insert(&parent).unwrap();
+                post(Msg {
+                    from: "gone-w".into(),
+                    who: "gone-w「worker」claude".into(),
+                    to: "p1".into(),
+                    kind: "notice".into(),
+                    what: "turn.done".into(),
+                    wake: true,
+                    text: "finished".into(),
+                    from_group: Some("alpha".into()),
+                    ..Msg::default()
+                })
+                .unwrap();
+
+                let raw_before = std::fs::read(file("p1")).unwrap();
+                let note = "(the source session was removed; aca output and look no longer work for it)";
+                crate::i18n::with(crate::i18n::Lang::En, || {
+                    let first = pending_deliverable(&store, &parent).unwrap();
+                    let second = pending_deliverable(&store, &parent).unwrap();
+                    assert_eq!(first.len(), 1);
+                    assert_eq!(second.len(), 1);
+                    assert_eq!(first[0].text.matches(note).count(), 1, "{}", first[0].text);
+                    assert_eq!(second[0].text.matches(note).count(), 1, "{}", second[0].text);
+                    assert_eq!(first[0].text, second[0].text);
+                });
+                let raw_after = std::fs::read(file("p1")).unwrap();
+                assert_eq!(raw_before, raw_after);
+            },
+        );
+    }
+
+    #[test]
+    fn gone_source_shown_handoff_pending_carries_note() {
+        run_isolated_inbox_test("inbox::tests::gone_source_shown_handoff_pending_carries_note", "ACA_TEST_SHOWN_HANDOFF", || {
+            let store = Store::open().unwrap();
+            store.group_create("alpha", "").unwrap();
+            let router = Session { id: "r1".into(), group: "alpha".into(), tool: "claude".into(), dir: paths::home().display().to_string(), ..Session::default() };
+            store.insert(&router).unwrap();
+            store.group_set_router("alpha", "r1").unwrap();
+            post(Msg {
+                from: "gone-w".into(),
+                who: "gone-w「worker」claude".into(),
+                to: "r1".into(),
+                kind: "msg".into(),
+                what: "task.done".into(),
+                wake: true,
+                text: "#1 done: ship".into(),
+                from_group: Some("alpha".into()),
+                ..Msg::default()
+            })
+            .unwrap();
+
+            let note = "(the source session was removed; aca output and look no longer work for it)";
+            crate::i18n::with(crate::i18n::Lang::En, || {
+                let mail = pending("r1");
+                assert_eq!(mail.len(), 1);
+                assert_eq!(mail[0].text.matches(note).count(), 1, "{}", mail[0].text);
+                let (_, handoff) =
+                    crate::router::handoff(&store, crate::store::RouterRole::Project, &router, paths::now(), None, &mail).unwrap();
+                assert_eq!(handoff.matches(note).count(), 1, "{handoff}");
+            });
+        });
+    }
+
+    #[test]
+    fn gone_source_shown_undelivered_why_four_categories() {
+        let store = Store::memory();
+        store.group_create("pub-grp", "").unwrap();
+        store.group_create("gone-grp", "").unwrap();
+        store.group_create("secret-grp", "").unwrap();
+        store.group_set_visibility("secret-grp", crate::acl::Visibility::Private).unwrap();
+
+        let pub_target = Session { id: "p1".into(), group: "pub-grp".into(), tool: "shell".into(), ..Session::default() };
+        let secret_target = Session { id: "s1".into(), group: "secret-grp".into(), tool: "shell".into(), ..Session::default() };
+        let secret_live = Session { id: "w-sec".into(), group: "secret-grp".into(), tool: "shell".into(), ..Session::default() };
+        for s in [&pub_target, &secret_target, &secret_live] {
+            store.insert(s).unwrap();
+        }
+        store.group_remove("gone-grp").unwrap();
+
+        let c1_notice = Msg { from: "gone1".into(), to: "p1".into(), kind: "notice".into(), what: "turn.done".into(), wake: true, ..Msg::default() };
+        let c1_task = Msg { from: "gone1".into(), to: "p1".into(), kind: "msg".into(), what: "task.done".into(), wake: true, ..Msg::default() };
+        let c2_notice = Msg {
+            from: "gone2".into(),
+            to: "p1".into(),
+            kind: "notice".into(),
+            what: "turn.done".into(),
+            wake: true,
+            from_group: Some("gone-grp".into()),
+            ..Msg::default()
+        };
+        let c3_notice = Msg {
+            from: "gone3".into(),
+            to: "p1".into(),
+            kind: "notice".into(),
+            what: "turn.done".into(),
+            wake: true,
+            from_group: Some("secret-grp".into()),
+            ..Msg::default()
+        };
+        let c3_plain = Msg { from: "gone3".into(), to: "s1".into(), kind: "msg".into(), wake: true, ..Msg::default() };
+        let c4_notice = Msg {
+            from: "w-sec".into(),
+            to: "p1".into(),
+            kind: "notice".into(),
+            what: "turn.done".into(),
+            wake: true,
+            from_group: Some("secret-grp".into()),
+            ..Msg::default()
+        };
+        let c4_plain = Msg { from: "p1".into(), to: "s1".into(), kind: "msg".into(), wake: true, ..Msg::default() };
+
+        for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+            crate::i18n::with(lang, || {
+                let r1 = undelivered_why(&store, &pub_target, &c1_notice, Stage::Pending).unwrap().unwrap();
+                let r1_task = undelivered_why(&store, &pub_target, &c1_task, Stage::Pending).unwrap().unwrap();
+                let r2 = undelivered_why(&store, &pub_target, &c2_notice, Stage::Pending).unwrap().unwrap();
+                let r3 = undelivered_why(&store, &pub_target, &c3_notice, Stage::Pending).unwrap().unwrap();
+                let r3_plain = undelivered_why(&store, &secret_target, &c3_plain, Stage::Pending).unwrap().unwrap();
+                let r4 = undelivered_why(&store, &pub_target, &c4_notice, Stage::Pending).unwrap().unwrap();
+                let r4_plain = undelivered_why(&store, &secret_target, &c4_plain, Stage::Pending).unwrap().unwrap();
+
+                assert_eq!(r1, r1_task);
+                assert_eq!(r3, r3_plain);
+                assert_eq!(r4, r4_plain);
+                let distinct: std::collections::HashSet<&str> = [r1, r2, r3, r4].into_iter().collect();
+                assert_eq!(distinct.len(), 4, "{lang:?}: {r1:?} | {r2:?} | {r3:?} | {r4:?}");
+                for r in [r1, r2, r3, r4] {
+                    assert!(!r.contains("secret-grp") && !r.contains("gone-grp") && !r.contains("pub-grp"), "{r}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn gone_source_shown_undelivered_why_none_for_deliverable_and_other_stages() {
+        let store = Store::memory();
+        store.group_create("alpha", "").unwrap();
+        let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+        store.insert(&parent).unwrap();
+
+        let deliverable = Msg {
+            from: "gone-w".into(),
+            to: "p1".into(),
+            kind: "notice".into(),
+            what: "turn.done".into(),
+            wake: true,
+            from_group: Some("alpha".into()),
+            ..Msg::default()
+        };
+        let blocked = Msg { from: "gone-legacy".into(), to: "p1".into(), kind: "notice".into(), what: "turn.done".into(), wake: true, ..Msg::default() };
+
+        for st in [Stage::Pending, Stage::Scheduled, Stage::Got, Stage::Queued, Stage::Unconfirmed] {
+            assert_eq!(undelivered_why(&store, &parent, &deliverable, st).unwrap(), None, "{st:?}");
+        }
+        for st in [Stage::Got, Stage::Queued, Stage::Unconfirmed] {
+            assert_eq!(undelivered_why(&store, &parent, &blocked, st).unwrap(), None, "{st:?}");
+        }
+        assert!(undelivered_why(&store, &parent, &blocked, Stage::Pending).unwrap().is_some());
+        assert!(undelivered_why(&store, &parent, &blocked, Stage::Scheduled).unwrap().is_some());
+    }
+
+    #[test]
+    fn gone_source_shown_undelivered_why_errors_on_store_failure() {
+        run_isolated_inbox_test("inbox::tests::gone_source_shown_undelivered_why_errors_on_store_failure", "ACA_TEST_SHOWN_DB_ERR", || {
+            let store = Store::open().unwrap();
+            store.group_create("alpha", "").unwrap();
+            let parent = Session { id: "p1".into(), group: "alpha".into(), tool: "shell".into(), ..Session::default() };
+            store.insert(&parent).unwrap();
+
+            let raw = rusqlite::Connection::open(paths::db()).unwrap();
+            raw.execute("drop table sessions", []).unwrap();
+
+            let m = Msg {
+                from: "w1".into(),
+                to: "p1".into(),
+                kind: "notice".into(),
+                what: "turn.done".into(),
+                wake: true,
+                from_group: Some("alpha".into()),
+                ..Msg::default()
+            };
+            assert!(undelivered_why(&store, &parent, &m, Stage::Pending).is_err());
         });
     }
 }

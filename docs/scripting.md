@@ -124,6 +124,12 @@ aca msg --in 1h30m 3f2a 'check whether CI passed'   # deliver it later (at most 
 aca inbox 3f2a                                      # what came in, delivered or not
 ```
 
+Completion notices (`notice` and `task.done`) record the sender's group at enqueue time. If the source session is
+removed before delivery, the notice is still delivered with a note that the source was removed whenever its
+recorded group still exists (matching case-insensitively) and current group visibility allows it. Otherwise it
+stays undelivered, and `aca inbox <id>` appends the reason in parentheses inside `[not delivered (…)]` or
+`[scheduled 12:27 (…)]` (removed source without a snapshot, deleted or renamed group, or current group visibility).
+
 A scheduled message shows as `[scheduled 12:27]` in `aca inbox` and `◷ 12:27` after the title in the list,
 and keeps an ordinary session running until delivery. A Claude router can stop and wake when the message is due.
 

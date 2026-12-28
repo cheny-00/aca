@@ -1210,6 +1210,7 @@ More than 20 from one session to another within 10 minutes: the rest are kept, n
   --json    一行一条 JSON(供脚本读取)
 
 [定时 10:20] 还没到点  [未送达] 还在收件箱里  [排队中] 已放进 Codex 的队列,它还没为这条开始一轮  [已送达] 已交给它
+不能送达的 [未送达] 和 [定时] 会在括号里注明原因(来源已移除、原分组变更或当前分组可见性不允许);来源已移除但仍符合规则的完成通知会照常送达并附注
 说(SendMessage):别的 Claude 会话用 Claude 自带的 SendMessage 直接发来的,一轮结束时从对话记录里记下",
                     "  id         default: inside a session, its own; outside, which sessions have undelivered messages
   -n COUNT   the latest few (default 20)
@@ -1217,6 +1218,7 @@ More than 20 from one session to another within 10 minutes: the rest are kept, n
 
 [scheduled 10:20] not due yet  [undelivered] still in the inbox  [queued] in Codex's queue, no turn for it yet
 [delivered] in front of it
+A blocked [not delivered] or [scheduled] entry adds the reason in parentheses (removed source, deleted or renamed group, or current group visibility); a completion notice from a removed source that still fits the policy is delivered with a note
 said (SendMessage): sent straight from another Claude session with Claude's own SendMessage, recorded from the
 conversation when a turn ends",
                 ),
