@@ -169,6 +169,20 @@ fn parent_e2e_four_modes_json_and_error_cases() {
     // 4. --none (1+ ids)
     assert_eq!(sb.aca(&["parent", &b, "--none"]), format!("{b}\t-\tdefault"));
 
+    // Empty positional arg must be rejected without mutating an existing parent or notify value.
+    assert_eq!(sb.aca(&["parent", &a, &p, "--notify", "none"]), format!("{a}\t{p}\tnone"));
+    for bad_empty in [
+        vec!["parent", ""],
+        vec!["parent", "", &p],
+        vec!["parent", &a, ""],
+        vec!["parent", &a, "", "--notify", "done"],
+    ] {
+        let o = sb.run(&bad_empty);
+        assert!(!o.status.success(), "expected failure for {bad_empty:?}, stdout={}", String::from_utf8_lossy(&o.stdout));
+    }
+    assert_eq!(sb.aca(&["parent", &a]), format!("{a}\t{p}\tnone"));
+    assert_eq!(sb.aca(&["parent", &a, "-", "--notify", "default"]), format!("{a}\t-\tdefault"));
+
     // Error cases: 0 ids, bare "-", --none with "-", "-" in middle, unknown flags, invalid --notify
     for bad in [
         vec!["parent"],
@@ -263,4 +277,30 @@ fn parent_e2e_non_owner_events_hide_private_old_parent() {
     let non_owner_ev = String::from_utf8_lossy(&o.stdout);
     assert!(!non_owner_ev.contains(&priv_lead), "private old parent leaked in events: {non_owner_ev}");
     assert!(non_owner_ev.contains("session.reparented") && non_owner_ev.contains(&pub_w2), "{non_owner_ev}");
+}
+
+#[test]
+fn parent_e2e_partial_notify_failure_reports_changed_and_unchanged() {
+    let Some(sb) = Sandbox::new("parent-partial-notify") else { return };
+    let p = sb.aca(&["new", "fake", &sb.proj(), "-t", "p", "--hold"]);
+    let a = sb.aca(&["new", "fake", &sb.proj(), "-t", "a", "--parent", &p, "--hold"]);
+    let b = sb.aca(&["new", "fake", &sb.proj(), "-t", "b", "--hold"]);
+    let c = sb.aca(&["new", "fake", &sb.proj(), "-t", "c", "--hold"]);
+
+    // Corrupt run files of `a` (parent unchanged) and `b` (parent changed) so set_notify fails on both, while `c` succeeds.
+    let run_dir = sb.home.join("state/run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(run_dir.join(format!("{a}.json")), "{corrupt").unwrap();
+    std::fs::write(run_dir.join(format!("{b}.json")), "{corrupt").unwrap();
+
+    let o = sb.run(&["parent", &a, &b, &c, &p, "--notify", "done"]);
+    assert!(!o.status.success(), "expected non-zero exit when set_notify fails");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(stdout.trim(), format!("{c}\t{p}\tdone"), "stdout={stdout}");
+    assert!(stderr.contains(&format!("上层已改、通知未改:{b}")), "stderr={stderr}");
+    assert!(stderr.contains(&format!("通知未改:{a}")), "stderr={stderr}");
+    // Verify `b` and `c` both had their parent updated in SQLite.
+    assert_eq!(sb.aca(&["parent", &c]), format!("{c}\t{p}\tdone"));
+    assert_eq!(sb.json(&["parent", &b, "--json"])[0]["parent"], p);
 }

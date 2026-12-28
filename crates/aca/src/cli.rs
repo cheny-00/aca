@@ -3314,6 +3314,9 @@ fn parent_cmd(store: &Store, cfg: &config::Config, mut a: Args, json_out: bool) 
     }
     let last_idx = rest.len() - 1;
     for (i, w) in rest.iter().enumerate() {
+        if w.is_empty() {
+            return Err(t!("需要会话 id", "missing a session id").into());
+        }
         if w == "-" {
             if rest.len() == 1 || i != last_idx {
                 return Err(tr!("无法识别的参数 {w}", "unrecognized argument {w}"));
