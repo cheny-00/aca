@@ -14,6 +14,7 @@ mod context;
 mod discord_threads;
 mod gateway_auth;
 mod mounts;
+mod parent;
 mod services;
 mod x1_context;
 mod x2_basket;

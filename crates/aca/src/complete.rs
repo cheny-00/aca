@@ -97,7 +97,7 @@ enum Kind {
 /// What a placeholder word in a usage completes (Chinese ones, English ones)
 fn kind(p: &str) -> Kind {
     match p {
-        "id" | "会话 id" => Kind::Session,
+        "id" | "会话 id" | "新上层" | "NEW-PARENT" => Kind::Session,
         "分组" | "GROUP" => Kind::Group { dot: true },
         // In the group subcommands, the PATH placeholder is the group's own path (work/app)
         "路径" | "PATH" | "分组名" | "GROUP-NAME" => Kind::Group { dot: false },
@@ -154,6 +154,7 @@ const FREE: &[&str] = &[
     "地址",
     "行数",
     "''",
+    "-",
     "分支",
     "哪些",
     "话…",
@@ -964,5 +965,15 @@ mod tests {
         assert!(has("adopt ", "tmux", "<tmux>") && has("adopt a b ", "tmux", "<tmux>"));
         // unarchive completes sessions too (the real one lists only archived ones)
         assert!(has("unarchive ", "session", "<会话>"));
+    }
+
+    #[test]
+    fn parent_completes_sessions_dash_and_flags() {
+        assert_eq!(got("parent ").first(), Some(&("session".to_string(), "<会话>".to_string())));
+        assert!(has("parent abc ", "session", "<会话>"));
+        assert!(has("parent abc ", "sub", "-"));
+        for flag in ["--notify", "--none", "--json"] {
+            assert!(has("parent abc -", "flag", flag), "{flag}");
+        }
     }
 }

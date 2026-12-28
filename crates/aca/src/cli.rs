@@ -2928,6 +2928,7 @@ fn run(mut a: Args) -> Res<i32> {
             let s = store.get(&a.next(ID)?)?;
             store.set_order(&s.id, a.next(POS)?.parse().map_err(|_| tr!("位置应为数字", "the position must be a number"))?)?;
         }
+        "parent" => parent_cmd(&store, &cfg, a, json_out)?,
         "adopt" => return adopt_cmd(&store, &cfg, a, passed, json_out),
         "release" => {
             let (title, name) = session::release(&store, &a.next(ID)?)?;
@@ -3280,6 +3281,122 @@ pub fn main(args: Vec<String>) -> i32 {
     }
 }
 
+fn format_notify_partial_err(changed_failed: &[String], unchanged_failed: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !changed_failed.is_empty() {
+        parts.push(tr!(
+            "上层已改、通知未改:{}",
+            "parent changed, notify not updated: {}",
+            changed_failed.join(", ")
+        ));
+    }
+    if !unchanged_failed.is_empty() {
+        parts.push(tr!("通知未改:{}", "notify not updated: {}", unchanged_failed.join(", ")));
+    }
+    parts.join("; ")
+}
+
+fn parent_cmd(store: &Store, cfg: &config::Config, mut a: Args, json_out: bool) -> Res<()> {
+    let notify_raw = a.opt("--notify")?;
+    if a.opt("--notify")?.is_some() {
+        return Err(t!("只能指定一个 --notify", "specify only one --notify").into());
+    }
+    let none = a.flag("--none");
+    let notify = notify_raw.as_deref().map(runtime::parse_notify).transpose()?;
+
+    let rest = a.0;
+    if rest.is_empty() {
+        SHORT.store(true, Ordering::Relaxed);
+        return Err(tr!("缺少{ID}", "missing {ID}"));
+    }
+    if none && rest.last().map(String::as_str) == Some("-") {
+        return Err(t!("--none 不能与 - 同时使用", "--none cannot be used together with -").into());
+    }
+    let last_idx = rest.len() - 1;
+    for (i, w) in rest.iter().enumerate() {
+        if w == "-" {
+            if rest.len() == 1 || i != last_idx {
+                return Err(tr!("无法识别的参数 {w}", "unrecognized argument {w}"));
+            }
+        } else if w.starts_with('-') {
+            return Err(tr!("无法识别的参数 {w}", "unrecognized argument {w}"));
+        }
+    }
+
+    fn format_notify(stored: &str) -> &str {
+        if stored.is_empty() { "default" } else { stored }
+    }
+    let print_out = |rows: &[(String, String, String)]| {
+        if json_out {
+            let arr: Vec<serde_json::Value> =
+                rows.iter().map(|(id, parent, n)| json!({ "id": id, "parent": parent, "notify": format_notify(n) })).collect();
+            println!("{}", serde_json::to_string(&arr).unwrap());
+        } else {
+            for (id, parent, n) in rows {
+                let p = if parent.is_empty() { "-" } else { parent.as_str() };
+                println!("{id}\t{p}\t{}", format_notify(n));
+            }
+        }
+    };
+
+    // Single id without flags: query (allowed for non-owners; invisible parents are redacted by Store::get)
+    if !none && notify.is_none() && rest.len() == 1 {
+        let s = store.get(&rest[0])?;
+        let r = runtime::load(&s.id);
+        print_out(&[(s.id, s.parent, r.notify)]);
+        return Ok(());
+    }
+
+    // Single id + --notify: update notify only (owner-only, checked before resolving session name)
+    if !none && rest.len() == 1 {
+        if !store.is_owner() {
+            return Err(t!("只有所有者可以修改会话的通知设置", "only the owner can change a session's notification settings").into());
+        }
+        let s = store.get(&rest[0])?;
+        let val = notify.as_deref().unwrap();
+        session::set_notify(store, &s.id, val)?;
+        print_out(&[(s.id, s.parent, val.to_string())]);
+        return Ok(());
+    }
+
+    // Reparent or detach: either 1+ ids with --none, or 2+ args where the last is new parent or "-"
+    let (keys, target_parent): (&[String], &str) = if none { (&rest[..], "") } else { (&rest[..last_idx], rest[last_idx].as_str()) };
+    let res = session::reparent(store, cfg, keys, target_parent)?;
+    let new_parent = if matches!(target_parent, "" | "-") {
+        String::new()
+    } else {
+        res.iter().find_map(|item| store.get(&item.id).ok().map(|s| s.parent)).unwrap_or_default()
+    };
+
+    let mut rows = Vec::with_capacity(res.len());
+    let mut changed_failed = Vec::new();
+    let mut unchanged_failed = Vec::new();
+    for item in &res {
+        if let Some(val) = notify.as_deref() {
+            match session::set_notify(store, &item.id, val) {
+                Ok(_) => rows.push((item.id.clone(), new_parent.clone(), val.to_string())),
+                Err(err) => {
+                    if item.changed {
+                        changed_failed.push(format!("{} ({err})", item.id));
+                    } else {
+                        unchanged_failed.push(format!("{} ({err})", item.id));
+                    }
+                }
+            }
+        } else {
+            let r = runtime::load(&item.id);
+            rows.push((item.id.clone(), new_parent.clone(), r.notify));
+        }
+    }
+    if !rows.is_empty() {
+        print_out(&rows);
+    }
+    if !changed_failed.is_empty() || !unchanged_failed.is_empty() {
+        return Err(format_notify_partial_err(&changed_failed, &unchanged_failed));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3553,5 +3670,46 @@ mod tests {
         assert!(event_visible(&a_plain, &pol_plain, &ids_plain, &pub_line));
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_session));
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_from));
+    }
+
+    #[test]
+    fn event_visible_filters_session_reparented_by_session_parent_and_from() {
+        use aca_core::acl::{Actor, Visibility};
+        use aca_core::store::Session;
+
+        let store = Store::memory();
+        store.group_create("A", "").unwrap();
+        store.group_create("B", "").unwrap();
+        store.group_set_visibility("B", Visibility::Private).unwrap();
+        store.insert(&Session { id: "a1".into(), group: "A".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+        store.insert(&Session { id: "a2".into(), group: "A".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+        store.insert(&Session { id: "b1".into(), group: "B".into(), tool: "shell".into(), ..Session::default() }).unwrap();
+
+        let pub_reparent = json!({ "event": "session.reparented", "session": "a1", "parent": "a2", "from": "", "by": null }).to_string();
+        let pub_detach_deleted = json!({ "event": "session.reparented", "session": "a1", "parent": "", "from": null, "by": null }).to_string();
+        let priv_from = json!({ "event": "session.reparented", "session": "a1", "parent": "a2", "from": "b1", "by": null }).to_string();
+        let priv_parent = json!({ "event": "session.reparented", "session": "a1", "parent": "b1", "from": "", "by": null }).to_string();
+        let priv_session = json!({ "event": "session.reparented", "session": "b1", "parent": "", "from": null, "by": null }).to_string();
+
+        let (owner_pol, owner_ids) = events_filter_state(&store).unwrap();
+        for l in [&pub_reparent, &pub_detach_deleted, &priv_from, &priv_parent, &priv_session] {
+            assert!(event_visible(&store, &owner_pol, &owner_ids, l));
+        }
+
+        let st_a = store.with_actor(Actor::session("a1", "A"));
+        let (pol, ids) = events_filter_state(&st_a).unwrap();
+        assert!(event_visible(&st_a, &pol, &ids, &pub_reparent));
+        assert!(event_visible(&st_a, &pol, &ids, &pub_detach_deleted));
+        assert!(!event_visible(&st_a, &pol, &ids, &priv_from));
+        assert!(!event_visible(&st_a, &pol, &ids, &priv_parent));
+        assert!(!event_visible(&st_a, &pol, &ids, &priv_session));
+    }
+
+    #[test]
+    fn parent_partial_notify_error_distinguishes_changed_and_unchanged() {
+        let msg = format_notify_partial_err(&["s1 (io)".into()], &["s2 (io)".into()]);
+        assert!(msg.contains("上层已改、通知未改:s1 (io)") && msg.contains("通知未改:s2 (io)"), "{msg}");
+        let only_changed = format_notify_partial_err(&["s1 (io)".into()], &[]);
+        assert!(only_changed.contains("上层已改、通知未改:s1 (io)") && !only_changed.contains("; "));
     }
 }
