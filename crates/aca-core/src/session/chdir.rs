@@ -317,8 +317,34 @@ fn check_dir_writable(target_dir: &Path) -> Res<()> {
     }
 }
 
-/// Resolves the conversation id to copy for a `Copy`-type agent, enforcing Gate 6's transcript rules.
-/// Returns `Ok(Some(carry))` when a readable transcript exists to copy, or `Ok(None)` when starting fresh is permitted.
+struct CopySource {
+    carry: String,
+    src_path: PathBuf,
+    attach_if_empty: bool,
+}
+
+struct TranscriptUpdate {
+    carry: String,
+    target_path: PathBuf,
+    attach_if_empty: bool,
+}
+
+fn unknown_has_conv(
+    cfg: &Config,
+    agent: &dyn agent::Agent,
+    s: &Session,
+    r: &Run,
+    how: &How,
+    conv: &str,
+) -> Res<bool> {
+    let home = agent::home(cfg, &s.tool, &s.account)?;
+    Ok(*how != How::Fresh
+        || (!r.transcript.is_empty() && Path::new(&r.transcript).is_file())
+        || (!conv.is_empty() && home.as_deref().is_some_and(|h| !agent.conv_files_near(h, conv, r, &s.dir).is_empty())))
+}
+
+/// Resolves the conversation id and source file to migrate for a `Copy`-type agent, enforcing Gate 6's transcript rules.
+/// Returns `Ok(Some(CopySource))` when a readable transcript exists, or `Ok(None)` when starting fresh is permitted.
 fn resolve_copy_source(
     agent: &dyn agent::Agent,
     home: &Path,
@@ -327,9 +353,9 @@ fn resolve_copy_source(
     how: &How,
     conv: &str,
     notes: &mut Vec<String>,
-) -> Res<Option<String>> {
+) -> Res<Option<CopySource>> {
     match how {
-        How::Resume(c) | How::Fork(c) => {
+        How::Resume(c) => {
             let files = agent.conv_files_near(home, c, r, &s.dir);
             let Some(first) = files.first() else {
                 return Err(tr!(
@@ -342,7 +368,23 @@ fn resolve_copy_source(
             fs::File::open(&src).map_err(|e| {
                 tr!("无法读取对话记录 {}:{e}", "cannot read conversation record {}: {e}", src.display())
             })?;
-            Ok(Some(c.clone()))
+            Ok(Some(CopySource { carry: c.clone(), src_path: src, attach_if_empty: true }))
+        }
+        How::Fork(c) => {
+            let files = agent.conv_files_near(home, c, r, &s.dir);
+            let Some(first) = files.first() else {
+                return Err(tr!(
+                    "{} 中找不到对话 {c} 的记录，无法迁移（可使用 --fresh 开始新对话）",
+                    "cannot find the record of conversation {c} under {} (use --fresh to start a new conversation)",
+                    home.display()
+                ));
+            };
+            let src = home.join(first);
+            fs::File::open(&src).map_err(|e| {
+                tr!("无法读取对话记录 {}:{e}", "cannot read conversation record {}: {e}", src.display())
+            })?;
+            // Unspoken forks must keep `r.transcript` empty so subsequent starts remain `How::Fork(fork_from)`.
+            Ok(Some(CopySource { carry: c.clone(), src_path: src, attach_if_empty: false }))
         }
         How::Fresh => {
             if !conv.is_empty() {
@@ -352,7 +394,11 @@ fn resolve_copy_source(
                     fs::File::open(&src).map_err(|e| {
                         tr!("无法读取对话记录 {}:{e}", "cannot read conversation record {}: {e}", src.display())
                     })?;
-                    return Ok(Some(conv.to_string()));
+                    return Ok(Some(CopySource {
+                        carry: conv.to_string(),
+                        src_path: src,
+                        attach_if_empty: true,
+                    }));
                 }
             }
             if SPOKEN_EVENTS.contains(&r.event.as_str()) {
@@ -372,6 +418,43 @@ fn resolve_copy_source(
             Ok(None)
         }
     }
+}
+
+/// Applies post-`set_dir` state updates (`--fresh` reset or migrated transcript path),
+/// always emits `session.redirected` and `GroupChanged`, and wraps any update error with recovery guidance.
+fn finish_commit(
+    store: &Store,
+    id: &str,
+    group: &str,
+    old_dir: &str,
+    new_dir: &str,
+    fresh_conv: Option<&str>,
+    transcript: Option<&TranscriptUpdate>,
+) -> Res<()> {
+    let update_res: Res<()> = if let Some(conv) = fresh_conv {
+        store.set_conv(id, conv).and_then(|()| runtime::try_update(id, reset_fresh_run).map(|_| ()))
+    } else if let Some(tu) = transcript {
+        let expected_name = format!("{}.jsonl", tu.carry);
+        let target_str = tu.target_path.display().to_string();
+        runtime::try_update(id, |run| {
+            let matches_carry =
+                Path::new(&run.transcript).file_name().and_then(|n| n.to_str()) == Some(expected_name.as_str());
+            if tu.attach_if_empty || matches_carry {
+                run.transcript = target_str.clone();
+            }
+        })
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
+
+    event::emit("session.redirected", id, json!({ "dir": new_dir, "from": old_dir }));
+    notify_mount_change(MountChange::GroupChanged { group: group.to_string() });
+
+    if let Err(e) = update_res {
+        return Err(post_commit_state_error(id, new_dir, fresh_conv.is_some(), &e));
+    }
+    Ok(())
 }
 
 /// Changes session `key`'s registered working directory to `dir`.
@@ -482,18 +565,13 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
     warn_other_relative_args(&new_args, is_codex, &mut notes);
 
     // Gate 6: non-fresh conversation compatibility, key length, writability, source readability.
-    let mut copy_target: Option<(PathBuf, String)> = None;
+    let mut copy_target: Option<(PathBuf, CopySource)> = None;
     if !opts.fresh {
         let (how, conv) = how_to_resume(cfg, &s, &r);
         match agent.chdir_conv() {
             ChdirConv::None | ChdirConv::Global => {}
             ChdirConv::Unknown => {
-                let home = agent::home(cfg, &s.tool, &s.account)?;
-                let has_conv = how != How::Fresh
-                    || (!r.transcript.is_empty() && Path::new(&r.transcript).is_file())
-                    || (!conv.is_empty()
-                        && home.as_deref().is_some_and(|h| !agent.conv_files_near(h, &conv, &r, &s.dir).is_empty()));
-                if has_conv {
+                if unknown_has_conv(cfg, &*agent, &s, &r, &how, &conv)? {
                     return Err(tr!(
                         "{} 暂不支持跨目录续接已有对话，请加 --fresh 开始新对话",
                         "{} does not support resuming an existing conversation across directories; pass --fresh to start a new one",
@@ -512,12 +590,12 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
                 }
                 let home = agent::home(cfg, &s.tool, &s.account)?
                     .ok_or_else(|| t!("无法确定当前账号的配置目录", "cannot determine account config directory").to_string())?;
-                if let Some(carry) = resolve_copy_source(&*agent, &home, &s, &r, &how, &conv, &mut notes)? {
-                    let plan = agent.chdir_copy_plan(&home, &carry, &r, &s.dir, &new_dir);
+                if let Some(source) = resolve_copy_source(&*agent, &home, &s, &r, &how, &conv, &mut notes)? {
+                    let plan = agent.chdir_copy_plan(&home, &source.carry, &r, &s.dir, &new_dir);
                     if !plan.is_empty() {
                         check_dir_writable(&home.join("projects").join(&new_key))?;
                     }
-                    copy_target = Some((home, carry));
+                    copy_target = Some((home, source));
                 }
             }
         }
@@ -549,8 +627,8 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
                 session: Session,
                 args: Vec<String>,
                 copied: usize,
-                copied_path: Option<PathBuf>,
-                copied_conv: Option<String>,
+                fresh_conv: Option<String>,
+                transcript: Option<TranscriptUpdate>,
             }
 
             // Re-read Session and Run after stopping; every failure before set_dir rolls back.
@@ -576,22 +654,41 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
                     rewritten
                 };
 
-                let (copied, copied_path, copied_conv) = if !opts.fresh {
+                let (copied, transcript) = if !opts.fresh {
                     let (how_now, conv_now) = how_to_resume(cfg, &s_now, &r_now);
-                    if agent_now.chdir_conv() == ChdirConv::Copy {
-                        let home = agent::home(cfg, &s_now.tool, &s_now.account)?
-                            .ok_or_else(|| t!("无法确定当前账号的配置目录", "cannot determine account config directory").to_string())?;
-                        if let Some(carry) = resolve_copy_source(&*agent_now, &home, &s_now, &r_now, &how_now, &conv_now, &mut notes)? {
-                            let (n, dst) = copy_for_chdir(&*agent_now, &home, &carry, &r_now, &old_dir, &new_dir)?;
-                            (n, dst, Some(carry))
-                        } else {
-                            (0, None, None)
+                    match agent_now.chdir_conv() {
+                        ChdirConv::None | ChdirConv::Global => (0, None),
+                        ChdirConv::Unknown => {
+                            if unknown_has_conv(cfg, &*agent_now, &s_now, &r_now, &how_now, &conv_now)? {
+                                return Err(tr!(
+                                    "{} 暂不支持跨目录续接已有对话，请加 --fresh 开始新对话",
+                                    "{} does not support resuming an existing conversation across directories; pass --fresh to start a new one",
+                                    s_now.tool
+                                ));
+                            }
+                            (0, None)
                         }
-                    } else {
-                        (0, None, None)
+                        ChdirConv::Copy => {
+                            let home = agent::home(cfg, &s_now.tool, &s_now.account)?
+                                .ok_or_else(|| t!("无法确定当前账号的配置目录", "cannot determine account config directory").to_string())?;
+                            if let Some(source) = resolve_copy_source(&*agent_now, &home, &s_now, &r_now, &how_now, &conv_now, &mut notes)? {
+                                let (n, dst) = copy_for_chdir(&*agent_now, &home, &source.carry, &r_now, &old_dir, &new_dir)?;
+                                let target_path = dst.unwrap_or(source.src_path);
+                                (
+                                    n,
+                                    Some(TranscriptUpdate {
+                                        carry: source.carry,
+                                        target_path,
+                                        attach_if_empty: source.attach_if_empty,
+                                    }),
+                                )
+                            } else {
+                                (0, None)
+                            }
+                        }
                     }
                 } else {
-                    (0, None, None)
+                    (0, None)
                 };
 
                 if !opts.fresh {
@@ -600,28 +697,19 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
                     })?;
                 }
 
+                let fresh_conv = opts.fresh.then(|| agent_now.new_conv());
                 store.set_dir(&s_now.id, &new_dir, &args_now)?;
-                Ok(Migrated { session: s_now, args: args_now, copied, copied_path, copied_conv })
+                Ok(Migrated { session: s_now, args: args_now, copied, fresh_conv, transcript })
             })();
 
-            let Migrated { session: s_now, args: args_now, copied, copied_path, copied_conv } = match migrated {
+            let Migrated { session: s_now, args: args_now, copied, fresh_conv, transcript } = match migrated {
                 Ok(ok) => ok,
                 Err(err) => {
                     return Err(rollback_after_halt(store, cfg, &s, target_kind, &live_pane, old_dir_exists, paused, &err));
                 }
             };
 
-            if let (Some(new_path), Some(carry)) = (copied_path, copied_conv) {
-                let expected_name = format!("{carry}.jsonl");
-                runtime::try_update(&s_now.id, |run| {
-                    if Path::new(&run.transcript).file_name().and_then(|n| n.to_str()) == Some(expected_name.as_str()) {
-                        run.transcript = new_path.display().to_string();
-                    }
-                })?;
-            }
-
-            event::emit("session.redirected", &s_now.id, json!({ "dir": new_dir, "from": old_dir }));
-            notify_mount_change(MountChange::GroupChanged { group: s_now.group.clone() });
+            finish_commit(store, &s_now.id, &s_now.group, &old_dir, &new_dir, fresh_conv.as_deref(), transcript.as_ref())?;
 
             let launch_pane = match halt_plan {
                 HaltPlan::HaltAndReleaseNative { release_native: true } => {
@@ -634,23 +722,33 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
             };
 
             let moved_base = Session { dir: new_dir.clone(), args: args_now, ..s_now };
-            let (launch_how, launch_conv) = if opts.fresh {
-                (How::Fresh, agent::of(cfg, &moved_base)?.0.new_conv())
+            let (launch_how, launch_conv) = if let Some(conv) = fresh_conv {
+                (How::Fresh, conv)
             } else {
                 how_to_resume(cfg, &moved_base, &runtime::load(&moved_base.id))
             };
             let moved = Session { conv: launch_conv, ..moved_base };
-            if let Err(e) = launch_saying_on(store, cfg, &moved, launch_pane, launch_how, None, opts.fresh, target_kind) {
+            // `--fresh` already persisted the new conv and cleared Run in `finish_commit`,
+            // so a launch rollback never restores the old conversation.
+            if let Err(e) = launch_saying_on(store, cfg, &moved, launch_pane, launch_how, None, false, target_kind) {
                 return Err(post_commit_start_error(&moved.id, &new_dir, &e));
             }
             Ok(ChdirResult { id: moved.id, dir: new_dir, from: old_dir, copied, restarted: true, notes })
         }
         LocalSlot::Stopped(dead_pane) => {
-            let (copied, copied_path, copied_conv) = if let Some((home, carry)) = copy_target {
-                let (n, dst) = copy_for_chdir(&*agent, &home, &carry, &r, &old_dir, &new_dir)?;
-                (n, dst, Some(carry))
+            let (copied, transcript) = if let Some((home, source)) = copy_target {
+                let (n, dst) = copy_for_chdir(&*agent, &home, &source.carry, &r, &old_dir, &new_dir)?;
+                let target_path = dst.unwrap_or(source.src_path);
+                (
+                    n,
+                    Some(TranscriptUpdate {
+                        carry: source.carry,
+                        target_path,
+                        attach_if_empty: source.attach_if_empty,
+                    }),
+                )
             } else {
-                (0, None, None)
+                (0, None)
             };
 
             if !opts.fresh {
@@ -659,23 +757,10 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
                 })?;
             }
 
+            let fresh_conv = opts.fresh.then(|| agent.new_conv());
             store.set_dir(&s.id, &new_dir, &new_args)?;
 
-            if opts.fresh && opts.start != ChdirStart::Always {
-                let fresh_conv = agent.new_conv();
-                store.set_conv(&s.id, &fresh_conv)?;
-                runtime::try_update(&s.id, reset_fresh_run)?;
-            } else if let (Some(new_path), Some(carry)) = (copied_path, copied_conv) {
-                let expected_name = format!("{carry}.jsonl");
-                runtime::try_update(&s.id, |run| {
-                    if Path::new(&run.transcript).file_name().and_then(|n| n.to_str()) == Some(expected_name.as_str()) {
-                        run.transcript = new_path.display().to_string();
-                    }
-                })?;
-            }
-
-            event::emit("session.redirected", &s.id, json!({ "dir": new_dir, "from": old_dir }));
-            notify_mount_change(MountChange::GroupChanged { group: s.group.clone() });
+            finish_commit(store, &s.id, &s.group, &old_dir, &new_dir, fresh_conv.as_deref(), transcript.as_ref())?;
 
             let id = s.id.clone();
             let restarted = if opts.start == ChdirStart::Always {
@@ -690,13 +775,15 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
                     other => other,
                 };
                 let moved_base = Session { dir: new_dir.clone(), args: new_args, ..s };
-                let (launch_how, launch_conv) = if opts.fresh {
-                    (How::Fresh, agent.new_conv())
+                let (launch_how, launch_conv) = if let Some(conv) = fresh_conv {
+                    (How::Fresh, conv)
                 } else {
                     how_to_resume(cfg, &moved_base, &runtime::load(&moved_base.id))
                 };
                 let moved = Session { conv: launch_conv, ..moved_base };
-                if let Err(e) = launch_saying_on(store, cfg, &moved, launch_pane.as_ref(), launch_how, None, opts.fresh, target_kind) {
+                // `--fresh` already persisted the new conv and cleared Run in `finish_commit`,
+                // so a launch rollback never restores the old conversation.
+                if let Err(e) = launch_saying_on(store, cfg, &moved, launch_pane.as_ref(), launch_how, None, false, target_kind) {
                     return Err(post_commit_start_error(&moved.id, &new_dir, &e));
                 }
                 true
@@ -731,6 +818,20 @@ fn post_commit_start_error(id: &str, new_dir: &str, err: &str) -> String {
         "目录已更新为 {new_dir}，但启动失败({err})，请运行 aca start {id}",
         "directory updated to {new_dir}, but starting failed ({err}); run aca start {id}"
     )
+}
+
+fn post_commit_state_error(id: &str, new_dir: &str, fresh: bool, err: &str) -> String {
+    if fresh {
+        tr!(
+            "目录已更新为 {new_dir}，但重置会话状态失败({err})，请运行 aca restart {id} --fresh 或 aca start {id}",
+            "directory updated to {new_dir}, but resetting session state failed ({err}); run aca restart {id} --fresh or aca start {id}"
+        )
+    } else {
+        tr!(
+            "目录已更新为 {new_dir}，但更新会话状态失败({err})，请运行 aca start {id}",
+            "directory updated to {new_dir}, but updating session state failed ({err}); run aca start {id}"
+        )
+    }
 }
 
 fn format_paused_rollback_error(id: &str, err: &str, restart_err: &str) -> String {
@@ -1587,6 +1688,144 @@ mod tests {
         assert!(chdir(&st, &Config::default(), &s.id, &new_d.to_string_lossy(), ChdirOpts::default()).is_err());
     }
 
+    fn fake_claude_cfg(tag: &str) -> (Config, PathBuf) {
+        let marker = paths::home().join(format!("argv-{tag}.txt"));
+        let script = paths::home().join(format!("agent-{tag}.sh"));
+        write_f(
+            &script,
+            &format!(
+                "#!/bin/sh\npwd > '{}.cwd'\nprintf '%s\\n' \"$@\" > '{}'\nexec sleep 20\n",
+                marker.display(),
+                marker.display()
+            ),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = crate::config::parse(&format!(
+            "[tools.fake]\nkind = \"claude\"\nprogram_status = false\ncmd = [\"/bin/sh\", \"{}\"]\n",
+            script.display()
+        ));
+        (cfg, marker)
+    }
+
+    fn wait_marker(marker: &Path) -> (String, String) {
+        for _ in 0..60 {
+            if marker.is_file() && Path::new(&format!("{}.cwd", marker.display())).is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let argv = fs::read_to_string(marker).unwrap();
+        let cwd = fs::read_to_string(format!("{}.cwd", marker.display())).unwrap();
+        (cwd.trim().to_string(), argv)
+    }
+
+    #[test]
+    fn chdir_stopped_fresh_with_existing_file_always_start_resumes() {
+        if isolated("s10") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("s10-old"), mk_dir("s10-new"));
+        let _log = claude_log(&old, "c-empty-tr", "{\"type\":\"user\"}\n");
+        let (cfg, marker) = fake_claude_cfg("s10");
+        let st = Store::open().unwrap();
+        // `r.transcript` is empty, so `how_to_resume` returns `How::Fresh` before chdir,
+        // yet `projects/<old_key>/c-empty-tr.jsonl` exists on disk.
+        let s = insert_session(&st, "st10", "fake", &old, "c-empty-tr", "team");
+        let res = chdir(&st, &cfg, &s.id, &new_d.to_string_lossy(), ChdirOpts { fresh: false, start: ChdirStart::Always }).unwrap();
+        assert_eq!((res.copied, res.restarted), (1, true));
+        let (cwd, argv) = wait_marker(&marker);
+        assert_eq!(cwd, new_d.to_string_lossy());
+        assert!(argv.contains("--resume") && argv.contains("c-empty-tr") && !argv.contains("--session-id"), "{argv}");
+        let new_log = paths::home()
+            .join(".claude/projects")
+            .join(agent::claude_project_key(&new_d.to_string_lossy()))
+            .join("c-empty-tr.jsonl");
+        assert_eq!(runtime::load(&s.id).transcript, new_log.to_string_lossy());
+    }
+
+    #[test]
+    fn chdir_stopped_fresh_with_existing_file_no_restart_then_start_resumes() {
+        if isolated("s11") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("s11-old"), mk_dir("s11-new"));
+        let _log = claude_log(&old, "c-nr", "{\"type\":\"user\"}\n");
+        let (cfg, marker) = fake_claude_cfg("s11");
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "st11", "fake", &old, "c-nr", "team");
+        let res = chdir(&st, &cfg, &s.id, &new_d.to_string_lossy(), ChdirOpts { fresh: false, start: ChdirStart::Never }).unwrap();
+        assert_eq!((res.copied, res.restarted), (1, false));
+        let msg = start(&st, &cfg, &s.id).unwrap();
+        assert!(msg.contains("resuming") || msg.contains("继续"), "{msg}");
+        let (cwd, argv) = wait_marker(&marker);
+        assert_eq!(cwd, new_d.to_string_lossy());
+        assert!(argv.contains("--resume") && argv.contains("c-nr") && !argv.contains("--session-id"), "{argv}");
+    }
+
+    #[test]
+    fn chdir_stopped_fresh_with_existing_file_same_project_key_resumes() {
+        if isolated("s12") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("k.same"), mk_dir("k_same"));
+        let log = claude_log(&old, "c-same-key", "{\"type\":\"user\"}\n");
+        let (cfg, marker) = fake_claude_cfg("s12");
+        let st = Store::open().unwrap();
+        // `r.transcript` empty + same Claude project key (`copied == 0`, `copied_path == None`).
+        let s = insert_session(&st, "st12", "fake", &old, "c-same-key", "team");
+        let res = chdir(&st, &cfg, &s.id, &new_d.to_string_lossy(), ChdirOpts { fresh: false, start: ChdirStart::Always }).unwrap();
+        assert_eq!((res.copied, res.restarted), (0, true));
+        assert_eq!(runtime::load(&s.id).transcript, log.to_string_lossy());
+        let (cwd, argv) = wait_marker(&marker);
+        assert_eq!(cwd, new_d.to_string_lossy());
+        assert!(argv.contains("--resume") && argv.contains("c-same-key") && !argv.contains("--session-id"), "{argv}");
+    }
+
+    #[test]
+    fn chdir_stopped_post_commit_state_failure_emits_event_and_recovery_hint() {
+        if isolated("s13") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("s13-old"), mk_dir("s13-new"));
+        let st = Store::open().unwrap();
+        let s1 = insert_session(&st, "st13", "claude", &old, "c-13", "team");
+        let s2 = insert_session(&st, "st14", "claude", &old, "c-14", "team");
+        // Ensure run directory exists, then make it read-only so `runtime::try_update` fails after `set_dir`.
+        runtime::try_update(&s1.id, |r| r.conv = "c-13".into()).unwrap();
+        runtime::try_update(&s2.id, |r| r.conv = "c-14".into()).unwrap();
+        let runs_dir = paths::run_file(&s1.id).parent().unwrap().to_path_buf();
+        fs::set_permissions(&runs_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let tu = TranscriptUpdate {
+            carry: "c-13".into(),
+            target_path: new_d.join("c-13.jsonl"),
+            attach_if_empty: true,
+        };
+        let err1 = finish_commit(&st, &s1.id, &s1.group, &old.to_string_lossy(), &new_d.to_string_lossy(), None, Some(&tu))
+            .unwrap_err();
+        let err2 = finish_commit(&st, &s2.id, &s2.group, &old.to_string_lossy(), &new_d.to_string_lossy(), Some("new-uuid"), None)
+            .unwrap_err();
+
+        fs::set_permissions(&runs_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(err1.contains(&new_d.to_string_lossy().into_owned()) && err1.contains("aca start st13"), "{err1}");
+        assert!(
+            err2.contains(&new_d.to_string_lossy().into_owned())
+                && err2.contains("aca restart st14 --fresh")
+                && err2.contains("aca start st14"),
+            "{err2}"
+        );
+        let events = fs::read_to_string(paths::events_log()).unwrap();
+        for sid in ["st13", "st14"] {
+            assert!(
+                events.lines().any(|l| serde_json::from_str::<Value>(l)
+                    .ok()
+                    .is_some_and(|v| v["event"] == "session.redirected" && v["session"] == sid)),
+                "missing session.redirected for {sid}"
+            );
+        }
+    }
+
     // ---- TK21-4: --fresh tests (chdir_fresh_) ----
 
     #[test]
@@ -1785,6 +2024,107 @@ mod tests {
         assert_eq!((res.dir.as_str(), res.copied), (long_dir.to_string_lossy().as_ref(), 0));
     }
 
+    #[test]
+    fn chdir_fresh_stopped_launch_failure_then_start_uses_fresh_conv() {
+        if isolated("f8") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("f8-old"), mk_dir("f8-new"));
+        let log = claude_log(&old, "c-old-f8", "{\"type\":\"user\"}\n");
+        let cfg_broken = crate::config::parse(
+            "[tools.fake]\nkind = \"claude\"\nprogram_status = false\ncmd = [\"aca-missing-tool-f8\"]\n",
+        );
+        let (cfg_ok, marker) = fake_claude_cfg("f8");
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "fr08", "fake", &old, "c-old-f8", "team");
+        runtime::try_update(&s.id, |r| {
+            r.conv = "c-old-f8".into();
+            r.transcript = log.display().to_string();
+            r.fork_from = "orig-f8".into();
+        })
+        .unwrap();
+
+        let err = chdir(
+            &st,
+            &cfg_broken,
+            &s.id,
+            &new_d.to_string_lossy(),
+            ChdirOpts { fresh: true, start: ChdirStart::Always },
+        )
+        .unwrap_err();
+        assert!(err.contains(&new_d.to_string_lossy().into_owned()) && err.contains("aca start fr08"), "{err}");
+
+        let after_fail = st.get(&s.id).unwrap();
+        assert_eq!(after_fail.dir, new_d.to_string_lossy());
+        assert!(!after_fail.conv.is_empty() && after_fail.conv != "c-old-f8");
+        let r = runtime::load(&s.id);
+        assert!(r.conv.is_empty() && r.transcript.is_empty() && r.fork_from.is_empty());
+
+        let msg = start(&st, &cfg_ok, &s.id).unwrap();
+        assert!(msg.contains("new conversation") || msg.contains("新对话"), "{msg}");
+        let (cwd, argv) = wait_marker(&marker);
+        assert_eq!(cwd, new_d.to_string_lossy());
+        assert!(
+            argv.contains("--session-id")
+                && argv.contains(&after_fail.conv)
+                && !argv.contains("--resume")
+                && !argv.contains("c-old-f8"),
+            "{argv}"
+        );
+    }
+
+    #[test]
+    fn chdir_fresh_live_launch_failure_then_start_uses_fresh_conv() {
+        if isolated("f9") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("f9-old"), mk_dir("f9-new"));
+        let log = claude_log(&old, "c-old-f9", "{\"type\":\"user\"}\n");
+        let (cfg_ok, marker) = fake_claude_cfg("f9");
+        let cfg_broken = crate::config::parse(
+            "[tools.fake]\nkind = \"claude\"\nprogram_status = false\ncmd = [\"aca-missing-tool-f9\"]\n",
+        );
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "fr09", "fake", &old, "c-old-f9", "team");
+        runtime::try_update(&s.id, |r| {
+            r.conv = "c-old-f9".into();
+            r.transcript = log.display().to_string();
+        })
+        .unwrap();
+        start(&st, &cfg_ok, &s.id).unwrap();
+        let _ = wait_marker(&marker);
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_file(format!("{}.cwd", marker.display()));
+
+        let err = chdir(
+            &st,
+            &cfg_broken,
+            &s.id,
+            &new_d.to_string_lossy(),
+            ChdirOpts { fresh: true, start: ChdirStart::IfRunning },
+        )
+        .unwrap_err();
+        assert!(err.contains(&new_d.to_string_lossy().into_owned()) && err.contains("aca start fr09"), "{err}");
+
+        let after_fail = st.get(&s.id).unwrap();
+        assert_eq!(after_fail.dir, new_d.to_string_lossy());
+        assert!(!after_fail.conv.is_empty() && after_fail.conv != "c-old-f9");
+        let r = runtime::load(&s.id);
+        assert!(r.conv.is_empty() && r.transcript.is_empty() && r.fork_from.is_empty());
+
+        let msg = start(&st, &cfg_ok, &s.id).unwrap();
+        assert!(msg.contains("new conversation") || msg.contains("新对话"), "{msg}");
+        let (cwd, argv) = wait_marker(&marker);
+        assert_eq!(cwd, new_d.to_string_lossy());
+        assert!(
+            argv.contains("--session-id")
+                && argv.contains(&after_fail.conv)
+                && !argv.contains("--resume")
+                && !argv.contains("c-old-f9"),
+            "{argv}"
+        );
+    }
+
     // ---- TK21-4: halt & waiting-runner tests (chdir_halt_) ----
 
     #[test]
@@ -1894,22 +2234,88 @@ mod tests {
     }
 
     #[test]
-    fn chdir_halt_paused_runner_resolves_as_reusable_dead_pane_in_location_view() {
-        let view = location::View::default();
-        let dead = Pane { id: "hl05".into(), pane: "%9".into(), agent: true, dead: true, ..Default::default() };
-        let run = Run { run_gen: 3, ..Default::default() };
-        // Seed tmux observation with a dead/reusable pane and verify View::resolve returns LocalSlot::Stopped(Some(dead)).
-        let _ = view;
-        let _ = (dead, run);
-        // Directly verify route::locate semantics matching rex/tern paused runner (dead=true pane).
-        use crate::backend::route::{self, Owner, Probe, SessionRef};
-        let target = SessionRef::parse("hl05").unwrap();
-        let mark = runtime::BackendState { kind: "rex".into(), pane: "blk:5".into(), runner_pid: None, agent_pid: None, server: None };
-        let paused_pane = Pane { id: "hl05".into(), pane: "blk:5".into(), agent: true, dead: true, ..Default::default() };
-        let probes = [
-            Probe { host: target.host, kind: "tmux", server: None, panes: Some(&[][..]) },
-            Probe { host: target.host, kind: "rex", server: None, panes: Some(std::slice::from_ref(&paused_pane)) },
-        ];
-        assert_eq!(route::locate(target, Some(&mark), &probes), Owner::Stopped);
+    fn chdir_halt_rollback_paused_runner_records_stop_and_keeps_hold_file() {
+        if isolated("h5") {
+            return;
+        }
+        use crate::backend::{Spawn, again};
+
+        fn marks() -> Vec<(String, runtime::BackendState)> {
+            vec![]
+        }
+        fn left(_: &str) -> bool {
+            false
+        }
+        fn leave(_: &str, _: &Spawn) -> Res<()> {
+            Ok(())
+        }
+        fn take(_: &str) {}
+        fn wait_up(_: &str, _: &str, _: &Spawn) -> Res<()> {
+            Ok(())
+        }
+        fn alive(_: u32) -> bool {
+            true
+        }
+        fn knows(_: &str, _: u32) -> bool {
+            true
+        }
+        static SEAT: again::Seat = again::Seat { kind: "rex", marks, left, leave, take, wait_up, alive, knows };
+
+        let old = mk_dir("h5-old");
+        let cfg_broken = crate::config::parse(
+            "[tools.fake]\nkind = \"claude\"\nprogram_status = false\ncmd = [\"/nonexistent/aca-broken-h5\"]\n",
+        );
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "hl05", "fake", &old, "c-h5", "team");
+        let pane = Pane { id: s.id.clone(), sid: "$1".into(), pane: "%1".into(), agent: true, ..Default::default() };
+        again::write(
+            &SEAT,
+            &s.id,
+            &again::Hold { until: paths::now() + again::WAIT_AT_MOST, paused: true, runner: std::process::id() },
+        )
+        .unwrap();
+
+        let msg_paused =
+            rollback_after_halt(&st, &cfg_broken, &s, backend::Kind::Tmux, &pane, true, true, "copy failed");
+        assert!(msg_paused.contains("copy failed") && msg_paused.contains("120") && msg_paused.contains("aca start hl05"), "{msg_paused}");
+        let r = runtime::load(&s.id);
+        assert_eq!(r.status, "ended");
+        assert!(r.stopped_at > 0);
+        assert_eq!(st.get(&s.id).unwrap().dir, old.to_string_lossy());
+        assert!(again::held(&SEAT, &s.id).is_some(), "paused runner hold file must remain intact");
+
+        let msg_unpaused =
+            rollback_after_halt(&st, &cfg_broken, &s, backend::Kind::Tmux, &pane, true, false, "copy failed");
+        assert!(msg_unpaused.contains("copy failed") && !msg_unpaused.contains("120"), "{msg_unpaused}");
+    }
+
+    #[test]
+    fn chdir_halt_live_fresh_with_existing_file_resumes() {
+        if isolated("h6") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("h6-old"), mk_dir("h6-new"));
+        let (cfg, marker) = fake_claude_cfg("h6");
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "hl06", "fake", &old, "c-live-near", "team");
+        // Start running with empty `r.transcript`, then create the conversation file on disk
+        // (simulating Claude writing `<conv>.jsonl` without a hook updating `r.transcript`).
+        start(&st, &cfg, &s.id).unwrap();
+        let _ = wait_marker(&marker);
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_file(format!("{}.cwd", marker.display()));
+        let _log = claude_log(&old, "c-live-near", "{\"type\":\"user\"}\n");
+        assert!(runtime::load(&s.id).transcript.is_empty());
+
+        let res = chdir(&st, &cfg, &s.id, &new_d.to_string_lossy(), ChdirOpts::default()).unwrap();
+        assert_eq!((res.copied, res.restarted), (1, true));
+        let (cwd, argv) = wait_marker(&marker);
+        assert_eq!(cwd, new_d.to_string_lossy());
+        assert!(argv.contains("--resume") && argv.contains("c-live-near") && !argv.contains("--session-id"), "{argv}");
+        let new_log = paths::home()
+            .join(".claude/projects")
+            .join(agent::claude_project_key(&new_d.to_string_lossy()))
+            .join("c-live-near.jsonl");
+        assert_eq!(runtime::load(&s.id).transcript, new_log.to_string_lossy());
     }
 }
