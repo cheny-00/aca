@@ -74,6 +74,15 @@ pub struct GroupRestoreReport {
     pub conflicts: Vec<String>,
 }
 
+/// Result for one session passed to [`Store::set_parent`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reparented {
+    pub id: String,
+    pub changed: bool,
+    pub from: String,
+    pub from_exists: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Group {
     pub path: String,
@@ -1091,6 +1100,126 @@ impl Store {
 
     pub fn set_args(&self, id: &str, args: &[String]) -> Res<()> {
         self.set(id, "args", &serde_json::to_string(args).unwrap())
+    }
+
+    /// Atomically reparent or detach (`parent == ""`) a batch of sessions in one immediate write transaction.
+    /// Owner-only; rejects the entire batch if any session fails validation.
+    pub fn set_parent(
+        &self,
+        ids: &[String],
+        parent: &str,
+        mut allow: impl FnMut(&Session, &Session) -> Res<()>,
+    ) -> Res<Vec<Reparented>> {
+        if !self.is_owner() {
+            return Err(t!("只有所有者可以修改会话的上层关系", "only the owner can change a session's parent").into());
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique.push(id.as_str());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(vec![]);
+        }
+        self.edit(|| {
+            let mut targets = Vec::with_capacity(unique.len());
+            for id in &unique {
+                let Some(s) = self.raw_get_exact(id)? else {
+                    return Err(tr!("没有会话 {id}", "no session {id}"));
+                };
+                targets.push(s);
+            }
+            if !parent.is_empty() {
+                let Some(new_parent) = self.raw_get_exact(parent)? else {
+                    return Err(tr!("没有会话 {parent}", "no session {parent}"));
+                };
+                if new_parent.archived != 0 || new_parent.history != 0 {
+                    return Err(tr!(
+                        "{} 已归档或在历史中,不能作为上层会话",
+                        "{} is archived or in history and cannot be a parent",
+                        new_parent.id
+                    ));
+                }
+                for target in &targets {
+                    let is_router: bool = self
+                        .conn
+                        .query_row(
+                            "select exists(select 1 from groups where path = ?1 and router = ?2 and path != '')",
+                            params![&target.group, &target.id],
+                            |r| r.get(0),
+                        )
+                        .map_err(e)?;
+                    if is_router {
+                        return Err(tr!(
+                            "{} 是分组 router 或总台,不能挂到其他会话下面",
+                            "{} is a group router or desk and cannot be attached under another session",
+                            target.id
+                        ));
+                    }
+                }
+                let target_ids: HashSet<&str> = targets.iter().map(|s| s.id.as_str()).collect();
+                let mut seen_up = HashSet::new();
+                let mut cur = new_parent.clone();
+                let mut live = 0usize;
+                loop {
+                    if target_ids.contains(cur.id.as_str()) {
+                        return Err(tr!(
+                            "不能将会话挂到自身或其子孙会话 {} 下面",
+                            "cannot attach a session under itself or descendant {}",
+                            cur.id
+                        ));
+                    }
+                    if !seen_up.insert(cur.id.clone()) {
+                        return Err(tr!(
+                            "上层会话 {} 的父级链存在环,不能作为上层",
+                            "parent chain of {} contains a cycle",
+                            new_parent.id
+                        ));
+                    }
+                    live += 1;
+                    if live >= 32 {
+                        return Err(tr!(
+                            "上层会话 {} 的层级已达上限(最多 31 个活祖先)",
+                            "parent chain of {} reached the depth limit (at most 31 live ancestors)",
+                            new_parent.id
+                        ));
+                    }
+                    if cur.parent.is_empty() {
+                        break;
+                    }
+                    match self.raw_get_exact(&cur.parent)? {
+                        Some(up) => cur = up,
+                        None => break,
+                    }
+                }
+                let policy = self.visibility_policy()?;
+                for target in &targets {
+                    if !policy.can_deliver_notice(&new_parent.group, &target.group) {
+                        return Err(tr!(
+                            "跨私有分组边界:{} 不能作为 {} 的上层",
+                            "cross-private group boundary: {} cannot be the parent of {}",
+                            new_parent.id,
+                            target.id
+                        ));
+                    }
+                }
+                for target in &targets {
+                    allow(&new_parent, target)?;
+                }
+            }
+            let mut out = Vec::with_capacity(targets.len());
+            for target in targets {
+                let from_exists = self.raw_session_exists(&target.parent)?;
+                let changed = target.parent != parent;
+                if changed {
+                    self.conn.execute("update sessions set parent = ?2 where id = ?1", params![&target.id, parent]).map_err(e)?;
+                }
+                out.push(Reparented { id: target.id, changed, from: target.parent, from_exists });
+            }
+            Ok(out)
+        })
     }
 
     pub fn set_order(&self, id: &str, order: i64) -> Res<()> {
@@ -3514,5 +3643,210 @@ create table if not exists tasks(
         assert!(st_b.refresh_viewer().is_err());
         assert!(st_b.can_see_session_live("a1").is_err());
         assert!(!st_b.is_owner());
+    }
+
+    #[test]
+    fn reparent_rejects_self_descendant_and_dirty_cycle_parent() {
+        let st = Store::memory();
+        st.insert(&s("a", "a", "g")).unwrap();
+        st.insert(&Session { parent: "a".into(), ..s("b", "b", "g") }).unwrap();
+        st.insert(&Session { parent: "b".into(), ..s("c", "c", "g") }).unwrap();
+        // Dirty cycle x <-> y
+        st.insert(&Session { parent: "y".into(), ..s("x", "x", "g") }).unwrap();
+        st.insert(&Session { parent: "x".into(), ..s("y", "y", "g") }).unwrap();
+        // Self
+        assert!(st.set_parent(&["a".into()], "a", |_, _| Ok(())).is_err());
+        // Direct child and deeper descendant
+        assert!(st.set_parent(&["a".into()], "b", |_, _| Ok(())).is_err());
+        assert!(st.set_parent(&["a".into()], "c", |_, _| Ok(())).is_err());
+        // New parent on a dirty cycle
+        assert!(st.set_parent(&["a".into()], "x", |_, _| Ok(())).is_err());
+        assert_eq!(st.get("a").unwrap().parent, "");
+    }
+
+    #[test]
+    fn reparent_unbind_fixes_dirty_cycle_and_deleted_parent() {
+        let st = Store::memory();
+        st.insert(&Session { parent: "y".into(), ..s("x", "x", "g") }).unwrap();
+        st.insert(&Session { parent: "x".into(), ..s("y", "y", "g") }).unwrap();
+        st.insert(&Session { parent: "gone9999".into(), ..s("z", "z", "g") }).unwrap();
+        let r = st.set_parent(&["x".into(), "z".into()], "", |_, _| Err("must not run".into())).unwrap();
+        assert_eq!(
+            r,
+            vec![
+                Reparented { id: "x".into(), changed: true, from: "y".into(), from_exists: true },
+                Reparented { id: "z".into(), changed: true, from: "gone9999".into(), from_exists: false },
+            ]
+        );
+        assert_eq!((st.get("x").unwrap().parent.as_str(), st.get("z").unwrap().parent.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn reparent_depth_limit_31_ok_32_rejected_and_deleted_31st_ok() {
+        let st = Store::memory();
+        // Chain n31 (root) <- n30 <- ... <- n1 (31 live nodes)
+        st.insert(&s("n31", "n31", "g")).unwrap();
+        for i in (1..=30).rev() {
+            let id = format!("n{i}");
+            let parent = format!("n{}", i + 1);
+            st.insert(&Session { parent, ..s(&id, &id, "g") }).unwrap();
+        }
+        st.insert(&s("target", "target", "g")).unwrap();
+        // 31 live ancestors (n1..=n31): allowed
+        let res = st.set_parent(&["target".into()], "n1", |_, _| Ok(())).unwrap();
+        assert_eq!(res[0].changed, true);
+        assert_eq!(st.get("target").unwrap().parent, "n1");
+
+        // Adding a 32nd live ancestor above n31 makes target's attach under n1 rejected
+        st.insert(&s("n32", "n32", "g")).unwrap();
+        st.conn.execute("update sessions set parent = 'n32' where id = 'n31'", []).unwrap();
+        st.insert(&s("t2", "t2", "g")).unwrap();
+        assert!(st.set_parent(&["t2".into()], "n1", |_, _| Ok(())).is_err());
+        assert_eq!(st.get("t2").unwrap().parent, "");
+
+        // Deleting n32 leaves n31 pointing to a deleted id: n1..=n31 is 31 live ancestors -> allowed
+        st.remove("n32").unwrap();
+        assert!(st.set_parent(&["t2".into()], "n1", |_, _| Ok(())).is_ok());
+        assert_eq!(st.get("t2").unwrap().parent, "n1");
+    }
+
+    #[test]
+    fn reparent_unchanged_and_deduplicated_ids() {
+        let st = Store::memory();
+        st.insert(&s("p", "p", "g")).unwrap();
+        st.insert(&Session { parent: "p".into(), ..s("a", "a", "g") }).unwrap();
+        st.insert(&s("b", "b", "g")).unwrap();
+        let res = st.set_parent(&["a".into(), "b".into(), "a".into()], "p", |_, _| Ok(())).unwrap();
+        assert_eq!(
+            res,
+            vec![
+                Reparented { id: "a".into(), changed: false, from: "p".into(), from_exists: true },
+                Reparented { id: "b".into(), changed: true, from: "".into(), from_exists: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn reparent_concurrent_opposite_moves_leave_no_cycle() {
+        let dir = std::env::temp_dir().join(format!("aca-reparent-conc-{}", paths::short_id()));
+        let db = dir.join("registry.db");
+        {
+            let st = Store::open_at(&db).unwrap();
+            st.insert(&s("a", "a", "g")).unwrap();
+            st.insert(&s("b", "b", "g")).unwrap();
+        }
+        for round in 0..8 {
+            // Reset both parents to empty before each race round.
+            {
+                let st = Store::open_at(&db).unwrap();
+                st.set_parent(&["a".into(), "b".into()], "", |_, _| Ok(())).unwrap();
+            }
+            let barrier = std::sync::Barrier::new(2);
+            let (r1, r2) = std::thread::scope(|scope| {
+                let b = &barrier;
+                let db1 = &db;
+                let db2 = &db;
+                let h1 = scope.spawn(move || {
+                    let st = Store::open_at(db1).unwrap();
+                    b.wait();
+                    st.set_parent(&["a".into()], "b", |_, _| Ok(()))
+                });
+                let h2 = scope.spawn(move || {
+                    let st = Store::open_at(db2).unwrap();
+                    b.wait();
+                    st.set_parent(&["b".into()], "a", |_, _| Ok(()))
+                });
+                (h1.join().unwrap(), h2.join().unwrap())
+            });
+            assert_eq!(r1.is_ok() as u8 + r2.is_ok() as u8, 1, "round {round}: r1={r1:?} r2={r2:?}");
+            let st = Store::open_at(&db).unwrap();
+            let (pa, pb) = (st.get("a").unwrap().parent, st.get("b").unwrap().parent);
+            assert!(pa.is_empty() ^ pb.is_empty(), "round {round}: cycle detected pa={pa} pb={pb}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reparent_rejects_archived_or_history_parent_allows_history_target() {
+        let st = Store::memory();
+        st.insert(&s("live", "live", "g")).unwrap();
+        st.insert(&Session { archived: 100, ..s("arch", "arch", "g") }).unwrap();
+        st.insert(&Session { history: 200, ..s("hist", "hist", "g") }).unwrap();
+        st.insert(&s("w", "w", "g")).unwrap();
+
+        assert!(st.set_parent(&["w".into()], "arch", |_, _| Ok(())).is_err());
+        assert!(st.set_parent(&["w".into()], "hist", |_, _| Ok(())).is_err());
+        // History target CAN be reparented under a live parent.
+        let r = st.set_parent(&["hist".into()], "live", |_, _| Ok(())).unwrap();
+        assert_eq!(r[0].changed, true);
+        assert_eq!(st.get("hist").unwrap().parent, "live");
+    }
+
+    #[test]
+    fn reparent_rejects_router_and_desk_as_target_allows_as_parent() {
+        let st = Store::memory();
+        st.insert(&s("r1", "r1", "proj")).unwrap();
+        st.group_set_router("proj", "r1").unwrap();
+        st.insert(&s("desk", "desk", "scratch")).unwrap();
+        st.group_set_router("scratch", "desk").unwrap();
+        st.insert(&s("w", "w", "proj")).unwrap();
+        st.insert(&s("other", "other", "proj")).unwrap();
+
+        // Active router and desk rejected as target
+        assert!(st.set_parent(&["r1".into()], "other", |_, _| Ok(())).is_err());
+        assert!(st.set_parent(&["desk".into()], "other", |_, _| Ok(())).is_err());
+        // Router moved to history (still named in groups.router for same group) still rejected as target
+        st.set_history("r1", 100).unwrap();
+        assert!(st.set_parent(&["r1".into()], "other", |_, _| Ok(())).is_err());
+        st.set_history("r1", 0).unwrap();
+
+        // Active router and desk ARE allowed as new parent
+        assert!(st.set_parent(&["w".into()], "r1", |_, _| Ok(())).is_ok());
+        assert_eq!(st.get("w").unwrap().parent, "r1");
+        assert!(st.set_parent(&["w".into()], "desk", |_, _| Ok(())).is_ok());
+        assert_eq!(st.get("w").unwrap().parent, "desk");
+    }
+
+    #[test]
+    fn reparent_enforces_private_group_notice_boundary() {
+        let st = Store::memory();
+        st.group_create("pub", "").unwrap();
+        st.group_create("priv1", "").unwrap();
+        st.group_create("priv2", "").unwrap();
+        st.group_set_visibility("priv1", Visibility::Private).unwrap();
+        st.group_set_visibility("priv2", Visibility::Private).unwrap();
+        st.insert(&s("p_pub", "p_pub", "pub")).unwrap();
+        st.insert(&s("p1", "p1", "priv1")).unwrap();
+        st.insert(&s("p1b", "p1b", "priv1")).unwrap();
+        st.insert(&s("p2", "p2", "priv2")).unwrap();
+
+        // Share parent cannot receive notice from private target
+        assert!(st.set_parent(&["p1".into()], "p_pub", |_, _| Ok(())).is_err());
+        // Private1 parent cannot receive notice from private2 target
+        assert!(st.set_parent(&["p2".into()], "p1", |_, _| Ok(())).is_err());
+        // Private1 parent CAN receive notice from share target or same private group
+        assert!(st.set_parent(&["p_pub".into()], "p1", |_, _| Ok(())).is_ok());
+        assert!(st.set_parent(&["p1b".into()], "p1", |_, _| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn reparent_batch_is_atomic_and_preserves_group_order_and_fork_of() {
+        let st = Store::memory();
+        st.insert(&Session { order: 1, ..s("p", "p", "g1") }).unwrap();
+        st.insert(&Session { order: 7, fork_of: "orig".into(), ..s("a", "a", "g2") }).unwrap();
+        st.insert(&Session { order: 8, ..s("r", "r", "g2") }).unwrap();
+        st.group_set_router("g2", "r").unwrap();
+
+        // Batch containing valid 'a' and invalid router 'r' must leave 'a' unchanged
+        assert!(st.set_parent(&["a".into(), "r".into()], "p", |_, _| Ok(())).is_err());
+        assert_eq!(st.get("a").unwrap().parent, "");
+
+        // Valid reparent preserves group, order, and fork_of
+        st.set_parent(&["a".into()], "p", |_, _| Ok(())).unwrap();
+        let after = st.get("a").unwrap();
+        assert_eq!(after.parent, "p");
+        assert_eq!(after.group, "g2");
+        assert_eq!(after.order, 7);
+        assert_eq!(after.fork_of, "orig");
     }
 }

@@ -446,6 +446,7 @@ One JSON object per line. Common fields: `ts` (milliseconds), `event`, `session`
 | `session.renamed` | `title` `tmux` | you renamed it |
 | `session.titled` | `title` `tmux` | the agent set or changed its own title |
 | `session.moved` | `group` `from` (the group it was in) `by` (the session whose `aca move` did it; null when you did) | moved to another group |
+| `session.reparented` | `parent` (the new parent id, empty when detached) `from` (the previous parent id, empty when there was none, null when the previous parent was deleted) `by` (null: done by the owner) | attached to another parent or detached (`aca parent`, or `U` / `^Z` in the interface) |
 | `session.rehomed` | `tool` `account` `from` (the previous `tool:account`) | switched accounts (`aca restart --as`, or `X` in the interface). An ordinary session resumes in place, copying its conversation to the new account as needed. A Claude router starts a new shift on the new account without copying the previous conversation |
 | `session.archived` / `session.removed` | a removal carries `title`; a session let go with `aca release` adds `released` (its tmux session is still there) | |
 | `session.historied` | `history_at` (Unix seconds) | The session entered History after its resources were released. |
