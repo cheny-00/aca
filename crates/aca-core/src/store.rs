@@ -3694,7 +3694,7 @@ create table if not exists tasks(
         st.insert(&s("target", "target", "g")).unwrap();
         // 31 live ancestors (n1..=n31): allowed
         let res = st.set_parent(&["target".into()], "n1", |_, _| Ok(())).unwrap();
-        assert_eq!(res[0].changed, true);
+        assert!(res[0].changed);
         assert_eq!(st.get("target").unwrap().parent, "n1");
 
         // Adding a 32nd live ancestor above n31 makes target's attach under n1 rejected
@@ -3778,7 +3778,7 @@ create table if not exists tasks(
         assert!(st.set_parent(&["w".into()], "hist", |_, _| Ok(())).is_err());
         // History target CAN be reparented under a live parent.
         let r = st.set_parent(&["hist".into()], "live", |_, _| Ok(())).unwrap();
-        assert_eq!(r[0].changed, true);
+        assert!(r[0].changed);
         assert_eq!(st.get("hist").unwrap().parent, "live");
     }
 
