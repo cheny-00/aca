@@ -202,7 +202,7 @@ For an ACA-managed agent, use aca new codex . --backend rex -g app.",
   --parent id    作为哪个会话的子会话。不写时:在某个会话里运行这条命令就挂在它下面;写 - 表示不挂:
                  它算你的会话(结果通知你,不回到运行命令的那个会话),也不跟着进那个会话的组,要进哪个组用 -g 写
   --notify 哪些  在哪些事件上通知 parent(唤醒它):从 done failed exited waiting 中选(逗号分隔),all = 全部,
-                 none = 都不通知。不写时按 config.toml 的 [inbox] notify,那里也没写就都不通知(aca help msg)
+                 none = 都不通知,default = 恢复按 config.toml 的 [inbox] notify(默认;那里也没写就都不通知,aca help msg)
   --hold         只登记,不启动(之后用 aca start 启动)
   --say 话       开场的第一句话。Claude、Codex、pi、omp、opencode 和 Antigravity 可用启动参数接收,启动后自行发送。
                  其他工具等到空闲后输入(最多等一分钟)。Antigravity 的消息有多行或以 - 开头时也这样输入。
@@ -239,8 +239,8 @@ Prints the new session's id (the only line on standard output).
                   yours (you are told what it does, not the session that ran the command), and it doesn't follow
                   that session into its group: name one with -g
   --notify WHICH  what it tells its parent about (waking it): pick from done failed exited waiting (comma-separated),
-                  all = everything, none = nothing. Default: [inbox] notify in config.toml, and if that's unset
-                  nothing (aca help msg)
+                  all = everything, none = nothing, default = follow [inbox] notify in config.toml (the default;
+                  if that's unset, nothing; aca help msg)
   --hold          register only, don't start (aca start later)
   --say TEXT      the opening message. Claude, Codex, pi, omp, opencode and Antigravity can take it as a launch argument.
                   Other tools receive it once idle (waits up to a minute). Antigravity also uses this fallback for

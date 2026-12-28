@@ -2232,6 +2232,22 @@ pub fn reparent(store: &Store, cfg: &Config, keys: &[String], parent: &str) -> R
     Ok(res)
 }
 
+/// Updates a registered session's stored `Run::notify` value immediately without restarting it.
+/// Owner-only; requires the exact canonical session id under the lifecycle lock to avoid racing with removal
+/// or accidentally matching another session whose title equals a deleted id. Returns the previous stored value
+/// without re-validating format (so legacy stored values can be restored verbatim on undo).
+pub fn set_notify(store: &Store, id: &str, notify: &str) -> Res<String> {
+    if !store.is_owner() {
+        return Err(t!("只有所有者可以修改会话的通知设置", "only the owner can change a session's notification settings").into());
+    }
+    let (_guard, s) = lock_registered(store, id)?;
+    if s.id != id {
+        return Err(tr!("没有会话 {id}", "no session {id}"));
+    }
+    let (before, _) = runtime::try_update(&s.id, |r| r.notify = notify.to_string())?;
+    Ok(before.notify)
+}
+
 fn kill_live(kind: backend::Kind, p: &Pane) -> Res<()> {
     let b = backend::of(kind);
     if b.releases_on_kill() {
@@ -3433,5 +3449,136 @@ sandbox = "local"
             }
             other => unreachable!("unknown step {other}"),
         }
+    }
+
+    #[test]
+    fn notify_rule_non_owner_rejected_with_same_message_for_existing_and_missing() {
+        let st = Store::memory();
+        let mk = |id: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: "/p".into(),
+            created: 1,
+            ..Default::default()
+        };
+        st.insert(&mk("me111111")).unwrap();
+        st.insert(&mk("tg222222")).unwrap();
+        let non_owner = st.with_actor(crate::acl::Actor::session("me111111", "g"));
+        let e_exist = set_notify(&non_owner, "tg222222", "done").unwrap_err();
+        let e_missing = set_notify(&non_owner, "missing9", "done").unwrap_err();
+        let e_self = set_notify(&non_owner, "me111111", "done").unwrap_err();
+        assert_eq!(e_exist, e_missing);
+        assert_eq!(e_exist, e_self);
+    }
+
+    #[test]
+    fn notify_rule_updates_stopped_session_and_preserves_legacy_roundtrip() {
+        let name = "session::tests::notify_rule_updates_stopped_session_and_preserves_legacy_roundtrip";
+        if std::env::var_os("ACA_TEST_NOTIFY_STOPPED").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-notify-stop-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_NOTIFY_STOPPED", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_INVOKED_BY")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = Store::open().unwrap();
+        let s = Session { id: "st111111".into(), title: "stopped".into(), group: "g".into(), tool: "claude".into(), dir: "/p".into(), created: 1, ..Default::default() };
+        st.insert(&s).unwrap();
+        // Stopped session with no run file yet can be updated
+        let prev = set_notify(&st, "st111111", "done,failed").unwrap();
+        assert_eq!(prev, "");
+        assert_eq!(runtime::load("st111111").notify, "done,failed");
+        // Legacy stored value (e.g. "done,none") can be written back verbatim without format rejection
+        let prev2 = set_notify(&st, "st111111", "done,none").unwrap();
+        assert_eq!(prev2, "done,failed");
+        assert_eq!(runtime::load("st111111").notify, "done,none");
+    }
+
+    #[test]
+    fn notify_rule_survives_failed_start_rollback() {
+        let name = "session::tests::notify_rule_survives_failed_start_rollback";
+        if std::env::var_os("ACA_TEST_NOTIFY_ROLLBACK").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-notify-rb-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_NOTIFY_ROLLBACK", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_INVOKED_BY")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = Store::open().unwrap();
+        let s = Session { id: "rb111111".into(), title: "rb".into(), group: "g".into(), tool: "claude".into(), dir: "/p".into(), created: 1, ..Default::default() };
+        st.insert(&s).unwrap();
+        runtime::try_update(&s.id, |r| r.notify = "none".into()).unwrap();
+        let key = Attempt { id: "att-1".into(), run_gen: 1, token: "tok-1".into() };
+        let rendered = crate::launch::Rendered {
+            launch: agent::Launch { argv: vec!["true".into()], env: vec![], said: false, handoff: None },
+            signature: "sig".into(),
+            receipt: runtime::MountReceipt { version: 1, ..Default::default() },
+            mail: vec![],
+        };
+        prepare_start(&st, &s, None, &key, &rendered, false, backend::Kind::Tmux).unwrap();
+        // Change notify while launch is pending, then roll back the failed launch.
+        let prev = set_notify(&st, &s.id, "done").unwrap();
+        assert_eq!(prev, "none");
+        rollback_start(&key, &s.id, &st).unwrap();
+        assert_eq!(runtime::load(&s.id).notify, "done");
+    }
+
+    #[test]
+    fn notify_rule_deleted_session_creates_no_run_file_and_ignores_same_title() {
+        let name = "session::tests::notify_rule_deleted_session_creates_no_run_file_and_ignores_same_title";
+        if std::env::var_os("ACA_TEST_NOTIFY_DELETED").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-notify-del-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_NOTIFY_DELETED", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_INVOKED_BY")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = Store::open().unwrap();
+        // Another live session whose title happens to equal the deleted session's id
+        let decoy = Session { id: "live2222".into(), title: "dead1111".into(), group: "g".into(), tool: "claude".into(), dir: "/p".into(), created: 1, ..Default::default() };
+        st.insert(&decoy).unwrap();
+        runtime::try_update("live2222", |r| r.notify = "none".into()).unwrap();
+
+        // Deleted id matching decoy's title must be rejected without touching decoy or creating dead1111.json
+        assert!(set_notify(&st, "dead1111", "done").is_err());
+        assert!(!paths::run_file("dead1111").exists());
+        assert_eq!(runtime::load("live2222").notify, "none");
+
+        // Plain missing id creates no run file either
+        assert!(set_notify(&st, "gone9999", "done").is_err());
+        assert!(!paths::run_file("gone9999").exists());
+
+        // Prefix of live session is also rejected (exact canonical id required)
+        assert!(set_notify(&st, "live22", "done").is_err());
+        assert_eq!(runtime::load("live2222").notify, "none");
     }
 }

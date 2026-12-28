@@ -2669,15 +2669,7 @@ fn run(mut a: Args) -> Res<i32> {
                 return Err(t!("只能指定一个后端", "specify only one backend").into());
             }
             let say = a.opt("--say")?;
-            let notify = a.opt("--notify")?.unwrap_or_default();
-            if let Some(odd) =
-                notify.split(',').map(str::trim).find(|x| !matches!(*x, "" | "done" | "failed" | "exited" | "waiting" | "all" | "none"))
-            {
-                return Err(tr!(
-                    "--notify 只能为 done、failed、exited、waiting(逗号分隔)、all 或 none,无法识别 {odd}",
-                    "--notify takes done, failed, exited, waiting (comma-separated), all or none, not {odd}"
-                ));
-            }
+            let notify = runtime::parse_notify(&a.opt("--notify")?.unwrap_or_default())?;
             // A ticket it starts on: whether this caller may hand it out is settled before anything is started. The ticket
             // leads its opening message (what `--say` gave follows as what's said handing it over), and with no group
             // named the session goes into the ticket's

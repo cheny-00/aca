@@ -791,6 +791,55 @@ pub(crate) fn safe_id(id: &str) -> bool {
         && !id.chars().any(|c| matches!(c, '/' | '\\' | '@' | '\0') || c.is_whitespace() || c.is_control())
 }
 
+/// Parses a `--notify` value into its stored `Run::notify` string.
+///
+/// Accepts comma-separated items from `done`, `failed`, `exited`, `waiting`, `all`, `none`, or `default`
+/// (ignoring surrounding whitespace and empty items). `none` and `default` must be used alone: `none` stores
+/// `"none"`, `default` and empty input store `""` (follow `[inbox] notify`), and other combinations store
+/// deduplicated comma-separated names.
+pub fn parse_notify(raw: &str) -> paths::Res<String> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut special: Option<&str> = None;
+    let mut count = 0usize;
+    for part in raw.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+        count += 1;
+        match part {
+            "done" | "failed" | "exited" | "waiting" | "all" => {
+                if !out.contains(&part) {
+                    out.push(part);
+                }
+            }
+            "none" | "default" => {
+                if special.is_some() {
+                    return Err(crate::t!(
+                        "none 和 default 只能单独使用,不能与其他通知事件混用",
+                        "none and default must be used alone, not combined with other events"
+                    )
+                    .into());
+                }
+                special = Some(part);
+            }
+            odd => {
+                return Err(crate::tr!(
+                    "通知事件只能为 done、failed、exited、waiting(逗号分隔)、all、none 或 default,无法识别 {odd}",
+                    "notify takes done, failed, exited, waiting (comma-separated), all, none or default, not {odd}"
+                ));
+            }
+        }
+    }
+    if let Some(s) = special {
+        if count > 1 {
+            return Err(crate::t!(
+                "none 和 default 只能单独使用,不能与其他通知事件混用",
+                "none and default must be used alone, not combined with other events"
+            )
+            .into());
+        }
+        return Ok(if s == "none" { "none".into() } else { String::new() });
+    }
+    Ok(out.join(","))
+}
+
 pub fn check_id(id: &str) -> paths::Res<()> {
     if safe_id(id) { Ok(()) } else { Err(crate::tr!("会话 id 无效:{id}", "invalid session id: {id}")) }
 }
@@ -1074,5 +1123,24 @@ mod tests {
     fn an_old_file_without_newer_fields_still_reads() {
         let r: Run = serde_json::from_str(r#"{"status":"done","conv":"x"}"#).unwrap();
         assert_eq!((r.status.as_str(), r.seen, r.tokens.len()), ("done", 0, 0));
+    }
+
+    #[test]
+    fn notify_rule_parses_default_empty_none_and_events() {
+        assert_eq!(parse_notify("").unwrap(), "");
+        assert_eq!(parse_notify("  ,  ").unwrap(), "");
+        assert_eq!(parse_notify("default").unwrap(), "");
+        assert_eq!(parse_notify(" default ").unwrap(), "");
+        assert_eq!(parse_notify("none").unwrap(), "none");
+        assert_eq!(parse_notify(" done , failed , , done ").unwrap(), "done,failed");
+        assert_eq!(parse_notify("exited,waiting").unwrap(), "exited,waiting");
+        assert_eq!(parse_notify("all").unwrap(), "all");
+    }
+
+    #[test]
+    fn notify_rule_rejects_exclusive_combinations_and_unknown_tokens() {
+        for bad in ["done,none", "all,none", "default,done", "none,default", "none,none", "default,default", "bogus", "done,bogus"] {
+            assert!(parse_notify(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }
