@@ -44,6 +44,9 @@ impl App {
         if self.new_draft.is_some() {
             return self.on_draft_key(k);
         }
+        if self.chdir_draft.is_some() {
+            return self.on_chdir_key(k);
+        }
         if self.prompt.is_some() {
             return self.on_prompt_key(k);
         }
@@ -121,6 +124,12 @@ impl App {
                 Confirm::Group(_) => said = no(t!("未删除", "not deleted")),
                 Confirm::Restart { t, force, .. } if yes => self.job = Some(Job::Restart { t, force }),
                 Confirm::Restart { .. } => said = no(t!("未重启", "not restarted")),
+                Confirm::Chdir { draft, dir } if yes => {
+                    let job = Job::Chdir { t: draft.t.clone(), dir, fresh: draft.fresh };
+                    self.chdir_pending = Some(*draft);
+                    self.job = Some(job);
+                }
+                Confirm::Chdir { .. } => said = no(t!("未更改目录", "directory not changed")),
                 Confirm::Stop { t, .. } if yes => self.job = Some(Job::Stop { t }),
                 Confirm::Stop { .. } => said = no(t!("未停止", "not stopped")),
                 Confirm::Pane { t, p, restart, .. } if yes => {
@@ -424,6 +433,7 @@ impl App {
             KeyCode::Char('R') => self.ask_restart(),
             KeyCode::Char('D') => self.ask_stop(),
             KeyCode::Char('m') => self.ask_move(),
+            KeyCode::Char('C') => self.ask_chdir(),
             // F used to be "name it, then fork"; f does that now
             KeyCode::Char('f') => self.ask_fork(),
             KeyCode::Char('F') => self.open_only_menu(),

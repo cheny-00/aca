@@ -17,6 +17,7 @@ mod book;
 mod browser;
 mod caps;
 mod channels;
+mod chdir;
 mod clicked;
 mod clip;
 mod config;

@@ -223,6 +223,23 @@ impl App {
         if let (Job::Restart { t, .. } | Job::Rehome { t, .. }, Outcome::Done(_)) = (job, &out) {
             self.restarted(t, &fresh, follow);
         }
+        if let Job::Chdir { t, .. } = job {
+            match &out {
+                Outcome::Done(_) => {
+                    self.chdir_pending = None;
+                    self.restarted(t, &fresh, follow);
+                }
+                Outcome::Failed(err) => {
+                    if let Some(mut d) = self.chdir_pending.take() {
+                        d.hint = err.clone();
+                        self.chdir_draft = Some(d);
+                    }
+                }
+                _ => {
+                    self.chdir_pending = None;
+                }
+            }
+        }
         // Adopted: the row's key changed from the tmux session name to the registered id, pins follow
         if let (Job::Adopt { t, .. }, Outcome::Made { id, .. }) = (job, &out) {
             let _ = self.pins.rename(&t.name, id);

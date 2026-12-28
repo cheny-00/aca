@@ -1006,6 +1006,8 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         } else {
             draw_draft(f, d);
         }
+    } else if let Some(d) = &app.chdir_draft {
+        super::draft::draw_chdir(f, d);
     } else if let Some(p) = app.prompt.as_ref().filter(|_| !note_in_preview) {
         draw_prompt(f, p);
     } else if let Some((menu, sel)) = &app.tool_menu {

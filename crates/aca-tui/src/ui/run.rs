@@ -1383,6 +1383,14 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 }
                 resume(&mut terminal, &mut app, &mut controls)?;
             }
+            if let Some(req) = app.pick_chdir.take() {
+                let size = terminal.size()?;
+                let p = app.chdir_dir_pick(&req, size.width, size.height);
+                suspend(&mut controls)?;
+                let got = create::pick_dir(&p);
+                app.chdir_picked(got);
+                resume(&mut terminal, &mut app, &mut controls)?;
+            }
             if let Some(r) = app.term_req.take() {
                 let dir = aca_records::workdir::find(&r.w).dir;
                 if std::path::Path::new(&dir).is_dir() {

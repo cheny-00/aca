@@ -602,9 +602,11 @@ mod tests {
     fn the_theme_list_previews_each_theme_on_the_whole_screen_and_esc_puts_it_back() {
         let mut app = App::new(String::new(), life_and_work());
         let latte = theme::pal().accent;
-        // Takes no single key on the list
+        // Takes no single key on the list (`C` opens the change-directory modal, not themes)
         keys(&mut app, "C");
-        assert!(app.theme_menu.is_none() && !app.modal_open());
+        assert!(app.theme_menu.is_none() && app.chdir_draft.is_some());
+        keys(&mut app, "⎋");
+        assert!(!app.modal_open());
         app.open_themes();
         let m = app.theme_menu.as_ref().unwrap();
         assert_eq!(m.list.iter().map(|x| x.0.name.as_str()).collect::<Vec<_>>(), ["latte", "mocha"]);

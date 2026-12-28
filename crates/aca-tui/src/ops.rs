@@ -66,6 +66,8 @@ pub enum Job {
     GroupOrder { group: String, by: String, after: bool },
     /// H: create a new session per req, send it from's handoff note (see `handoff`).
     Handoff { t: Target, from: Box<Source>, req: NewReq },
+    /// C: change a registered session's working directory (restarting only if it was already running)
+    Chdir { t: Target, dir: String, fresh: bool },
     /// An account picked in X's box: switch to it, restart in place, resume this conversation (see `session::rehome`).
     /// to is "tool:account", label is the name shown in the menu
     Rehome { t: Target, to: String, label: String },
@@ -196,6 +198,7 @@ impl Job {
             | Job::Remove { t, .. }
             | Job::Order { t, .. }
             | Job::Handoff { t, .. }
+            | Job::Chdir { t, .. }
             | Job::Rehome { t, .. }
             | Job::Hop { t, .. }
             | Job::Adopt { t, .. }
@@ -243,6 +246,7 @@ impl Job {
             Job::Order { t, .. } => tr!("正在移动「{}」…", "moving “{}”…", short(&t.title)),
             Job::GroupOrder { group, .. } => tr!("正在移动分组 {}…", "moving group {}…", short(group)),
             Job::Handoff { t, .. } => tr!("正在交接「{}」…", "handing off “{}”…", short(&t.title)),
+            Job::Chdir { t, .. } => tr!("正在更改「{}」的目录…", "changing directory of “{}”…", short(&t.title)),
             Job::Rehome { t, label, .. } => tr!("正在将「{}」切换到 {label}…", "moving “{}” to {label}…", short(&t.title)),
             Job::Hop { t, to, .. } => tr!("正在将「{}」切到 {}…", "moving “{}” to {}…", short(&t.title), to.as_str()),
             Job::Adopt { t, .. } => tr!("正在接管「{}」…", "adopting “{}”…", short(&t.title)),
@@ -498,6 +502,43 @@ pub fn run(job: &Job) -> Outcome {
         Job::Order { t, by, after } => order(&store, t, by, *after),
         Job::GroupOrder { group, by, after } => group_order(&store, group, by, *after),
         Job::Handoff { from, req, .. } => crate::handoff::run_within(from, req, None),
+        Job::Chdir { t, dir, fresh } => match session::chdir(
+            &store,
+            &cfg,
+            &t.id,
+            dir,
+            session::ChdirOpts { fresh: *fresh, start: session::ChdirStart::IfRunning },
+        ) {
+            Ok(r) => {
+                let to = aca_records::words::tilde(&r.dir);
+                let rev = format!("aca chdir {} {}", r.id, aca_core::agent::sh_quote(&r.from));
+                let mut msg = match (r.restarted, r.copied) {
+                    (true, 0) => tr!(
+                        "已将「{}」目录改为 {to}，已重启 · 退回:{rev}",
+                        "changed “{}” to {to}, restarted · undo: {rev}",
+                        short(&t.title)
+                    ),
+                    (true, n) => tr!(
+                        "已将「{}」目录改为 {to}，已重启(复制 {n} 份记录) · 退回:{rev}",
+                        "changed “{}” to {to}, restarted ({n} files copied) · undo: {rev}",
+                        short(&t.title)
+                    ),
+                    (false, 0) => {
+                        tr!("已将「{}」目录改为 {to} · 退回:{rev}", "changed “{}” to {to} · undo: {rev}", short(&t.title))
+                    }
+                    (false, n) => tr!(
+                        "已将「{}」目录改为 {to}(复制 {n} 份记录) · 退回:{rev}",
+                        "changed “{}” to {to} ({n} files copied) · undo: {rev}",
+                        short(&t.title)
+                    ),
+                };
+                if let Some(note) = r.notes.first() {
+                    msg = format!("{msg} · {note}");
+                }
+                Outcome::Done(msg)
+            }
+            Err(e) => Outcome::Failed(tr!("更改目录失败:{e}", "change directory failed: {e}")),
+        },
         Job::Rehome { t, to, label } => match session::rehome(&store, &cfg, &t.id, to) {
             Ok(r) => {
                 let mut msg = match r.copied {
