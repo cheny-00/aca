@@ -68,17 +68,21 @@ fn common_prefix(many: &[String]) -> String {
     first[..n].iter().collect()
 }
 
+pub fn interrupt_reason(state: State) -> String {
+    match state {
+        State::Running => t!("正在运行,将被中断", "it's running; this interrupts it"),
+        State::Ask => t!("正在等待回应,将被中断", "it's waiting for your choice; this interrupts it"),
+        _ => "",
+    }
+    .into()
+}
+
 impl ChdirDraft {
     pub fn new(t: Target, s: &Session) -> Self {
         let old_dir = s.dir.clone();
         let old_gone = old_dir.is_empty() || !Path::new(&old_dir).is_dir();
         let text = if old_dir.is_empty() { "~/".into() } else { tilde(&old_dir) };
-        let why = match s.state {
-            State::Running => t!("正在运行,将被中断", "it's running; this interrupts it"),
-            State::Ask => t!("正在等待回应,将被中断", "it's waiting for your choice; this interrupts it"),
-            _ => "",
-        }
-        .into();
+        let why = interrupt_reason(s.state);
         Self {
             t,
             old_dir,

@@ -533,7 +533,12 @@ pub fn run(job: &Job) -> Outcome {
                     ),
                 };
                 if let Some(note) = r.notes.first() {
-                    msg = format!("{msg} · {note}");
+                    let extra = r.notes.len().saturating_sub(1);
+                    if extra > 0 {
+                        msg = format!("{msg} · {note} ({})", tr!("另有 {extra} 条提示", "+{extra} more"));
+                    } else {
+                        msg = format!("{msg} · {note}");
+                    }
                 }
                 Outcome::Done(msg)
             }

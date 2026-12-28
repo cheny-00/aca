@@ -256,12 +256,20 @@ impl App {
         }
     }
 
+    fn chdir_interrupt_reason(&self, t: &Target) -> String {
+        self.all
+            .iter()
+            .find(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile)
+            .map_or_else(String::new, |s| crate::chdir::interrupt_reason(s.state))
+    }
+
     pub(super) fn on_chdir_key(&mut self, k: KeyEvent) {
         let Some(mut d) = self.chdir_draft.take() else { return };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Enter => match d.expanded_dir() {
                 Ok(dir) => {
+                    d.why = self.chdir_interrupt_reason(&d.t);
                     if d.why.is_empty() {
                         let job = Job::Chdir { t: d.t.clone(), dir, fresh: d.fresh };
                         self.chdir_pending = Some(d);
@@ -1258,5 +1266,68 @@ mod tests {
             fresh: false,
         });
         assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+    }
+
+    #[test]
+    fn chdir_key_rechecks_live_state_on_submit_not_open() {
+        i18n::with(Lang::Zh, || {
+            // 1. Idle -> Running while modal is open (even if list selection changed): must confirm.
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/next-run");
+            let mut updated = sessions();
+            updated[3].state = State::Running;
+            app.set_sessions(updated);
+            select(&mut app, "问"); // move selection away to prove lookup uses `d.t.{id,profile}`, not `current()`
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.is_none());
+            assert!(matches!(&app.confirm, Some(Confirm::Chdir { draft, .. }) if draft.t.id == "id-闲" && draft.why.contains("正在运行")));
+            press(&mut app, KeyCode::Char('y'));
+            assert_eq!(app.job, Some(Job::Chdir { t: target("闲"), dir: "/p/next-run".into(), fresh: false }));
+
+            // 2. Idle -> Ask while modal is open: must confirm.
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/next-ask");
+            let mut updated = sessions();
+            updated[3].state = State::Ask;
+            app.set_sessions(updated);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.is_none());
+            assert!(matches!(&app.confirm, Some(Confirm::Chdir { draft, .. }) if draft.t.id == "id-闲" && draft.why.contains("等待回应")));
+
+            // 3. Reopened after failure, then session becomes Running before retry: must confirm.
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/retry-dir");
+            press(&mut app, KeyCode::Enter);
+            let job = app.take_job().unwrap();
+            let mut busy_fresh = sessions();
+            busy_fresh[3].state = State::Running;
+            app.job_done(&job, Outcome::Failed("更改目录失败:临时错误".into()), busy_fresh);
+            assert!(app.chdir_draft.is_some());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.is_none());
+            assert!(matches!(&app.confirm, Some(Confirm::Chdir { draft, .. }) if draft.t.id == "id-闲" && draft.why.contains("正在运行")));
+
+            // 4. Busy (Running) -> Idle while modal is open: submits directly without stale confirmation.
+            let mut app = fixture();
+            select(&mut app, "跑");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/now-idle");
+            let mut settled = sessions();
+            settled[2].state = State::Idle;
+            app.set_sessions(settled);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.confirm.is_none());
+            assert_eq!(app.job, Some(Job::Chdir { t: target("跑"), dir: "/p/now-idle".into(), fresh: false }));
+        });
     }
 }

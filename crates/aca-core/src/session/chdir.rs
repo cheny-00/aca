@@ -823,8 +823,8 @@ fn post_commit_start_error(id: &str, new_dir: &str, err: &str) -> String {
 fn post_commit_state_error(id: &str, new_dir: &str, fresh: bool, err: &str) -> String {
     if fresh {
         tr!(
-            "目录已更新为 {new_dir}，但重置会话状态失败({err})，请运行 aca restart {id} --fresh 或 aca start {id}",
-            "directory updated to {new_dir}, but resetting session state failed ({err}); run aca restart {id} --fresh or aca start {id}"
+            "目录已更新为 {new_dir}，但重置会话状态失败({err})，请运行 aca restart {id} --fresh",
+            "directory updated to {new_dir}, but resetting session state failed ({err}); run aca restart {id} --fresh"
         )
     } else {
         tr!(
@@ -1812,7 +1812,7 @@ mod tests {
         assert!(
             err2.contains(&new_d.to_string_lossy().into_owned())
                 && err2.contains("aca restart st14 --fresh")
-                && err2.contains("aca start st14"),
+                && !err2.contains("aca start st14"),
             "{err2}"
         );
         let events = fs::read_to_string(paths::events_log()).unwrap();
