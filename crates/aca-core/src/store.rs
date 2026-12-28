@@ -1093,6 +1093,28 @@ impl Store {
         self.set(id, "args", &serde_json::to_string(args).unwrap())
     }
 
+    /// Updates a session's registered directory and rewritten arguments atomically.
+    pub fn set_dir(&self, id: &str, dir: &str, args: &[String]) -> Res<()> {
+        self.edit(|| {
+            self.set(id, "dir", &dir)?;
+            self.set_args(id, args)
+        })
+    }
+
+    pub(crate) fn in_ref_project(&self, group: &str) -> Res<bool> {
+        if group.is_empty() {
+            return Ok(false);
+        }
+        let has_view: bool = self
+            .conn
+            .query_row("select exists(select 1 from sqlite_schema where type='view' and name='ref_projects')", [], |r| r.get(0))
+            .map_err(e)?;
+        if !has_view {
+            return Ok(false);
+        }
+        self.conn.query_row("select exists(select 1 from ref_projects where path=?1)", [group], |r| r.get(0)).map_err(e)
+    }
+
     pub fn set_order(&self, id: &str, order: i64) -> Res<()> {
         self.set(id, "sort_order", &order)
     }

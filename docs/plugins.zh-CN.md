@@ -394,6 +394,7 @@ plugins.toml 里不用写它(sync 不会安装它,也不会删除它);要关闭�
 | `session.titled` | `title` `tmux` | agent 自己设置或更换了标题 |
 | `session.moved` | `group` `from`(原来的分组)`by`(在哪个会话里跑的 `aca move`;你自己移的为 null) | 移到别的分组 |
 | `session.rehomed` | `tool` `account` `from`(原来的「工具:账号」) | 切换账号(`aca restart --as`、界面的 `X`)。普通会话按需把对话记录复制到新账号,在原地继续。Claude router 在新账号上开新一班,不复制上一班的对话记录 |
+| `session.redirected` | `dir` `from`(原来的工作目录) | 更换工作目录(`aca chdir`、`aca restart --dir` 或界面的 `C`) |
 | `session.archived` / `session.removed` | 删除的带 `title`;`aca release` 移出 aca 的多一个 `released`(tmux 会话保留) | |
 | `session.historied` | `history_at`(Unix 时间戳,秒) | 会话释放资源后移入历史 |
 | `session.restored` | | 会话从历史恢复到主列表 |

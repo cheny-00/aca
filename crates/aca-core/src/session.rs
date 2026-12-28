@@ -24,8 +24,10 @@ use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
 use crate::{t, tr};
 
+mod chdir;
 mod history;
 pub(crate) mod location;
+pub use chdir::{ChdirOpts, ChdirResult, ChdirStart, chdir};
 pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, observe_stopped, to_history};
 use location::{LocalSlot, locate_local};
 
@@ -1950,7 +1952,6 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
 
 /// Copies the conversation files for a directory change using the agent's copy plan.
 /// Never touches `Run::moves` (which belongs solely to account rehome).
-#[cfg(test)]
 pub(crate) fn copy_for_chdir(
     agent: &dyn agent::Agent,
     home: &Path,
