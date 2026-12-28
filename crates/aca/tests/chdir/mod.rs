@@ -378,3 +378,225 @@ fn chdir_e2e_help_lists_chdir_and_restart_dir_in_both_languages() {
         assert!(txt.contains("--dir"), "{lang}: {txt}");
     }
 }
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git command failed to spawn");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}\n{}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn chdir_flow_chdir_then_rehome_preserves_new_content() {
+    let Some(sb) = Sandbox::new("chdir-flow-rehome") else { return };
+    let dir_a = mk_dir(&sb, "dir-a");
+    let dir_b = mk_dir(&sb, "dir-b");
+    let acct_a = mk_dir(&sb, "acct-a");
+    let acct_b = mk_dir(&sb, "acct-b");
+    let (cwd_file, argv_file, pid_file) = install_probe_agent(&sb, "probe", "");
+    add_config(
+        &sb,
+        &format!(
+            "\n[accounts.claude]\nalpha = {{ home = \"{}\" }}\nbeta = {{ home = \"{}\" }}\n",
+            acct_a.display(),
+            acct_b.display()
+        ),
+    );
+
+    let id = sb.aca(&["new", "probe:alpha", dir_a.to_str().unwrap(), "-t", "rehome-flow"]);
+    assert!(sb.until(|| pid_file.is_file()));
+    let pane = sb.pane(&id);
+    let conv = "conv-rehome-flow";
+    let key_a = claude_project_key(&dir_a.to_string_lossy());
+    let key_b = claude_project_key(&dir_b.to_string_lossy());
+    let log_a = acct_a.join("projects").join(&key_a).join(format!("{conv}.jsonl"));
+    let turn1 = [
+        json!({"type":"user","sessionId":conv,"cwd":dir_a,"isSidechain":false,"message":{"role":"user","content":"turn-1-in-a"}}).to_string(),
+        json!({"type":"assistant","sessionId":conv,"cwd":dir_a,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"reply-1"}]}}).to_string(),
+    ]
+    .join("\n");
+    write(&log_a, &format!("{turn1}\n"));
+    sb.hook(&id, &pane, &json!({"hook_event_name":"Stop","session_id":conv,"transcript_path":log_a}).to_string());
+
+    // Step 1: chdir A -> B copies transcript to dir_b under acct_a.
+    let _ = fs::remove_file(&cwd_file);
+    sb.aca(&["chdir", &id, dir_b.to_str().unwrap()]);
+    assert!(sb.until(|| cwd_file.is_file()));
+    assert_eq!(fs::read_to_string(&cwd_file).unwrap().trim(), dir_b.to_str().unwrap());
+
+    // Step 2: continue conversation in dir_b (only dir_b's copy gets turn-2).
+    let log_b = acct_a.join("projects").join(&key_b).join(format!("{conv}.jsonl"));
+    assert!(log_b.is_file());
+    let turn2 = [
+        json!({"type":"user","sessionId":conv,"cwd":dir_b,"isSidechain":false,"message":{"role":"user","content":"turn-2-in-b-new-content"}}).to_string(),
+        json!({"type":"assistant","sessionId":conv,"cwd":dir_b,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"reply-2-in-b"}]}}).to_string(),
+    ]
+    .join("\n");
+    write(&log_b, &format!("{turn1}\n{turn2}\n"));
+
+    // Step 3: rehome (`restart --as`) from alpha to beta must pick dir_b's newer transcript, not stale dir_a.
+    let _ = fs::remove_file(&argv_file);
+    sb.aca(&["restart", &id, "--as", "beta"]);
+    assert!(sb.until(|| argv_file.is_file()));
+
+    let acct_b_log = acct_b.join("projects").join(&key_b).join(format!("{conv}.jsonl"));
+    assert!(acct_b_log.is_file(), "rehome must copy into target account under dir_b key");
+    let copied_body = fs::read_to_string(&acct_b_log).unwrap();
+    assert!(copied_body.contains("turn-2-in-b-new-content"), "stale dir_a copy was used:\n{copied_body}");
+    let run = sb.run_state(&id);
+    assert_eq!(run.moves.len(), 1);
+    assert_eq!(run.former_dirs, vec![dir_a.to_string_lossy().into_owned()]);
+}
+
+#[test]
+fn chdir_flow_round_trip_a_to_b_to_a_preserves_bak_and_latest_content() {
+    let Some(sb) = Sandbox::new("chdir-flow-aba") else { return };
+    let dir_a = mk_dir(&sb, "aba-a");
+    let dir_b = mk_dir(&sb, "aba-b");
+    let (cwd_file, argv_file, pid_file) = install_probe_agent(&sb, "probe", "");
+    let id = sb.aca(&["new", "probe", dir_a.to_str().unwrap(), "-t", "aba"]);
+    assert!(sb.until(|| pid_file.is_file()));
+    let pane = sb.pane(&id);
+    let conv = "conv-aba";
+    let log_a = write_claude_log(&sb, &dir_a, conv, "initial-in-a", "reply-a");
+    sb.hook(&id, &pane, &json!({"hook_event_name":"Stop","session_id":conv,"transcript_path":log_a}).to_string());
+
+    // A -> B
+    let _ = fs::remove_file(&cwd_file);
+    sb.aca(&["chdir", &id, dir_b.to_str().unwrap()]);
+    assert!(sb.until(|| cwd_file.is_file()));
+    assert_eq!(fs::read_to_string(&cwd_file).unwrap().trim(), dir_b.to_str().unwrap());
+
+    // Diverge both copies so A is NOT a prefix of B.
+    let log_b = claude_home(&sb)
+        .join("projects")
+        .join(claude_project_key(&dir_b.to_string_lossy()))
+        .join(format!("{conv}.jsonl"));
+    assert!(log_b.is_file());
+    let old_a_body = fs::read_to_string(&log_a).unwrap();
+    write(
+        &log_a,
+        &format!(
+            "{old_a_body}{}\n",
+            json!({"type":"user","sessionId":conv,"cwd":dir_a,"isSidechain":false,"message":{"role":"user","content":"diverged-in-a"}})
+        ),
+    );
+    let old_b_body = fs::read_to_string(&log_b).unwrap();
+    write(
+        &log_b,
+        &format!(
+            "{old_b_body}{}\n",
+            json!({"type":"user","sessionId":conv,"cwd":dir_b,"isSidechain":false,"message":{"role":"user","content":"latest-in-b"}})
+        ),
+    );
+
+    // B -> A
+    let _ = fs::remove_file(&cwd_file);
+    let _ = fs::remove_file(&argv_file);
+    sb.aca(&["chdir", &id, dir_a.to_str().unwrap()]);
+    assert!(sb.until(|| cwd_file.is_file() && argv_file.is_file()));
+    assert_eq!(fs::read_to_string(&cwd_file).unwrap().trim(), dir_a.to_str().unwrap());
+    let argv = fs::read_to_string(&argv_file).unwrap();
+    assert!(argv.contains("--resume") && argv.contains(conv), "{argv}");
+
+    let final_a = fs::read_to_string(&log_a).unwrap();
+    assert!(final_a.contains("latest-in-b"), "{final_a}");
+    let bak_files: Vec<PathBuf> = fs::read_dir(log_a.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{conv}.jsonl.bak-"))))
+        .collect();
+    assert_eq!(bak_files.len(), 1, "expected one .bak- backup next to diverged transcript: {bak_files:?}");
+    assert!(fs::read_to_string(&bak_files[0]).unwrap().contains("diverged-in-a"));
+    assert_eq!(
+        sb.run_state(&id).former_dirs,
+        vec![dir_a.to_string_lossy().into_owned(), dir_b.to_string_lossy().into_owned()]
+    );
+}
+
+#[test]
+fn chdir_flow_git_worktree_remove_then_chdir_back_to_main_and_resume() {
+    let Some(sb) = Sandbox::new("chdir-flow-wt") else { return };
+    let main_repo = mk_dir(&sb, "repo-main");
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.name", "Test"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+    write(&main_repo.join("README.md"), "hello\n");
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+
+    let wt_dir = sb.home.join("repo-wt");
+    run_git(&main_repo, &["worktree", "add", "-b", "feat/wt", wt_dir.to_str().unwrap()]);
+    let wt_canon = wt_dir.canonicalize().unwrap();
+
+    let (cwd_file, argv_file, pid_file) = install_probe_agent(&sb, "probe", "");
+    let id = sb.aca(&["new", "probe", wt_canon.to_str().unwrap(), "-t", "wt-rescue"]);
+    assert!(sb.until(|| pid_file.is_file()));
+    let pane = sb.pane(&id);
+    let conv = "conv-wt-rescue";
+    let wt_log = write_claude_log(&sb, &wt_canon, conv, "work done in worktree", "merged to main");
+    sb.hook(&id, &pane, &json!({"hook_event_name":"Stop","session_id":conv,"transcript_path":wt_log,"last_assistant_message":"merged to main"}).to_string());
+    sb.aca(&["stop", &id]);
+
+    // Remove the real git worktree so the session's registered directory no longer exists.
+    run_git(&main_repo, &["worktree", "remove", wt_canon.to_str().unwrap()]);
+    assert!(!wt_canon.exists());
+
+    let _ = fs::remove_file(&cwd_file);
+    let _ = fs::remove_file(&argv_file);
+    sb.aca(&["restart", &id, "--dir", main_repo.to_str().unwrap()]);
+    assert!(sb.until(|| cwd_file.is_file() && argv_file.is_file()));
+    assert_eq!(fs::read_to_string(&cwd_file).unwrap().trim(), main_repo.to_str().unwrap());
+    let argv = fs::read_to_string(&argv_file).unwrap();
+    assert!(argv.contains("--resume") && argv.contains(conv), "{argv}");
+
+    let main_log = claude_home(&sb)
+        .join("projects")
+        .join(claude_project_key(&main_repo.to_string_lossy()))
+        .join(format!("{conv}.jsonl"));
+    assert!(main_log.is_file());
+    let out = sb.aca(&["output", &id, "--turns", "1..1"]);
+    assert!(out.contains("work done in worktree"), "{out}");
+}
+
+#[test]
+fn chdir_flow_mv_project_dir_then_chdir_and_resume() {
+    let Some(sb) = Sandbox::new("chdir-flow-mv") else { return };
+    let old_proj = mk_dir(&sb, "proj-old-name");
+    let new_proj = sb.home.join("proj-new-name");
+    let (cwd_file, argv_file, pid_file) = install_probe_agent(&sb, "probe", "");
+    let id = sb.aca(&["new", "probe", old_proj.to_str().unwrap(), "-t", "mv-proj"]);
+    assert!(sb.until(|| pid_file.is_file()));
+    let pane = sb.pane(&id);
+    let conv = "conv-mv-proj";
+    let old_log = write_claude_log(&sb, &old_proj, conv, "before directory rename", "still here");
+    sb.hook(&id, &pane, &json!({"hook_event_name":"Stop","session_id":conv,"transcript_path":old_log,"last_assistant_message":"still here"}).to_string());
+    sb.aca(&["stop", &id]);
+
+    // Rename the project directory on disk (equivalent to `mv`).
+    fs::rename(&old_proj, &new_proj).unwrap();
+    let new_canon = new_proj.canonicalize().unwrap();
+    assert!(!old_proj.exists() && new_canon.is_dir());
+
+    let res = sb.json(&["chdir", &id, new_canon.to_str().unwrap(), "--json"]);
+    assert_eq!((res["copied"].as_u64(), res["restarted"].as_bool()), (Some(1), Some(false)));
+
+    let _ = fs::remove_file(&cwd_file);
+    let _ = fs::remove_file(&argv_file);
+    sb.aca(&["start", &id]);
+    assert!(sb.until(|| cwd_file.is_file() && argv_file.is_file()));
+    assert_eq!(fs::read_to_string(&cwd_file).unwrap().trim(), new_canon.to_str().unwrap());
+    let argv = fs::read_to_string(&argv_file).unwrap();
+    assert!(argv.contains("--resume") && argv.contains(conv), "{argv}");
+    let out = sb.aca(&["output", &id, "--turns", "1..1"]);
+    assert!(out.contains("before directory rename"), "{out}");
+}

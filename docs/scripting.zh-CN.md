@@ -22,6 +22,8 @@
 | `aca msg <id> <话>` | 把话放进它的收件箱,在它方便时送达(见[下文](#等合适的时机再送达的消息)) |
 | `aca ls [-g 分组]` | 列出会话。用 `-g` 只列直接在这个分组的会话。文字行附未完成的单号和 router 标记。加 `--json` 得到筛选后的数组 |
 | `aca show <id>` | 某个会话的全部信息 |
+| `aca chdir <id> <目录> [--fresh] [--no-restart] [--json]` | 更改会话工作目录并保留登记与分组（原本在跑才重启；`--no-restart` 要求已停止；`--fresh` 开启新对话） |
+| `aca restart <id> --dir <目录> [--fresh] [--wait 秒]` | 更改目录并在新目录直接启动（与 `--as` 互斥） |
 | `aca rm <id>…` | 删除会话，保留 Git 工作树、文件和分支。删除前一次确定所有目标。名称有歧义、重复指定或找不到目标时，命令以非零状态退出，其他有效目标仍会删除 |
 
 例如，两个会话都叫 `review` 时，`aca rm <第一个会话的 ID> review` 只删除第一个会话，并报告标题有歧义。第二个会话仍在。清理保留的目录前，先用 `git worktree list` 核对路径，并检查被 Git 忽略的文件。
@@ -72,8 +74,9 @@ aca wait "$id" && aca output "$id"
 
 输出到终端时会排版并着色;通过管道传给其他程序时是纯文本,id 写全。给程序用的:
 
-- `aca ls`、`aca show`、`aca new`、`aca adopt`、`aca group ls` 加 `--json`。例如找出所有等待回应的会话的 id:
+- `aca ls`、`aca show`、`aca new`、`aca adopt`、`aca chdir`、`aca group ls` 加 `--json`。例如找出所有等待回应的会话的 id:
   `aca ls --json | jq -r '.[] | select(.state == "ask") | .id'`
+- `aca chdir <id> <目录> --json`:在标准输出打印纯 JSON `{"id","dir","from","copied","restarted"}`（提示与告警输出到 stderr）。只改目录不改分组；`pi`、`omp`、`opencode` 与自订工具已有对话时需加 `--fresh`；相对 `--settings` 与 Codex `-C`/`--cd` 均在停机前检查；跨会话相对 `artifact_ref` 路径按新目录解析。
 - `aca group ls --json`:每个分组的 `path`、`order`、`default_path`,指定了 router 的还有 `router`。随手问那组
   (不属于项目的会话在这里开,由 `[scratch] dir` 定)另有 `"scratch": true`,别的分组没有这个字段。它的 router
   就是 `aca msg desk` 送到的总台。

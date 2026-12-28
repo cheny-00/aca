@@ -965,4 +965,20 @@ mod tests {
         // unarchive completes sessions too (the real one lists only archived ones)
         assert!(has("unarchive ", "session", "<会话>"));
     }
+
+    #[test]
+    fn chdir_and_restart_dir_complete_directories_in_both_languages() {
+        for lang in [Lang::Zh, Lang::En] {
+            with(lang, || {
+                assert!(has("", "command", "chdir"), "{lang:?}: missing chdir command");
+                assert!(has("chdir ", "session", "<会话>"), "{lang:?}: chdir first arg should complete session");
+                assert!(has("chdir s1 ", "dirs", ""), "{lang:?}: chdir second arg should complete dirs");
+                for flag in ["--fresh", "--no-restart", "--json"] {
+                    assert!(has("chdir s1 /tmp -", "flag", flag), "{lang:?}: missing {flag}");
+                }
+                assert!(has("restart s1 -", "flag", "--dir"), "{lang:?}: restart should offer --dir");
+                assert!(has("restart s1 --dir ", "dirs", ""), "{lang:?}: restart --dir should complete dirs");
+            });
+        }
+    }
 }

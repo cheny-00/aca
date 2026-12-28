@@ -19,6 +19,8 @@ aca wait 3f2a                             # block until it finishes a turn, asks
 aca answer 3f2a 2                         # answer its question with option 2
 aca interrupt 3f2a                        # it went the wrong way: stop the current turn
 aca stop 3f2a && aca start 3f2a           # stop, then start in place
+aca chdir 3f2a ~/code/app-v2              # move a session to another directory, keeping its conversation
+aca restart 3f2a --dir ~/code/app-v2      # change directory and always start in the new directory
 aca fork 3f2a -t "try another approach"   # branch a new session off its conversation
 aca rename 3f2a "login page rework"       # the tmux session is renamed too
 aca cost                                  # usage and cost
@@ -40,7 +42,28 @@ aca new claude --task 9 --no-watch       # hand it to a new session with watchin
 ```
 
 In a terminal the output is laid out and colored; piped into another program it is plain text. Add
-`--json` to `ls`, `show`, `new` and `adopt` for machine-readable output.
+`--json` to `ls`, `show`, `new`, `adopt` and `chdir` for machine-readable output.
+
+## Change a session's directory
+
+Move a registered session to another directory without losing its registration or conversation — including a stopped session whose old directory was deleted:
+
+```sh
+# After cleaning up a git worktree, move the session back to the main checkout and resume
+git worktree remove ~/code/app-wt
+aca restart 3f2a --dir ~/code/app
+
+# After renaming a project directory, point the session at the new path
+mv ~/code/old-name ~/code/new-name
+aca chdir 3f2a ~/code/new-name            # running sessions restart; stopped sessions stay stopped
+```
+
+Use `aca chdir <id> <dir> --no-restart` to update a stopped session without starting it, or `--fresh` to start a new conversation in the new directory. In `aca ui`, press `C` on a registered session (`^T` toggles keep conversation / `--fresh`).
+
+- **Group unchanged**: `chdir` only changes the working directory; use `aca move` to change the group.
+- **Tool support**: Claude copies its conversation record to the new project folder, Codex resumes in the new directory, and Antigravity and shell keep working. `pi`, `omp`, `opencode`, and custom declared tools only support `--fresh` once they have an existing conversation (sessions that have never spoken work without `--fresh`).
+- **Relative arguments & paths**: session-level relative `--settings` paths are rewritten to absolute paths when the old file still exists, or validated against the new directory; tool/account `--settings` are validated without rewriting; Codex `-C`/`--cd` pointing to the old directory is refused; other relative path arguments print a warning. Relative peer `artifact_ref` paths resolve against the new directory after migration.
+- **Restricted directories**: non-owners cannot move sessions into or out of restricted directories. If an owner moves a session out of a restricted directory, anyone who can see that session can also read its earlier conversation history.
 
 ## Create Rex sessions and blocks
 

@@ -44,6 +44,7 @@ Put each project in its own group. A new session goes into the group of the sess
 | Key | What it does |
 |---|---|
 | `m` | Move the session to another group. Type a name that does not exist to create it under the session's group, with a directory of its own (`Tab` changes the directory first; `/name` creates it at the top) |
+| `C` | Change the session's working directory without changing its group (`^T` toggles keep conversation / `--fresh`; `↓` or `^F` picks with fzf; works even after the old directory is removed) |
 | `Ctrl+N` | New group: name it, pick its directory, and start the first session in it |
 | `J` `K` | Next / previous group |
 | `W` | Into the highlighted session's group; `W` again goes back to all groups |
@@ -51,7 +52,14 @@ Put each project in its own group. A new session goes into the group of the sess
 | `h` | Onto the rail down the left: one row per group, saying how many `◆` `◐` `✕` `●` it holds and how many sessions. `j` `k` go to the next group and the list follows; `Enter` goes in. A screen under 130 columns keeps no rail: `h` lays it over the left, and `Esc` puts it away |
 
 On the command line, `aca new claude . -g work` starts a session in the group `work` (created if missing),
-and `aca move <id> work` moves one.
+`aca move <id> work` moves one to another group, and `aca chdir <id> <dir>` (or `aca restart <id> --dir <dir>`)
+moves a session to another directory while keeping its group.
+
+After removing a git worktree (`git worktree remove …`) or renaming a project folder (`mv old new`), use `C` in the list
+or `aca restart <id> --dir <new-dir>` to point the session at the surviving path and resume its conversation.
+Note: `pi`, `omp`, `opencode`, and custom tools only support `--fresh` once they have a conversation; relative path
+arguments are checked or warned before stopping; and if an owner moves a session out of a restricted directory,
+anyone who can view the session can also read its previous conversation history.
 
 ## Let one session dispatch for you
 
