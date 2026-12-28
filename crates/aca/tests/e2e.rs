@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+mod chdir;
 mod compact;
 mod context;
 mod discord_threads;

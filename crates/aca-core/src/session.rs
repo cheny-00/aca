@@ -935,6 +935,14 @@ fn unconfirmed(id: &str) -> String {
     tr!("{id} 的启动尚未确认,请稍后查看状态", "launch of {id} is still unconfirmed, check its status later")
 }
 
+/// Shared reset for starting a fresh conversation (both live restart/chdir and stopped `--fresh`).
+pub(crate) fn reset_fresh_run(r: &mut Run) {
+    r.conv.clear();
+    r.transcript.clear();
+    r.user_words = None;
+    r.fork_from.clear();
+}
+
 fn stage_run(r: &mut Run, s: &Session, rendered: &crate::launch::Rendered, reset: bool, generation: u64) {
     r.run_gen = generation;
     r.mounts.clone_from(&rendered.signature);
@@ -962,8 +970,7 @@ fn stage_run(r: &mut Run, s: &Session, rendered: &crate::launch::Rendered, reset
         r.started = paths::now();
     } else {
         if reset {
-            r.conv.clear();
-            r.transcript.clear();
+            reset_fresh_run(r);
         }
         if !r.shift.is_empty() {
             r.shift.clear();

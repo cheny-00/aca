@@ -590,8 +590,8 @@ those are listed as waiting; look at aca output <id> before deciding.
                 ),
                 usage: &[
                     Tr::new(
-                        "restart <id> [--fresh] [--as 工具[:账号]] [--wait 秒]",
-                        "restart <id> [--fresh] [--as TOOL[:ACCOUNT]] [--wait SECS]",
+                        "restart <id> [--fresh] [--as 工具[:账号]] [--dir 目录] [--wait 秒]",
+                        "restart <id> [--fresh] [--as TOOL[:ACCOUNT]] [--dir DIR] [--wait SECS]",
                     ),
                     Tr::new(
                         "handoff <id> <--to 工具[:账号]> [--also 话] [--wait 秒] [--json]",
@@ -611,6 +611,7 @@ those are listed as waiting; look at aca output <id> before deciding.
                    的费用仍算在原账号上。只写一个词时:是这个工具的账号就当账号,否则当工具名(用它的默认账号)。
                    只能在同一种工具内切换(Claude 和 Codex 的对话记录不互通,换工具请用界面里的 H 交接)。
                    Codex 各账号默认模型不同时会带上原来的 -m。新账号的缓存是空的:第一轮会重新写入整段上下文
+  --dir 目录       更换会话的工作目录并启动(与 --as 互斥);可配 --fresh 开始新对话
   --wait 秒        (Rex 后端)整条命令最多用这么久:等 agent 停下、等它在原标签页里重新启动都算在内,到时没好就报错
                    (agent 还没停下时什么都不改);不写时各自最多等 20 秒和 15 秒。Rex 的命令面板用它赶在 30 秒内做完
 
@@ -641,6 +642,8 @@ context:只在 localhost 组合已登记会话的明确轮次与工作区 Diff,�
                        Only within one family (Claude and Codex conversations don't mix; to change family, hand
                        off with H in the UI). Codex accounts with different default models get the old -m
                        carried. The new account's cache is cold: the first turn writes the whole context again
+  --dir DIR            change the session's working directory and start it (cannot be combined with --as);
+                       may be combined with --fresh to start a new conversation
   --wait SECS          (Rex backend) the whole command takes at most this long, waiting for the agent to stop and to
                        start again in its tab included, and fails if not done by then (nothing changed if the agent
                        hadn't stopped yet); without it: up to 20 and 15 seconds. Rex's palette uses it to be done
@@ -703,20 +706,37 @@ Once renamed the name is locked and no longer follows the agent's own title.",
                 ),
             },
             Cmd {
-                names: &["move"],
-                short: Tr::new("move <id>… <分组>", "move <id>… <GROUP>"),
-                brief: Tr::new("移到另一个分组(不存在时自动创建),排在该组最后", "move to another group (created if missing), at its end"),
-                usage: &[Tr::new("move [--tree] <id>… <分组>", "move [--tree] <id>… <GROUP>")],
+                names: &["move", "chdir"],
+                short: Tr::same("move | chdir"),
+                brief: Tr::new("移到另一个分组 / 更换会话工作目录", "move to another group / change working directory"),
+                usage: &[
+                    Tr::new("move [--tree] <id>… <分组>", "move [--tree] <id>… <GROUP>"),
+                    Tr::new(
+                        "chdir <id> <目录> [--fresh] [--no-restart] [--json]",
+                        "chdir <id> <DIR> [--fresh] [--no-restart] [--json]",
+                    ),
+                ],
                 more: Tr::new(
-                    "可以一次写几个会话,最后一个词是分组;已经在那个组里的不动。
-  --tree    每个会话派出去的(不管几层、和它在同一个分组里的)一起移,谁派的谁不变
+                    "move 可以一次写几个会话,最后一个词是分组;已经在那个组里的不动。
+  --tree        每个会话派出去的(不管几层、和它在同一个分组里的)一起移,谁派的谁不变
 
-分组写 '' 表示移出分组;写 . 表示按它的目录定的组(见 aca help group),会打印移到了哪个组。",
-                    "Several sessions can go at once; the last word is the group. One already in it stays where it is.
-  --tree    what each one sent out goes along (however many levels down, the ones in its own group);
-            who sent out whom stays as it is
+分组写 '' 表示移出分组;写 . 表示按它的目录定的组(见 aca help group),会打印移到了哪个组。
 
-GROUP '' moves it out of any group; . is the group its directory decides (see aca help group), printed.",
+chdir 更换会话的工作目录(不改分组与标题),运行中的会话自动停机、迁移并原地重启,已停止的会话(含原目录已删者)只更新登记。
+  --fresh       不迁移旧对话,启动为全新对话(pi / omp / opencode 与自定义工具已有对话时须加此项)
+  --no-restart  仅允许已停止的会话,更新登记后不启动
+  --json        输出 JSON:id、dir、from、copied、restarted(提示信息写到 stderr)",
+                    "move takes several sessions at once; the last word is the group. One already in it stays where it is.
+  --tree        what each one sent out goes along (however many levels down, the ones in its own group);
+                who sent out whom stays as it is
+
+GROUP '' moves it out of any group; . is the group its directory decides (see aca help group), printed.
+
+chdir changes a session's working directory (keeping its group and title). Running sessions stop, migrate,
+and restart in place; stopped sessions (including ones whose old directory was removed) update registration only.
+  --fresh       start a new conversation instead of carrying the old one (required for pi/omp/opencode/custom with history)
+  --no-restart  require the session to be stopped and leave it stopped
+  --json        print JSON (id, dir, from, copied, restarted); notices go to stderr",
                 ),
             },
             Cmd {

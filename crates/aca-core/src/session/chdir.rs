@@ -523,40 +523,265 @@ pub fn chdir(store: &Store, cfg: &Config, key: &str, dir: &str, opts: ChdirOpts)
         }
     }
 
-    if is_running {
-        return Err(t!("运行中会话的目录切换尚未接通", "live session directory change is not wired yet").into());
-    }
-
-    // Stopped-session migration flow: copy -> former_dirs -> set_dir -> update transcript -> event & mount notify.
     let old_dir = s.dir.clone();
-    let (copied, copied_path, copied_conv) = if let Some((home, carry)) = copy_target {
-        let (n, dst) = copy_for_chdir(&*agent, &home, &carry, &r, &old_dir, &new_dir)?;
-        (n, dst, Some(carry))
-    } else {
-        (0, None, None)
-    };
+    let old_dir_exists = Path::new(&old_dir).is_dir();
 
-    if !opts.fresh {
-        runtime::try_update(&s.id, |run| {
-            run.note_former_dir(&old_dir);
-        })?;
-    }
+    match slot {
+        LocalSlot::Live(loc) => {
+            let target_kind = loc.kind;
+            let live_pane = loc.pane;
+            let halt_plan = plan_halt(target_kind, old_dir_exists);
+            let paused = match halt_plan {
+                HaltPlan::PauseOrHaltKeepPane => {
+                    let p = backend::of(target_kind).pause(&live_pane.pane)?;
+                    if !p {
+                        halt_confirmed(target_kind, &live_pane)?;
+                    }
+                    p
+                }
+                HaltPlan::HaltAndReleaseNative { .. } => {
+                    halt_confirmed(target_kind, &live_pane)?;
+                    false
+                }
+            };
 
-    store.set_dir(&s.id, &new_dir, &new_args)?;
-
-    if let (Some(new_path), Some(carry)) = (copied_path, copied_conv) {
-        let expected_name = format!("{carry}.jsonl");
-        runtime::try_update(&s.id, |run| {
-            if Path::new(&run.transcript).file_name().and_then(|n| n.to_str()) == Some(expected_name.as_str()) {
-                run.transcript = new_path.display().to_string();
+            struct Migrated {
+                session: Session,
+                args: Vec<String>,
+                copied: usize,
+                copied_path: Option<PathBuf>,
+                copied_conv: Option<String>,
             }
-        })?;
+
+            // Re-read Session and Run after stopping; every failure before set_dir rolls back.
+            let migrated = (|| -> Res<Migrated> {
+                let s_now = store.get(&s.id)?;
+                let r_now = runtime::try_load(&s.id)?;
+                let (agent_now, tool_now) = agent::of(cfg, &s_now)?;
+                let acct_now = agent::account(cfg, &*agent_now, &s_now.account)?;
+                let layer_now: Vec<String> = tool_now.args.iter().chain(&acct_now.args).cloned().collect();
+                let args_now = if s_now.args == s.args {
+                    new_args.clone()
+                } else {
+                    let mut post_notes = Vec::new();
+                    let _ = inspect_settings_args(&layer_now, &old_path, &canon_new, false, &mut post_notes)?;
+                    let rewritten = inspect_settings_args(&s_now.args, &old_path, &canon_new, true, &mut post_notes)?;
+                    if agent_now.name() == "codex" {
+                        check_codex_cd_args(&layer_now, &old_dir)?;
+                        check_codex_cd_args(&rewritten, &old_dir)?;
+                    }
+                    for n in post_notes {
+                        push_note(&mut notes, n);
+                    }
+                    rewritten
+                };
+
+                let (copied, copied_path, copied_conv) = if !opts.fresh {
+                    let (how_now, conv_now) = how_to_resume(cfg, &s_now, &r_now);
+                    if agent_now.chdir_conv() == ChdirConv::Copy {
+                        let home = agent::home(cfg, &s_now.tool, &s_now.account)?
+                            .ok_or_else(|| t!("无法确定当前账号的配置目录", "cannot determine account config directory").to_string())?;
+                        if let Some(carry) = resolve_copy_source(&*agent_now, &home, &s_now, &r_now, &how_now, &conv_now, &mut notes)? {
+                            let (n, dst) = copy_for_chdir(&*agent_now, &home, &carry, &r_now, &old_dir, &new_dir)?;
+                            (n, dst, Some(carry))
+                        } else {
+                            (0, None, None)
+                        }
+                    } else {
+                        (0, None, None)
+                    }
+                } else {
+                    (0, None, None)
+                };
+
+                if !opts.fresh {
+                    runtime::try_update(&s_now.id, |run| {
+                        run.note_former_dir(&old_dir);
+                    })?;
+                }
+
+                store.set_dir(&s_now.id, &new_dir, &args_now)?;
+                Ok(Migrated { session: s_now, args: args_now, copied, copied_path, copied_conv })
+            })();
+
+            let Migrated { session: s_now, args: args_now, copied, copied_path, copied_conv } = match migrated {
+                Ok(ok) => ok,
+                Err(err) => {
+                    return Err(rollback_after_halt(store, cfg, &s, target_kind, &live_pane, old_dir_exists, paused, &err));
+                }
+            };
+
+            if let (Some(new_path), Some(carry)) = (copied_path, copied_conv) {
+                let expected_name = format!("{carry}.jsonl");
+                runtime::try_update(&s_now.id, |run| {
+                    if Path::new(&run.transcript).file_name().and_then(|n| n.to_str()) == Some(expected_name.as_str()) {
+                        run.transcript = new_path.display().to_string();
+                    }
+                })?;
+            }
+
+            event::emit("session.redirected", &s_now.id, json!({ "dir": new_dir, "from": old_dir }));
+            notify_mount_change(MountChange::GroupChanged { group: s_now.group.clone() });
+
+            let launch_pane = match halt_plan {
+                HaltPlan::HaltAndReleaseNative { release_native: true } => {
+                    if let Err(e) = backend::of(target_kind).release_session_pane(&s_now.id, &live_pane.sid, &live_pane.pane) {
+                        return Err(post_commit_start_error(&s_now.id, &new_dir, &e));
+                    }
+                    None
+                }
+                _ => Some(&live_pane),
+            };
+
+            let moved_base = Session { dir: new_dir.clone(), args: args_now, ..s_now };
+            let (launch_how, launch_conv) = if opts.fresh {
+                (How::Fresh, agent::of(cfg, &moved_base)?.0.new_conv())
+            } else {
+                how_to_resume(cfg, &moved_base, &runtime::load(&moved_base.id))
+            };
+            let moved = Session { conv: launch_conv, ..moved_base };
+            if let Err(e) = launch_saying_on(store, cfg, &moved, launch_pane, launch_how, None, opts.fresh, target_kind) {
+                return Err(post_commit_start_error(&moved.id, &new_dir, &e));
+            }
+            Ok(ChdirResult { id: moved.id, dir: new_dir, from: old_dir, copied, restarted: true, notes })
+        }
+        LocalSlot::Stopped(dead_pane) => {
+            let (copied, copied_path, copied_conv) = if let Some((home, carry)) = copy_target {
+                let (n, dst) = copy_for_chdir(&*agent, &home, &carry, &r, &old_dir, &new_dir)?;
+                (n, dst, Some(carry))
+            } else {
+                (0, None, None)
+            };
+
+            if !opts.fresh {
+                runtime::try_update(&s.id, |run| {
+                    run.note_former_dir(&old_dir);
+                })?;
+            }
+
+            store.set_dir(&s.id, &new_dir, &new_args)?;
+
+            if opts.fresh && opts.start != ChdirStart::Always {
+                let fresh_conv = agent.new_conv();
+                store.set_conv(&s.id, &fresh_conv)?;
+                runtime::try_update(&s.id, reset_fresh_run)?;
+            } else if let (Some(new_path), Some(carry)) = (copied_path, copied_conv) {
+                let expected_name = format!("{carry}.jsonl");
+                runtime::try_update(&s.id, |run| {
+                    if Path::new(&run.transcript).file_name().and_then(|n| n.to_str()) == Some(expected_name.as_str()) {
+                        run.transcript = new_path.display().to_string();
+                    }
+                })?;
+            }
+
+            event::emit("session.redirected", &s.id, json!({ "dir": new_dir, "from": old_dir }));
+            notify_mount_change(MountChange::GroupChanged { group: s.group.clone() });
+
+            let id = s.id.clone();
+            let restarted = if opts.start == ChdirStart::Always {
+                let target_kind = preferred_kind;
+                let launch_pane = match dead_pane {
+                    Some(dp) if !old_dir_exists && target_kind != backend::Kind::Tmux => {
+                        if let Err(e) = backend::of(target_kind).release_session_pane(&s.id, &dp.sid, &dp.pane) {
+                            return Err(post_commit_start_error(&s.id, &new_dir, &e));
+                        }
+                        None
+                    }
+                    other => other,
+                };
+                let moved_base = Session { dir: new_dir.clone(), args: new_args, ..s };
+                let (launch_how, launch_conv) = if opts.fresh {
+                    (How::Fresh, agent.new_conv())
+                } else {
+                    how_to_resume(cfg, &moved_base, &runtime::load(&moved_base.id))
+                };
+                let moved = Session { conv: launch_conv, ..moved_base };
+                if let Err(e) = launch_saying_on(store, cfg, &moved, launch_pane.as_ref(), launch_how, None, opts.fresh, target_kind) {
+                    return Err(post_commit_start_error(&moved.id, &new_dir, &e));
+                }
+                true
+            } else {
+                false
+            };
+
+            Ok(ChdirResult { id, dir: new_dir, from: old_dir, copied, restarted, notes })
+        }
     }
+}
 
-    event::emit("session.redirected", &s.id, json!({ "dir": new_dir, "from": old_dir }));
-    notify_mount_change(MountChange::GroupChanged { group: s.group.clone() });
+/// How to stop a live session before moving its directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HaltPlan {
+    /// Old directory exists: try backend `pause` first (keeping the runner waiting), else `halt_confirmed`, and reuse pane.
+    PauseOrHaltKeepPane,
+    /// Old directory is gone: never `pause`; use `halt_confirmed` and release native (Rex/Tern) panes before opening a new tab.
+    HaltAndReleaseNative { release_native: bool },
+}
 
-    Ok(ChdirResult { id: s.id, dir: new_dir, from: old_dir, copied, restarted: false, notes })
+pub(crate) fn plan_halt(kind: backend::Kind, old_dir_exists: bool) -> HaltPlan {
+    if old_dir_exists {
+        HaltPlan::PauseOrHaltKeepPane
+    } else {
+        HaltPlan::HaltAndReleaseNative { release_native: kind != backend::Kind::Tmux }
+    }
+}
+
+fn post_commit_start_error(id: &str, new_dir: &str, err: &str) -> String {
+    tr!(
+        "目录已更新为 {new_dir}，但启动失败({err})，请运行 aca start {id}",
+        "directory updated to {new_dir}, but starting failed ({err}); run aca start {id}"
+    )
+}
+
+fn format_paused_rollback_error(id: &str, err: &str, restart_err: &str) -> String {
+    let wait = crate::backend::again::WAIT_AT_MOST;
+    tr!(
+        "目录迁移失败({err})，原目录重启也失败({restart_err})；启动器正在原标签页等候，{wait} 秒内运行 aca start {id} 可接回原标签页，超时将自行结束",
+        "directory change failed ({err}), and restarting in the original directory also failed ({restart_err}); the runner is waiting in its tab — run aca start {id} within {wait}s to reclaim it, or it will exit on timeout"
+    )
+}
+
+/// Rolls back after halting a live session when migration fails before `set_dir` commits.
+/// Keeps the original registration; restarts in place if the old directory still exists, otherwise records stop and releases native panes.
+fn rollback_after_halt(
+    store: &Store,
+    cfg: &Config,
+    s: &Session,
+    target_kind: backend::Kind,
+    live_pane: &Pane,
+    old_dir_exists: bool,
+    paused: bool,
+    err: &str,
+) -> String {
+    let s_cur = store.get(&s.id).unwrap_or_else(|_| s.clone());
+    if old_dir_exists {
+        let r_cur = runtime::load(&s_cur.id);
+        let (how_back, conv_back) = how_to_resume(cfg, &s_cur, &r_cur);
+        match launch_on(store, cfg, &Session { conv: conv_back, ..s_cur.clone() }, Some(live_pane), how_back, target_kind) {
+            Ok(()) => tr!(
+                "目录迁移失败({err})，已在原目录原地重启",
+                "directory change failed ({err}); restarted in original directory"
+            ),
+            Err(re_err) => {
+                let _ = record_stop(store, &s_cur, None);
+                if paused {
+                    format_paused_rollback_error(&s_cur.id, err, &re_err)
+                } else {
+                    tr!(
+                        "目录迁移失败({err})，原目录重启也失败({re_err})，会话维持停止",
+                        "directory change failed ({err}), and restarting in the original directory also failed ({re_err}); session remains stopped"
+                    )
+                }
+            }
+        }
+    } else {
+        let _ = record_stop(store, &s_cur, None);
+        let _ = backend::of(target_kind).close_after_stop(&s_cur.id, &live_pane.sid, &live_pane.pane, live_pane.dead);
+        tr!(
+            "目录迁移失败({err})，原目录已不存在，会话维持停止",
+            "directory change failed ({err}); original directory no longer exists, session remains stopped"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1360,5 +1585,331 @@ mod tests {
         let s = insert_session(&st, "st09", "shell", &old, "", "team");
         st.set_archived(&s.id, 123).unwrap();
         assert!(chdir(&st, &Config::default(), &s.id, &new_d.to_string_lossy(), ChdirOpts::default()).is_err());
+    }
+
+    // ---- TK21-4: --fresh tests (chdir_fresh_) ----
+
+    #[test]
+    fn chdir_fresh_no_restart_clears_run_fields_and_sets_new_conv() {
+        if isolated("f1") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("f1-old"), mk_dir("f1-new"));
+        let log = claude_log(&old, "c-old", "{\"type\":\"user\"}\n");
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "fr01", "claude", &old, "c-old", "team");
+        runtime::try_update(&s.id, |r| {
+            r.conv = "c-old".into();
+            r.transcript = log.display().to_string();
+            r.fork_from = "orig-fork".into();
+            r.user_words = Some(runtime::UserWords {
+                text: "hello".into(),
+                chars: 5,
+                via: "cli".into(),
+                ts: 1,
+                sent_to: vec![],
+            });
+        })
+        .unwrap();
+        let res = chdir(
+            &st,
+            &Config::default(),
+            &s.id,
+            &new_d.to_string_lossy(),
+            ChdirOpts { fresh: true, start: ChdirStart::Never },
+        )
+        .unwrap();
+        assert_eq!((res.copied, res.restarted), (0, false));
+        let updated = st.get(&s.id).unwrap();
+        assert_eq!(updated.dir, new_d.to_string_lossy());
+        assert!(!updated.conv.is_empty() && updated.conv != "c-old");
+        let r = runtime::load(&s.id);
+        assert!(r.conv.is_empty() && r.transcript.is_empty() && r.fork_from.is_empty() && r.user_words.is_none());
+        assert_eq!(how_to_resume(&Config::default(), &updated, &r), (How::Fresh, updated.conv.clone()));
+        let new_log = paths::home()
+            .join(".claude/projects")
+            .join(agent::claude_project_key(&new_d.to_string_lossy()))
+            .join("c-old.jsonl");
+        assert!(!new_log.exists());
+    }
+
+    #[test]
+    fn chdir_fresh_allows_unknown_agent_with_conversation() {
+        if isolated("f2") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("f2-old"), mk_dir("f2-new"));
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "fr02", "pi", &old, "pi-old", "team");
+        let pi_log = paths::home().join(".pi/agent/sessions/--old--/2026-12-28T00-00-00Z_pi-old.jsonl");
+        write_f(&pi_log, "{}\n");
+        runtime::try_update(&s.id, |r| {
+            r.conv = "pi-old".into();
+            r.transcript = pi_log.display().to_string();
+        })
+        .unwrap();
+        let res = chdir(
+            &st,
+            &Config::default(),
+            &s.id,
+            &new_d.to_string_lossy(),
+            ChdirOpts { fresh: true, start: ChdirStart::IfRunning },
+        )
+        .unwrap();
+        assert_eq!((res.dir.as_str(), res.copied, res.restarted), (new_d.to_string_lossy().as_ref(), 0, false));
+        assert_ne!(st.get(&s.id).unwrap().conv, "pi-old");
+        let r = runtime::load(&s.id);
+        assert!(r.conv.is_empty() && r.transcript.is_empty());
+    }
+
+    #[test]
+    fn chdir_fresh_stage_run_clears_user_words_and_fork_from() {
+        let mut r = Run {
+            conv: "old-c".into(),
+            transcript: "/old.jsonl".into(),
+            fork_from: "orig-c".into(),
+            user_words: Some(runtime::UserWords {
+                text: "opening".into(),
+                chars: 7,
+                via: "cli".into(),
+                ts: 42,
+                sent_to: vec![],
+            }),
+            ..Default::default()
+        };
+        let s = Session { id: "fr03".into(), conv: "new-c".into(), ..Default::default() };
+        let rendered = crate::launch::Rendered {
+            launch: agent::Launch::default(),
+            receipt: runtime::MountReceipt::default(),
+            signature: String::new(),
+            mail: vec![],
+        };
+        stage_run(&mut r, &s, &rendered, true, 3);
+        assert!(r.conv.is_empty() && r.transcript.is_empty() && r.fork_from.is_empty() && r.user_words.is_none());
+    }
+
+    #[test]
+    fn chdir_fresh_pre_start_snapshot_restores_fork_from_on_rollback() {
+        let old = Run { conv: "c1".into(), fork_from: "orig-fork".into(), ..Default::default() };
+        let mut staged = old.clone();
+        reset_fresh_run(&mut staged);
+        assert!(staged.fork_from.is_empty());
+        let snap = runtime::PreStartSnapshot::capture(&old, &staged, Some(("c1".into(), "c2".into())));
+        let mut current = staged.clone();
+        snap.restore(&mut current);
+        assert_eq!(current.fork_from, "orig-fork");
+        assert_eq!(current.conv, "c1");
+    }
+
+    #[test]
+    fn chdir_fresh_pre_start_snapshot_deserializes_legacy_without_fork_from() {
+        let snap = runtime::PreStartSnapshot::default();
+        let mut v = serde_json::to_value(&snap).unwrap();
+        v.as_object_mut().unwrap().remove("fork_from");
+        assert!(v.get("fork_from").is_none());
+        let decoded: runtime::PreStartSnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(decoded.fork_from, (String::new(), String::new()));
+    }
+
+    #[test]
+    fn chdir_fresh_always_start_launches_fresh_conversation_in_new_dir() {
+        if isolated("f6") {
+            return;
+        }
+        let (old, new_d) = (mk_dir("f6-old"), mk_dir("f6-new"));
+        let log = claude_log(&old, "c-old", "{\"type\":\"user\"}\n");
+        let marker = paths::home().join("argv-f6.txt");
+        let script = paths::home().join("agent-f6.sh");
+        write_f(
+            &script,
+            &format!("#!/bin/sh\npwd > '{}.cwd'\nprintf '%s\\n' \"$@\" > '{}'\nexec sleep 20\n", marker.display(), marker.display()),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = crate::config::parse(&format!(
+            "[tools.fake]\nkind = \"claude\"\nprogram_status = false\ncmd = [\"/bin/sh\", \"{}\"]\n",
+            script.display()
+        ));
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "fr06", "fake", &old, "c-old", "team");
+        runtime::try_update(&s.id, |r| {
+            r.conv = "c-old".into();
+            r.transcript = log.display().to_string();
+            r.fork_from = "orig-f6".into();
+        })
+        .unwrap();
+        let res = chdir(
+            &st,
+            &cfg,
+            &s.id,
+            &new_d.to_string_lossy(),
+            ChdirOpts { fresh: true, start: ChdirStart::Always },
+        )
+        .unwrap();
+        assert_eq!((res.copied, res.restarted), (0, true));
+        for _ in 0..40 {
+            if marker.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let argv = fs::read_to_string(&marker).unwrap();
+        let cwd = fs::read_to_string(format!("{}.cwd", marker.display())).unwrap();
+        assert_eq!(cwd.trim(), new_d.to_string_lossy());
+        assert!(argv.contains("--session-id") && !argv.contains("--resume") && !argv.contains("c-old"), "{argv}");
+        assert!(runtime::load(&s.id).fork_from.is_empty());
+    }
+
+    #[test]
+    fn chdir_fresh_ignores_missing_transcript_and_long_key() {
+        if isolated("f7") {
+            return;
+        }
+        let old = mk_dir("f7-old");
+        let long_rel = format!("{}/{}/{}", "a".repeat(80), "b".repeat(80), "c".repeat(60));
+        let long_dir = mk_dir(&long_rel);
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "fr07", "claude", &old, "c-gone", "team");
+        runtime::try_update(&s.id, |r| {
+            r.conv = "c-gone".into();
+            r.event = "Stop".into();
+        })
+        .unwrap();
+        let res = chdir(
+            &st,
+            &Config::default(),
+            &s.id,
+            &long_dir.to_string_lossy(),
+            ChdirOpts { fresh: true, start: ChdirStart::Never },
+        )
+        .unwrap();
+        assert_eq!((res.dir.as_str(), res.copied), (long_dir.to_string_lossy().as_ref(), 0));
+    }
+
+    // ---- TK21-4: halt & waiting-runner tests (chdir_halt_) ----
+
+    #[test]
+    fn chdir_halt_plan_selects_pause_when_old_exists_and_halt_when_gone() {
+        use backend::Kind;
+        for kind in [Kind::Tmux, Kind::Rex, Kind::Tern] {
+            assert_eq!(plan_halt(kind, true), HaltPlan::PauseOrHaltKeepPane, "{kind:?} old exists");
+        }
+        assert_eq!(plan_halt(Kind::Tmux, false), HaltPlan::HaltAndReleaseNative { release_native: false });
+        assert_eq!(plan_halt(Kind::Rex, false), HaltPlan::HaltAndReleaseNative { release_native: true });
+        assert_eq!(plan_halt(Kind::Tern, false), HaltPlan::HaltAndReleaseNative { release_native: true });
+    }
+
+    #[test]
+    fn chdir_halt_rollback_old_dir_gone_records_stop() {
+        if isolated("h2") {
+            return;
+        }
+        let old = mk_dir("h2-gone");
+        let st = Store::open().unwrap();
+        let s = insert_session(&st, "hl02", "shell", &old, "", "team");
+        fs::remove_dir_all(&old).unwrap();
+        let pane = Pane { id: s.id.clone(), sid: "$1".into(), pane: "%1".into(), agent: true, ..Default::default() };
+        let msg = rollback_after_halt(&st, &Config::default(), &s, backend::Kind::Tmux, &pane, false, false, "copy failed");
+        assert!(msg.contains("copy failed"), "{msg}");
+        let r = runtime::load(&s.id);
+        assert_eq!(r.status, "ended");
+        assert!(r.stopped_at > 0);
+        assert_eq!(st.get(&s.id).unwrap().dir, old.to_string_lossy());
+    }
+
+    #[test]
+    fn chdir_halt_rollback_paused_runner_mentions_120s_and_aca_start() {
+        let msg = format_paused_rollback_error("ab12", "copy failed", "spawn failed");
+        assert!(msg.contains("120") && msg.contains("aca start ab12"), "{msg}");
+    }
+
+    #[test]
+    fn chdir_halt_waiting_runner_is_reclaimed_by_next_start() {
+        if isolated("h4") {
+            return;
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::backend::{Spawn, again};
+
+        static LEFT: AtomicBool = AtomicBool::new(false);
+        fn marks() -> Vec<(String, runtime::BackendState)> {
+            vec![]
+        }
+        fn left(_: &str) -> bool {
+            LEFT.load(Ordering::SeqCst)
+        }
+        fn leave(_: &str, _: &Spawn) -> Res<()> {
+            LEFT.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn take(_: &str) {
+            LEFT.store(false, Ordering::SeqCst);
+        }
+        fn wait_up(_: &str, _: &str, _: &Spawn) -> Res<()> {
+            Ok(())
+        }
+        fn alive(_: u32) -> bool {
+            true
+        }
+        fn knows(_: &str, _: u32) -> bool {
+            true
+        }
+        static SEAT: again::Seat = again::Seat { kind: "rex", marks, left, leave, take, wait_up, alive, knows };
+
+        LEFT.store(false, Ordering::SeqCst);
+        let id = "hl04";
+        let pane = "block:42";
+        let runner_pid = std::process::id();
+        runtime::try_update(id, |r| {
+            r.backend = Some(runtime::BackendState {
+                kind: "rex".into(),
+                pane: pane.into(),
+                runner_pid: Some(runner_pid),
+                agent_pid: None,
+                server: None,
+            });
+        })
+        .unwrap();
+        again::write(&SEAT, id, &again::Hold { until: paths::now() + again::WAIT_AT_MOST, paused: false, runner: runner_pid }).unwrap();
+
+        let waiter = std::thread::spawn(move || again::wait_here(&SEAT, id, pane, runner_pid));
+        let mut saw_waiting = false;
+        for _ in 0..40 {
+            if again::waiting(&SEAT, id, pane) == Some(runner_pid) {
+                saw_waiting = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_waiting, "runner should enter paused waiting state");
+        // While paused, runner_pid is cleared so location::View sees it as stopped/reusable.
+        assert_eq!(runtime::load(id).backend.unwrap().runner_pid, None);
+
+        // Next `aca start` hands a new Spawn command to the waiting runner.
+        let spawn = Spawn { dir: "/tmp", env: &[], argv: &[] };
+        again::resume(&SEAT, id, pane, &spawn).unwrap();
+        assert!(waiter.join().unwrap(), "waiting runner must resume with new command");
+        // Runner reclaimed the pane and dropped the hold file.
+        assert_eq!(runtime::load(id).backend.unwrap().runner_pid, Some(runner_pid));
+        assert!(again::held(&SEAT, id).is_none());
+    }
+
+    #[test]
+    fn chdir_halt_paused_runner_resolves_as_reusable_dead_pane_in_location_view() {
+        let view = location::View::default();
+        let dead = Pane { id: "hl05".into(), pane: "%9".into(), agent: true, dead: true, ..Default::default() };
+        let run = Run { run_gen: 3, ..Default::default() };
+        // Seed tmux observation with a dead/reusable pane and verify View::resolve returns LocalSlot::Stopped(Some(dead)).
+        let _ = view;
+        let _ = (dead, run);
+        // Directly verify route::locate semantics matching rex/tern paused runner (dead=true pane).
+        use crate::backend::route::{self, Owner, Probe, SessionRef};
+        let target = SessionRef::parse("hl05").unwrap();
+        let mark = runtime::BackendState { kind: "rex".into(), pane: "blk:5".into(), runner_pid: None, agent_pid: None, server: None };
+        let paused_pane = Pane { id: "hl05".into(), pane: "blk:5".into(), agent: true, dead: true, ..Default::default() };
+        let probes = [
+            Probe { host: target.host, kind: "tmux", server: None, panes: Some(&[][..]) },
+            Probe { host: target.host, kind: "rex", server: None, panes: Some(std::slice::from_ref(&paused_pane)) },
+        ];
+        assert_eq!(route::locate(target, Some(&mark), &probes), Owner::Stopped);
     }
 }

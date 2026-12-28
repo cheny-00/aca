@@ -94,13 +94,13 @@ pub struct SessionMountRecord {
 
 // Keep the before and staged values together. A hook can take ownership of any one field during spawn.
 macro_rules! start_fields {
-    ($($field:ident: $ty:ty),+ $(,)?) => {
+    ($($(#[$meta:meta])* $field:ident: $ty:ty),+ $(,)?) => {
         #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
         pub struct PreStartSnapshot {
             pub had_store_conv: bool,
             pub store_conv: String,
             pub staged_conv: String,
-            $(pub $field: ($ty, $ty),)+
+            $($(#[$meta])* pub $field: ($ty, $ty),)+
         }
 
         impl PreStartSnapshot {
@@ -130,6 +130,7 @@ start_fields! {
     ask: String, ask_kind: String, ask_opts: Vec<String>, ask_multi: bool, ask_seq: u64, error: String, error_kind: String,
     ps: Option<Program>, compacting: u64, bg: u32, started_file: String, started_len: u64, turn: u64, done: u64, peer: String,
     started: u64, idle_stopped: u64, codex_submit_pid: Option<u32>, agy: Option<AgyTitle>, agy_quota: Option<u64>,
+    #[serde(default)] fork_from: String,
 }
 
 pub fn new_instance_token() -> String {
