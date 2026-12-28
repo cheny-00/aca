@@ -32,6 +32,8 @@ pub enum Undo {
     Park { t: Target, p: crate::park::Pane },
     /// m: move back to from
     Move { t: Target, from: String, groups: Vec<String> },
+    /// U: restore previous parent and (when notify changed) previous raw stored notify value
+    Parent { t: Target, from_parent: String, from_notify: Option<String> },
     /// r: rename back to from; unlock: the title wasn't locked before (renaming locks it)
     Rename { t: Target, from: String, unlock: bool },
     GroupMounts { group: String, before: aca_core::store::GroupMounts, after: aca_core::store::GroupMounts },
@@ -67,7 +69,7 @@ impl Undo {
     /// The kinds that are undone in the background: which session the undo is for
     pub fn target(&self) -> Option<&Target> {
         match self {
-            Undo::Stop { t, .. } | Undo::Move { t, .. } | Undo::Rename { t, .. } | Undo::Mcp { t, .. } => Some(t),
+            Undo::Stop { t, .. } | Undo::Move { t, .. } | Undo::Parent { t, .. } | Undo::Rename { t, .. } | Undo::Mcp { t, .. } => Some(t),
             _ => None,
         }
     }
