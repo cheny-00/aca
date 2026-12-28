@@ -23,6 +23,7 @@ A session id can be shortened to its first few characters, or replaced by the se
 | `aca msg <id> <text>` | Leave a message in its inbox, delivered when it is convenient (see [below](#messages-that-wait-for-a-good-moment)) |
 | `aca ls [-g GROUP]` | List sessions. With `-g`, list only sessions directly in that group. Text rows include open ticket numbers and mark its router. Add `--json` for the filtered array |
 | `aca show <id>` | Everything about one session |
+| `aca parent <id>… [<NEW-PARENT> \| - \| --none] [--notify <EVENTS\|all\|none\|default>] [--json]` | Inspect (`aca parent <id>`) or change (owner-only, including shell) a session's parent and notify rule without restarting |
 | `aca rm <id>…` | Remove sessions and keep their Git worktrees, files and branches. All targets are resolved before the first removal. Ambiguous, duplicate or missing targets cause a nonzero exit, but other valid targets are still removed |
 
 For example, if two sessions have the title `review`, `aca rm <first-id> review` removes only the first session and reports the ambiguous title. The second session keeps its original ID. Check `git worktree list` before cleaning up retained directories, including any ignored files.
@@ -101,6 +102,10 @@ For programs:
   the group's own sessions, `''` nobody.
 - `aca events -f`: everything that happens to sessions (a turn starts, ends, fails, a question is asked or
   answered…) as JSON lines, as it happens. The event names and fields are in [Events](plugins.md#events).
+- `aca parent … --json`: always a JSON array `[{"id","parent","notify"}]` (empty `parent` when standalone,
+  `"default"` when following `[inbox] notify`). Plain output is language-neutral `id<TAB>parent-or--<TAB>notify-or-default`.
+  Querying a single session (`aca parent <id>`) works inside a session with hidden parents masked as empty;
+  all writes (reparenting, detaching, `--notify`) are owner-only.
 
 ## Messages that wait for a good moment
 
@@ -179,6 +184,21 @@ or waits for a confirmation, and the parent is woken: who it is, what happened, 
 already waited for a child with `aca wait`, that child's messages are marked delivered so it is not woken
 twice.
 
+You can also reparent, detach, or change `--notify` afterwards without restarting (owner-only; works on
+registered shell sessions too, and in `aca ui` via `U` / `Ctrl+Z`):
+
+```sh
+aca parent worker1 new-parent --notify done,failed   # reparent and set notify events
+aca parent worker1 --notify default                  # follow [inbox] notify again (one session at a time)
+aca parent worker1 worker2 --none                    # detach (keeps each session's notify setting)
+```
+
+`--notify` has three forms: `none` (never notify parent), `default` (follow `[inbox] notify`), or a
+comma-separated event set (`done`, `failed`, `exited`, `waiting`, `all`); `none` and `default` must be
+used alone. `answer` and `interrupt` delegation immediately moves to the new parent (and disappears from
+the old parent). Notices already queued in the old parent's inbox still deliver after detaching, and
+watched-ticket `task.*` notices are unaffected.
+
 ## Versioned local work
 
 Use a group router and full session IDs in the same group and group directory.
@@ -218,4 +238,4 @@ authorized session. The project name and immutable manifests stay unchanged.
 - [Everyday commands](commands.md): the commands one by one
 - [Configuration](configuration.md): `[inbox]` and the rest of `config.toml`
 - [Plugins](plugins.md#first-party-plugins): `aca.core`, `aca.delegate` and the other bundled plugins
-- `aca help`, then `aca help <command>`: `new`, `send`, `wait`, `answer`, `interrupt`, `msg`, `inbox`
+- `aca help`, then `aca help <command>`: `new`, `parent`, `send`, `wait`, `answer`, `interrupt`, `msg`, `inbox`

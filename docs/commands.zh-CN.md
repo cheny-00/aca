@@ -20,6 +20,9 @@ aca interrupt 3f2a                        # 方向不对时:中断它正在运�
 aca stop 3f2a && aca start 3f2a           # 停止,再在原处启动
 aca fork 3f2a -t "试试另一个方案"         # 从它当前的对话分出一个新会话
 aca rename 3f2a "登录页改版"              # tmux 会话名也一起修改
+aca parent 3f2a                           # 查看当前上层与通知设置
+aca parent 3f2a 9c1b --notify done,failed # 改挂到 9c1b 下并免重启修改通知
+aca parent 3f2a --none                    # 解除上层绑定（保留原通知设置）
 aca cost                                  # 用量和花费
 aca help                                  # 一屏列出所有命令;aca help <命令> 查看某个命令的详细说明
 ```
@@ -38,7 +41,9 @@ aca new claude --task 9 --no-watch       # 改交给新会话,取消盯单
 ```
 
 输出到终端时会排版并着色;通过管道传给其他程序时是纯文本。
-`ls`、`show`、`new`、`adopt` 加上 `--json` 输出供程序读取的 JSON。
+`ls`、`show`、`new`、`adopt`、`parent` 加上 `--json` 输出供程序读取的 JSON。
+
+`aca parent <id>` 可在会话内查询当前上层（无权查看的上层显示为无），但改挂、解绑（`--none` 或 `-`）与修改 `--notify` 只限所有者执行（已登记的 shell 会话也适用）。`--notify` 接受 `none`（都不通知）、`default`（跟随 `[inbox] notify`）或逗号分隔的事件集（`done`、`failed`、`exited`、`waiting`、`all`），免重启并在下一次事件生效。`answer` / `interrupt` 代答与中断权限随新上层转移；解绑后已入队的通知仍会送达，盯单的 `task.*` 通知不受影响。在 `aca ui` 中可按 `U` 操作（单选或多选均可；选单中按 `→` 一并改通知），并可用 `Ctrl+Z` 撤销。
 
 ## 在 Rex 里创建会话和窗格
 
