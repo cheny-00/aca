@@ -146,25 +146,13 @@ fn run_external(x: &External) -> Option<String> {
         }
         External::Config { path, template, section } => {
             let p = std::path::Path::new(path);
-            if !p.exists() {
-                let made = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(p, template));
-                if let Err(e) = made {
-                    return Some(tr!("无法写入 {}:{e}", "can't write {}: {e}", words::tilde(path)));
-                }
-            }
-            let cmd = match section {
+            let line = match crate::config::prepare_external_config(p, template, *section) {
+                Ok(line) => line,
+                Err(e) => return Some(e),
+            };
+            let cmd = match line {
                 None => format!("{} {}", notes::editor(), q(path)),
-                Some(s) => {
-                    let text = std::fs::read_to_string(p).unwrap_or_default();
-                    let (new, line) = crate::config::open_at(&text, s);
-                    // The heading wasn't there: added at the end first, to write under
-                    if let Some(all) = new
-                        && let Err(e) = std::fs::write(p, all)
-                    {
-                        return Some(tr!("无法写入 {}:{e}", "can't write {}: {e}", words::tilde(path)));
-                    }
-                    edit_at(path, line)
-                }
+                Some(n) => edit_at(path, n),
             };
             (notes::editor_name(), std::process::Command::new("sh").arg("-c").arg(cmd).status())
         }
