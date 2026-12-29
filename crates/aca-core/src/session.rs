@@ -3415,20 +3415,22 @@ mod tests {
     #[test]
     fn conv_source_rehome_copies_selected_new_file_and_records_moves() {
         if std::env::var_os("ACA_TEST_CONV_REHOME").is_none() {
+            use std::os::unix::fs::MetadataExt;
             let root = conv_scratch("rehome-iso");
-            let tmux_tmp = root.join("tmux");
-            std::fs::create_dir_all(&tmux_tmp).unwrap();
-            let sock = format!("aca-conv-rehome-{}", paths::short_id());
+            let sock = format!("aca-rh-{}", paths::short_id());
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
                 .env("ACA_TEST_CONV_REHOME", "1")
                 .env("HOME", &root)
                 .env("ACA_HOME", &root)
-                .env("TMUX_TMPDIR", &tmux_tmp)
                 .env("ACA_TMUX_SOCKET", &sock)
                 .output()
                 .unwrap();
-            let _ = std::process::Command::new("tmux").env("TMUX_TMPDIR", &tmux_tmp).args(["-L", &sock, "kill-server"]).output();
+            let _ = std::process::Command::new("tmux").args(["-L", &sock, "kill-server"]).output();
+            if let Ok(meta) = std::fs::metadata(&root) {
+                let tmp = std::env::var("TMUX_TMPDIR").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".into());
+                let _ = std::fs::remove_file(Path::new(&tmp).join(format!("tmux-{}", meta.uid())).join(&sock));
+            }
             let _ = std::fs::remove_dir_all(&root);
             assert!(
                 out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),

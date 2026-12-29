@@ -888,7 +888,7 @@ fn rollback_after_halt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::process::Command;
 
     use crate::acl::Visibility;
@@ -899,22 +899,24 @@ mod tests {
             return false;
         }
         let root = std::env::temp_dir().join(format!("aca-chdir-{tag}-{}", paths::short_id()));
-        let tmux_tmp = root.join("tmux");
-        fs::create_dir_all(&tmux_tmp).unwrap();
-        let sock = format!("aca-chdir-{tag}-{}", paths::short_id());
+        fs::create_dir_all(&root).unwrap();
+        let sock = format!("aca-cd-{}", paths::short_id());
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
             .env("ACA_TEST_CHDIR", "1")
             .env("HOME", &root)
             .env("ACA_HOME", &root)
-            .env("TMUX_TMPDIR", &tmux_tmp)
             .env("ACA_TMUX_SOCKET", &sock)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env_remove("ACA_SESSION_ID")
             .output()
             .unwrap();
-        let _ = Command::new("tmux").env("TMUX_TMPDIR", &tmux_tmp).args(["-L", &sock, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", &sock, "kill-server"]).output();
+        if let Ok(meta) = fs::metadata(&root) {
+            let tmp = std::env::var("TMUX_TMPDIR").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".into());
+            let _ = fs::remove_file(Path::new(&tmp).join(format!("tmux-{}", meta.uid())).join(&sock));
+        }
         let _ = fs::remove_dir_all(&root);
         assert!(
             out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
@@ -1826,7 +1828,7 @@ mod tests {
         }
     }
 
-    // ---- TK21-4: --fresh tests (chdir_fresh_) ----
+    // ---- --fresh tests (chdir_fresh_) ----
 
     #[test]
     fn chdir_fresh_no_restart_clears_run_fields_and_sets_new_conv() {
@@ -2125,7 +2127,7 @@ mod tests {
         );
     }
 
-    // ---- TK21-4: halt & waiting-runner tests (chdir_halt_) ----
+    // ---- halt & waiting-runner tests (chdir_halt_) ----
 
     #[test]
     fn chdir_halt_plan_selects_pause_when_old_exists_and_halt_when_gone() {
