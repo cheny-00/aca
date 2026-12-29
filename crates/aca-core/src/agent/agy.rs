@@ -409,24 +409,99 @@ impl Agent for Agy {
 
 const FOOTER_PREFIX: &str = "? for shortcuts";
 
+const SPINNERS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '○', '◐', '◓', '◑', '◒', '●'];
+
+fn is_spinner_busy_line(line: &str) -> bool {
+    // Longest-prefix first so multi-word activity labels match before shorter prefixes.
+    const VERBS: &[&str] = &[
+        "searching internal docs",
+        "listing directory",
+        "generating image",
+        "checking command",
+        "reading terminal",
+        "calling mcp tool",
+        "running command",
+        "code searching",
+        "authenticating",
+        "searching web",
+        "editing files",
+        "finding files",
+        "using browser",
+        "sending input",
+        "reading page",
+        "reading file",
+        "delegating",
+        "compacting",
+        "connecting",
+        "searching",
+        "thinking",
+        "running",
+        "working",
+        "loading",
+    ];
+    let Some(first) = line.chars().next() else {
+        return false;
+    };
+    if !SPINNERS.contains(&first) {
+        return false;
+    }
+    let rest = line[first.len_utf8()..].trim_start().to_ascii_lowercase();
+    for &verb in VERBS {
+        if let Some(after) = rest.strip_prefix(verb) {
+            if !after.is_empty() && !after.starts_with(|c: char| c.is_whitespace() || matches!(c, '…' | '.' | '(')) {
+                continue;
+            }
+            let tail = after.trim();
+            if tail.is_empty()
+                || tail.starts_with('…')
+                || tail.starts_with("...")
+                || (tail.starts_with('(') && tail.ends_with(')'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_compacting_context_phrase(lower: &str) -> bool {
+    if let Some(after) = lower.strip_prefix("compacting context")
+        && (after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || matches!(c, '…' | '.' | '(')))
+    {
+        let tail = after.trim();
+        return tail.is_empty()
+            || tail.starts_with('…')
+            || tail.starts_with("...")
+            || (tail.starts_with('(') && tail.ends_with(')'));
+    }
+    false
+}
+
+fn is_standalone_or_paren_busy_status(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let is_busy_seg = |seg: &str| matches!(seg, "esc to cancel" | "esc to interrupt") || is_compacting_context_phrase(seg);
+    if lower.split('·').map(str::trim).any(is_busy_seg) {
+        return true;
+    }
+    if let Some(no_close) = lower.strip_suffix(')')
+        && let Some((_, inner)) = no_close.rsplit_once('(')
+        && inner.split('·').map(str::trim).any(is_busy_seg)
+    {
+        return true;
+    }
+    let body = match trimmed.chars().next() {
+        Some(first) if SPINNERS.contains(&first) => trimmed[first.len_utf8()..].trim_start().to_ascii_lowercase(),
+        _ => lower,
+    };
+    is_compacting_context_phrase(&body)
+}
+
 fn is_busy_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if lower.contains("esc to cancel") || lower.contains("esc to interrupt") || lower.contains("compacting context") {
         return true;
     }
-    const SPINNERS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '○', '◐', '◓', '◑', '◒', '●'];
-    if let Some(first) = line.chars().next()
-        && SPINNERS.contains(&first)
-    {
-        let rest = line[first.len_utf8()..].trim_start().to_ascii_lowercase();
-        if ["running", "working", "thinking", "compacting", "authenticating", "connecting", "loading"]
-            .iter()
-            .any(|w| rest.starts_with(w))
-        {
-            return true;
-        }
-    }
-    false
+    is_spinner_busy_line(line)
 }
 
 fn is_auth_line(line: &str) -> bool {
@@ -436,7 +511,9 @@ fn is_auth_line(line: &str) -> bool {
         "authentication required",
         "select an authentication",
         "select authentication",
+        "select login method:",
         "choose login method",
+        "you are currently not signed in.",
         "sign in to ",
         "sign in with ",
         "log in to ",
@@ -455,13 +532,11 @@ fn is_numbered_menu_item(text: &str) -> bool {
         && text.as_bytes().get(digits + 1).is_none_or(u8::is_ascii_whitespace)
 }
 
-fn is_modal_line(line: &str) -> bool {
+fn is_dialog_control_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if [
-        "run this command?",
         "requesting permission for:",
         "do you trust the contents of this project?",
-        "allow creation of this file?",
         "↑/↓ navigate",
         "↑/↓ to navigate",
         "↑/↓ select",
@@ -492,6 +567,33 @@ fn is_modal_line(line: &str) -> bool {
         }
     }
     false
+}
+
+const TOOL_PERMISSION_TITLES: &[&str] = &[
+    "allow access to this file?",
+    "allow access to this url?",
+    "allow calling this tool?",
+    "grant requested permission?",
+    "do you want to proceed?",
+    "accept this file edit?",
+    "allow sandbox bypass for command execution?",
+    "run this command?",
+    "allow administrator elevation?",
+    "allow creation of this file?",
+];
+
+fn is_tool_permission_title(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    TOOL_PERMISSION_TITLES.iter().any(|p| lower.contains(p))
+}
+
+fn is_exact_tool_permission_title(trimmed: &str) -> bool {
+    let cleaned = trimmed.trim_start_matches('🔓').trim().to_ascii_lowercase();
+    TOOL_PERMISSION_TITLES.contains(&cleaned.as_str())
+}
+
+fn is_modal_line(line: &str) -> bool {
+    is_dialog_control_line(line) || is_tool_permission_title(line)
 }
 
 fn is_forbidden_footer_text(text: &str) -> bool {
@@ -1052,28 +1154,42 @@ fn is_history_prompt_start(raw_line: &str) -> bool {
         && !is_numbered_menu_item(rest_trimmed)
 }
 
+/// Narrow-pane (10..=21 cols) history rule rendered above a historical prompt (`clamp(width - 2, 0, 60)`).
+fn is_narrow_above_history_rule(raw_line: &str, trimmed: &str, top_width: usize) -> bool {
+    if top_width > 21 || raw_line.starts_with(char::is_whitespace) || !trimmed.chars().all(|c| matches!(c, '─' | '━')) {
+        return false;
+    }
+    let sep_width = trimmed.chars().count();
+    sep_width >= 8 && sep_width + 2 == top_width
+}
+
 /// Whether `lines[raw_k]` is a flush-left single/heavy horizontal rule that agy draws next to a historical
 /// user prompt: directly below it (1.6.1) or directly above it (1.6.4), rather than a dialog edge.
-fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str) -> bool {
-    is_card_top_border(&lines[raw_k], trimmed_k)
-        && (is_rule_below_history_prompt(lines, raw_k) || is_rule_above_history_prompt(lines, raw_k))
+fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str, top_width: usize) -> bool {
+    if is_card_top_border(&lines[raw_k], trimmed_k) {
+        is_rule_below_history_prompt(lines, raw_k, top_width) || is_rule_above_history_prompt(lines, raw_k)
+    } else if is_narrow_above_history_rule(&lines[raw_k], trimmed_k, top_width) {
+        is_rule_above_history_prompt(lines, raw_k)
+    } else {
+        false
+    }
 }
 
 /// agy 1.6.4 layout: the row right below the rule starts a historical prompt. The rule may be the first captured
-/// row, and the prompt may have any length. A menu hint in the rows attached to the prompt means it is really the
-/// selected option of a dialog.
+/// row, and the prompt may have any length. A dialog control hint in the rows attached to the prompt means it is
+/// really the selected option of a dialog.
 fn is_rule_above_history_prompt(lines: &[String], raw_k: usize) -> bool {
     lines.get(raw_k + 1).is_some_and(|l| is_history_prompt_start(l))
         && !lines[raw_k + 2..]
             .iter()
             .take_while(|l| !l.trim().is_empty() && !is_horizontal_border_line(l, l.trim()))
-            .any(|l| is_modal_line(l.trim()))
+            .any(|l| is_dialog_control_line(l.trim()))
 }
 
 /// agy 1.6.1 layout: the rule closes a historical prompt (single-line or wrapped multi-line, with no intervening
 /// blank line, divider, history boundary, or UI/menu line). A prompt that already has its own 1.6.4 rule above
 /// has none below, so the rule under it is a dialog edge.
-fn is_rule_below_history_prompt(lines: &[String], raw_k: usize) -> bool {
+fn is_rule_below_history_prompt(lines: &[String], raw_k: usize, top_width: usize) -> bool {
     const MAX_HISTORY_PROMPT_LINES: usize = 16;
     let start = raw_k.saturating_sub(MAX_HISTORY_PROMPT_LINES);
     for idx in (start..raw_k).rev() {
@@ -1083,8 +1199,10 @@ fn is_rule_below_history_prompt(lines: &[String], raw_k: usize) -> bool {
             return false;
         }
         if is_history_prompt_start(raw) {
-            let has_own_rule_above =
-                idx > 0 && is_card_top_border(&lines[idx - 1], lines[idx - 1].trim()) && !is_rule_below_history_prompt(lines, idx - 1);
+            let has_own_rule_above = idx > 0
+                && (is_card_top_border(&lines[idx - 1], lines[idx - 1].trim())
+                    || is_narrow_above_history_rule(&lines[idx - 1], lines[idx - 1].trim(), top_width))
+                && !is_rule_below_history_prompt(lines, idx - 1, top_width);
             return !has_own_rule_above;
         }
         if raw.starts_with('>')
@@ -1111,9 +1229,10 @@ fn check_sandwich_above_top_border(lines: &[String], non_empty: &[(usize, &str)]
     if top_pos == 0 {
         return None;
     }
+    let top_width = non_empty[top_pos].1.chars().count();
     for k in (0..top_pos).rev() {
         let (raw_k, line_k) = non_empty[k];
-        if !is_horizontal_border_line(&lines[raw_k], line_k) || is_history_prompt_divider(lines, raw_k, line_k) {
+        if !is_horizontal_border_line(&lines[raw_k], line_k) || is_history_prompt_divider(lines, raw_k, line_k, top_width) {
             continue;
         }
         let sandwich = &non_empty[k + 1..top_pos];
@@ -1128,6 +1247,180 @@ fn check_sandwich_above_top_border(lines: &[String], non_empty: &[(usize, &str)]
         }
     }
     None
+}
+
+fn is_col0_vbar(raw: &str) -> bool {
+    !raw.starts_with(char::is_whitespace) && raw.starts_with(['│', '┃'])
+}
+
+fn is_tree_vbar_branch(raw: &str) -> bool {
+    raw.trim_start_matches(['│', '┃', ' ']).starts_with(['├', '└'])
+}
+
+fn is_tree_vbar_row(raw: &str) -> bool {
+    let rest = raw.trim_start_matches(['│', '┃', ' ']);
+    rest.is_empty() || rest.starts_with(['├', '└'])
+}
+
+/// Detect column-0 left-border cards rendered directly above the composer top border (at most 1 blank row gap),
+/// peeling only leading tree rows directly connected to a col-0 `├` row with zero blank rows and failing closed
+/// to `Modal` on any trailing non-tree card rows.
+fn check_above_input_card(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> Option<ComposerCheck> {
+    if top_pos == 0 {
+        return None;
+    }
+    let top_raw = non_empty[top_pos].0;
+    let end_raw = non_empty[top_pos - 1].0;
+    if top_raw > end_raw + 2 || !is_col0_vbar(&lines[end_raw]) {
+        return None;
+    }
+    let mut start_pos = top_pos - 1;
+    while start_pos > 0 {
+        let prev_raw = non_empty[start_pos - 1].0;
+        let cur_raw = non_empty[start_pos].0;
+        if cur_raw != prev_raw + 1 || !is_col0_vbar(&lines[prev_raw]) {
+            break;
+        }
+        start_pos -= 1;
+    }
+    let mut card_start = start_pos;
+    let connected_to_tree_above = start_pos > 0
+        && non_empty[start_pos].0 == non_empty[start_pos - 1].0 + 1
+        && {
+            let prev = &lines[non_empty[start_pos - 1].0];
+            !prev.starts_with(char::is_whitespace) && prev.starts_with('├')
+        };
+    if connected_to_tree_above {
+        let mut scan = start_pos;
+        let mut last_branch_end = start_pos;
+        while scan < top_pos && is_tree_vbar_row(&lines[non_empty[scan].0]) {
+            if is_tree_vbar_branch(&lines[non_empty[scan].0]) {
+                last_branch_end = scan + 1;
+            }
+            scan += 1;
+        }
+        card_start = last_branch_end;
+    }
+    let card_block = &non_empty[card_start..top_pos];
+    if card_block.is_empty() {
+        return None;
+    }
+    let stripped: Vec<(usize, &str)> = card_block
+        .iter()
+        .map(|&(raw_i, _)| {
+            let s = lines[raw_i]
+                .strip_prefix('│')
+                .or_else(|| lines[raw_i].strip_prefix('┃'))
+                .unwrap_or(&lines[raw_i])
+                .trim();
+            (raw_i, s)
+        })
+        .collect();
+    Some(classify_ui_lines(&stripped).unwrap_or(ComposerCheck::Modal))
+}
+
+fn is_attached_to_history_prompt(lines: &[String], raw_idx: usize) -> bool {
+    if !lines[raw_idx].starts_with(char::is_whitespace) {
+        return false;
+    }
+    let start = raw_idx.saturating_sub(16);
+    for idx in (start..raw_idx).rev() {
+        let raw = &lines[idx];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_horizontal_border_line(raw, trimmed) || is_non_strict_horizontal_divider(trimmed) {
+            return false;
+        }
+        if is_history_prompt_start(raw) {
+            return true;
+        }
+        if !raw.starts_with(char::is_whitespace) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_exact_auth_prompt_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "select login method:"
+            | "you are currently not signed in."
+            | "welcome back! you are currently not signed in."
+            | "waiting for authentication"
+            | "waiting for authentication..."
+            | "waiting for authentication…"
+            | "authentication required"
+            | "authentication required."
+            | "authentication required:"
+            | "select an authentication method"
+            | "select an authentication method:"
+            | "select authentication method"
+            | "select authentication method:"
+            | "choose login method"
+            | "choose login method:"
+            | "enter your api key"
+            | "enter your api key:"
+            | "press enter to sign in"
+            | "press enter to sign in."
+    )
+}
+
+/// Block a standalone auth prompt or tool-permission title directly above the composer top border (at most 1 blank
+/// row gap) — or either title paired with dialog control/option rows just above the top border (up to 10 non-empty
+/// lines) — in both main and framed-fallback paths, without blocking inline history prose or wrapped prompts.
+fn check_permission_or_auth_above_top_border(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> Option<ComposerCheck> {
+    if top_pos == 0 {
+        return None;
+    }
+    let top_raw = non_empty[top_pos].0;
+    let (prev_raw, prev_trimmed) = non_empty[top_pos - 1];
+    if top_raw <= prev_raw + 2 && !is_attached_to_history_prompt(lines, prev_raw) {
+        if is_exact_auth_prompt_line(prev_trimmed) {
+            return Some(ComposerCheck::Auth);
+        }
+        if is_exact_tool_permission_title(prev_trimmed) {
+            return Some(ComposerCheck::Modal);
+        }
+    }
+    let mut saw_dialog_control = false;
+    for &(raw_i, trimmed) in non_empty[..top_pos].iter().rev().take(10) {
+        if is_horizontal_border_line(&lines[raw_i], trimmed)
+            || is_non_strict_horizontal_divider(trimmed)
+            || is_history_prompt_start(&lines[raw_i])
+        {
+            break;
+        }
+        if saw_dialog_control && !is_attached_to_history_prompt(lines, raw_i) {
+            if is_exact_auth_prompt_line(trimmed) {
+                return Some(ComposerCheck::Auth);
+            }
+            if is_exact_tool_permission_title(trimmed) {
+                return Some(ComposerCheck::Modal);
+            }
+        }
+        if is_dialog_control_line(trimmed) {
+            saw_dialog_control = true;
+        }
+    }
+    None
+}
+
+/// Detect live borderless activity/busy status lines directly above the composer top border (scanning at most 4
+/// non-empty lines and stopping at any horizontal rule or historical prompt).
+fn is_live_busy_above_top_border(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> bool {
+    for &(raw_i, trimmed) in non_empty[..top_pos].iter().rev().take(4) {
+        if is_horizontal_border_line(&lines[raw_i], trimmed)
+            || is_non_strict_horizontal_divider(trimmed)
+            || is_history_prompt_start(&lines[raw_i])
+        {
+            break;
+        }
+        if is_spinner_busy_line(trimmed) || is_standalone_or_paren_busy_status(trimmed) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bordered composer classification for framed screens whose right-hand footer uses a short or newer
@@ -1192,11 +1485,13 @@ fn check_framed_composer_fallback(
         if let Some(ui) = check_sandwich_above_top_border(lines, non_empty, top_pos) {
             return Some(ui);
         }
-        let above_busy = non_empty[..top_pos].iter().rev().take(8).any(|(_, l)| {
-            let lower = l.to_ascii_lowercase();
-            lower.contains("esc to cancel") || lower.contains("esc to interrupt") || l.contains("Run this command?")
-        });
-        if above_busy {
+        if let Some(ui) = check_above_input_card(lines, non_empty, top_pos) {
+            return Some(ui);
+        }
+        if let Some(ui) = check_permission_or_auth_above_top_border(lines, non_empty, top_pos) {
+            return Some(ui);
+        }
+        if is_live_busy_above_top_border(lines, non_empty, top_pos) {
             return Some(ComposerCheck::Busy);
         }
         if back == 0 && prompt_start_trimmed == ">" {
@@ -1345,6 +1640,15 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
     if is_card_top_border(&lines[above_raw], above_line) {
         if let Some(ui) = check_sandwich_above_top_border(lines, &non_empty, prompt_start_pos - 1) {
             return ui;
+        }
+        if let Some(ui) = check_above_input_card(lines, &non_empty, prompt_start_pos - 1) {
+            return ui;
+        }
+        if let Some(ui) = check_permission_or_auth_above_top_border(lines, &non_empty, prompt_start_pos - 1) {
+            return ui;
+        }
+        if is_live_busy_above_top_border(lines, &non_empty, prompt_start_pos - 1) {
+            return ComposerCheck::Busy;
         }
         return ComposerCheck::Ready;
     }
@@ -3032,5 +3336,415 @@ mod tests {
             assert_eq!(Agy.composer_check_ansi(&s), expected, "{label} must be {expected:?}");
             assert!(!Agy.composer_visible(&s), "{label} must not be visible");
         }
+    }
+
+    #[test]
+    fn agy164_guard_blocks_col0_above_input_cards_and_allows_indented_pipe_and_trees() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let foot = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+        let agent_init_foot = "? for shortcuts   auto · custom-agent (initializing...) · ▆ 69%(8m)";
+        let agent_slash_foot = "? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)";
+
+        let quota_menu = "\
+│ Quota reached · 1 banked reset available (4d)
+│ 1. Use banked reset & retry  (uses 1 of 1)
+│ 2. Switch model (/model)
+│ 3. Dismiss
+│ ↑/↓ navigate";
+        let quota_confirm = "\
+│ Confirm banked quota reset?
+│ [y] Yes, reset & retry
+│ [n] Cancel
+│ y/enter confirm · esc dismiss";
+        let quota_redeeming = "│ Redeeming banked reset...";
+        let btw_card = "│ /btw quick answer\n│ Press Enter/Esc to dismiss";
+        let perms_card = "│ Computer permissions required\n│ Allow desktop control";
+        let nux_card = "│ Workspace tip\n│ Press Enter to dismiss";
+        let unknown_card = "│ Unlisted future banner line";
+        let heavy_bar_card = "┃ Heavy left border card";
+
+        for (label, card) in [
+            ("quota-menu", quota_menu),
+            ("quota-confirm", quota_confirm),
+            ("quota-redeeming", quota_redeeming),
+            ("btw", btw_card),
+            ("computer-permissions", perms_card),
+            ("nux", nux_card),
+            ("unknown-copy", unknown_card),
+            ("heavy-bar", heavy_bar_card),
+        ] {
+            for (flabel, footer) in [
+                ("main", foot),
+                ("short-fallback", short_foot),
+                ("agent-init", agent_init_foot),
+                ("agent-slash", agent_slash_foot),
+            ] {
+                let tight = format!("{card}\n{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&tight)),
+                    ComposerCheck::Modal,
+                    "{label}/{flabel} tight must be Modal"
+                );
+            }
+            let one_blank = format!("{card}\n\n{top}\n{pe}\n{ctx}\n{foot}");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&one_blank)),
+                ComposerCheck::Modal,
+                "{label} 1-blank gap must be Modal"
+            );
+        }
+
+        // Auth / Busy content inside a col-0 left-border card preserves its specific UI class.
+        assert_eq!(
+            Agy.composer_check_ansi(&lines(&format!("│ Select login method:\n{top}\n{pe}\n{ctx}\n{foot}"))),
+            ComposerCheck::Auth
+        );
+        assert_eq!(
+            Agy.composer_check_ansi(&lines(&format!("│ ● Running command… (4s · esc to cancel)\n{top}\n{pe}\n{ctx}\n{foot}"))),
+            ComposerCheck::Busy
+        );
+
+        // Tree terminal line or contiguous multi-level tree tail immediately above a col-0 card must NOT exempt the card.
+        for (label, prefix) in [
+            ("tree-end-tight", "└─ README.md\n"),
+            ("tree-end-blank", "└─ README.md\n\n"),
+            ("done-tight", "Done.\n"),
+            ("branch-tight", "├─ README.md\n"),
+            ("tree-tail-contiguous", "├─ crates/\n│  └─ aca-core/\n"),
+        ] {
+            for (clabel, card) in [
+                ("quota-redeeming", quota_redeeming),
+                ("quota-confirm", quota_confirm),
+                ("unknown-copy", unknown_card),
+            ] {
+                for (flabel, footer) in [
+                    ("main", foot),
+                    ("short-fallback", short_foot),
+                    ("agent-init", agent_init_foot),
+                    ("agent-slash", agent_slash_foot),
+                ] {
+                    let screen = format!("{prefix}{card}\n{top}\n{pe}\n{ctx}\n{footer}");
+                    assert_eq!(
+                        Agy.composer_check_ansi(&lines(&screen)),
+                        ComposerCheck::Modal,
+                        "{label} + {clabel} ({flabel}) must be Modal"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            Agy.composer_check_ansi(&lines(&format!("├─ crates/\n│  └─ aca-core/\n│ Select login method:\n{top}\n{pe}\n{ctx}\n{foot}"))),
+            ComposerCheck::Auth
+        );
+
+        // Positive controls: indented vertical bar quotes, ASCII Markdown pipes, and genuine multi-level trees stay Ready.
+        for (label, above) in [
+            ("indented-quote", "  │ 1. First note\n  │ Press Enter to dismiss"),
+            ("markdown-pipe", "| Col A | Col B |\n| --- | --- |\n| one | two |"),
+            ("real-tree", "├─ crates/\n│  ├─ aca-core/\n│  └─ aca-tui/"),
+            ("deep-tree", "├─ crates/\n│  ├─ aca-core/\n│  │  └─ src/\n│  └─ aca-tui/"),
+            ("tree-with-spacer", "├─ crates/\n│  ├─ aca-core/\n│\n│  └─ aca-tui/"),
+        ] {
+            for (flabel, footer) in [("main", foot), ("short-fallback", short_foot)] {
+                let screen = format!("{above}\n{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(Agy.composer_check_ansi(&lines(&screen)), ComposerCheck::Ready, "{label}/{flabel} must stay Ready");
+            }
+        }
+    }
+
+    #[test]
+    fn agy164_guard_covers_all_ten_permission_titles_without_expanding_screen_answers() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let hist = "─".repeat(60);
+        let top = "─".repeat(120);
+        let ctx = format!("{} ctx 12% ──", "─".repeat(109));
+        let foot = "? for shortcuts      auto · Gemini Neon · xhigh · ▅ 58%(4d)";
+
+        let titles = [
+            "Allow access to this file?",
+            "Allow access to this URL?",
+            "Allow calling this tool?",
+            "Grant requested permission?",
+            "Do you want to proceed?",
+            "Accept this file edit?",
+            "🔓 Allow sandbox bypass for command execution?",
+            "Run this command?",
+            "Allow administrator elevation?",
+            "Allow creation of this file?",
+        ];
+        let waiting = Run { agy: Some(AgyTitle::default()), status: "waiting".into(), ask_kind: "permission".into(), ..Default::default() };
+
+        for title in titles {
+            // Standalone, directly above top border (both main & fallback footers), and double-bordered dialogs must be Modal.
+            let standalone = format!("{title}\n  target-item\n");
+            assert_eq!(Agy.composer_check_ansi(&lines(&standalone)), ComposerCheck::Modal, "standalone {title}");
+            let boxed = format!("{top}\n{title}\n{top}\n>\n{ctx}\n{foot}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&boxed)), ComposerCheck::Modal, "boxed {title}");
+            for (flabel, footer) in [("main", foot), ("short-fallback", "? for shortcuts   auto · Gemini")] {
+                let above_top = format!("{title}\n{top}\n>\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&above_top)),
+                    ComposerCheck::Modal,
+                    "above-top {flabel} {title}"
+                );
+            }
+
+            // Agy::screen() remains intentionally restricted to the captured `Run this command?` dialog only.
+            if title != "Run this command?" {
+                let fake_dialog = format!(
+                    "Requesting permission for:\n  target-item\n\n{title}\n> 1. Yes, allow\n  4. No, cancel\n\n  ↑/↓ Navigate"
+                );
+                let s = lines(&fake_dialog);
+                assert_eq!(Agy.screen(&s), Seen::Unsure, "screen() must stay Unsure for {title}");
+                assert!(crate::answer::asking(&waiting, &s).kind.is_empty(), "answer::asking must stay empty for {title}");
+            }
+        }
+
+        // A historical prompt whose second line happens to be `Do you want to proceed?` (with or without reply rows)
+        // and inline history prose mentioning `Run this command?` stay Ready on BOTH main and short-fallback footers.
+        for (flabel, footer) in [("main", foot), ("short-fallback", "? for shortcuts   auto · Gemini")] {
+            for (label, screen) in [
+                (
+                    "hist-prompt-with-reply",
+                    format!("{hist}\n> Review this change carefully.\n  Do you want to proceed?\n\n  1. First item\n  2. Second item\n{top}\n>\n{ctx}\n{footer}\n"),
+                ),
+                (
+                    "hist-prompt-directly-above-top",
+                    format!("{hist}\n> Review this change carefully.\n  Do you want to proceed?\n{top}\n>\n{ctx}\n{footer}\n"),
+                ),
+                (
+                    "prose-mentioning-run-command",
+                    format!("{hist}\n> explain\n\n  Tip: Run this command? asks before execution.\n{top}\n>\n{ctx}\n{footer}\n"),
+                ),
+            ] {
+                let s = lines(&screen);
+                assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "{label}/{flabel} must be Ready");
+                assert_eq!(Agy.composer_draft(&s), Some(false), "{label}/{flabel} must not be draft");
+            }
+            // A real permission title paired with 1 or 4 option rows + nav + esc above top border stays Modal on both paths.
+            let live_cmd = format!("Run this command?\n> 1. Yes, run command\n{top}\n>\n{ctx}\n{footer}\n");
+            assert_eq!(Agy.composer_check_ansi(&lines(&live_cmd)), ComposerCheck::Modal, "live-cmd/{flabel} must be Modal");
+            let full_cmd = format!(
+                "Run this command?\n> 1. Yes, run command\n  2. Yes, always\n  3. Yes, persist\n  4. No, cancel\n  ↑/↓ Navigate · tab Amend\nesc to cancel\n{top}\n>\n{ctx}\n{footer}\n"
+            );
+            assert_eq!(Agy.composer_check_ansi(&lines(&full_cmd)), ComposerCheck::Modal, "full-cmd/{flabel} must be Modal");
+        }
+
+        // Real dialog control lines attached under a horizontal rule still block as Modal.
+        let dialog_under_rule = format!("{top}\n> Option A\n  Do you want to proceed?\n  ↑/↓ Navigate · Enter to select\n{top}\n>\n{ctx}\n{foot}\n");
+        assert_eq!(Agy.composer_check_ansi(&lines(&dialog_under_rule)), ComposerCheck::Modal);
+    }
+
+    #[test]
+    fn agy164_guard_classifies_agy164_login_screens_as_auth() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let hist = "─".repeat(60);
+        let top = "─".repeat(120);
+        let ctx = format!("{} ctx 52% ──", "─".repeat(109));
+        let foot = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+        let agent_init_foot = "? for shortcuts   auto · custom-agent (initializing...) · ▆ 69%(8m)";
+        let select_login_full =
+            "Welcome back! You are currently not signed in.\n\nSelect login method:\n> 1. Continue with Google\n  2. Continue with Google Cloud";
+        for (label, screen) in [
+            ("select-login-full", select_login_full),
+            ("select-login-only", "Select login method:\n> 1. Continue with Google\n  2. Continue with Google Cloud"),
+            ("not-signed-in-only", "You are currently not signed in.\n>\n? for shortcuts"),
+        ] {
+            assert_eq!(Agy.composer_check_ansi(&lines(screen)), ComposerCheck::Auth, "{label} must be Auth");
+            assert!(!Agy.composer_visible(&lines(screen)), "{label} must not be visible");
+        }
+
+        // Full login menu (title + option rows) and standalone auth prompts sitting above top border must be Auth
+        // across main, short-fallback, and agent-init footers, while inline history prose and wrapped prompts stay Ready.
+        for (flabel, footer) in [("main", foot), ("short-fallback", short_foot), ("agent-init", agent_init_foot)] {
+            let menu_above = format!("{select_login_full}\n{top}\n>\n{ctx}\n{footer}");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&menu_above)),
+                ComposerCheck::Auth,
+                "select-login-full above top ({flabel}) must be Auth"
+            );
+        }
+        for auth_line in [
+            "Select login method:",
+            "You are currently not signed in.",
+            "Welcome back! You are currently not signed in.",
+            "Waiting for authentication...",
+            "Authentication required",
+        ] {
+            for (flabel, footer) in [("main", foot), ("short-fallback", short_foot), ("agent-init", agent_init_foot)] {
+                let screen = format!("{auth_line}\n{top}\n>\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&screen)),
+                    ComposerCheck::Auth,
+                    "above-top {flabel} `{auth_line}` must be Auth"
+                );
+            }
+        }
+        for prose in [
+            format!("{hist}\n> explain auth\n\n  1. Select login method: appears when signed out.\n{top}\n>\n{ctx}\n{foot}"),
+            format!("{hist}\n> explain auth\n\n  Tip: You are currently not signed in. means refresh login.\n{top}\n>\n{ctx}\n{short_foot}"),
+            format!("{hist}\n> check auth\n  Select login method:\n{top}\n>\n{ctx}\n{foot}"),
+        ] {
+            assert_eq!(Agy.composer_check_ansi(&lines(&prose)), ComposerCheck::Ready, "auth prose must stay Ready: {prose}");
+        }
+    }
+
+    #[test]
+    fn agy164_guard_allows_narrow_history_dividers_and_keeps_wide_short_rules_blocked() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+
+        // Narrow panes width=10, 18, 21: history rule above prompt has width `clamp(width - 2, 0, 60)` = 8, 16, 19.
+        for (width, bottom) in [
+            (10usize, "──────────"),
+            (18usize, "────── ctx 52% ──"),
+            (21usize, "───────── ctx 52% ──"),
+        ] {
+            let sep = "─".repeat(width - 2);
+            let top = "─".repeat(width);
+            let screen = format!("{sep}\n> ask\n\n  1. One\n  2. Two\n{top}\n\x1b[94m>\x1b[39m\n{bottom}\n? for shortcuts");
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "width={width} must be Ready");
+            assert_eq!(Agy.composer_draft(&s), Some(false), "width={width} must not be draft");
+        }
+
+        // Narrow pane dialog-touching-prompt (width=20, sep=18 above prompt, 20-col dialog border under prompt) stays Modal.
+        let narrow_dialog_touching = format!(
+            "{}\n> pick one\n{}\n1. Option A\n2. Option B\n{}\n>\n──────── ctx 52% ──\n? for shortcuts",
+            "─".repeat(18),
+            "─".repeat(20),
+            "─".repeat(20)
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&narrow_dialog_touching)), ComposerCheck::Modal);
+
+        // Narrow pane with mismatched separator width (width=18, sep=14 != 16) stays Modal.
+        let narrow_mismatch = format!(
+            "{}\n> ask\n\n  1. One\n  2. Two\n{}\n>\n────── ctx 52% ──\n? for shortcuts",
+            "─".repeat(14),
+            "─".repeat(18)
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&narrow_mismatch)), ComposerCheck::Modal);
+
+        // Wide 40-col pane with 16-col short rule stays Modal.
+        let wide_short = format!(
+            "> ask\n{}\n1. Option A\n2. Option B\n{}\n>\n────────────────────────────── ctx 12% ──\n? for shortcuts      auto · Gemini Neon · xhigh · ▅ 58%(4d)",
+            "─".repeat(16),
+            "─".repeat(40)
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&wide_short)), ComposerCheck::Modal);
+    }
+
+    #[test]
+    fn agy164_guard_detects_live_busy_verbs_above_top_border_and_ignores_prose() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let hist = "─".repeat(60);
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let foot = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+
+        let verbs = [
+            "Code searching",
+            "Reading page",
+            "Listing directory",
+            "Searching internal docs",
+            "Delegating",
+            "Searching web",
+            "Reading terminal",
+            "Editing files",
+            "Checking command",
+            "Generating image",
+            "Finding files",
+            "Using browser",
+            "Reading file",
+            "Calling MCP tool",
+            "Running command",
+            "Searching",
+            "Sending input",
+        ];
+
+        for verb in verbs {
+            for sample in [format!("● {verb}… (2s)"), format!("⠋ {verb}..."), format!("○ {verb} (12s)"), format!("● {verb}")] {
+                for (flabel, footer) in [("main", foot), ("short-fallback", short_foot)] {
+                    let framed = format!("{hist}\n> run\n\n{sample}\n{top}\n{pe}\n{ctx}\n{footer}");
+                    assert_eq!(
+                        Agy.composer_check_ansi(&lines(&framed)),
+                        ComposerCheck::Busy,
+                        "{flabel} framed {sample} must be Busy"
+                    );
+                }
+                let borderless = format!("{sample}\n>\n? for shortcuts");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&borderless)),
+                    ComposerCheck::Busy,
+                    "borderless {sample} must be Busy"
+                );
+            }
+        }
+
+        // Standalone / parenthesized live busy status lines above top border.
+        for status_line in [
+            "● Running command… (4s · esc to cancel)",
+            "esc to cancel",
+            "esc to interrupt",
+            "(4s · esc to cancel)",
+            "4s · esc to interrupt",
+            "(compacting context)",
+            "(4s · compacting context)",
+            "(compacting context…)",
+            "Compacting context…",
+            "● Compacting context (4s)",
+        ] {
+            for (flabel, footer) in [("main", foot), ("short-fallback", short_foot)] {
+                let framed = format!("{hist}\n> run\n\n{status_line}\n{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&framed)),
+                    ComposerCheck::Busy,
+                    "{flabel} {status_line} must be Busy"
+                );
+            }
+        }
+
+        // Spinner prose sentences containing busy verbs or parenthesized words followed by prose must remain Ready
+        // in both framed and borderless layouts.
+        for prose in [
+            "● Searching the code shows one caller.",
+            "● Running the suite is optional.",
+            "● Running (CI) is optional.",
+            "● Searching (case sensitive) returns two rows.",
+        ] {
+            let framed = format!("{hist}\n> explain\n\n{prose}\n{top}\n{pe}\n{ctx}\n{foot}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&framed)), ComposerCheck::Ready, "framed prose `{prose}` must stay Ready");
+            let borderless = format!("{prose}\n>\n? for shortcuts");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&borderless)),
+                ComposerCheck::Ready,
+                "borderless prose `{prose}` must stay Ready"
+            );
+        }
+        // Framed history prose mentioning cancel/compacting keywords stays Ready above top border.
+        for framed_prose in [
+            "Tip: press esc to cancel a long command.",
+            "  4. 按 esc to cancel 中斷",
+            "Compacting context is automatic when full.",
+            "Note (compacting context is automatic).",
+            "Note (compacting context frees memory)",
+        ] {
+            let framed = format!("{hist}\n> explain\n\n{framed_prose}\n{top}\n{pe}\n{ctx}\n{foot}");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&framed)),
+                ComposerCheck::Ready,
+                "framed prose `{framed_prose}` must stay Ready"
+            );
+        }
+
+        // A horizontal rule or historical prompt stops the live-busy lookback above top border.
+        let isolated = format!("● Running command… (4s)\n{hist}\n> next question\n\n  All done.\n{top}\n{pe}\n{ctx}\n{foot}");
+        assert_eq!(Agy.composer_check_ansi(&lines(&isolated)), ComposerCheck::Ready);
     }
 }
