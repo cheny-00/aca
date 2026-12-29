@@ -1,133 +1,10 @@
-//! The settings page (ctrl-s) and the theme list: rows that write config.toml, the rows plugins add, and the pages they open.
+//! The settings page (`^S` / `,`) and the theme list: integrates the two-column visual settings
+//! page (`settingspage.rs`) with `App` lifecycle (`ThemeMenu`, `Prompt`, `with_setting`, `External::Config`).
 
 use super::*;
+use crate::settingspage::{Action, CONFIG_TEMPLATE, Cat, ExtraRow, Focus, SettingsPage};
 
-/// One row of the `^S` settings page
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SetRow {
-    Theme,
-    Lang,
-    Ime,
-    Accounts,
-    Tools,
-    GroupDir,
-    /// Where sessions that belong to no project start (`[scratch] dir`)
-    Scratch,
-    Config,
-    /// Added by a feature itself (`App::with_setting`): index in `Settings::extra`
-    Extra(usize),
-    /// The broken ones (not listed if none)
-    Problems,
-}
-
-impl SetRow {
-    /// The key at the start of the row; the broken row has none, reach it with ↑↓. For rows added by a feature, ask `Settings::key`
-    fn key(self) -> Option<char> {
-        match self {
-            SetRow::Theme => Some('t'),
-            SetRow::Lang => Some('u'),
-            SetRow::Ime => Some('i'),
-            SetRow::Accounts => Some('a'),
-            SetRow::Tools => Some('n'),
-            SetRow::GroupDir => Some('p'),
-            SetRow::Scratch => Some('s'),
-            SetRow::Config => Some('e'),
-            SetRow::Extra(_) | SetRow::Problems => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            SetRow::Theme => t!("主题", "theme"),
-            SetRow::Lang => t!("语言", "language"),
-            SetRow::Ime => t!("自动切英文", "auto English input"),
-            SetRow::Accounts => t!("账号", "accounts"),
-            SetRow::Tools => t!("工具菜单", "tool menu"),
-            SetRow::GroupDir => t!("新分组目录", "new group directory"),
-            SetRow::Scratch => t!("随手问目录", "scratch directory"),
-            SetRow::Config => "config.toml",
-            SetRow::Extra(_) | SetRow::Problems => "",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SetPage {
-    Main,
-    Problems,
-}
-
-/// The `^S` settings page. Values shown are read fresh on open (and reread after a change, or when config.toml was changed), not read
-/// from file every frame
-#[derive(Clone, Debug)]
-pub(super) struct Settings {
-    page: SetPage,
-    /// Highlighted row on the main page
-    sel: usize,
-    theme: String,
-    lang: Lang,
-    ime: bool,
-    group_dir: String,
-    /// Empty = not set
-    scratch_dir: String,
-    idle: aca_core::config::Idle,
-    bad: Vec<String>,
-    accts: Vec<crate::accounts::Account>,
-    /// Rows added by features, asked for on open
-    extra: Vec<ExtraRow>,
-}
-
-/// What a row added by a feature (`overlay::Setting`) looks like when the settings page opens
-#[derive(Clone, Debug)]
-struct ExtraRow {
-    key: char,
-    name: &'static str,
-    value: Vec<Span<'static>>,
-    mark: &'static str,
-}
-
-impl Settings {
-    fn rows(&self) -> Vec<SetRow> {
-        let mut v = vec![SetRow::Theme, SetRow::Lang];
-        // Switching input method is only possible on macOS (ime.rs): not listed elsewhere, so there's no 「开」 ("on") that does nothing
-        // when pressed
-        if cfg!(target_os = "macos") {
-            v.push(SetRow::Ime);
-        }
-        v.extend([SetRow::Accounts, SetRow::Tools, SetRow::GroupDir, SetRow::Scratch, SetRow::Config]);
-        v.extend(self.extra.iter().enumerate().filter(|(_, row)| !row.value.is_empty()).map(|(i, _)| SetRow::Extra(i)));
-        if !self.bad.is_empty() {
-            v.push(SetRow::Problems);
-        }
-        v
-    }
-
-    fn key(&self, r: SetRow) -> Option<char> {
-        match r {
-            SetRow::Extra(i) => self.extra.get(i).map(|x| x.key),
-            r => r.key(),
-        }
-    }
-
-    fn name(&self, r: SetRow) -> &'static str {
-        match r {
-            SetRow::Extra(i) => self.extra.get(i).map_or("", |x| x.name),
-            r => r.name(),
-        }
-    }
-
-    /// The page's keys: ⏎ (the bottom bar's), then each row's own key and name; on the problems page, e
-    fn keys(&self) -> Vec<crate::sheet::Key> {
-        use crate::sheet::{key, more};
-        if self.page == SetPage::Problems {
-            return vec![key("e", t!("编辑 config.toml", "edit config.toml")), more("Esc", t!("返回设置", "back to settings"))];
-        }
-        let mut v = vec![key("⏎", t!("修改", "change"))];
-        v.extend(self.rows().into_iter().filter_map(|r| self.key(r).map(|c| more(c.to_string(), self.name(r)))));
-        v.extend([more("↑↓", t!("选择", "select")), more("Esc", t!("关闭", "close"))]);
-        v
-    }
-}
+pub(super) type Settings = SettingsPage;
 
 /// The theme list's keys, for its bottom bar and `?`
 fn theme_keys() -> Vec<crate::sheet::Key> {
@@ -175,7 +52,10 @@ impl App {
                 theme::set(p);
                 self.theme_menu = None;
                 match theme::choose(&name) {
-                    Ok(()) => self.flash(&tr!("配色:{name}", "colors: {name}")),
+                    Ok(()) => {
+                        self.config_dirty = true;
+                        self.flash(&tr!("配色:{name}", "colors: {name}"));
+                    }
                     Err(e) => self.flash(&e),
                 }
                 return self.back_to_settings();
@@ -190,40 +70,42 @@ impl App {
         theme::set(m.list[m.sel].1);
     }
 
-    /// `^S`: the settings page. Everything rarely used lives here, taking no single key
+    /// `^S` / `,`: the two-column visual settings page.
     pub(super) fn open_settings(&mut self) {
-        self.settings = Some(self.load_settings(SetPage::Main, 0));
+        self.settings = Some(self.load_settings(Focus::Cat, Cat::Appearance, 0));
     }
 
     /// Values shown by the settings page, read fresh
-    fn load_settings(&self, page: SetPage, sel: usize) -> Settings {
+    fn load_settings(&self, focus: Focus, cat: Cat, sel_item: usize) -> Settings {
         let mut bad = (self.config_bad)();
         bad.extend(
             self.sync_failed.iter().map(|e| {
                 tr!("config.toml 有误,已忽略账号和工具设置:{e}", "config.toml has a problem; accounts and tools are ignored: {e}")
             }),
         );
-        let mut s = Settings {
-            page,
-            sel,
-            theme: theme::current(),
-            lang: i18n::lang(),
-            ime: (self.ime_auto)(),
-            group_dir: (self.new_group_dir)(),
-            scratch_dir: words::tilde(&(self.scratch_dir)()),
-            idle: aca_core::config::load().idle,
+        let extra = self
+            .setting_rows
+            .iter()
+            .enumerate()
+            .map(|(index, r)| ExtraRow { index, key: r.key(), name: r.name(), value: r.value(), mark: r.mark() })
+            .collect();
+        SettingsPage::new(
+            focus,
+            cat,
+            sel_item,
+            (self.config_text)(),
+            theme::current(),
+            i18n::lang(),
+            (self.ime_auto)(),
+            (self.new_group_dir)(),
+            words::tilde(&(self.scratch_dir)()),
             bad,
-            accts: (self.accounts_lister)(),
-            extra: self.setting_rows.iter().map(|r| ExtraRow { key: r.key(), name: r.name(), value: r.value(), mark: r.mark() }).collect(),
-        };
-        s.sel = s.sel.min(s.rows().len() - 1);
-        if s.page == SetPage::Problems && s.bad.is_empty() {
-            s.page = SetPage::Main;
-        }
-        s
+            (self.accounts_lister)(),
+            extra,
+        )
     }
 
-    /// Language changed (l on the settings page, another aca changed config.toml): text written and stored in the old language is
+    /// Language changed (u on the settings page, another aca changed config.toml): text written and stored in the old language is
     /// void, what needs rereading is reread at once. List and popup text is built every frame, nothing to do; this handles what was
     /// read in the background or computed on opening
     pub fn lang_changed(&mut self) {
@@ -249,14 +131,16 @@ impl App {
     /// config.toml changed (in an editor, another aca): an open settings page rereads
     pub fn reload_settings(&mut self) {
         if let Some(s) = self.settings.take() {
-            self.settings = Some(self.load_settings(s.page, s.sel));
+            let mut fresh = self.load_settings(s.focus, s.cat, s.sel_item);
+            fresh.editing = s.editing;
+            self.settings = Some(fresh);
         }
     }
 
     /// What was done from the settings page is finished (or cancelled): back to where it was on the settings page, values reread
     pub(super) fn back_to_settings(&mut self) {
         if let Some(s) = self.settings_back.take() {
-            self.settings = Some(self.load_settings(s.page, s.sel));
+            self.settings = Some(self.load_settings(s.focus, s.cat, s.sel_item));
         }
     }
 
@@ -266,60 +150,75 @@ impl App {
     }
 
     pub(super) fn on_settings_key(&mut self, k: KeyEvent) {
-        let Some(s) = self.settings.as_mut() else { return };
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && k.code == KeyCode::Char('s') {
-            self.settings = None;
-            return;
-        }
-        if !ctrl && k.code == KeyCode::Char('?') {
-            let keys = s.keys();
-            return self.open_sheet(&keys);
-        }
-        match s.page {
-            SetPage::Main => {
-                let rows = s.rows();
-                let n = rows.len();
-                match k.code {
-                    KeyCode::Down | KeyCode::Char('j') => s.sel = (s.sel + 1) % n,
-                    KeyCode::Up | KeyCode::Char('k') => s.sel = (s.sel + n - 1) % n,
-                    KeyCode::Enter => {
-                        let r = rows[s.sel];
-                        self.setting(r);
-                    }
-                    KeyCode::Esc | KeyCode::Char('q') => self.settings = None,
-                    KeyCode::Char(c) if !ctrl => {
-                        if let Some(i) = rows.iter().position(|&r| s.key(r) == Some(c)) {
-                            s.sel = i;
-                            self.setting(rows[i]);
-                        }
-                    }
-                    _ => {}
+        let Some(action) = self.settings.as_mut().map(|s| s.on_key(k)) else { return };
+        match action {
+            Action::None => {}
+            Action::Close => self.settings = None,
+            Action::OpenSheet => {
+                if let Some(s) = &self.settings {
+                    let keys = s.sheet_keys();
+                    self.open_sheet(&keys);
                 }
             }
-            SetPage::Problems => match k.code {
-                KeyCode::Char('e') => self.setting(SetRow::Config),
-                KeyCode::Esc | KeyCode::Char('q') => s.page = SetPage::Main,
-                _ => {}
-            },
-        }
-    }
-
-    /// A settings page row: switches flip on the spot, others go in
-    fn setting(&mut self, r: SetRow) {
-        let Some(s) = self.settings.as_mut() else { return };
-        match r {
-            SetRow::Theme => {
+            Action::OpenThemes => {
                 self.leave_settings();
                 self.open_themes();
             }
-            // Switch on the spot (the whole interface is in that language next frame), also saved to config.toml for next time
-            SetRow::Lang => {
-                let to = if s.lang == Lang::Zh { Lang::En } else { Lang::Zh };
-                match (self.config_set)("ui", "lang", toml::Value::String(to.code().into())) {
+            Action::OpenAccounts => {
+                if let Some(page) = self.accounts_page {
+                    self.leave_settings();
+                    self.open(page(self.accounts_opening()));
+                }
+            }
+            Action::OpenPlugins => {
+                if self.plugins_page.is_some() {
+                    self.leave_settings();
+                    self.open_plugins();
+                }
+            }
+            Action::OpenMounts => {
+                self.leave_settings();
+                self.open_mcp();
+                if self.overlays.is_empty() {
+                    self.back_to_settings();
+                }
+            }
+            Action::OpenPromptGroupDir(text) => {
+                self.leave_settings();
+                self.prompt = Some(Prompt { ask: Ask::GroupDir, text, hint: String::new() });
+            }
+            Action::OpenPromptScratchDir(text) => {
+                self.leave_settings();
+                self.prompt = Some(Prompt { ask: Ask::ScratchDir { desk: false }, text, hint: String::new() });
+            }
+            Action::OpenEditor(section) => {
+                self.leave_settings();
+                let path = crate::config::path().to_string_lossy().into_owned();
+                self.external = Some(External::Config { path, template: CONFIG_TEMPLATE.to_string(), section });
+            }
+            Action::RunExtra(i) => {
+                let mut fx = Fx::default();
+                if let Some(row) = self.setting_rows.get(i) {
+                    row.enter(&mut fx);
+                }
+                self.config_dirty = true;
+                self.leave_settings();
+                self.apply(fx);
+                // Didn't go anywhere (switched on the spot): back to the settings page, values reread
+                if self.overlays.is_empty() && self.external.is_none() {
+                    self.back_to_settings();
+                }
+            }
+            Action::SetLang(to) => {
+                let val = toml::Value::String(to.code().into());
+                match (self.config_set)("ui", "lang", val.clone()) {
                     Ok(()) => {
                         i18n::set(to);
-                        s.lang = to;
+                        self.config_dirty = true;
+                        if let Some(s) = self.settings.as_mut() {
+                            s.lang = to;
+                            s.mirror_set("ui", "lang", &val);
+                        }
                         if i18n::forced() {
                             self.flash(t!(
                                 "已切换;当前终端设置了 ACA_LANG,下次打开仍以它为准",
@@ -330,12 +229,16 @@ impl App {
                     Err(e) => self.flash(&e),
                 }
             }
-            SetRow::Ime => {
-                let on = !s.ime;
-                match (self.config_set)("ime", "auto", toml::Value::Boolean(on)) {
+            Action::SetIme(on) => {
+                let val = toml::Value::Boolean(on);
+                match (self.config_set)("ime", "auto", val.clone()) {
                     Ok(()) => {
-                        s.ime = on;
                         self.ime_changed = true;
+                        self.config_dirty = true;
+                        if let Some(s) = self.settings.as_mut() {
+                            s.ime = on;
+                            s.mirror_set("ime", "auto", &val);
+                        }
                         if crate::ime::forced() {
                             self.flash(t!("当前终端设置了 ACA_IME,以它为准", "this terminal sets ACA_IME, which wins"));
                         }
@@ -343,43 +246,97 @@ impl App {
                     Err(e) => self.flash(&e),
                 }
             }
-            // The accounts page is its own popup (acctpage.rs): closing it returns to this settings row, accounts recounted
-            SetRow::Accounts => {
-                if let Some(page) = self.accounts_page {
-                    self.leave_settings();
-                    self.open(page(self.accounts_opening()));
+            Action::SetValue { section, key, value, flash, keys_changed } => {
+                match (self.config_set)(section, key, value.clone()) {
+                    Ok(()) => {
+                        self.config_dirty = true;
+                        if keys_changed {
+                            self.keys_dirty = true;
+                        }
+                        if let Some(s) = self.settings.as_mut() {
+                            s.mirror_set(section, key, &value);
+                        }
+                        if let Some(msg) = flash {
+                            self.flash(&msg);
+                        }
+                    }
+                    Err(e) => self.flash(&e),
                 }
             }
-            SetRow::Tools | SetRow::Config => {
-                self.leave_settings();
-                let path = crate::config::path().to_string_lossy().into_owned();
-                // The tool menu's order and hiding (menu / hide) are under [ui]: n stops there, e opens at the top
-                let section = (r == SetRow::Tools).then_some("ui");
-                self.external = Some(External::Config { path, template: CONFIG_TEMPLATE.to_string(), section });
-            }
-            SetRow::GroupDir => {
-                let text = s.group_dir.clone();
-                self.leave_settings();
-                self.prompt = Some(Prompt { ask: Ask::GroupDir, text, hint: String::new() });
-            }
-            SetRow::Scratch => {
-                let text = s.scratch_dir.clone();
-                self.leave_settings();
-                self.prompt = Some(Prompt { ask: Ask::ScratchDir { desk: false }, text, hint: String::new() });
-            }
-            SetRow::Extra(i) => {
-                let mut fx = Fx::default();
-                if let Some(row) = self.setting_rows.get(i) {
-                    row.enter(&mut fx);
+            Action::UnsetValues { targets, flash, keys_changed, refresh_list } => {
+                let mut changed = false;
+                let mut err = None;
+                for &(section, key) in &targets {
+                    match (self.config_unset)(section, key) {
+                        Ok(()) => {
+                            changed = true;
+                            if let Some(s) = self.settings.as_mut() {
+                                s.mirror_unset(section, key);
+                            }
+                            match (section, key) {
+                                ("ui", "lang") => {
+                                    i18n::set(Lang::En);
+                                    if let Some(s) = self.settings.as_mut() {
+                                        s.lang = Lang::En;
+                                    }
+                                }
+                                ("ime", "auto") => {
+                                    self.ime_changed = true;
+                                    if let Some(s) = self.settings.as_mut() {
+                                        s.ime = true;
+                                    }
+                                }
+                                ("new_group", "default_path") => {
+                                    let dir = (self.new_group_dir)();
+                                    if let Some(s) = self.settings.as_mut() {
+                                        s.group_dir = dir;
+                                    }
+                                }
+                                ("scratch", "dir") => {
+                                    if let Some(s) = self.settings.as_mut() {
+                                        s.scratch_dir.clear();
+                                    }
+                                }
+                                ("theme", "name") => {
+                                    if let Some(s) = self.settings.as_mut() {
+                                        s.theme = "latte".into();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
                 }
-                self.leave_settings();
-                self.apply(fx);
-                // Didn't go anywhere (switched on the spot): back to the settings page, values reread
-                if self.overlays.is_empty() && self.external.is_none() {
-                    self.back_to_settings();
+                if changed {
+                    self.config_dirty = true;
+                    if keys_changed {
+                        self.keys_dirty = true;
+                    }
+                    if refresh_list {
+                        self.refresh = true;
+                    }
+                    // Refresh extra feature rows (e.g., TrustRow / ModRow) after an unset.
+                    let extra: Vec<ExtraRow> = self
+                        .setting_rows
+                        .iter()
+                        .enumerate()
+                        .map(|(index, r)| ExtraRow { index, key: r.key(), name: r.name(), value: r.value(), mark: r.mark() })
+                        .collect();
+                    if let Some(s) = self.settings.as_mut() {
+                        s.extra = extra;
+                    }
+                }
+                if let Some(e) = err {
+                    self.flash(&e);
+                } else if let Some(msg) = flash {
+                    self.flash(&msg);
                 }
             }
-            SetRow::Problems => s.page = SetPage::Problems,
+            Action::Flash(msg) => self.flash(&msg),
         }
     }
 }
@@ -425,142 +382,6 @@ pub(super) fn draw_themes(f: &mut Frame, m: &ThemeMenu) {
     side_panel(f, outer, body);
 }
 
-/// `^S` settings page: a centered popup (greys out what's below like Tab / S; when picking a theme, it becomes the color theme list in the
-/// bottom-left that doesn't grey out). One item per row, "key  name  current value", › = go in to pick, ↗ = open in an editor; Problems get
-/// their own page, accounts are a separate popup (acctpage.rs)
-pub(super) fn draw_settings(f: &mut Frame, s: &Settings, note: Option<&str>) {
-    let name_w = s.rows().iter().map(|&r| s.name(r).width()).max().unwrap_or(0);
-    let value_w = s.extra.iter().map(|x| x.value.iter().map(Span::width).sum::<usize>()).max().unwrap_or(0);
-    let width = (name_w + value_w + 11).clamp(54, u16::MAX as usize) as u16;
-    let phone = !super::screen::floating(f.area());
-    modal(f, width, theme::pal().accent, |w| {
-        let mut lines = settings_lines(s, w);
-        if phone && let Some(note) = note {
-            lines.pop();
-            lines.extend(wrap_width(note, w).into_iter().map(|l| Line::styled(l, theme::warn())));
-        }
-        lines
-    });
-}
-
-fn settings_lines(s: &Settings, w: usize) -> Vec<Line<'static>> {
-    let pad = |mut line: Line<'static>, on: bool| {
-        if on {
-            let n = w.saturating_sub(line.width());
-            line.spans.push(Span::raw(" ".repeat(n)));
-            line = line.patch_style(Style::new().bg(theme::pal().sel));
-        }
-        line
-    };
-    let mut body;
-    match s.page {
-        SetPage::Main => {
-            body = vec![modal_title(t!("设置", "Settings"), theme::accent(), esc_hint(t!("关闭", "close")), w), Line::raw("")];
-            let rows = s.rows();
-            let name_w = rows.iter().map(|&r| s.name(r).width()).max().unwrap_or(0);
-            let claude = s.accts.iter().filter(|a| a.agent == Agent::Claude).count();
-            let codex = s.accts.len() - claude;
-            for (i, &r) in rows.iter().enumerate() {
-                let forced = |on: bool| if on { vec![Span::styled(t!(" · 环境变量", " · env var"), dim())] } else { vec![] };
-                let (val, mark): (Vec<Span<'static>>, &str) = match r {
-                    SetRow::Theme => (
-                        [vec![Span::styled(s.theme.clone(), Style::new().add_modifier(Modifier::BOLD))], forced(theme::forced())].concat(),
-                        "›",
-                    ),
-                    // Show both, the one in use lit up
-                    SetRow::Lang => {
-                        let opt = |l: Lang| {
-                            let st = if l == s.lang { theme::accent().add_modifier(Modifier::BOLD) } else { theme::faint() };
-                            Span::styled(l.code(), st)
-                        };
-                        ([vec![opt(Lang::Zh), Span::raw("  "), opt(Lang::En)], forced(i18n::forced())].concat(), "")
-                    }
-                    SetRow::Ime => (
-                        [
-                            vec![Span::styled(
-                                if s.ime { t!("开", "on") } else { t!("关", "off") },
-                                Style::new().add_modifier(Modifier::BOLD),
-                            )],
-                            forced(crate::ime::forced()),
-                        ]
-                        .concat(),
-                        "",
-                    ),
-                    SetRow::Accounts => (
-                        vec![
-                            Span::styled("Claude ", agent_style(Agent::Claude)),
-                            Span::raw(claude.to_string()),
-                            Span::styled("  Codex ", agent_style(Agent::Codex)),
-                            Span::raw(codex.to_string()),
-                        ],
-                        "›",
-                    ),
-                    SetRow::GroupDir => (vec![Span::raw(s.group_dir.clone())], ""),
-                    SetRow::Scratch => (vec![Span::raw(s.scratch_dir.clone())], ""),
-                    SetRow::Tools | SetRow::Config => (vec![], "↗"),
-                    SetRow::Extra(x) => s.extra.get(x).map_or((vec![], ""), |x| (x.value.clone(), x.mark)),
-                    SetRow::Problems => (vec![Span::styled(tr!("{} 处错误", "problems: {}", s.bad.len()), theme::warn())], "›"),
-                };
-                let key = s.key(r).map_or_else(|| Span::styled("⚠", theme::warn()), |c| Span::styled(c.to_string(), key_style()));
-                let mut left = vec![key, Span::raw("  ")];
-                if r != SetRow::Problems {
-                    left.push(Span::raw(clip(s.name(r), name_w)));
-                    left.push(Span::raw("  "));
-                }
-                for span in val {
-                    // On a phone keep each channel's status and missing labels intact when the whole row is wider than the screen.
-                    if matches!(r, SetRow::Extra(_)) && left.iter().map(Span::width).sum::<usize>() + span.width() > w {
-                        body.push(pad(Line::from(std::mem::take(&mut left)), i == s.sel));
-                        let text = span.content.trim_start_matches([' ', '·']);
-                        let mut parts = wrap_width(text, w).into_iter().peekable();
-                        while let Some(part) = parts.next() {
-                            left.push(Span::styled(part, span.style));
-                            if parts.peek().is_some() {
-                                body.push(pad(Line::from(std::mem::take(&mut left)), i == s.sel));
-                            }
-                        }
-                    } else {
-                        left.push(span);
-                    }
-                }
-                let right = if mark.is_empty() { vec![] } else { vec![Span::styled(mark, theme::faint())] };
-                body.push(pad(spread(left, right, w), i == s.sel));
-            }
-            let span = |duration: Result<Option<u64>, String>, v: Option<&toml::Value>, default: &str| match duration {
-                Ok(Some(_)) => v.and_then(toml::Value::as_str).unwrap_or(default).trim().to_string(),
-                Ok(None) => "never".into(),
-                Err(_) => t!("配置无效，已停用", "invalid, disabled").into(),
-            };
-            let stop = span(s.idle.stop_after(), s.idle.stop_after.as_ref(), "3d");
-            let history = span(s.idle.history_after(), s.idle.history_after.as_ref().or(s.idle.remove_after.as_ref()), "5d");
-            for text in [
-                tr!("[idle] stop_after = {stop}（空闲后停止）", "[idle] stop_after = {stop} (idle)"),
-                tr!("history_after = {history}（停止后移入历史）", "history_after = {history} (time stopped)"),
-                t!("兼容旧键 remove_after", "Also accepts legacy remove_after").into(),
-            ] {
-                body.extend(wrap_width(&text, w).into_iter().map(|l| Line::styled(l, dim())));
-            }
-            body.push(Line::raw(""));
-            body.push(keys_line_help(&crate::sheet::foot(&s.keys()), vec![], w));
-        }
-        SetPage::Problems => {
-            body = vec![modal_title(t!("错误项", "Problems"), theme::accent(), esc_hint(t!("返回", "back")), w), Line::raw("")];
-            for b in &s.bad {
-                body.extend(wrap_width(b, w).into_iter().map(|l| Line::styled(l, theme::warn())));
-            }
-            body.push(Line::raw(""));
-            body.push(keys_line_help(&crate::sheet::foot(&s.keys()), vec![], w));
-        }
-    }
-    body
-}
-
-/// What gets written into config.toml first when the settings page opens it in an editor and the file doesn't exist yet
-const CONFIG_TEMPLATE: Tr = Tr::new(
-    "# aca 的配置:账号、工具、界面的设置。写法见 https://github.com/cheny-00/aca/blob/main/docs/configuration.zh-CN.md\n",
-    "# aca config: accounts, tools, interface settings. See https://github.com/cheny-00/aca/blob/main/docs/configuration.md\n",
-);
-
 /// Which of the tool menu's two sets it shows: `n`'s (true = the special environments' are there for `^E`), or the special
 /// environments' (back: switched to from `n`'s, Esc goes back)
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -572,6 +393,8 @@ pub(super) enum Set {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::DIVIDER;
+    use crate::settingspage::{Item, LANG_CHOICES};
     use crate::ui::tests::{
         FakePage, FakeRow, SaysRow, ctrl, fixture, keys, life_and_work, press, reader_rows, sessions, shows, target, tool, typ,
     };
@@ -635,38 +458,65 @@ mod tests {
     thread_local! {
         /// What the settings page writes to config.toml (the fake config_set records it here)
         static WROTE: std::cell::RefCell<Vec<(String, String, String)>> = const { std::cell::RefCell::new(vec![]) };
+        /// What the settings page unsets from config.toml (the fake config_unset records it here)
+        static UNSET: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(vec![]) };
+        /// Custom in-memory config.toml content fed to settings page tests
+        static CFG_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
 
     fn wrote() -> Vec<(String, String, String)> {
         WROTE.with(|w| w.borrow_mut().drain(..).collect())
     }
 
+    fn unset_log() -> Vec<(String, String)> {
+        UNSET.with(|u| u.borrow_mut().drain(..).collect())
+    }
+
+    fn set_cfg_text(text: &str) {
+        CFG_TEXT.with(|c| *c.borrow_mut() = text.to_string());
+    }
+
     fn settings_app() -> App {
-        fixture().with_settings(
-            || true,
-            Vec::new,
-            |sec, key, v| {
-                WROTE.with(|w| w.borrow_mut().push((sec.into(), key.into(), v.to_string())));
+        set_cfg_text("");
+        fixture()
+            .with_settings(
+                || true,
+                Vec::new,
+                |sec, key, v| {
+                    WROTE.with(|w| w.borrow_mut().push((sec.into(), key.into(), v.to_string())));
+                    Ok(())
+                },
+                || {
+                    let acct = |agent, name: &str, dir: &str| crate::accounts::Account { agent, name: name.into(), dir: dir.into() };
+                    vec![acct(Agent::Claude, "work", "~/.claude-work"), acct(Agent::Codex, "cx", "~/.codex-cx")]
+                },
+            )
+            .with_config_unset(|sec, key| {
+                UNSET.with(|u| u.borrow_mut().push((sec.into(), key.into())));
                 Ok(())
-            },
-            || {
-                let acct = |agent, name: &str, dir: &str| crate::accounts::Account { agent, name: name.into(), dir: dir.into() };
-                vec![acct(Agent::Claude, "work", "~/.claude-work"), acct(Agent::Codex, "cx", "~/.codex-cx")]
-            },
-        )
+            })
+            .with_config_text(|| CFG_TEXT.with(|c| c.borrow().clone()))
     }
 
     #[test]
     fn idle_settings_show_defaults_and_the_legacy_history_key() {
-        let mut s = settings_app().load_settings(SetPage::Main, 0);
-        let render = |s: &Settings| settings_lines(s, 88).into_iter().map(|l| l.to_string()).collect::<String>();
-        s.idle = Default::default();
-        let text = render(&s);
-        assert!(text.contains("stop_after = 3d") && text.contains("history_after = 5d") && text.contains("remove_after"));
-        s.idle.remove_after = Some("5d".into());
-        assert!(render(&s).contains("history_after = 5d"));
-        s.idle.history_after = Some("never".into());
-        assert!(render(&s).contains("history_after = never"));
+        i18n::with(Lang::Zh, || {
+            let mut app = settings_app();
+            ctrl(&mut app, 's');
+            app.settings.as_mut().unwrap().cat = Cat::Automation;
+            let text = reader_rows(&mut app, 120, 32).join("\n");
+            assert!(text.contains("stop_after") && text.contains("3d") && text.contains("history_after") && text.contains("5d"), "{text}");
+
+            set_cfg_text("[idle]\nremove_after = \"5d\"\n");
+            app.reload_settings();
+            let text = reader_rows(&mut app, 120, 32).join("\n");
+            assert!(text.contains("5d") && text.contains("remove_after"), "{text}");
+
+            set_cfg_text("[idle]\nhistory_after = \"never\"\n");
+            app.reload_settings();
+            let text = reader_rows(&mut app, 120, 32).join("\n");
+            assert!(text.contains("never"), "{text}");
+        });
     }
 
     #[test]
@@ -679,10 +529,9 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(wrote(), [("ime".to_string(), "auto".to_string(), "false".to_string())]);
             assert!(!app.settings.as_ref().unwrap().ime && app.ime_changed);
-            press(&mut app, KeyCode::Enter); // Highlight stays on the row just pressed: ⏎ switches back
+            press(&mut app, KeyCode::Enter);
             assert_eq!(wrote()[0].2, "true");
         } else {
-            // Auto English input is macOS-only: elsewhere the row isn't there, and pressing writes nothing
             assert!(wrote().is_empty() && !app.ime_changed);
         }
         ctrl(&mut app, 's');
@@ -698,15 +547,14 @@ mod tests {
             let mut app = settings_app();
             wrote();
             ctrl(&mut app, 's');
-            shows(&reader_rows(&mut app, 100, 30), &["u  语言", "zh  en"]);
+            shows(&reader_rows(&mut app, 120, 32), &["u", "语言", "zh  en"]);
             press(&mut app, KeyCode::Char('u'));
             assert_eq!(wrote(), [("ui".to_string(), "lang".to_string(), "\"en\"".to_string())]);
             assert_eq!(i18n::lang(), Lang::En);
-            // Settings page still open, already in English
-            shows(&reader_rows(&mut app, 100, 30), &["Settings", "u  language", "zh  en"]);
+            shows(&reader_rows(&mut app, 120, 32), &["Settings", "language", "zh  en"]);
             press(&mut app, KeyCode::Enter);
             assert_eq!((wrote()[0].2.as_str(), i18n::lang()), ("\"zh\"", Lang::Zh));
-            shows(&reader_rows(&mut app, 100, 30), &["设置", "u  语言"]);
+            shows(&reader_rows(&mut app, 120, 32), &["设置", "语言"]);
         });
     }
 
@@ -716,10 +564,14 @@ mod tests {
             let mut app = settings_app().with_setting(Box::new(SaysRow));
             app.bill_got = Some(Instant::now());
             ctrl(&mut app, 's');
-            shows(&reader_rows(&mut app, 100, 30), &["假功能", "关着"]);
+            app.settings.as_mut().unwrap().cat = Cat::ToolsChannels;
+            shows(&reader_rows(&mut app, 120, 32), &["假功能", "关着"]);
             press(&mut app, KeyCode::Char('u'));
             app.lang_changed();
-            shows(&reader_rows(&mut app, 100, 30), &["fake feature", "off", "language"]);
+            app.settings.as_mut().unwrap().cat = Cat::ToolsChannels;
+            shows(&reader_rows(&mut app, 120, 32), &["fake feature", "off"]);
+            app.settings.as_mut().unwrap().cat = Cat::Appearance;
+            shows(&reader_rows(&mut app, 120, 32), &["language"]);
             assert!(app.bill_got.is_none() && app.bill_data.is_none());
         });
     }
@@ -727,85 +579,77 @@ mod tests {
     #[test]
     fn an_empty_feature_value_hides_its_row_and_shortcut_without_shifting_other_keys() {
         let app = settings_app().with_setting(Box::new(FakeRow));
-        let mut s = app.load_settings(SetPage::Main, 0);
-        s.extra.insert(0, ExtraRow { key: 'c', name: "channels", value: vec![], mark: "" });
-        assert!(!s.rows().contains(&SetRow::Extra(0)));
-        assert!(s.rows().iter().any(|&r| s.key(r) == Some('d')));
-        assert!(!s.keys().iter().any(|k| k.key == "c"));
+        let mut s = app.load_settings(Focus::Cat, Cat::ToolsChannels, 0);
+        s.extra.insert(0, ExtraRow { index: 99, key: 'c', name: "channels", value: vec![], mark: "" });
+        assert!(!s.items_of(Cat::ToolsChannels).contains(&Item::Extra(99)));
+        assert!(s.items_of(Cat::ToolsChannels).iter().any(|&it| s.item_key(it) == Some('d')));
+        assert!(!s.sheet_keys().iter().any(|k| k.key == "c"));
     }
 
     #[test]
     fn a_feature_adds_a_settings_row_and_its_own_popup() {
         let mut app = settings_app().with_setting(Box::new(FakeRow));
         ctrl(&mut app, 's');
-        shows(&reader_rows(&mut app, 100, 30), &["d  假功能", "现在关着"]);
-        // Pressing its key: the settings page closes, its popup opens, and all keys go to it (j doesn't move the highlight)
+        app.settings.as_mut().unwrap().cat = Cat::ToolsChannels;
+        shows(&reader_rows(&mut app, 120, 32), &["假功能", "现在关着"]);
         press(&mut app, KeyCode::Char('d'));
         assert!(app.settings.is_none() && app.modal_open());
         shows(&reader_rows(&mut app, 100, 30), &["假页面 0"]);
         shows(&reader_rows(&mut app, 44, 30), &["假页面 0"]);
         press(&mut app, KeyCode::Char('f'));
         assert_eq!(app.msg.as_ref().unwrap().0, "说一句");
-        // On a phone the popup covers the bottom bar: the message goes inside the popup
         let rows = reader_rows(&mut app, 44, 30);
         let at = |want: &str| rows.iter().position(|r| r.contains(want)).unwrap_or_else(|| panic!("没有「{want}」:{rows:#?}"));
         assert!(at("说一句") > at("假页面 0") && rows[at("说一句")].starts_with('│'), "{rows:#?}");
-        // Open another layer; closing it goes back to the one before
         press(&mut app, KeyCode::Char('n'));
         shows(&reader_rows(&mut app, 100, 30), &["假页面 1"]);
-        // The top layer says it's typing: several keys at once are a paste, which the run loop doesn't drop
         assert!(app.typing());
         press(&mut app, KeyCode::Esc);
         assert!(!app.typing());
         shows(&reader_rows(&mut app, 100, 30), &["假页面 0"]);
-        // Background work goes to the run loop; another one before it's done is refused; when it's done the popup reloads
         press(&mut app, KeyCode::Char('j'));
         let job = app.take_job().unwrap();
         assert_eq!(job, Job::Stop { t: target("闲") });
-        // While it's being done, the popup says 「正在…」 (e.g. "stopping …")
         shows(&reader_rows(&mut app, 44, 30), &["│ 正在停止「闲」…"]);
         press(&mut app, KeyCode::Char('j'));
         assert!(app.job.is_none());
         assert_eq!(app.msg.as_ref().unwrap().0, "请稍候:正在停止「闲」…");
         app.job_done(&job, Outcome::Done("好了".into()), sessions());
         shows(&reader_rows(&mut app, 100, 30), &["假页面 10"]);
-        // What to copy goes to the run loop (it writes the clipboard, the bottom bar says what was copied); the popup stays open
         press(&mut app, KeyCode::Char('c'));
         assert_eq!(app.clip.take(), Some(Clip::Text("https://a.ts.net/".into())));
         assert!(!app.overlays.is_empty());
-        // Opening an editor: back in the popup afterwards, reloaded
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(app.external.take(), Some(External::Lazygit("/p".into())));
         app.external_done(None);
         assert!(app.settings.is_none());
         shows(&reader_rows(&mut app, 100, 30), &["假页面 20"]);
-        // Closed: back to the settings page, highlight still on its row
         press(&mut app, KeyCode::Esc);
         assert!(app.overlays.is_empty());
         let s = app.settings.as_ref().unwrap();
-        assert_eq!(s.rows()[s.sel], SetRow::Extra(0));
+        assert_eq!((s.cat, s.cur_item()), (Cat::ToolsChannels, Some(Item::Extra(0))));
+        // Esc from right pane returns to left pane; second Esc closes settings.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Cat);
         press(&mut app, KeyCode::Esc);
         assert!(!app.modal_open() && !app.quit);
     }
 
     #[test]
     fn shift_p_opens_the_plugins_page_from_the_list_not_from_settings() {
-        // Opens straight from the list (on a group too), closing goes back to the list, never via the settings page
         let mut app = fixture().with_plugins(|| Box::new(FakePage(0)));
         press(&mut app, KeyCode::Char('P'));
         assert!(app.modal_open() && app.settings.is_none());
         shows(&reader_rows(&mut app, 100, 30), &["假页面 0"]);
-        // Into a page from the menu (another layer), Esc back to the menu, another Esc to the list
         press(&mut app, KeyCode::Char('n'));
         shows(&reader_rows(&mut app, 100, 30), &["假页面 1"]);
         press(&mut app, KeyCode::Esc);
         shows(&reader_rows(&mut app, 100, 30), &["假页面 0"]);
         press(&mut app, KeyCode::Esc);
         assert!(!app.modal_open() && app.settings.is_none() && !app.quit);
-        // The settings page has no row for it
         let mut app = settings_app().with_plugins(|| Box::new(FakePage(0)));
         ctrl(&mut app, 's');
-        assert!(!reader_rows(&mut app, 100, 30).iter().any(|r| r.contains("tailnet")));
+        assert!(!reader_rows(&mut app, 120, 32).iter().any(|r| r.contains("tailnet")));
     }
 
     #[test]
@@ -816,7 +660,7 @@ mod tests {
         press(&mut app, KeyCode::Char('t'));
         assert!(app.theme_menu.is_some() && app.settings.is_none());
         press(&mut app, KeyCode::Esc);
-        assert!(app.theme_menu.is_none() && app.settings.as_ref().is_some_and(|s| s.sel == 0));
+        assert!(app.theme_menu.is_none() && app.settings.as_ref().is_some_and(|s| s.cur_item() == Some(Item::Theme)));
 
         press(&mut app, KeyCode::Char('p'));
         assert!(matches!(app.prompt.as_ref().map(|p| (&p.ask, p.text.as_str())), Some((Ask::GroupDir, "~/workspace"))));
@@ -828,21 +672,21 @@ mod tests {
         }
         press(&mut app, KeyCode::Enter);
         assert_eq!(wrote(), [("new_group".to_string(), "default_path".to_string(), "\"~/code\"".to_string())]);
-        assert!(app.prompt.is_none() && app.settings.as_ref().is_some_and(|s| s.rows()[s.sel] == SetRow::GroupDir));
+        assert!(app.prompt.is_none() && app.settings.as_ref().is_some_and(|s| s.cur_item() == Some(Item::GroupDir)));
         press(&mut app, KeyCode::Char('p'));
         press(&mut app, KeyCode::Esc);
         assert!(app.prompt.is_none() && app.settings.is_some() && app.msg.is_none());
 
         press(&mut app, KeyCode::Char('n'));
-        // n opens it at [ui], where menu / hide order and hide the tool menu; e at the top
         let Some(External::Config { path, template, section }) = app.external.take() else { panic!("{:?}", app.external) };
         assert!(path.ends_with("config.toml") && template.starts_with('#') && section == Some("ui"));
         assert!(app.settings.is_none());
         app.external_done(None);
-        assert!(app.settings.as_ref().is_some_and(|s| s.rows()[s.sel] == SetRow::Tools));
+        assert!(app.settings.as_ref().is_some_and(|s| s.cur_item() == Some(Item::UiMenuHide)));
+        // Returning focus to category list and pressing `e` opens at the top of config.toml.
+        press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('e'));
         assert!(matches!(app.external.take(), Some(External::Config { path, section: None, .. }) if path.ends_with("config.toml")));
-        // An editor not opened from the settings page doesn't bring the settings page back on return
         app.external_done(None);
         app.settings = None;
         app.external_done(None);
@@ -855,10 +699,10 @@ mod tests {
         let mut app = settings_app().with_scratch(String::new, ensure);
         wrote();
         ctrl(&mut app, 's');
-        shows(&reader_rows(&mut app, 100, 30), &["s  随手问目录"]);
+        app.settings.as_mut().unwrap().cat = Cat::Env;
+        shows(&reader_rows(&mut app, 120, 32), &["随手问目录"]);
         press(&mut app, KeyCode::Char('s'));
         assert!(matches!(app.prompt.as_ref().map(|p| (&p.ask, p.text.as_str())), Some((Ask::ScratchDir { desk: false }, ""))));
-        // A directory that can't get its group isn't written down
         typ(&mut app, "~/nope");
         press(&mut app, KeyCode::Enter);
         assert!(app.prompt.as_ref().is_some_and(|p| p.hint == "无法创建目录") && wrote().is_empty() && !app.refresh);
@@ -866,9 +710,7 @@ mod tests {
         typ(&mut app, "~/home");
         press(&mut app, KeyCode::Enter);
         assert_eq!(wrote(), [("scratch".to_string(), "dir".to_string(), "\"~/home\"".to_string())]);
-        // Back on its row, and the list is read again (the group is new)
-        assert!(app.prompt.is_none() && app.refresh && app.settings.as_ref().is_some_and(|s| s.rows()[s.sel] == SetRow::Scratch));
-        // Emptied: no scratch group any more, and no group is asked for
+        assert!(app.prompt.is_none() && app.refresh && app.settings.as_ref().is_some_and(|s| s.cur_item() == Some(Item::ScratchDir)));
         press(&mut app, KeyCode::Char('s'));
         ctrl(&mut app, 'u');
         press(&mut app, KeyCode::Enter);
@@ -880,16 +722,14 @@ mod tests {
     fn a_in_settings_opens_the_accounts_page_and_closing_it_comes_back() {
         let mut app = settings_app().with_accounts(|o| Box::new(FakePage(if o == crate::acctpage::Opening::Adding { 7 } else { 0 })));
         ctrl(&mut app, 's');
-        // The settings row only counts how many of each; accounts are managed in their own popup (acctpage.rs)
-        shows(&reader_rows(&mut app, 100, 30), &["a  账号", "Claude 1  Codex 1"]);
+        app.settings.as_mut().unwrap().cat = Cat::Catalogs;
+        shows(&reader_rows(&mut app, 120, 32), &["账号", "Claude 1  Codex 1"]);
         press(&mut app, KeyCode::Char('a'));
         assert!(app.settings.is_none() && app.modal_open());
         shows(&reader_rows(&mut app, 100, 30), &["假页面 0"]);
-        // Closed: back to the settings page, highlight still on the accounts row
         press(&mut app, KeyCode::Esc);
         assert!(app.overlays.is_empty());
-        assert_eq!(app.settings.as_ref().map(|s| (s.page, s.rows()[s.sel])), Some((SetPage::Main, SetRow::Accounts)));
-        // Without an accounts page hooked up (the unit test default): pressing does nothing
+        assert_eq!(app.settings.as_ref().map(|s| (s.cat, s.cur_item())), Some((Cat::Catalogs, Some(Item::AccountsMap))));
         let mut plain = settings_app();
         ctrl(&mut plain, 's');
         press(&mut plain, KeyCode::Char('a'));
@@ -900,17 +740,16 @@ mod tests {
     fn problems_are_listed_only_when_there_are_some() {
         let mut app = settings_app();
         ctrl(&mut app, 's');
-        assert!(!app.settings.as_ref().unwrap().rows().contains(&SetRow::Problems));
+        assert!(!app.settings.as_ref().unwrap().cats().contains(&Cat::Problems));
         app.settings = None;
         app.sync_failed = vec!["config.toml 有误".into()];
         ctrl(&mut app, 's');
-        press(&mut app, KeyCode::Char('k')); // Up from the top = the last row
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(app.settings.as_ref().unwrap().page, SetPage::Problems);
+        press(&mut app, KeyCode::Char('k')); // Up from top category wraps to Problems
+        assert_eq!(app.settings.as_ref().unwrap().cat, Cat::Problems);
         let rows = reader_rows(&mut app, 120, 36);
         assert!(rows.iter().any(|r| r.contains("config.toml 有误")), "{rows:#?}");
         press(&mut app, KeyCode::Char('e'));
-        assert!(matches!(app.external.take(), Some(External::Config { path, .. }) if path.ends_with("config.toml")));
+        assert!(matches!(app.external.take(), Some(External::Config { path, section: None, .. }) if path.ends_with("config.toml")));
     }
 
     #[test]
@@ -919,29 +758,298 @@ mod tests {
         ctrl(&mut app, 's');
         let rows = reader_rows(&mut app, 120, 36);
         let at = |t: &str| rows.iter().position(|r| r.contains(t)).unwrap_or_else(|| panic!("{t}: {rows:#?}"));
-        for t in [
-            "设置",
-            "t  主题         latte",
-            "u  语言         zh  en",
-            "Claude 1  Codex 1",
-            "p  新分组目录   ~/workspace",
-            "e  config.toml",
-        ] {
+        for t in ["设置", "外观与界面", "主题", "latte", "语言", "zh  en", DIVIDER] {
             at(t);
         }
-        // Auto English input is macOS-only
-        assert_eq!(rows.iter().any(|r| r.contains("i  自动切英文   开")), cfg!(target_os = "macos"), "{rows:#?}");
-        // Centered, the layer below dimmed (like Tab / S)
+        assert_eq!(rows.iter().any(|r| r.contains("自动切英文")), cfg!(target_os = "macos"), "{rows:#?}");
+        // Centered on wide desktop and dims the layer underneath.
         let top = at("设置") - 2;
-        // Counted by display width (there may be Chinese on the left)
         let col = |c: char| rows[top][..rows[top].find(c).unwrap()].width();
         let (l, r) = (col('╭'), col('╮'));
         assert!((l as i32 - (120 - 1 - r as i32)).abs() <= 1, "{l} {r}: {rows:#?}");
         let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
         t.draw(|f| draw(f, &mut app)).unwrap();
         assert!(t.backend().buffer().content().iter().any(|c| c.fg == theme::pal().fade));
-        let rows = reader_rows(&mut app, 46, 20);
+        // Narrow phone fills full width and stacks panes vertically with dashed separator.
+        let rows = reader_rows(&mut app, 46, 24);
         let head = rows.iter().position(|r| r.contains("设置")).unwrap();
         assert!(rows[head - 1].starts_with('╭') && rows[head - 1].ends_with('╮'), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains('┄')), "{rows:#?}");
+    }
+
+    #[test]
+    fn settings_page_categories_cover_all_fixed_sections_and_conditional_problems() {
+        let mut app = settings_app();
+        ctrl(&mut app, 's');
+        let s = app.settings.as_ref().unwrap();
+        assert_eq!(s.cats().len(), 8);
+        assert!(!s.cats().contains(&Cat::Problems));
+        app.settings = None;
+        app.sync_failed = vec!["bad syntax".into()];
+        ctrl(&mut app, 's');
+        let s = app.settings.as_ref().unwrap();
+        assert_eq!(s.cats().len(), 9);
+        assert_eq!(s.cats().last(), Some(&Cat::Problems));
+    }
+
+    #[test]
+    fn settings_page_navigation_switches_columns_and_stacks_on_narrow_screen() {
+        let mut app = settings_app();
+        ctrl(&mut app, 's');
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Cat);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Item);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Cat);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Item);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Cat);
+        // Narrow screen hides category list when focused on right pane items.
+        press(&mut app, KeyCode::Enter);
+        let narrow = reader_rows(&mut app, 50, 24);
+        assert!(!narrow.iter().any(|r| r.contains('┄')), "{narrow:#?}");
+        assert!(narrow.iter().any(|r| r.contains("主题")), "{narrow:#?}");
+    }
+
+    #[test]
+    fn settings_page_idle_edit_validates_and_unset_clears_legacy_remove_after() {
+        let mut app = settings_app();
+        set_cfg_text("[idle]\nstop_after = \"2h\"\nremove_after = \"7d\"\n");
+        wrote();
+        unset_log();
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::IdleStopAfter);
+        // Reject invalid duration while staying in inline edit mode.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing());
+        ctrl(&mut app, 'u');
+        typ(&mut app, "badunit");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing() && wrote().is_empty());
+        // Valid duration saves.
+        ctrl(&mut app, 'u');
+        typ(&mut app, "45m");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.typing());
+        assert_eq!(wrote(), [("idle".into(), "stop_after".into(), "\"45m\"".into())]);
+        // Moving to history_after and pressing `-` unsets both `history_after` and legacy `remove_after`.
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::IdleHistoryAfter);
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(unset_log(), [("idle".into(), "history_after".into()), ("idle".into(), "remove_after".into())]);
+    }
+
+    #[test]
+    fn settings_page_inbox_notify_toggles_five_events_and_unset_clears() {
+        let mut app = settings_app();
+        wrote();
+        unset_log();
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::InboxNotify(0)); // done
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(wrote(), [("inbox".into(), "notify".into(), "[\"done\"]".into())]);
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::InboxNotify(1)); // failed
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("inbox".into(), "notify".into(), "[\"done\", \"failed\"]".into())]);
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(unset_log(), [("inbox".into(), "notify".into())]);
+    }
+
+    #[test]
+    fn settings_page_router_validates_tool_kind_effort_idle_and_compact_at() {
+        let mut app = settings_app();
+        set_cfg_text("[tools.ccx]\nkind = \"claude\"\n[tools.mypi]\nkind = \"pi\"\n");
+        wrote();
+        ctrl(&mut app, 's');
+        // Unsupported built-in (`shell`) and unsupported custom kind (`mypi`) are rejected.
+        app.settings.as_mut().unwrap().select_item(Cat::Router, Item::RouterTool);
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'u');
+        typ(&mut app, "shell");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing() && wrote().is_empty());
+        ctrl(&mut app, 'u');
+        typ(&mut app, "mypi");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing() && wrote().is_empty());
+        // Supported custom claude tool with account passes.
+        ctrl(&mut app, 'u');
+        typ(&mut app, "ccx:work");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.typing());
+        assert_eq!(wrote(), [("router".into(), "tool".into(), "\"ccx:work\"".into())]);
+        // Effort cycles from default `high` to `xhigh`.
+        app.settings.as_mut().unwrap().select_item(Cat::Router, Item::RouterEffort);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("router".into(), "effort".into(), "\"xhigh\"".into())]);
+        // compact_at rejects >100 and writes integer for valid percent.
+        app.settings.as_mut().unwrap().select_item(Cat::Router, Item::RouterCompactAt);
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'u');
+        typ(&mut app, "150");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing() && wrote().is_empty());
+        ctrl(&mut app, 'u');
+        typ(&mut app, "75%");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("router".into(), "compact_at".into(), "75".into())]);
+    }
+
+    #[test]
+    fn settings_page_keys_empty_unbinds_dash_resets_and_marks_keys_dirty() {
+        let mut app = settings_app();
+        wrote();
+        unset_log();
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().select_item(Cat::Keys, Item::KeysRef);
+        // Invalid hotkey rejected.
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'u');
+        typ(&mut app, "C-q");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing() && wrote().is_empty() && !app.keys_dirty);
+        // Empty string explicitly writes `""` to unbind and marks `keys_dirty`.
+        ctrl(&mut app, 'u');
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.typing() && app.keys_dirty);
+        assert_eq!(wrote(), [("keys".into(), "ref".into(), "\"\"".into())]);
+        // `-` truly unsets the key to restore default `prefix b`.
+        app.keys_dirty = false;
+        press(&mut app, KeyCode::Char('-'));
+        assert!(app.keys_dirty);
+        assert_eq!(unset_log(), [("keys".into(), "ref".into())]);
+    }
+
+    #[test]
+    fn settings_page_login_and_context_options_and_multiline_extra_fail_closed() {
+        let mut app = settings_app();
+        set_cfg_text("[context]\nextra = \"\"\"\nline1\nline2\n\"\"\"\n");
+        wrote();
+        unset_log();
+        ctrl(&mut app, 's');
+        // login.remote cycles auto -> yes.
+        app.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::LoginRemote);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("login".into(), "remote".into(), "\"yes\"".into())]);
+        // context.tern: empty string writes `""` (suppresses presets), `-` unsets back to None.
+        app.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::ContextTern);
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'u');
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("context".into(), "tern".into(), "\"\"".into())]);
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(unset_log(), [("context".into(), "tern".into())]);
+        // context.presets splits comma-separated items into array.
+        app.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::ContextPresets);
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'u');
+        typ(&mut app, "mermaid, custom");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("context".into(), "presets".into(), "[\"mermaid\", \"custom\"]".into())]);
+        // Multiline context.extra refuses inline editing and guides user to `e` (which jumps to `[context]`).
+        app.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::ContextExtra);
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.typing() && wrote().is_empty());
+        assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains('e')));
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(app.external.take(), Some(External::Config { section: Some("context"), .. })));
+    }
+
+    #[test]
+    fn settings_page_backend_enum_cycles_with_restart_hint_and_unset() {
+        let mut app = settings_app();
+        wrote();
+        unset_log();
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().select_item(Cat::Env, Item::BackendKind);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("backend".into(), "kind".into(), "\"tmux\"".into())]);
+        assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains("^L") && m.contains("ACA_BACKEND")));
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(unset_log(), [("backend".into(), "kind".into())]);
+    }
+
+    #[test]
+    fn settings_page_tools_channels_integrates_mod_trust_hook_trust_and_program_status() {
+        let mut app = settings_app()
+            .with_setting(Box::new(crate::modrow::ModRow::real()))
+            .with_setting(Box::new(crate::trust::TrustRow::real()));
+        wrote();
+        unset_log();
+        ctrl(&mut app, 's');
+        let s = app.settings.as_ref().unwrap();
+        // No duplicate rows for `'m'` (ModRow) or `'f'` (TrustRow).
+        let tools_items = s.items_of(Cat::ToolsChannels);
+        assert_eq!(tools_items.iter().filter(|&&it| it == Item::ClaudeMod).count(), 1);
+        assert!(!tools_items.iter().any(|it| matches!(it, Item::Extra(_))));
+        // Codex hook_trust toggles `"bypass"` then unsets on second press.
+        app.settings.as_mut().unwrap().select_item(Cat::ToolsChannels, Item::CodexHookTrust);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(wrote(), [("tools.codex".into(), "hook_trust".into(), "\"bypass\"".into())]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(unset_log(), [("tools.codex".into(), "hook_trust".into())]);
+        // ClaudeMod `-` unsets `[tools.claude] mod`, TrustFolder `-` unsets `[trust] folder`.
+        app.settings.as_mut().unwrap().select_item(Cat::ToolsChannels, Item::ClaudeMod);
+        press(&mut app, KeyCode::Char('-'));
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::TrustFolder);
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(unset_log(), [("tools.claude".into(), "mod".into()), ("trust".into(), "folder".into())]);
+        // program_status hint matches residual 1 (claude, codex, omp; rex/tern native host relay).
+        app.settings.as_mut().unwrap().select_item(Cat::ToolsChannels, Item::ProgramStatus);
+        let rendered = reader_rows(&mut app, 120, 34).join("\n");
+        assert!(rendered.contains("omp") && rendered.contains("rex") && rendered.contains("tern"), "{rendered}");
+    }
+
+    #[test]
+    fn settings_page_catalogs_summaries_and_section_jumps() {
+        let mut app = settings_app().with_plugins(|| Box::new(FakePage(0)));
+        set_cfg_text("[tools.ccx]\nkind = \"claude\"\n[sandbox.box1]\nssh = \"box1\"\n[skills.s1]\npath = \"~/s1\"\n[mcps.m1]\ncommand = \"m1\"\n");
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().cat = Cat::Catalogs;
+        let rendered = reader_rows(&mut app, 120, 34).join("\n");
+        assert!(rendered.contains("skills 1") && rendered.contains("mcps 1"), "{rendered}");
+        // `e` on ToolsMap jumps to `[tools]`, on SandboxMap jumps to `[sandbox]`, on MountsMap jumps to `[mcps]`.
+        for (item, expected_sec) in [(Item::ToolsMap, "tools"), (Item::SandboxMap, "sandbox"), (Item::MountsMap, "mcps")] {
+            app.settings.as_mut().unwrap().select_item(Cat::Catalogs, item);
+            press(&mut app, KeyCode::Char('e'));
+            assert!(
+                matches!(app.external.take(), Some(External::Config { section: Some(sec), .. }) if sec == expected_sec),
+                "expected section {expected_sec}"
+            );
+            app.external_done(None);
+        }
+        // `P` from settings jumps to plugins page and returns to settings on Esc.
+        press(&mut app, KeyCode::Char('P'));
+        assert!(app.settings.is_none() && app.modal_open());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.settings.is_some());
+    }
+
+    #[test]
+    fn settings_page_inline_typing_blocks_close_and_reports_app_typing() {
+        let mut app = settings_app();
+        wrote();
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::ContextExtra);
+        assert!(!app.typing());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing());
+        // Comma, q, ?, e, - are typed into the inline input instead of closing or triggering shortcuts.
+        typ(&mut app, "a,q?e-");
+        assert!(app.settings.is_some() && app.sheet.is_none() && app.external.is_none() && app.typing());
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.typing());
+        assert_eq!(wrote(), [("context".into(), "extra".into(), "\"a,q?e-\"".into())]);
+    }
+
+    #[test]
+    fn settings_page_lang_choices_data_driven_and_i18n_switches_labels() {
+        assert_eq!(LANG_CHOICES, &["zh", "en"]);
+        i18n::with(Lang::En, || {
+            let mut app = settings_app();
+            ctrl(&mut app, 's');
+            let rows = reader_rows(&mut app, 120, 32);
+            shows(&rows, &["Settings", "Appearance & UI", "language"]);
+        });
     }
 }

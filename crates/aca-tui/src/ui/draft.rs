@@ -120,6 +120,7 @@ impl App {
             || self.prompt.is_some()
             || self.term_on.is_some()
             || self.overlays.last().is_some_and(|o| o.typing())
+            || self.settings.as_ref().is_some_and(|s| s.typing())
             || self.sheet.as_ref().is_some_and(|s| s.typing())
     }
 

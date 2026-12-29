@@ -54,6 +54,7 @@ mod rehome;
 pub use host::rex::keys as rexkeys;
 pub use host::tern::cli as ternui;
 mod setup;
+mod settingspage;
 mod sheet;
 mod spaces;
 mod state;

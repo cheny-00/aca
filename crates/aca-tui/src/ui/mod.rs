@@ -125,7 +125,7 @@ use reader::{Clip, Reader, draw_reader};
 use router::{RouterPane, pen_lines, router_pane};
 use run::{cant_fill, closes_popup, key_is, write_view};
 use screen::{draw, input_row, input_rule, modal, modal_beside, side_panel, side_width, title_rule};
-use settings::{Set, Settings, ThemeMenu, draw_settings, draw_themes};
+use settings::{Set, Settings, ThemeMenu, draw_themes};
 use term::NavigateResult;
 use tools::draw_tools;
 use trace::{TraceView, below_tag, draw_trace};
@@ -449,6 +449,10 @@ pub struct App {
     pub sync_failed: Vec<String>,
     /// The settings page changed the input method: the run loop decides afresh whether to manage it
     pub ime_changed: bool,
+    /// The settings page wrote or unset a `config.toml` entry: the run loop refreshes runtime diagnostics and bindings.
+    pub config_dirty: bool,
+    /// The settings page modified `[keys]`: the run loop refreshes `ref_keys` and rebinds tmux hotkeys.
+    pub keys_dirty: bool,
     /// Plugin capabilities / views / panes to run in the background (the list's `?`, ^R in the reading page): the run loop takes them, one
     /// thread each
     pub plugin_q: Vec<crate::caps::Req>,
@@ -678,6 +682,8 @@ pub struct App {
     ime_auto: fn() -> bool,
     config_bad: fn() -> Vec<String>,
     config_set: fn(&str, &str, toml::Value) -> Result<(), String>,
+    config_unset: fn(&str, &str) -> Result<(), String>,
+    config_text: fn() -> String,
     accounts_lister: fn() -> Vec<crate::accounts::Account>,
     /// Feature popups (see overlay.rs), keys go to the top one; `M`'s MCP is the first
     overlays: Vec<Box<dyn Overlay>>,
@@ -748,6 +754,8 @@ impl App {
             settings_back: None,
             sync_failed: vec![],
             ime_changed: false,
+            config_dirty: false,
+            keys_dirty: false,
             plugin_q: vec![],
             space_sel: HashMap::new(),
             fill: None,
@@ -862,6 +870,12 @@ impl App {
             ime_auto: || true,
             config_bad: Vec::new,
             config_set: |_, _, _| Err(t!("这里不写配置", "no config writing here").into()),
+            config_unset: |_, _| Err(t!("这里不写配置", "no config writing here").into()),
+            config_text: if cfg!(test) {
+                String::new
+            } else {
+                || aca_core::config::edit::read_strict(&crate::config::path()).unwrap_or_default()
+            },
             accounts_lister: Vec::new,
             overlays: vec![],
             sheet: None,
@@ -928,6 +942,18 @@ impl App {
         accounts: fn() -> Vec<crate::accounts::Account>,
     ) -> Self {
         (self.ime_auto, self.config_bad, self.config_set, self.accounts_lister) = (ime_auto, bad, set, accounts);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_config_unset(mut self, f: fn(&str, &str) -> Result<(), String>) -> Self {
+        self.config_unset = f;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_config_text(mut self, f: fn() -> String) -> Self {
+        self.config_text = f;
         self
     }
 

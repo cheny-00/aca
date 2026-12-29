@@ -1052,7 +1052,16 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         draw_themes(f, m);
     } else if let Some(st) = &app.settings {
         let note = app.msg.as_ref().filter(|(_, t)| t.elapsed() < app.msg_ttl).map(|(m, _)| m.as_str());
-        draw_settings(f, st, note);
+        modal_fill(f, 120, st.fill_rows(), theme::pal().accent, |w, h| {
+            let mut said: Vec<Line> = note
+                .map_or(vec![], |n| wrap_width(n, w).into_iter().take(2).map(|l| Line::styled(l, theme::warn())).collect());
+            if said.is_empty() {
+                said.push(Line::raw(""));
+            }
+            let mut lines = st.lines_in(w, h.saturating_sub(said.len()));
+            lines.extend(said);
+            lines
+        });
     } else if let Some(Confirm::Answer { t, question, shown, offer }) = &app.confirm {
         // Beside the preview, not over it: the preview is that pane's real screen (the command it wants to run)
         let list = (side == Some(Side::Right) || side == Some(Side::Below)).then_some(list_area);
