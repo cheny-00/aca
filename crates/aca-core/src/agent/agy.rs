@@ -4662,4 +4662,273 @@ mod tests {
         let no_border = lines(&format!("{top}\n{pe}\n  ● [15:04:05] npm run dev running\n{nf}"));
         assert_eq!(agy_composer_draft(&no_border), Some(true));
     }
+
+    #[test]
+    fn agy164_full_matrix_stays_sanitized_and_blocks_exposed_cards() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let top_p = "─".repeat(120);
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let ctx_p = format!("{} ctx 52% ──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let ph = "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m";
+        let h60 = "─".repeat(60);
+        let nf = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let ef = format!(
+            "? for shortcuts{}auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)",
+            " ".repeat(140)
+        );
+
+        let matrix: Vec<(&str, String, ComposerCheck)> = vec![
+            // Custom-agent variants across modes, optional segments, wrapping, history, and drafts.
+            (
+                "agent-plain-unpainted-hint",
+                format!(
+                    "{}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{} ctx 52% ──\n{ef}",
+                    "─".repeat(228),
+                    "─".repeat(217)
+                ),
+                ComposerCheck::Draft,
+            ),
+            (
+                "agent-ansi-hint",
+                format!("{}\n{ph}\n{} ctx 52% ──\n{ef}", "─".repeat(228), "─".repeat(217)),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-default-mode",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-plan-no-quota",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   plan · custom-agent (Gemini Neon · high)  /agents"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-accept-edits",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   accept-edits · review-bot (Gemini Neon · medium)  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-best-of-n-no-timer",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   best-of-n · review-bot (Gemini Neon · xhigh)  /agents · ▆ 69%"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-no-effort",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini Neon)  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-no-model",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-with-history-reply",
+                format!("{h60}\n> summarize findings\n\n  1. First item\n  2. Second item\n{top}\n{pe}\n{ctx}\n{ef}"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-init-no-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (initializing...) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-wrap-before-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)\n/agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-wrap-mid-no-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini\nNeon · xhigh) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-kw-approve-bot",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · approve-bot (Gemini Neon · xhigh) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-real-draft",
+                format!("{top}\n{pe} unsent\n{ctx}\n{ef}"),
+                ComposerCheck::Draft,
+            ),
+            ("ctrl-ansi-hint", format!("{top}\n{ph}\n{ctx}\n{nf}"), ComposerCheck::Ready),
+            ("ctrl-plain-empty", format!("{top_p}\n>\n{ctx_p}\n{nf}"), ComposerCheck::Ready),
+            // Footer variants, left prefixes, wrapped statuses, and active items.
+            (
+                "tasks-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh · 1 task(s) · /tasks · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "subagent-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh · 2 subagents · /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "credits-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh · AI: 0 (/credits to add more)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "vim-insert",
+                format!("{top}\n{pe}\n{ctx}\n-- INSERT -- ? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "memory-off",
+                format!("{top}\n{pe}\n{ctx}\nmemory off · ? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "needs-you",
+                format!("{top}\n{pe}\n{ctx}\n⚑ 1 needs you · ? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "gem31-wrap",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini 3.1 Pro\n(High) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "resets-only-wrap",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh\n· resets 4d"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "active-item-row",
+                format!("{top}\n{pe}\n{ctx}\n  ● [15:04:05] npm run dev running\n{nf}"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "custom-multiline-status-unknown",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   custom-widget alpha\ncustom-widget beta"),
+                ComposerCheck::Unknown,
+            ),
+            // Slash completion menus & interactive overlay panels.
+            (
+                "slash-menu-agents",
+                format!("{top}\n{pe} /ag\n{ctx}\n> /agents       Manage and switch agents\n  ↑/↓ Navigate · enter Select · tab Complete\n{nf}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "slash-menu-no-nav",
+                format!("{top}\n{pe} /ag\n{ctx}\n> /agents       Manage and switch agents\n{nf}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-agents",
+                "Agents\n> 1. default\n  2. custom-agent\n  ↑/↓ Navigate · enter Select · esc to close".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-model",
+                "Select a model\n> 1. Gemini Neon\n  2. Gemini Flash\n  ↑/↓ Navigate · enter to select · esc to close".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-config",
+                "Settings\n> 1. Theme\n  2. Mode\n  ↑/↓ Navigate · esc to close".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-quota-limit-reached",
+                "Quota limit reached\n> 1. Switch model\n  2. Wait for reset\n  ↑/↓ Navigate · enter Confirm · esc to dismiss".to_string(),
+                ComposerCheck::Modal,
+            ),
+            // Permission, ask-question, above-input cards, trust, auth, narrow history, and live busy.
+            (
+                "perm-allow-url",
+                "Allow access to this URL?\n> 1. Yes, allow access\n  2. No, deny access\n  ↑/↓ Navigate".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "ask-question",
+                "Question 1/2: Which target?\n  [ ] 1. main\n  [ ] 2. dev\n  space Toggle · enter Continue · esc Back".to_string(),
+                ComposerCheck::Unknown,
+            ),
+            (
+                "quota-card-menu",
+                format!(
+                    "│ Quota reached · 1 banked reset available (4d)\n│ 1. Use banked reset & retry  (uses 1 of 1)\n│ 2. Switch model (/model)\n│ 3. Dismiss\n│ ↑/↓ navigate\n{top}\n{pe}\n{ctx}\n{nf}"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "quota-card-confirm",
+                format!(
+                    "│ Confirm banked quota reset?\n│ [y] Yes, reset & retry\n│ [n] Cancel\n│ y/enter confirm · esc dismiss\n{top}\n{pe}\n{ctx}\n{nf}"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "quota-card-redeeming",
+                format!("│ Redeeming banked reset...\n{top}\n{pe}\n{ctx}\n{ef}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "quota-card-agent",
+                format!("│ Confirm banked quota reset?\n│ [y] Yes, reset & retry\n│ y/enter confirm · esc dismiss\n{top}\n{pe}\n{ctx}\n{ef}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "btw-card-above",
+                format!("│ /btw quick answer\n│ Press Enter/Esc to dismiss\n{top}\n{pe}\n{ctx}\n{nf}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "trust-folder",
+                "Accessing workspace: /workspace/app\nDo you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "auth-select-login",
+                "Welcome back! You are currently not signed in.\n\nSelect login method:\n> 1. Continue with Google\n  2. Continue with Google Cloud".to_string(),
+                ComposerCheck::Auth,
+            ),
+            (
+                "hist-narrow-18-list",
+                format!("{}\n> ask\n\n  1. One\n  2. Two\n{}\n{pe}\n────── ctx 52% ──\n? for shortcuts", "─".repeat(16), "─".repeat(18)),
+                ComposerCheck::Ready,
+            ),
+            (
+                "hist-narrow-18-nolist",
+                format!("{}\n> ask\n\n  Plain answer line\n{}\n{pe}\n────── ctx 52% ──\n? for shortcuts", "─".repeat(16), "─".repeat(18)),
+                ComposerCheck::Ready,
+            ),
+            (
+                "busy-above-esc",
+                format!("{h60}\n> run\n\n● Running command… (4s · esc to cancel)\n{top}\n{pe}\n{ctx}\n{nf}"),
+                ComposerCheck::Busy,
+            ),
+            (
+                "busy-edit-borderless",
+                "● Editing files… (2s)\n>\n? for shortcuts".to_string(),
+                ComposerCheck::Busy,
+            ),
+        ];
+
+        assert!(matrix.len() >= 45);
+        for (label, screen, expected) in &matrix {
+            let s = lines(screen);
+            assert_eq!(Agy.composer_check_ansi(&s), *expected, "matrix case `{label}`");
+            match expected {
+                ComposerCheck::Ready => assert_eq!(Agy.composer_draft(&s), Some(false), "matrix draft `{label}`"),
+                ComposerCheck::Draft => assert_eq!(Agy.composer_draft(&s), Some(true), "matrix draft `{label}`"),
+                _ => assert!(!Agy.composer_visible(&s), "matrix non-ready `{label}` must not be visible"),
+            }
+        }
+        assert!(Agy.composer_visible(&lines(&format!("{top_p}\n>\n{ctx_p}\n{nf}"))));
+        assert_eq!(
+            Agy.trust_keys(&lines("Accessing workspace: /workspace/app\nDo you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm")),
+            Some(vec![Key::Enter])
+        );
+        assert_eq!(
+            Agy.screen(&lines("Allow access to this URL?\n> 1. Yes, allow access\n  2. No, deny access\n  ↑/↓ Navigate")),
+            Seen::Unsure
+        );
+    }
 }
