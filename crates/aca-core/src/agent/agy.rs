@@ -503,24 +503,99 @@ impl Agent for Agy {
 
 const FOOTER_PREFIX: &str = "? for shortcuts";
 
+const SPINNERS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '○', '◐', '◓', '◑', '◒', '●'];
+
+fn is_spinner_busy_line(line: &str) -> bool {
+    // Longest-prefix first so multi-word activity labels match before shorter prefixes.
+    const VERBS: &[&str] = &[
+        "searching internal docs",
+        "listing directory",
+        "generating image",
+        "checking command",
+        "reading terminal",
+        "calling mcp tool",
+        "running command",
+        "code searching",
+        "authenticating",
+        "searching web",
+        "editing files",
+        "finding files",
+        "using browser",
+        "sending input",
+        "reading page",
+        "reading file",
+        "delegating",
+        "compacting",
+        "connecting",
+        "searching",
+        "thinking",
+        "running",
+        "working",
+        "loading",
+    ];
+    let Some(first) = line.chars().next() else {
+        return false;
+    };
+    if !SPINNERS.contains(&first) {
+        return false;
+    }
+    let rest = line[first.len_utf8()..].trim_start().to_ascii_lowercase();
+    for &verb in VERBS {
+        if let Some(after) = rest.strip_prefix(verb) {
+            if !after.is_empty() && !after.starts_with(|c: char| c.is_whitespace() || matches!(c, '…' | '.' | '(')) {
+                continue;
+            }
+            let tail = after.trim();
+            if tail.is_empty()
+                || tail.starts_with('…')
+                || tail.starts_with("...")
+                || (tail.starts_with('(') && tail.ends_with(')'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_compacting_context_phrase(lower: &str) -> bool {
+    if let Some(after) = lower.strip_prefix("compacting context")
+        && (after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || matches!(c, '…' | '.' | '(')))
+    {
+        let tail = after.trim();
+        return tail.is_empty()
+            || tail.starts_with('…')
+            || tail.starts_with("...")
+            || (tail.starts_with('(') && tail.ends_with(')'));
+    }
+    false
+}
+
+fn is_standalone_or_paren_busy_status(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let is_busy_seg = |seg: &str| matches!(seg, "esc to cancel" | "esc to interrupt") || is_compacting_context_phrase(seg);
+    if lower.split('·').map(str::trim).any(is_busy_seg) {
+        return true;
+    }
+    if let Some(no_close) = lower.strip_suffix(')')
+        && let Some((_, inner)) = no_close.rsplit_once('(')
+        && inner.split('·').map(str::trim).any(is_busy_seg)
+    {
+        return true;
+    }
+    let body = match trimmed.chars().next() {
+        Some(first) if SPINNERS.contains(&first) => trimmed[first.len_utf8()..].trim_start().to_ascii_lowercase(),
+        _ => lower,
+    };
+    is_compacting_context_phrase(&body)
+}
+
 fn is_busy_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if lower.contains("esc to cancel") || lower.contains("esc to interrupt") || lower.contains("compacting context") {
         return true;
     }
-    const SPINNERS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '○', '◐', '◓', '◑', '◒', '●'];
-    if let Some(first) = line.chars().next()
-        && SPINNERS.contains(&first)
-    {
-        let rest = line[first.len_utf8()..].trim_start().to_ascii_lowercase();
-        if ["running", "working", "thinking", "compacting", "authenticating", "connecting", "loading"]
-            .iter()
-            .any(|w| rest.starts_with(w))
-        {
-            return true;
-        }
-    }
-    false
+    is_spinner_busy_line(line)
 }
 
 fn is_auth_line(line: &str) -> bool {
@@ -530,7 +605,9 @@ fn is_auth_line(line: &str) -> bool {
         "authentication required",
         "select an authentication",
         "select authentication",
+        "select login method:",
         "choose login method",
+        "you are currently not signed in.",
         "sign in to ",
         "sign in with ",
         "log in to ",
@@ -549,13 +626,11 @@ fn is_numbered_menu_item(text: &str) -> bool {
         && text.as_bytes().get(digits + 1).is_none_or(u8::is_ascii_whitespace)
 }
 
-fn is_modal_line(line: &str) -> bool {
+fn is_dialog_control_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if [
-        "run this command?",
         "requesting permission for:",
         "do you trust the contents of this project?",
-        "allow creation of this file?",
         "↑/↓ navigate",
         "↑/↓ to navigate",
         "↑/↓ select",
@@ -588,36 +663,176 @@ fn is_modal_line(line: &str) -> bool {
     false
 }
 
+const TOOL_PERMISSION_TITLES: &[&str] = &[
+    "allow access to this file?",
+    "allow access to this url?",
+    "allow calling this tool?",
+    "grant requested permission?",
+    "do you want to proceed?",
+    "accept this file edit?",
+    "allow sandbox bypass for command execution?",
+    "run this command?",
+    "allow administrator elevation?",
+    "allow creation of this file?",
+];
+
+fn is_tool_permission_title(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    TOOL_PERMISSION_TITLES.iter().any(|p| lower.contains(p))
+}
+
+fn is_exact_tool_permission_title(trimmed: &str) -> bool {
+    let cleaned = trimmed.trim_start_matches('🔓').trim().to_ascii_lowercase();
+    TOOL_PERMISSION_TITLES.contains(&cleaned.as_str())
+}
+
+fn is_modal_line(line: &str) -> bool {
+    is_dialog_control_line(line) || is_tool_permission_title(line)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(word) {
+        let pos = start + rel;
+        let end = pos + wlen;
+        let left_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 fn is_forbidden_footer_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     is_busy_line(text)
         || is_auth_line(text)
         || is_modal_line(text)
-        || [
-            "ctrl+",
-            "shift+",
-            "alt+",
-            "esc to ",
-            "↑/↓",
-            "navigate",
-            "shortcuts:",
-            "enter to ",
-            "press enter",
-            "select ",
-            "confirm",
-            "approve",
-            "deny",
-            "cancel",
-            "dismiss",
-            "abort",
-            "dialog",
-        ]
-        .iter()
-        .any(|p| lower.contains(p))
+        || ["ctrl+", "shift+", "alt+", "esc to ", "↑/↓", "shortcuts:", "enter to ", "press enter", "select "]
+            .iter()
+            .any(|p| lower.contains(p))
+        || ["navigate", "confirm", "approve", "deny", "cancel", "dismiss", "abort", "dialog"]
+            .iter()
+            .any(|w| contains_ascii_word(&lower, w))
+}
+
+/// Strip only proven agy 1.6.4 right-hand status slash tokens (`/agents`, `/tasks`, and `(/credits to add more)`)
+/// at strict boundaries before checking for dialog/menu footer markers.
+fn strip_known_slash_status_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rem = &text[i..];
+        let prev_char = text[..i].chars().next_back();
+        let left_ok_space_or_dot = prev_char.is_none_or(|c| c.is_whitespace() || c == '·');
+        let left_ok_space = prev_char.is_none_or(char::is_whitespace);
+        let matched = if left_ok_space
+            && let Some(after) = rem.strip_prefix("(/credits to add more)")
+            && after.chars().next().is_none_or(|c| c.is_whitespace() || c == '·')
+        {
+            Some("(/credits to add more)".len())
+        } else if left_ok_space_or_dot
+            && let Some(after) = rem.strip_prefix("/agents")
+            && after.chars().next().is_none_or(|c| c.is_whitespace() || c == '·')
+        {
+            Some("/agents".len())
+        } else if left_ok_space_or_dot
+            && let Some(after) = rem.strip_prefix("/tasks")
+            && after.chars().next().is_none_or(|c| c.is_whitespace() || c == '·')
+        {
+            Some("/tasks".len())
+        } else {
+            None
+        };
+        if let Some(len) = matched {
+            i += len;
+        } else {
+            let c = rem.chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+fn has_hard_dialog_footer_marker(text: &str) -> bool {
+    text.starts_with('>') || text.contains(['[', ']', '↑', '↓', '❯', '›'])
 }
 
 fn has_dialog_footer_marker(text: &str) -> bool {
-    text.starts_with('>') || text.contains(['[', ']', '↑', '↓', '/', '❯', '›'])
+    if has_hard_dialog_footer_marker(text) {
+        return true;
+    }
+    let cleaned = strip_known_slash_status_tokens(text);
+    cleaned.contains('/')
+}
+
+/// Strip flush-left built-in agy footer prefixes (`-- INSERT/VISUAL/V-LINE --`, `memory off · `,
+/// and `⚑ <pos-int> needs? you[ · <key> agents]`) and match `? for shortcuts` at column 0.
+fn strip_footer_prefix<'a>(raw_line: &str, trimmed: &'a str) -> Option<&'a str> {
+    if raw_line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut s = trimmed;
+    for vim in ["-- INSERT --", "-- VISUAL --", "-- V-LINE --"] {
+        if let Some(after) = s.strip_prefix(vim)
+            && after.starts_with(char::is_whitespace)
+        {
+            s = after.trim_start();
+            if let Some(after_dot) = s.strip_prefix('·')
+                && after_dot.starts_with(char::is_whitespace)
+            {
+                s = after_dot.trim_start();
+            }
+            break;
+        }
+    }
+    if let Some(after) = s.strip_prefix("memory off")
+        && let Some(after_dot) = after.trim_start().strip_prefix('·')
+        && after_dot.starts_with(char::is_whitespace)
+    {
+        s = after_dot.trim_start();
+    }
+    if let Some(after_flag) = s.strip_prefix("⚑ ") {
+        let digits_len = after_flag.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 && digits_len <= 9 && after_flag[..digits_len].parse::<u32>().is_ok_and(|n| n >= 1) {
+            let after_num = &after_flag[digits_len..];
+            if let Some(mut rest) = after_num.strip_prefix(" needs you").or_else(|| after_num.strip_prefix(" need you")) {
+                if let Some(after_dot) = rest.trim_start().strip_prefix('·')
+                    && after_dot.starts_with(char::is_whitespace)
+                {
+                    let cand = after_dot.trim_start();
+                    if let Some((key, after_key)) = cand.split_once(" agents")
+                        && (1..=16).contains(&key.len())
+                        && key.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'[' | b']'))
+                        && (after_key.is_empty() || after_key.starts_with(char::is_whitespace) || after_key.starts_with('·'))
+                    {
+                        rest = after_key;
+                    }
+                }
+                if let Some(after_dot) = rest.trim_start().strip_prefix('·')
+                    && after_dot.starts_with(char::is_whitespace)
+                {
+                    s = after_dot.trim_start();
+                } else if rest.starts_with(char::is_whitespace) {
+                    s = rest.trim_start();
+                }
+            }
+        }
+    }
+    let rest = s.strip_prefix(FOOTER_PREFIX)?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest)
 }
 
 /// Validate compact quota reset duration tags rendered by agy (e.g. `5d`, `4d`, `5h`, `30m`, `1d 2h`, `2h 30m`).
@@ -726,12 +941,17 @@ fn is_known_model_segment(seg: &str) -> bool {
             | "gemini flash-lite"
             | "gemini flash lite"
             | "gemini ultra"
+            | "gemini 3.1 pro (high)"
+            | "gemini 3.1 pro (low)"
             | "orchestrator"
             | "claude sonnet"
             | "claude opus"
             | "claude haiku"
     ) {
         return true;
+    }
+    if !is_valid_status_segment_chars(seg) || seg.contains('%') || seg.chars().any(|c| matches!(c, '▁'..='█')) {
+        return false;
     }
     let suffix = if let Some(rest) = norm.strip_prefix("gemini") {
         if rest.starts_with([' ', '-']) || rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
@@ -758,40 +978,228 @@ fn is_known_model_segment(seg: &str) -> bool {
     !suffix.is_empty() && suffix.bytes().any(|b| b.is_ascii_digit())
 }
 
+fn is_orchestrator_default_pair(first: &str, second: &str) -> bool {
+    let a = first.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let b = second.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    a == "orchestrator" && b == "default (gemini pro)"
+}
+
+/// Split `status` on top-level `·` separators (ignoring `·` inside balanced parentheses).
+fn split_status_segments(status: &str) -> Option<Vec<&str>> {
+    let mut segs = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in status.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            '·' if depth == 0 => {
+                let seg = status[start..idx].trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                segs.push(seg);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let last = status[start..].trim();
+    if last.is_empty() {
+        return None;
+    }
+    segs.push(last);
+    Some(segs)
+}
+
+fn is_valid_agent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Validate the four agy 1.6.4 `--agent` status templates:
+/// `<agent_id> (initializing...)`, `<agent_id> (<known_model>[ · <known_effort>])[  /agents]`, or `<agent_id>  /agents`.
+fn is_agent_status_segment(seg: &str) -> bool {
+    let (core, has_agents_slash) = if let Some(prefix) = seg.strip_suffix("/agents")
+        && prefix.ends_with(char::is_whitespace)
+    {
+        (prefix.trim_end(), true)
+    } else {
+        (seg, false)
+    };
+    if let Some((id_part, rest)) = core.split_once(char::is_whitespace) {
+        if !is_valid_agent_id(id_part) {
+            return false;
+        }
+        let paren = rest.trim();
+        let Some(inner) = paren.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+            return false;
+        };
+        let inner = inner.trim();
+        if inner.eq_ignore_ascii_case("initializing...") || inner.eq_ignore_ascii_case("initializing…") {
+            return true;
+        }
+        let Some(parts) = split_status_segments(inner) else {
+            return false;
+        };
+        return match parts.as_slice() {
+            [m] => is_known_model_segment(m),
+            [m, e] => is_orchestrator_default_pair(m, e) || (is_known_model_segment(m) && is_known_effort_segment(e)),
+            [m1, m2, e] => is_orchestrator_default_pair(m1, m2) && is_known_effort_segment(e),
+            _ => false,
+        };
+    }
+    has_agents_slash && is_valid_agent_id(core)
+}
+
+fn is_tasks_segment(seg: &str) -> bool {
+    seg.strip_suffix(" task(s)")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_subagents_segment(seg: &str) -> bool {
+    seg == "1 subagent"
+        || seg
+            .strip_suffix(" subagents")
+            .is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_credits_segment(seg: &str) -> bool {
+    if let Some(rest) = seg.strip_prefix("AI: ")
+        && let Some(num) = rest.strip_suffix(" (/credits to add more)")
+    {
+        return !num.is_empty() && num.len() <= 9 && num.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(num) = seg.strip_prefix("AI Credits: ") {
+        return !num.is_empty() && num.len() <= 9 && num.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_resets_segment(seg: &str) -> bool {
+    seg.strip_prefix("resets ").is_some_and(is_quota_reset_tag)
+}
+
 /// Strict positional validation for borderless or wrapped right-hand agy status text after `? for shortcuts`:
-/// `[mode · ]<known model>[ · effort][ · quota%(reset)]`
+/// `[mode · ](<agent template> | <known model>[ · effort])[ · tasks/subagents/credits/quota/resets/remote]`
 fn is_valid_agy_status_text(status: &str) -> bool {
     let status = status.trim();
     if status.is_empty() || is_forbidden_footer_text(status) || has_dialog_footer_marker(status) {
         return false;
     }
-    let segs: Vec<&str> = status.split('·').map(str::trim).collect();
-    if !(2..=4).contains(&segs.len()) {
+    let Some(segs) = split_status_segments(status) else {
         return false;
-    }
+    };
     let mut rest: &[&str] = &segs;
-
-    let has_quota = rest.last().is_some_and(|s| is_quota_segment(s));
-    if has_quota {
-        rest = &rest[..rest.len() - 1];
-    }
-    if !rest.iter().all(|s| is_valid_status_segment_chars(s))
-        || rest.iter().any(|s| s.contains('%') || s.chars().any(|c| matches!(c, '▁'..='█')))
-    {
-        return false;
-    }
-
-    let has_effort = rest.last().is_some_and(|s| is_known_effort_segment(s));
-    if has_effort {
-        rest = &rest[..rest.len() - 1];
-    }
 
     let has_mode = rest.first().is_some_and(|s| is_known_mode_segment(s));
     if has_mode {
         rest = &rest[1..];
     }
+    if rest.is_empty() {
+        return false;
+    }
 
-    rest.len() == 1 && is_known_model_segment(rest[0]) && (has_quota || (has_mode && has_effort))
+    let has_agent;
+    if is_agent_status_segment(rest[0]) {
+        has_agent = true;
+        rest = &rest[1..];
+    } else if rest.len() >= 2 && is_orchestrator_default_pair(rest[0], rest[1]) {
+        has_agent = false;
+        rest = &rest[2..];
+    } else if is_known_model_segment(rest[0]) {
+        has_agent = false;
+        rest = &rest[1..];
+    } else {
+        return false;
+    }
+
+    let mut has_effort = false;
+    if !has_agent && rest.first().is_some_and(|s| is_known_effort_segment(s)) {
+        has_effort = true;
+        rest = &rest[1..];
+    }
+
+    let mut has_tasks = false;
+    let mut has_subagents = false;
+    let mut has_credits = false;
+    let mut has_quota = false;
+    let mut has_remote = false;
+    while !rest.is_empty() {
+        if !has_tasks && rest.len() >= 2 && is_tasks_segment(rest[0]) && rest[1] == "/tasks" {
+            has_tasks = true;
+            rest = &rest[2..];
+        } else if !has_subagents && is_subagents_segment(rest[0]) {
+            has_subagents = true;
+            rest = if rest.get(1) == Some(&"/agents") { &rest[2..] } else { &rest[1..] };
+        } else if !has_credits && is_credits_segment(rest[0]) {
+            has_credits = true;
+            rest = &rest[1..];
+        } else if !has_quota && (is_quota_segment(rest[0]) || is_resets_segment(rest[0])) {
+            has_quota = true;
+            rest = &rest[1..];
+        } else if !has_remote && rest[0] == "remote" {
+            has_remote = true;
+            rest = &rest[1..];
+        } else {
+            return false;
+        }
+    }
+
+    has_agent || has_quota || has_credits || has_tasks || has_subagents || has_remote || (has_mode && has_effort)
+}
+
+fn is_slash_menu_item_line(trimmed: &str) -> bool {
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '>' | '❯' | '›') {
+        return false;
+    }
+    let rest = trimmed[first.len_utf8()..].trim_start();
+    rest.strip_prefix('/').is_some_and(|cmd| cmd.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()))
+}
+
+fn is_active_item_overflow_row(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("↑ ").or_else(|| trimmed.strip_prefix("↓ ")) else {
+        return false;
+    };
+    let Some(num) = rest.strip_suffix(" more") else {
+        return false;
+    };
+    !num.is_empty() && num.len() <= 6 && num.bytes().all(|b| b.is_ascii_digit()) && num.parse::<u32>().is_ok_and(|n| n >= 1)
+}
+
+/// Strict whitelist for indented `ActiveItemsModel` rows rendered between the composer bottom border and footer:
+/// either an exact overflow row (`↑ <N> more` / `↓ <N> more`) or a bullet/spinner item row free of UI/busy cues.
+fn is_active_item_row(raw: &str, trimmed: &str) -> bool {
+    if !raw.starts_with(char::is_whitespace) || trimmed.is_empty() {
+        return false;
+    }
+    if is_active_item_overflow_row(trimmed) {
+        return true;
+    }
+    if trimmed.starts_with(['>', '/']) || is_modal_line(trimmed) || is_auth_line(trimmed) || is_busy_line(trimmed) {
+        return false;
+    }
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !(SPINNERS.contains(&first) || matches!(first, '•' | '◦' | '✓' | '✔' | '✗' | '✘')) {
+        return false;
+    }
+    let rest = &trimmed[first.len_utf8()..];
+    rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
 }
 
 /// Whether a trimmed screen line is agy's input-card bottom border:
@@ -875,7 +1283,7 @@ fn agy_composer_draft(lines: &[String]) -> Option<bool> {
     for (offset, line) in lines.iter().enumerate().skip(prompt_idx + 1) {
         let p = crate::screen::plain(line);
         let trimmed = p.trim();
-        if !p.starts_with(char::is_whitespace) && trimmed.starts_with(FOOTER_PREFIX) {
+        if strip_footer_prefix(&p, trimmed).is_some() {
             saw_footer = true;
             break;
         }
@@ -886,6 +1294,24 @@ fn agy_composer_draft(lines: &[String]) -> Option<bool> {
     let mut end = non_empty_between.len();
     if !saw_footer && end > 0 && is_valid_agy_status_text(non_empty_between[end - 1].2.trim()) {
         end -= 1;
+    }
+    if saw_footer {
+        let mut active_start = end;
+        while active_start > 0 {
+            let p = &non_empty_between[active_start - 1].2;
+            if is_active_item_row(p, p.trim()) {
+                active_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if active_start < end
+            && active_start > 0
+            && !non_empty_between[active_start - 1].2.starts_with(char::is_whitespace)
+            && is_card_bottom_border(non_empty_between[active_start - 1].2.trim())
+        {
+            end = active_start;
+        }
     }
     if end > 0 {
         let last_plain = &non_empty_between[end - 1].2;
@@ -944,9 +1370,20 @@ enum FooterStatus {
     Unknown,
 }
 
-fn is_bad_wrap_continuation_start(line: &str) -> bool {
+fn is_known_slash_wrap_start(line: &str) -> bool {
+    for token in ["/agents", "/tasks", "(/credits to add more)"] {
+        if let Some(after) = line.strip_prefix(token)
+            && (after.is_empty() || after.starts_with(char::is_whitespace) || after.starts_with('·'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hard_bad_wrap_continuation_start(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    if line.starts_with(['>', '•', '/', '[', '↑', '↓', '?', '❯', '›'])
+    if line.starts_with(['>', '•', '[', '↑', '↓', '?', '❯', '›'])
         || line.starts_with("- ")
         || line.starts_with("* ")
         || is_numbered_menu_item(line)
@@ -956,20 +1393,49 @@ fn is_bad_wrap_continuation_start(line: &str) -> bool {
     ["ctrl+", "shift+", "alt+", "esc", "tab", "enter"].iter().any(|p| lower.starts_with(p))
 }
 
-/// Locate flush-left (column 0) `? for shortcuts` at the bottom of the screen, allowing same-row status
-/// and up to 2 immediately adjacent wrapped status lines in narrow panes.
+fn is_bad_wrap_continuation_start(line: &str) -> bool {
+    if is_known_slash_wrap_start(line) {
+        return false;
+    }
+    is_hard_bad_wrap_continuation_start(line) || line.starts_with('/')
+}
+
+/// Build all per-junction join combinations (`""` vs `" "`) across `1..=2` wrapped continuation lines
+/// (at most `2^2 = 4` candidates) so mixed mid-word and word-boundary wraps validate uniformly.
+fn wrap_join_candidates(inline_status: &str, conts: &[&str]) -> Vec<String> {
+    let mut pieces: Vec<&str> = Vec::with_capacity(conts.len() + 1);
+    if !inline_status.is_empty() {
+        pieces.push(inline_status);
+    }
+    pieces.extend_from_slice(conts);
+    if pieces.is_empty() {
+        return vec![String::new()];
+    }
+    let junctions = pieces.len() - 1;
+    let mut out = Vec::with_capacity(1usize << junctions);
+    for mask in 0..(1usize << junctions) {
+        let mut s = pieces[0].to_string();
+        for (j, piece) in pieces[1..].iter().enumerate() {
+            if (mask & (1 << j)) != 0 {
+                s.push(' ');
+            }
+            s.push_str(piece);
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// Locate flush-left (column 0) `? for shortcuts` at the bottom of the screen, allowing built-in left prefixes,
+/// same-row status, and up to 2 immediately adjacent wrapped status lines in narrow panes.
 fn find_composer_footer(lines: &[String], non_empty: &[(usize, &str)]) -> Option<(usize, FooterStatus)> {
     let n = non_empty.len();
     for tail_len in 0..=2.min(n.saturating_sub(1)) {
         let footer_pos = n - 1 - tail_len;
         let (footer_raw_idx, footer_line) = non_empty[footer_pos];
-        if lines[footer_raw_idx].starts_with(char::is_whitespace) {
+        let Some(rest) = strip_footer_prefix(&lines[footer_raw_idx], footer_line) else {
             continue;
-        }
-        let Some(rest) = footer_line.strip_prefix(FOOTER_PREFIX) else { continue };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
+        };
         let inline_status = rest.trim();
         if tail_len == 0 {
             if inline_status.is_empty() {
@@ -985,42 +1451,40 @@ fn find_composer_footer(lines: &[String], non_empty: &[(usize, &str)]) -> Option
         }
         let mut prev_raw = footer_raw_idx;
         let mut adjacent = true;
-        let mut bad_cont = false;
-        let mut combined_no_space = inline_status.to_string();
-        let mut combined_spaced = inline_status.to_string();
+        let mut hard_bad_cont = false;
+        let mut conts: Vec<&str> = Vec::with_capacity(tail_len);
         for &(raw_idx, cont) in &non_empty[footer_pos + 1..] {
             if raw_idx != prev_raw + 1 {
                 adjacent = false;
                 break;
             }
             prev_raw = raw_idx;
-            if is_bad_wrap_continuation_start(cont) || is_forbidden_footer_text(cont) || has_dialog_footer_marker(cont) {
-                bad_cont = true;
+            if is_hard_bad_wrap_continuation_start(cont) || has_hard_dialog_footer_marker(cont) {
+                hard_bad_cont = true;
                 break;
             }
-            combined_no_space.push_str(cont);
-            if !combined_spaced.is_empty() {
-                combined_spaced.push(' ');
-            }
-            combined_spaced.push_str(cont);
+            conts.push(cont);
         }
         if !adjacent {
             continue;
         }
-        if bad_cont
-            || is_forbidden_footer_text(inline_status)
-            || has_dialog_footer_marker(inline_status)
-            || is_forbidden_footer_text(&combined_no_space)
-            || is_forbidden_footer_text(&combined_spaced)
-        {
+        if hard_bad_cont || has_hard_dialog_footer_marker(inline_status) {
             return Some((footer_pos, FooterStatus::Modal));
         }
-        let first_cont = non_empty[footer_pos + 1].1;
-        if inline_status.ends_with(')') || (inline_status.ends_with('%') && !first_cont.starts_with('(')) {
-            return Some((footer_pos, FooterStatus::Unknown));
-        }
-        if is_valid_agy_status_text(&combined_no_space) || is_valid_agy_status_text(&combined_spaced) {
+        let first_cont = conts[0];
+        let last_seg = inline_status.rsplit('·').next().map(str::trim).unwrap_or("");
+        let quota_wrap_blocked = (is_quota_segment(last_seg) && last_seg.ends_with(')'))
+            || (inline_status.ends_with('%') && !first_cont.starts_with('('));
+        let candidates = wrap_join_candidates(inline_status, &conts);
+        if !quota_wrap_blocked && candidates.iter().any(|c| is_valid_agy_status_text(c)) {
             return Some((footer_pos, FooterStatus::Valid));
+        }
+        if has_dialog_footer_marker(inline_status)
+            || is_forbidden_footer_text(inline_status)
+            || conts.iter().any(|&c| is_bad_wrap_continuation_start(c) || has_dialog_footer_marker(c) || is_forbidden_footer_text(c))
+            || candidates.iter().any(|c| is_forbidden_footer_text(c) || has_dialog_footer_marker(c))
+        {
+            return Some((footer_pos, FooterStatus::Modal));
         }
         return Some((footer_pos, FooterStatus::Unknown));
     }
@@ -1146,28 +1610,42 @@ fn is_history_prompt_start(raw_line: &str) -> bool {
         && !is_numbered_menu_item(rest_trimmed)
 }
 
+/// Narrow-pane (10..=21 cols) history rule rendered above a historical prompt (`clamp(width - 2, 0, 60)`).
+fn is_narrow_above_history_rule(raw_line: &str, trimmed: &str, top_width: usize) -> bool {
+    if top_width > 21 || raw_line.starts_with(char::is_whitespace) || !trimmed.chars().all(|c| matches!(c, '─' | '━')) {
+        return false;
+    }
+    let sep_width = trimmed.chars().count();
+    sep_width >= 8 && sep_width + 2 == top_width
+}
+
 /// Whether `lines[raw_k]` is a flush-left single/heavy horizontal rule that agy draws next to a historical
 /// user prompt: directly below it (1.6.1) or directly above it (1.6.4), rather than a dialog edge.
-fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str) -> bool {
-    is_card_top_border(&lines[raw_k], trimmed_k)
-        && (is_rule_below_history_prompt(lines, raw_k) || is_rule_above_history_prompt(lines, raw_k))
+fn is_history_prompt_divider(lines: &[String], raw_k: usize, trimmed_k: &str, top_width: usize) -> bool {
+    if is_card_top_border(&lines[raw_k], trimmed_k) {
+        is_rule_below_history_prompt(lines, raw_k, top_width) || is_rule_above_history_prompt(lines, raw_k)
+    } else if is_narrow_above_history_rule(&lines[raw_k], trimmed_k, top_width) {
+        is_rule_above_history_prompt(lines, raw_k)
+    } else {
+        false
+    }
 }
 
 /// agy 1.6.4 layout: the row right below the rule starts a historical prompt. The rule may be the first captured
-/// row, and the prompt may have any length. A menu hint in the rows attached to the prompt means it is really the
-/// selected option of a dialog.
+/// row, and the prompt may have any length. A dialog control hint in the rows attached to the prompt means it is
+/// really the selected option of a dialog.
 fn is_rule_above_history_prompt(lines: &[String], raw_k: usize) -> bool {
     lines.get(raw_k + 1).is_some_and(|l| is_history_prompt_start(l))
         && !lines[raw_k + 2..]
             .iter()
             .take_while(|l| !l.trim().is_empty() && !is_horizontal_border_line(l, l.trim()))
-            .any(|l| is_modal_line(l.trim()))
+            .any(|l| is_dialog_control_line(l.trim()))
 }
 
 /// agy 1.6.1 layout: the rule closes a historical prompt (single-line or wrapped multi-line, with no intervening
 /// blank line, divider, history boundary, or UI/menu line). A prompt that already has its own 1.6.4 rule above
 /// has none below, so the rule under it is a dialog edge.
-fn is_rule_below_history_prompt(lines: &[String], raw_k: usize) -> bool {
+fn is_rule_below_history_prompt(lines: &[String], raw_k: usize, top_width: usize) -> bool {
     const MAX_HISTORY_PROMPT_LINES: usize = 16;
     let start = raw_k.saturating_sub(MAX_HISTORY_PROMPT_LINES);
     for idx in (start..raw_k).rev() {
@@ -1177,8 +1655,10 @@ fn is_rule_below_history_prompt(lines: &[String], raw_k: usize) -> bool {
             return false;
         }
         if is_history_prompt_start(raw) {
-            let has_own_rule_above =
-                idx > 0 && is_card_top_border(&lines[idx - 1], lines[idx - 1].trim()) && !is_rule_below_history_prompt(lines, idx - 1);
+            let has_own_rule_above = idx > 0
+                && (is_card_top_border(&lines[idx - 1], lines[idx - 1].trim())
+                    || is_narrow_above_history_rule(&lines[idx - 1], lines[idx - 1].trim(), top_width))
+                && !is_rule_below_history_prompt(lines, idx - 1, top_width);
             return !has_own_rule_above;
         }
         if raw.starts_with('>')
@@ -1205,9 +1685,10 @@ fn check_sandwich_above_top_border(lines: &[String], non_empty: &[(usize, &str)]
     if top_pos == 0 {
         return None;
     }
+    let top_width = non_empty[top_pos].1.chars().count();
     for k in (0..top_pos).rev() {
         let (raw_k, line_k) = non_empty[k];
-        if !is_horizontal_border_line(&lines[raw_k], line_k) || is_history_prompt_divider(lines, raw_k, line_k) {
+        if !is_horizontal_border_line(&lines[raw_k], line_k) || is_history_prompt_divider(lines, raw_k, line_k, top_width) {
             continue;
         }
         let sandwich = &non_empty[k + 1..top_pos];
@@ -1224,44 +1705,322 @@ fn check_sandwich_above_top_border(lines: &[String], non_empty: &[(usize, &str)]
     None
 }
 
+fn is_col0_vbar(raw: &str) -> bool {
+    !raw.starts_with(char::is_whitespace) && raw.starts_with(['│', '┃'])
+}
+
+fn is_tree_vbar_branch(raw: &str) -> bool {
+    raw.trim_start_matches(['│', '┃', ' ']).starts_with(['├', '└'])
+}
+
+fn is_tree_vbar_row(raw: &str) -> bool {
+    let rest = raw.trim_start_matches(['│', '┃', ' ']);
+    rest.is_empty() || rest.starts_with(['├', '└'])
+}
+
+/// Detect column-0 left-border cards rendered directly above the composer top border (at most 1 blank row gap),
+/// peeling only leading tree rows directly connected to a col-0 `├` row with zero blank rows and failing closed
+/// to `Modal` on any trailing non-tree card rows.
+fn check_above_input_card(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> Option<ComposerCheck> {
+    if top_pos == 0 {
+        return None;
+    }
+    let top_raw = non_empty[top_pos].0;
+    let end_raw = non_empty[top_pos - 1].0;
+    if top_raw > end_raw + 2 || !is_col0_vbar(&lines[end_raw]) {
+        return None;
+    }
+    let mut start_pos = top_pos - 1;
+    while start_pos > 0 {
+        let prev_raw = non_empty[start_pos - 1].0;
+        let cur_raw = non_empty[start_pos].0;
+        if cur_raw != prev_raw + 1 || !is_col0_vbar(&lines[prev_raw]) {
+            break;
+        }
+        start_pos -= 1;
+    }
+    let mut card_start = start_pos;
+    let connected_to_tree_above = start_pos > 0
+        && non_empty[start_pos].0 == non_empty[start_pos - 1].0 + 1
+        && {
+            let prev = &lines[non_empty[start_pos - 1].0];
+            !prev.starts_with(char::is_whitespace) && prev.starts_with('├')
+        };
+    if connected_to_tree_above {
+        let mut scan = start_pos;
+        let mut last_branch_end = start_pos;
+        while scan < top_pos && is_tree_vbar_row(&lines[non_empty[scan].0]) {
+            if is_tree_vbar_branch(&lines[non_empty[scan].0]) {
+                last_branch_end = scan + 1;
+            }
+            scan += 1;
+        }
+        card_start = last_branch_end;
+    }
+    let card_block = &non_empty[card_start..top_pos];
+    if card_block.is_empty() {
+        return None;
+    }
+    let stripped: Vec<(usize, &str)> = card_block
+        .iter()
+        .map(|&(raw_i, _)| {
+            let s = lines[raw_i]
+                .strip_prefix('│')
+                .or_else(|| lines[raw_i].strip_prefix('┃'))
+                .unwrap_or(&lines[raw_i])
+                .trim();
+            (raw_i, s)
+        })
+        .collect();
+    Some(classify_ui_lines(&stripped).unwrap_or(ComposerCheck::Modal))
+}
+
+fn is_attached_to_history_prompt(lines: &[String], raw_idx: usize) -> bool {
+    if !lines[raw_idx].starts_with(char::is_whitespace) {
+        return false;
+    }
+    let start = raw_idx.saturating_sub(16);
+    for idx in (start..raw_idx).rev() {
+        let raw = &lines[idx];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_horizontal_border_line(raw, trimmed) || is_non_strict_horizontal_divider(trimmed) {
+            return false;
+        }
+        if is_history_prompt_start(raw) {
+            return true;
+        }
+        if !raw.starts_with(char::is_whitespace) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_exact_auth_prompt_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "select login method:"
+            | "you are currently not signed in."
+            | "welcome back! you are currently not signed in."
+            | "waiting for authentication"
+            | "waiting for authentication..."
+            | "waiting for authentication…"
+            | "authentication required"
+            | "authentication required."
+            | "authentication required:"
+            | "select an authentication method"
+            | "select an authentication method:"
+            | "select authentication method"
+            | "select authentication method:"
+            | "choose login method"
+            | "choose login method:"
+            | "enter your api key"
+            | "enter your api key:"
+            | "press enter to sign in"
+            | "press enter to sign in."
+    )
+}
+
+/// Block a standalone auth prompt or tool-permission title directly above the composer top border (at most 1 blank
+/// row gap) — or either title paired with dialog control/option rows just above the top border (up to 10 non-empty
+/// lines) — in both main and framed-fallback paths, without blocking inline history prose or wrapped prompts.
+fn check_permission_or_auth_above_top_border(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> Option<ComposerCheck> {
+    if top_pos == 0 {
+        return None;
+    }
+    let top_raw = non_empty[top_pos].0;
+    let (prev_raw, prev_trimmed) = non_empty[top_pos - 1];
+    if top_raw <= prev_raw + 2 && !is_attached_to_history_prompt(lines, prev_raw) {
+        if is_exact_auth_prompt_line(prev_trimmed) {
+            return Some(ComposerCheck::Auth);
+        }
+        if is_exact_tool_permission_title(prev_trimmed) {
+            return Some(ComposerCheck::Modal);
+        }
+    }
+    let mut saw_dialog_control = false;
+    for &(raw_i, trimmed) in non_empty[..top_pos].iter().rev().take(10) {
+        if is_horizontal_border_line(&lines[raw_i], trimmed)
+            || is_non_strict_horizontal_divider(trimmed)
+            || is_history_prompt_start(&lines[raw_i])
+        {
+            break;
+        }
+        if saw_dialog_control && !is_attached_to_history_prompt(lines, raw_i) {
+            if is_exact_auth_prompt_line(trimmed) {
+                return Some(ComposerCheck::Auth);
+            }
+            if is_exact_tool_permission_title(trimmed) {
+                return Some(ComposerCheck::Modal);
+            }
+        }
+        if is_dialog_control_line(trimmed) {
+            saw_dialog_control = true;
+        }
+    }
+    None
+}
+
+/// Detect live borderless activity/busy status lines directly above the composer top border (scanning at most 4
+/// non-empty lines and stopping at any horizontal rule or historical prompt).
+fn is_live_busy_above_top_border(lines: &[String], non_empty: &[(usize, &str)], top_pos: usize) -> bool {
+    for &(raw_i, trimmed) in non_empty[..top_pos].iter().rev().take(4) {
+        if is_horizontal_border_line(&lines[raw_i], trimmed)
+            || is_non_strict_horizontal_divider(trimmed)
+            || is_history_prompt_start(&lines[raw_i])
+        {
+            break;
+        }
+        if is_spinner_busy_line(trimmed) || is_standalone_or_paren_busy_status(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that a plain horizontal rule at `bpos` closes a framed composer box above it
+/// (`<top border>` immediately above `>` prompt, matching bottom border width, with no intervening borders).
+fn has_framed_composer_above(lines: &[String], non_empty: &[(usize, &str)], bpos: usize) -> bool {
+    if bpos < 2 {
+        return false;
+    }
+    let bottom_width = non_empty[bpos].1.chars().count();
+    for p in (0..bpos).rev() {
+        let (raw_p, line_p) = non_empty[p];
+        if !lines[raw_p].starts_with(char::is_whitespace) && line_p.starts_with('>') {
+            return p > 0
+                && non_empty[p].0 == non_empty[p - 1].0 + 1
+                && is_framed_top_border(&lines[non_empty[p - 1].0], non_empty[p - 1].1)
+                && non_empty[p - 1].1.chars().count() == bottom_width;
+        }
+        if is_horizontal_border_line(&lines[raw_p], line_p) || is_non_strict_horizontal_divider(line_p) {
+            return false;
+        }
+    }
+    false
+}
+
+enum BottomBorderScan {
+    Direct(usize),
+    AfterActiveItems(usize),
+    Overlay(ComposerCheck),
+    None,
+}
+
+/// Locate the card bottom border above `footer_pos`, inspecting any intervening rows (`between`) without
+/// arbitrary line-count caps: UI cues return their exact class, slash-menu items return `Modal`, and
+/// strictly whitelisted `ActiveItemsModel` rows are skipped to reach the bottom border.
+fn scan_bottom_border_before_footer(lines: &[String], non_empty: &[(usize, &str)], footer_pos: usize) -> BottomBorderScan {
+    if footer_pos == 0 {
+        return BottomBorderScan::None;
+    }
+    let footer_raw = non_empty[footer_pos].0;
+    let (direct_raw, direct_line) = non_empty[footer_pos - 1];
+    if footer_pos >= 2
+        && footer_raw.saturating_sub(direct_raw) <= 2
+        && !lines[direct_raw].starts_with(char::is_whitespace)
+        && is_card_bottom_border(direct_line)
+    {
+        return BottomBorderScan::Direct(footer_pos - 1);
+    }
+    if footer_pos < 2 || (!lines[direct_raw].starts_with(char::is_whitespace) && direct_line == ">") {
+        return BottomBorderScan::None;
+    }
+    let mut found_bottom = None;
+    for cand_pos in (0..footer_pos - 1).rev() {
+        let (raw_i, line_i) = non_empty[cand_pos];
+        if !lines[raw_i].starts_with(char::is_whitespace) && line_i == ">" {
+            break;
+        }
+        if !lines[raw_i].starts_with(char::is_whitespace) && is_card_bottom_border(line_i) {
+            found_bottom = Some(cand_pos);
+            break;
+        }
+    }
+    let Some(bpos) = found_bottom else {
+        return BottomBorderScan::None;
+    };
+    let between = &non_empty[bpos + 1..footer_pos];
+    let (braw, bline) = non_empty[bpos];
+    if !(bline.contains("ctx ") || has_framed_composer_above(lines, non_empty, bpos)) {
+        return BottomBorderScan::None;
+    }
+    if let Some(ui) = classify_ui_lines(between) {
+        return BottomBorderScan::Overlay(ui);
+    }
+    if between.iter().any(|(_, l)| is_slash_menu_item_line(l)) {
+        return BottomBorderScan::Overlay(ComposerCheck::Modal);
+    }
+    if bpos > 0
+        && footer_raw.saturating_sub(non_empty[footer_pos - 1].0) <= 2
+        && non_empty[bpos + 1].0.saturating_sub(braw) <= 2
+        && between.iter().all(|&(r, l)| is_active_item_row(&lines[r], l))
+    {
+        return BottomBorderScan::AfterActiveItems(bpos);
+    }
+    BottomBorderScan::None
+}
+
+/// Framed fallback must only accept simple short/unlisted model footers (such as `auto · Gemini` or
+/// `auto · Mystery Model · xhigh · ▂ 15%(1d)`), never rescuing malformed slash-token or parenthesized
+/// status text that failed strict validation.
+fn is_safe_framed_fallback_status(status: &str) -> bool {
+    if status.contains('/') {
+        return false;
+    }
+    status.split('·').map(str::trim).all(|seg| !seg.contains(['(', ')']) || is_quota_segment(seg))
+}
+
 /// Bordered composer classification for framed screens whose right-hand footer uses a short or newer
 /// model name outside the borderless status whitelist (e.g. `auto · Gemini`, `plan · Gemini`, or a new model),
-/// while still enforcing flush-left footer, zero blank lines inside the frame, sandwich dialog blocking,
-/// busy/command-prompt guards above the top border, and styled-only mode placeholders.
+/// or compact 8..19-col frames whose footer was already validated by `find_composer_footer`, while enforcing
+/// flush-left footer, zero blank lines inside the frame, sandwich/above-card/permission/auth/busy guards,
+/// styled-only 1..=3 line mode placeholders, and full framed multi-line draft detection.
 fn check_framed_composer_fallback(
     lines: &[String],
     ansi_lines: Option<&[String]>,
     non_empty: &[(usize, &str)],
+    footer_pos: usize,
+    footer_valid: bool,
 ) -> Option<ComposerCheck> {
-    let n = non_empty.len();
-    if n < 4 {
+    if footer_pos < 3 {
         return None;
     }
-    let (footer_raw, footer_trimmed) = non_empty[n - 1];
-    if lines[footer_raw].starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = footer_trimmed.strip_prefix(FOOTER_PREFIX)?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let status = rest.trim();
-    if is_forbidden_footer_text(status) || has_dialog_footer_marker(status) {
-        return None;
+    let (footer_raw, footer_trimmed) = non_empty[footer_pos];
+    if !footer_valid {
+        if footer_pos + 1 != non_empty.len() {
+            return None;
+        }
+        let rest = strip_footer_prefix(&lines[footer_raw], footer_trimmed)?;
+        let status = rest.trim();
+        if is_forbidden_footer_text(status) || has_dialog_footer_marker(status) || !is_safe_framed_fallback_status(status) {
+            return None;
+        }
     }
 
-    let (bottom_raw, bottom_trimmed) = non_empty[n - 2];
-    if footer_raw != bottom_raw + 1 || lines[bottom_raw].starts_with(char::is_whitespace) || !is_card_bottom_border(bottom_trimmed) {
+    let bottom_pos = match scan_bottom_border_before_footer(lines, non_empty, footer_pos) {
+        BottomBorderScan::Direct(bpos) => {
+            if footer_raw != non_empty[bpos].0 + 1 {
+                return None;
+            }
+            bpos
+        }
+        BottomBorderScan::AfterActiveItems(bpos) => bpos,
+        BottomBorderScan::Overlay(ui) => return Some(ui),
+        BottomBorderScan::None => return None,
+    };
+    if bottom_pos < 2 {
         return None;
     }
-
-    let prompt_end_pos = n - 3;
+    let bottom_raw = non_empty[bottom_pos].0;
+    let prompt_end_pos = bottom_pos - 1;
     let prompt_end_raw = non_empty[prompt_end_pos].0;
     if bottom_raw != prompt_end_raw + 1 {
         return None;
     }
 
-    // Find the contiguous 1..=3 line prompt block directly enclosed by a flush-left top border.
+    // Find the contiguous 1..=3 line prompt block directly enclosed by a flush-left top border (the only path that can return Ready).
     for back in 0..=2.min(prompt_end_pos.saturating_sub(1)) {
         let prompt_start_pos = prompt_end_pos - back;
         let top_pos = prompt_start_pos - 1;
@@ -1286,11 +2045,13 @@ fn check_framed_composer_fallback(
         if let Some(ui) = check_sandwich_above_top_border(lines, non_empty, top_pos) {
             return Some(ui);
         }
-        let above_busy = non_empty[..top_pos].iter().rev().take(8).any(|(_, l)| {
-            let lower = l.to_ascii_lowercase();
-            lower.contains("esc to cancel") || lower.contains("esc to interrupt") || l.contains("Run this command?")
-        });
-        if above_busy {
+        if let Some(ui) = check_above_input_card(lines, non_empty, top_pos) {
+            return Some(ui);
+        }
+        if let Some(ui) = check_permission_or_auth_above_top_border(lines, non_empty, top_pos) {
+            return Some(ui);
+        }
+        if is_live_busy_above_top_border(lines, non_empty, top_pos) {
             return Some(ComposerCheck::Busy);
         }
         if back == 0 && prompt_start_trimmed == ">" {
@@ -1314,6 +2075,25 @@ fn check_framed_composer_fallback(
         }
         return Some(ComposerCheck::Draft);
     }
+
+    // Longer (4+ line) or multi-paragraph framed drafts enclosed by a flush-left top border: never returns Ready.
+    for prompt_start_pos in (1..=prompt_end_pos).rev() {
+        let (raw_p, line_p) = non_empty[prompt_start_pos];
+        if !lines[raw_p].starts_with(char::is_whitespace) && line_p.starts_with('>') {
+            let top_pos = prompt_start_pos - 1;
+            let (top_raw, top_trimmed) = non_empty[top_pos];
+            if raw_p == top_raw + 1 && is_framed_top_border(&lines[top_raw], top_trimmed) {
+                if let Some(ui) = classify_ui_lines(&non_empty[prompt_start_pos..=prompt_end_pos]) {
+                    return Some(ui);
+                }
+                return Some(ComposerCheck::Draft);
+            }
+            break;
+        }
+        if is_horizontal_border_line(&lines[raw_p], line_p) || is_non_strict_horizontal_divider(line_p) {
+            break;
+        }
+    }
     None
 }
 
@@ -1329,35 +2109,38 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
         FooterStatus::Valid => {}
         FooterStatus::Modal => return ComposerCheck::Modal,
         FooterStatus::Unknown => {
-            return check_framed_composer_fallback(lines, ansi_lines, &non_empty).unwrap_or(ComposerCheck::Unknown);
+            return check_framed_composer_fallback(lines, ansi_lines, &non_empty, footer_pos, false)
+                .unwrap_or(ComposerCheck::Unknown);
         }
     }
     if footer_pos == 0 {
         return ComposerCheck::Unknown;
     }
 
-    // agy renders a single card bottom border (`────... ctx N% ──` or `────...`) directly above `? for shortcuts`.
-    let footer_raw_idx = non_empty[footer_pos].0;
+    // agy renders a single card bottom border (`────... ctx N% ──` or `────...`) above `? for shortcuts`,
+    // optionally with slash-completion rows or `ActiveItemsModel` rows in between.
     let mut prompt_pos = footer_pos - 1;
     let mut has_bottom_border = false;
-    let (cand_raw, cand_line) = non_empty[prompt_pos];
-    if prompt_pos > 0
-        && footer_raw_idx.saturating_sub(cand_raw) <= 2
-        && !lines[cand_raw].starts_with(char::is_whitespace)
-        && is_card_bottom_border(cand_line)
-    {
-        has_bottom_border = true;
-        prompt_pos -= 1;
-        let (prev_raw, prev_line) = non_empty[prompt_pos];
-        if prompt_pos > 0
-            && cand_raw == prev_raw + 1
-            && cand_line.contains("ctx ")
-            && !lines[prev_raw].starts_with(char::is_whitespace)
-            && prev_line.chars().count() >= 20
-            && prev_line.chars().all(|c| matches!(c, '─' | '━'))
-        {
-            prompt_pos -= 1;
+    let mut bottom_raw = non_empty[prompt_pos].0;
+    match scan_bottom_border_before_footer(lines, &non_empty, footer_pos) {
+        BottomBorderScan::Direct(bpos) | BottomBorderScan::AfterActiveItems(bpos) => {
+            has_bottom_border = true;
+            bottom_raw = non_empty[bpos].0;
+            prompt_pos = bpos - 1;
+            let (prev_raw, prev_line) = non_empty[prompt_pos];
+            if prompt_pos > 0
+                && bottom_raw == prev_raw + 1
+                && non_empty[bpos].1.contains("ctx ")
+                && !lines[prev_raw].starts_with(char::is_whitespace)
+                && prev_line.chars().count() >= 20
+                && prev_line.chars().all(|c| matches!(c, '─' | '━'))
+            {
+                bottom_raw = prev_raw;
+                prompt_pos -= 1;
+            }
         }
+        BottomBorderScan::Overlay(ui) => return ui,
+        BottomBorderScan::None => {}
     }
 
     let (mut prompt_raw_idx, prompt_line) = non_empty[prompt_pos];
@@ -1424,7 +2207,7 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
     }
 
     // Reject blank rows inside a bordered card between prompt and bottom border.
-    if has_bottom_border && cand_raw > non_empty[prompt_pos].0 + 1 {
+    if has_bottom_border && bottom_raw > non_empty[prompt_pos].0 + 1 {
         return ComposerCheck::Unknown;
     }
 
@@ -1440,13 +2223,22 @@ fn check_composer_impl(lines: &[String], ansi_lines: Option<&[String]>) -> Compo
         if let Some(ui) = check_sandwich_above_top_border(lines, &non_empty, prompt_start_pos - 1) {
             return ui;
         }
+        if let Some(ui) = check_above_input_card(lines, &non_empty, prompt_start_pos - 1) {
+            return ui;
+        }
+        if let Some(ui) = check_permission_or_auth_above_top_border(lines, &non_empty, prompt_start_pos - 1) {
+            return ui;
+        }
+        if is_live_busy_above_top_border(lines, &non_empty, prompt_start_pos - 1) {
+            return ComposerCheck::Busy;
+        }
         return ComposerCheck::Ready;
     }
 
-    // Compact 8..19-col framed composer with valid empty or strict status footer.
+    // Compact 8..19-col framed composer with valid empty or strict (possibly wrapped) status footer.
     if has_bottom_border
         && is_framed_top_border(&lines[above_raw], above_line)
-        && let Some(framed) = check_framed_composer_fallback(lines, ansi_lines, &non_empty)
+        && let Some(framed) = check_framed_composer_fallback(lines, ansi_lines, &non_empty, footer_pos, true)
     {
         return framed;
     }
@@ -3158,5 +3950,1111 @@ mod tests {
         assert!(settings_narrow["permissions"]["deny"].as_array().unwrap().iter().any(|v| v == "*"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy164_guard_blocks_col0_above_input_cards_and_allows_indented_pipe_and_trees() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let foot = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+        let agent_init_foot = "? for shortcuts   auto · custom-agent (initializing...) · ▆ 69%(8m)";
+        let agent_slash_foot = "? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)";
+
+        let quota_menu = "\
+│ Quota reached · 1 banked reset available (4d)
+│ 1. Use banked reset & retry  (uses 1 of 1)
+│ 2. Switch model (/model)
+│ 3. Dismiss
+│ ↑/↓ navigate";
+        let quota_confirm = "\
+│ Confirm banked quota reset?
+│ [y] Yes, reset & retry
+│ [n] Cancel
+│ y/enter confirm · esc dismiss";
+        let quota_redeeming = "│ Redeeming banked reset...";
+        let btw_card = "│ /btw quick answer\n│ Press Enter/Esc to dismiss";
+        let perms_card = "│ Computer permissions required\n│ Allow desktop control";
+        let nux_card = "│ Workspace tip\n│ Press Enter to dismiss";
+        let unknown_card = "│ Unlisted future banner line";
+        let heavy_bar_card = "┃ Heavy left border card";
+
+        for (label, card) in [
+            ("quota-menu", quota_menu),
+            ("quota-confirm", quota_confirm),
+            ("quota-redeeming", quota_redeeming),
+            ("btw", btw_card),
+            ("computer-permissions", perms_card),
+            ("nux", nux_card),
+            ("unknown-copy", unknown_card),
+            ("heavy-bar", heavy_bar_card),
+        ] {
+            for (flabel, footer) in [
+                ("main", foot),
+                ("short-fallback", short_foot),
+                ("agent-init", agent_init_foot),
+                ("agent-slash", agent_slash_foot),
+            ] {
+                let tight = format!("{card}\n{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&tight)),
+                    ComposerCheck::Modal,
+                    "{label}/{flabel} tight must be Modal"
+                );
+            }
+            let one_blank = format!("{card}\n\n{top}\n{pe}\n{ctx}\n{foot}");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&one_blank)),
+                ComposerCheck::Modal,
+                "{label} 1-blank gap must be Modal"
+            );
+        }
+
+        // Auth / Busy content inside a col-0 left-border card preserves its specific UI class.
+        assert_eq!(
+            Agy.composer_check_ansi(&lines(&format!("│ Select login method:\n{top}\n{pe}\n{ctx}\n{foot}"))),
+            ComposerCheck::Auth
+        );
+        assert_eq!(
+            Agy.composer_check_ansi(&lines(&format!("│ ● Running command… (4s · esc to cancel)\n{top}\n{pe}\n{ctx}\n{foot}"))),
+            ComposerCheck::Busy
+        );
+
+        // Tree terminal line or contiguous multi-level tree tail immediately above a col-0 card must NOT exempt the card.
+        for (label, prefix) in [
+            ("tree-end-tight", "└─ README.md\n"),
+            ("tree-end-blank", "└─ README.md\n\n"),
+            ("done-tight", "Done.\n"),
+            ("branch-tight", "├─ README.md\n"),
+            ("tree-tail-contiguous", "├─ crates/\n│  └─ aca-core/\n"),
+        ] {
+            for (clabel, card) in [
+                ("quota-redeeming", quota_redeeming),
+                ("quota-confirm", quota_confirm),
+                ("unknown-copy", unknown_card),
+            ] {
+                for (flabel, footer) in [
+                    ("main", foot),
+                    ("short-fallback", short_foot),
+                    ("agent-init", agent_init_foot),
+                    ("agent-slash", agent_slash_foot),
+                ] {
+                    let screen = format!("{prefix}{card}\n{top}\n{pe}\n{ctx}\n{footer}");
+                    assert_eq!(
+                        Agy.composer_check_ansi(&lines(&screen)),
+                        ComposerCheck::Modal,
+                        "{label} + {clabel} ({flabel}) must be Modal"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            Agy.composer_check_ansi(&lines(&format!("├─ crates/\n│  └─ aca-core/\n│ Select login method:\n{top}\n{pe}\n{ctx}\n{foot}"))),
+            ComposerCheck::Auth
+        );
+
+        // Positive controls: indented vertical bar quotes, ASCII Markdown pipes, and genuine multi-level trees stay Ready.
+        for (label, above) in [
+            ("indented-quote", "  │ 1. First note\n  │ Press Enter to dismiss"),
+            ("markdown-pipe", "| Col A | Col B |\n| --- | --- |\n| one | two |"),
+            ("real-tree", "├─ crates/\n│  ├─ aca-core/\n│  └─ aca-tui/"),
+            ("deep-tree", "├─ crates/\n│  ├─ aca-core/\n│  │  └─ src/\n│  └─ aca-tui/"),
+            ("tree-with-spacer", "├─ crates/\n│  ├─ aca-core/\n│\n│  └─ aca-tui/"),
+        ] {
+            for (flabel, footer) in [("main", foot), ("short-fallback", short_foot)] {
+                let screen = format!("{above}\n{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(Agy.composer_check_ansi(&lines(&screen)), ComposerCheck::Ready, "{label}/{flabel} must stay Ready");
+            }
+        }
+    }
+
+    #[test]
+    fn agy164_guard_covers_all_ten_permission_titles_without_expanding_screen_answers() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let hist = "─".repeat(60);
+        let top = "─".repeat(120);
+        let ctx = format!("{} ctx 12% ──", "─".repeat(109));
+        let foot = "? for shortcuts      auto · Gemini Neon · xhigh · ▅ 58%(4d)";
+
+        let titles = [
+            "Allow access to this file?",
+            "Allow access to this URL?",
+            "Allow calling this tool?",
+            "Grant requested permission?",
+            "Do you want to proceed?",
+            "Accept this file edit?",
+            "🔓 Allow sandbox bypass for command execution?",
+            "Run this command?",
+            "Allow administrator elevation?",
+            "Allow creation of this file?",
+        ];
+        let waiting = Run { agy: Some(AgyTitle::default()), status: "waiting".into(), ask_kind: "permission".into(), ..Default::default() };
+
+        for title in titles {
+            // Standalone, directly above top border (both main & fallback footers), and double-bordered dialogs must be Modal.
+            let standalone = format!("{title}\n  target-item\n");
+            assert_eq!(Agy.composer_check_ansi(&lines(&standalone)), ComposerCheck::Modal, "standalone {title}");
+            let boxed = format!("{top}\n{title}\n{top}\n>\n{ctx}\n{foot}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&boxed)), ComposerCheck::Modal, "boxed {title}");
+            for (flabel, footer) in [("main", foot), ("short-fallback", "? for shortcuts   auto · Gemini")] {
+                let above_top = format!("{title}\n{top}\n>\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&above_top)),
+                    ComposerCheck::Modal,
+                    "above-top {flabel} {title}"
+                );
+            }
+
+            // Agy::screen() remains intentionally restricted to the captured `Run this command?` dialog only.
+            if title != "Run this command?" {
+                let fake_dialog = format!(
+                    "Requesting permission for:\n  target-item\n\n{title}\n> 1. Yes, allow\n  4. No, cancel\n\n  ↑/↓ Navigate"
+                );
+                let s = lines(&fake_dialog);
+                assert_eq!(Agy.screen(&s), Seen::Unsure, "screen() must stay Unsure for {title}");
+                assert!(crate::answer::asking(&waiting, &s).kind.is_empty(), "answer::asking must stay empty for {title}");
+            }
+        }
+
+        // A historical prompt whose second line happens to be `Do you want to proceed?` (with or without reply rows)
+        // and inline history prose mentioning `Run this command?` stay Ready on BOTH main and short-fallback footers.
+        for (flabel, footer) in [("main", foot), ("short-fallback", "? for shortcuts   auto · Gemini")] {
+            for (label, screen) in [
+                (
+                    "hist-prompt-with-reply",
+                    format!("{hist}\n> Review this change carefully.\n  Do you want to proceed?\n\n  1. First item\n  2. Second item\n{top}\n>\n{ctx}\n{footer}\n"),
+                ),
+                (
+                    "hist-prompt-directly-above-top",
+                    format!("{hist}\n> Review this change carefully.\n  Do you want to proceed?\n{top}\n>\n{ctx}\n{footer}\n"),
+                ),
+                (
+                    "prose-mentioning-run-command",
+                    format!("{hist}\n> explain\n\n  Tip: Run this command? asks before execution.\n{top}\n>\n{ctx}\n{footer}\n"),
+                ),
+            ] {
+                let s = lines(&screen);
+                assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "{label}/{flabel} must be Ready");
+                assert_eq!(Agy.composer_draft(&s), Some(false), "{label}/{flabel} must not be draft");
+            }
+            // A real permission title paired with 1 or 4 option rows + nav + esc above top border stays Modal on both paths.
+            let live_cmd = format!("Run this command?\n> 1. Yes, run command\n{top}\n>\n{ctx}\n{footer}\n");
+            assert_eq!(Agy.composer_check_ansi(&lines(&live_cmd)), ComposerCheck::Modal, "live-cmd/{flabel} must be Modal");
+            let full_cmd = format!(
+                "Run this command?\n> 1. Yes, run command\n  2. Yes, always\n  3. Yes, persist\n  4. No, cancel\n  ↑/↓ Navigate · tab Amend\nesc to cancel\n{top}\n>\n{ctx}\n{footer}\n"
+            );
+            assert_eq!(Agy.composer_check_ansi(&lines(&full_cmd)), ComposerCheck::Modal, "full-cmd/{flabel} must be Modal");
+        }
+
+        // Real dialog control lines attached under a horizontal rule still block as Modal.
+        let dialog_under_rule = format!("{top}\n> Option A\n  Do you want to proceed?\n  ↑/↓ Navigate · Enter to select\n{top}\n>\n{ctx}\n{foot}\n");
+        assert_eq!(Agy.composer_check_ansi(&lines(&dialog_under_rule)), ComposerCheck::Modal);
+    }
+
+    #[test]
+    fn agy164_guard_classifies_agy164_login_screens_as_auth() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let hist = "─".repeat(60);
+        let top = "─".repeat(120);
+        let ctx = format!("{} ctx 52% ──", "─".repeat(109));
+        let foot = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+        let agent_init_foot = "? for shortcuts   auto · custom-agent (initializing...) · ▆ 69%(8m)";
+        let select_login_full =
+            "Welcome back! You are currently not signed in.\n\nSelect login method:\n> 1. Continue with Google\n  2. Continue with Google Cloud";
+        for (label, screen) in [
+            ("select-login-full", select_login_full),
+            ("select-login-only", "Select login method:\n> 1. Continue with Google\n  2. Continue with Google Cloud"),
+            ("not-signed-in-only", "You are currently not signed in.\n>\n? for shortcuts"),
+        ] {
+            assert_eq!(Agy.composer_check_ansi(&lines(screen)), ComposerCheck::Auth, "{label} must be Auth");
+            assert!(!Agy.composer_visible(&lines(screen)), "{label} must not be visible");
+        }
+
+        // Full login menu (title + option rows) and standalone auth prompts sitting above top border must be Auth
+        // across main, short-fallback, and agent-init footers, while inline history prose and wrapped prompts stay Ready.
+        for (flabel, footer) in [("main", foot), ("short-fallback", short_foot), ("agent-init", agent_init_foot)] {
+            let menu_above = format!("{select_login_full}\n{top}\n>\n{ctx}\n{footer}");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&menu_above)),
+                ComposerCheck::Auth,
+                "select-login-full above top ({flabel}) must be Auth"
+            );
+        }
+        for auth_line in [
+            "Select login method:",
+            "You are currently not signed in.",
+            "Welcome back! You are currently not signed in.",
+            "Waiting for authentication...",
+            "Authentication required",
+        ] {
+            for (flabel, footer) in [("main", foot), ("short-fallback", short_foot), ("agent-init", agent_init_foot)] {
+                let screen = format!("{auth_line}\n{top}\n>\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&screen)),
+                    ComposerCheck::Auth,
+                    "above-top {flabel} `{auth_line}` must be Auth"
+                );
+            }
+        }
+        for prose in [
+            format!("{hist}\n> explain auth\n\n  1. Select login method: appears when signed out.\n{top}\n>\n{ctx}\n{foot}"),
+            format!("{hist}\n> explain auth\n\n  Tip: You are currently not signed in. means refresh login.\n{top}\n>\n{ctx}\n{short_foot}"),
+            format!("{hist}\n> check auth\n  Select login method:\n{top}\n>\n{ctx}\n{foot}"),
+        ] {
+            assert_eq!(Agy.composer_check_ansi(&lines(&prose)), ComposerCheck::Ready, "auth prose must stay Ready: {prose}");
+        }
+    }
+
+    #[test]
+    fn agy164_guard_allows_narrow_history_dividers_and_keeps_wide_short_rules_blocked() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+
+        // Narrow panes width=10, 18, 21: history rule above prompt has width `clamp(width - 2, 0, 60)` = 8, 16, 19.
+        for (width, bottom) in [
+            (10usize, "──────────"),
+            (18usize, "────── ctx 52% ──"),
+            (21usize, "───────── ctx 52% ──"),
+        ] {
+            let sep = "─".repeat(width - 2);
+            let top = "─".repeat(width);
+            let screen = format!("{sep}\n> ask\n\n  1. One\n  2. Two\n{top}\n\x1b[94m>\x1b[39m\n{bottom}\n? for shortcuts");
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "width={width} must be Ready");
+            assert_eq!(Agy.composer_draft(&s), Some(false), "width={width} must not be draft");
+        }
+
+        // Narrow pane dialog-touching-prompt (width=20, sep=18 above prompt, 20-col dialog border under prompt) stays Modal.
+        let narrow_dialog_touching = format!(
+            "{}\n> pick one\n{}\n1. Option A\n2. Option B\n{}\n>\n──────── ctx 52% ──\n? for shortcuts",
+            "─".repeat(18),
+            "─".repeat(20),
+            "─".repeat(20)
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&narrow_dialog_touching)), ComposerCheck::Modal);
+
+        // Narrow pane with mismatched separator width (width=18, sep=14 != 16) stays Modal.
+        let narrow_mismatch = format!(
+            "{}\n> ask\n\n  1. One\n  2. Two\n{}\n>\n────── ctx 52% ──\n? for shortcuts",
+            "─".repeat(14),
+            "─".repeat(18)
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&narrow_mismatch)), ComposerCheck::Modal);
+
+        // Wide 40-col pane with 16-col short rule stays Modal.
+        let wide_short = format!(
+            "> ask\n{}\n1. Option A\n2. Option B\n{}\n>\n────────────────────────────── ctx 12% ──\n? for shortcuts      auto · Gemini Neon · xhigh · ▅ 58%(4d)",
+            "─".repeat(16),
+            "─".repeat(40)
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&wide_short)), ComposerCheck::Modal);
+    }
+
+    #[test]
+    fn agy164_guard_detects_live_busy_verbs_above_top_border_and_ignores_prose() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let hist = "─".repeat(60);
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let foot = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+
+        let verbs = [
+            "Code searching",
+            "Reading page",
+            "Listing directory",
+            "Searching internal docs",
+            "Delegating",
+            "Searching web",
+            "Reading terminal",
+            "Editing files",
+            "Checking command",
+            "Generating image",
+            "Finding files",
+            "Using browser",
+            "Reading file",
+            "Calling MCP tool",
+            "Running command",
+            "Searching",
+            "Sending input",
+        ];
+
+        for verb in verbs {
+            for sample in [format!("● {verb}… (2s)"), format!("⠋ {verb}..."), format!("○ {verb} (12s)"), format!("● {verb}")] {
+                for (flabel, footer) in [("main", foot), ("short-fallback", short_foot)] {
+                    let framed = format!("{hist}\n> run\n\n{sample}\n{top}\n{pe}\n{ctx}\n{footer}");
+                    assert_eq!(
+                        Agy.composer_check_ansi(&lines(&framed)),
+                        ComposerCheck::Busy,
+                        "{flabel} framed {sample} must be Busy"
+                    );
+                }
+                let borderless = format!("{sample}\n>\n? for shortcuts");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&borderless)),
+                    ComposerCheck::Busy,
+                    "borderless {sample} must be Busy"
+                );
+            }
+        }
+
+        // Standalone / parenthesized live busy status lines above top border.
+        for status_line in [
+            "● Running command… (4s · esc to cancel)",
+            "esc to cancel",
+            "esc to interrupt",
+            "(4s · esc to cancel)",
+            "4s · esc to interrupt",
+            "(compacting context)",
+            "(4s · compacting context)",
+            "(compacting context…)",
+            "Compacting context…",
+            "● Compacting context (4s)",
+        ] {
+            for (flabel, footer) in [("main", foot), ("short-fallback", short_foot)] {
+                let framed = format!("{hist}\n> run\n\n{status_line}\n{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&framed)),
+                    ComposerCheck::Busy,
+                    "{flabel} {status_line} must be Busy"
+                );
+            }
+        }
+
+        // Spinner prose sentences containing busy verbs or parenthesized words followed by prose must remain Ready
+        // in both framed and borderless layouts.
+        for prose in [
+            "● Searching the code shows one caller.",
+            "● Running the suite is optional.",
+            "● Running (CI) is optional.",
+            "● Searching (case sensitive) returns two rows.",
+        ] {
+            let framed = format!("{hist}\n> explain\n\n{prose}\n{top}\n{pe}\n{ctx}\n{foot}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&framed)), ComposerCheck::Ready, "framed prose `{prose}` must stay Ready");
+            let borderless = format!("{prose}\n>\n? for shortcuts");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&borderless)),
+                ComposerCheck::Ready,
+                "borderless prose `{prose}` must stay Ready"
+            );
+        }
+        // Framed history prose mentioning cancel/compacting keywords stays Ready above top border.
+        for framed_prose in [
+            "Tip: press esc to cancel a long command.",
+            "  4. 按 esc to cancel 中斷",
+            "Compacting context is automatic when full.",
+            "Note (compacting context is automatic).",
+            "Note (compacting context frees memory)",
+        ] {
+            let framed = format!("{hist}\n> explain\n\n{framed_prose}\n{top}\n{pe}\n{ctx}\n{foot}");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&framed)),
+                ComposerCheck::Ready,
+                "framed prose `{framed_prose}` must stay Ready"
+            );
+        }
+
+        // A horizontal rule or historical prompt stops the live-busy lookback above top border.
+        let isolated = format!("● Running command… (4s)\n{hist}\n> next question\n\n  All done.\n{top}\n{pe}\n{ctx}\n{foot}");
+        assert_eq!(Agy.composer_check_ansi(&lines(&isolated)), ComposerCheck::Ready);
+    }
+
+    #[test]
+    fn agy164_footer_supports_agent_templates_modes_wrapping_and_word_boundary_keywords() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let slice_cols = |s: &str, w: usize| -> Vec<String> {
+            let chars: Vec<char> = s.chars().collect();
+            chars.chunks(w).map(|c| c.iter().collect()).collect()
+        };
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let narrow = "─".repeat(18);
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let ph = "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m";
+
+        // Cross-product matrix: all 4 --agent templates x all 5 modes x empty prompt (Ready) and unsent draft (Draft).
+        let modes = ["", "auto · ", "plan · ", "accept-edits · ", "best-of-n · "];
+        let templates = [
+            ("init", "custom-agent (initializing...) · ▆ 69%(8m)"),
+            ("model-effort-slash", "custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)"),
+            ("model-only-slash", "custom-agent (Gemini Neon)  /agents"),
+            ("id-only-slash", "custom-agent  /agents"),
+        ];
+        for mode in modes {
+            for (tlabel, tmpl) in templates {
+                let footer = format!("? for shortcuts   {mode}{tmpl}");
+                let ready_framed = format!("{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&ready_framed)),
+                    ComposerCheck::Ready,
+                    "matrix {mode}/{tlabel} framed Ready"
+                );
+                assert_eq!(Agy.composer_draft(&lines(&ready_framed)), Some(false));
+                let ready_borderless = format!(">\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&ready_borderless)),
+                    ComposerCheck::Ready,
+                    "matrix {mode}/{tlabel} borderless Ready"
+                );
+                let draft_framed = format!("{top}\n{pe} unsent draft\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&draft_framed)),
+                    ComposerCheck::Draft,
+                    "matrix {mode}/{tlabel} framed Draft"
+                );
+                assert_eq!(Agy.composer_draft(&lines(&draft_framed)), Some(true));
+            }
+        }
+
+        // Mechanical column-wrap sweep across every width 27..=80 (explicitly covering w=30, 31..=33, 37, 38)
+        // for both empty prompt (Ready) and unsent draft (Draft).
+        let full_agent_footer = "? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)";
+        for w in 27..=80 {
+            let rule = "─".repeat(w);
+            let mut ready_screen = vec![rule.clone(), ">".to_string(), rule.clone()];
+            ready_screen.extend(slice_cols(full_agent_footer, w));
+            assert_eq!(Agy.composer_check_ansi(&ready_screen), ComposerCheck::Ready, "col-wrap w={w} must be Ready");
+            assert_eq!(Agy.composer_draft(&ready_screen), Some(false), "col-wrap w={w} must not be draft");
+
+            let mut draft_screen = vec![rule.clone(), "> unsent".to_string(), rule];
+            draft_screen.extend(slice_cols(full_agent_footer, w));
+            assert_eq!(Agy.composer_check_ansi(&draft_screen), ComposerCheck::Draft, "col-wrap w={w} draft must be Draft");
+            assert_eq!(Agy.composer_draft(&draft_screen), Some(true), "col-wrap w={w} draft must be Some(true)");
+        }
+
+        // Wrapping across single-line, before `/agents`, mid-model, split hyphenated ID (`approve\n-bot`), and 3-line mixed wrap.
+        for (label, footer) in [
+            ("wrap-before-slash", "? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)\n/agents · ▆ 69%(8m)"),
+            ("wrap-mid-model", "? for shortcuts   auto · custom-agent (Gemini\nNeon · xhigh)  /agents · ▆ 69%(8m)"),
+            ("wrap-mid-no-slash", "? for shortcuts   auto · custom-agent (Gemini\nNeon · xhigh) · ▆ 69%(8m)"),
+            ("wrap-mid-id", "? for shortcuts   auto · custom-\nagent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)"),
+            ("approve-bot", "? for shortcuts   auto · approve-bot (Gemini Neon · xhigh) · ▆ 69%(8m)"),
+            ("approve-bot-slash", "? for shortcuts   auto · approve-bot (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)"),
+            ("approve-bot-split-wrap", "? for shortcuts   auto · approve\n-bot (Gemini Neon · xhigh)  /agents"),
+            ("approve-bot-3line-wrap", "? for shortcuts   auto · approve\n-bot (Gemini\nNeon · xhigh)  /agents"),
+            ("underscore-confirm", "? for shortcuts   auto · confirm_helper (Gemini Neon · xhigh)  /agents"),
+            ("hyphen-cancel", "? for shortcuts   auto · cancel-guard (Gemini Neon · high)  /agents"),
+            ("agent-gem31", "? for shortcuts   auto · code-helper (Gemini 3.1 Pro (High))  /agents · ▆ 69%(8m)"),
+        ] {
+            let screen = format!("{top}\n{pe}\n{ctx}\n{footer}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&screen)), ComposerCheck::Ready, "{label} framed must be Ready");
+            assert_eq!(Agy.composer_draft(&lines(&screen)), Some(false), "{label} must not be draft");
+            let draft = format!("{top}\n{pe} unsent\n{ctx}\n{footer}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&draft)), ComposerCheck::Draft, "{label} draft must be Draft");
+        }
+
+        // Compact 18-col framed composer with wrapped valid --agent footer + narrow wrapped history prose.
+        let narrow_wrapped_agent = format!("{narrow}\n>\n{narrow}\n? for shortcuts\ncustom-agent\n/agents");
+        assert_eq!(Agy.composer_check_ansi(&lines(&narrow_wrapped_agent)), ComposerCheck::Ready);
+        assert_eq!(Agy.composer_draft(&lines(&narrow_wrapped_agent)), Some(false));
+        let narrow_wrapped_draft = format!("{narrow}\n> unsent\n{narrow}\n? for shortcuts\ncustom-agent\n/agents");
+        assert_eq!(Agy.composer_check_ansi(&lines(&narrow_wrapped_draft)), ComposerCheck::Draft);
+        let narrow_wrapped_prose = format!(
+            "{}\n> explain\n\n  Tip: Run this command? asks first.\n{narrow}\n>\n{narrow}\n? for shortcuts\ncustom-agent\n/agents",
+            "─".repeat(16)
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&narrow_wrapped_prose)), ComposerCheck::Ready);
+
+        // ANSI painted hint with --agent footer stays Ready.
+        let ansi_hint_agent = format!(
+            "{top}\n{ph}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)"
+        );
+        assert_eq!(Agy.composer_check_ansi(&lines(&ansi_hint_agent)), ComposerCheck::Ready);
+        assert_eq!(Agy.composer_draft(&lines(&ansi_hint_agent)), Some(false));
+
+        // Standalone forbidden keywords (single-line or wrapped, including 30/37-col wrapped bad slash/keyword) remain Modal.
+        for modal_footer in [
+            "? for shortcuts   OK · Cancel",
+            "? for shortcuts   [OK/Cancel]",
+            "? for shortcuts   auto · approve (Gemini Neon · xhigh) · ▆ 69%(8m)",
+            "? for shortcuts   auto · approve\n(Gemini Neon · xhigh)  /agents",
+            "? for shortcuts   auto · Gemini Neon · xhigh\nOK · Cancel",
+            "? for shortcuts   auto · custo\nm-agent (Gemini Neon · xhigh)\n/foo · ▆ 69%(8m)",
+            "? for shortcuts   auto · custom-agent\n(Gemini Neon · xhigh)  /agents · ▆ 69\n%(OK/Cancel)",
+        ] {
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&format!(">\n{modal_footer}"))),
+                ComposerCheck::Modal,
+                "borderless {modal_footer} must be Modal"
+            );
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&format!("{top}\n{pe}\n{ctx}\n{modal_footer}"))),
+                ComposerCheck::Modal,
+                "framed {modal_footer} must be Modal"
+            );
+        }
+
+        // Invalid `(preview)` or malformed slash/agent footers MUST be rejected on BOTH borderless and framed screens.
+        for bad_footer in [
+            "? for shortcuts   auto · Gemini 4 Neon (preview) · xhigh · ▇ 81%(5d)",
+            "? for shortcuts   auto · custom-agent (preview)  /agents · ▆ 69%(8m)",
+            "? for shortcuts   /agents Manage and switch agents",
+            "? for shortcuts   auto · Gemini Neon · xhigh · /tasks",
+            "? for shortcuts   not valid (/credits to add more)",
+        ] {
+            assert_ne!(
+                Agy.composer_check_ansi(&lines(&format!(">\n{bad_footer}"))),
+                ComposerCheck::Ready,
+                "borderless {bad_footer} must not be Ready"
+            );
+            assert_ne!(
+                Agy.composer_check_ansi(&lines(&format!("{top}\n{pe}\n{ctx}\n{bad_footer}"))),
+                ComposerCheck::Ready,
+                "framed {bad_footer} must not be Ready"
+            );
+        }
+    }
+
+    #[test]
+    fn agy164_footer_supports_tasks_subagents_credits_wrapped_variants_and_quota_guard() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+
+        for (label, footer) in [
+            ("tasks-slash", "? for shortcuts   auto · Gemini Neon · xhigh · 1 task(s) · /tasks · ▆ 69%(8m)"),
+            ("tasks-wrap", "? for shortcuts   auto · Gemini Neon · xhigh · 2 task(s) ·\n/tasks · ▆ 69%(8m)"),
+            ("tasks-split-mid", "? for shortcuts   auto · Gemin\ni Neon · xhigh · 1 task(s) · /\ntasks · ▆ 69%(8m)"),
+            ("subagent-one", "? for shortcuts   auto · Gemini Neon · xhigh · 1 subagent · /agents · ▆ 69%(8m)"),
+            ("subagents-many", "? for shortcuts   auto · Gemini Neon · xhigh · 2 subagents · /agents · ▆ 69%(8m)"),
+            ("credits-slash", "? for shortcuts   auto · Gemini Neon · xhigh · AI: 0 (/credits to add more)"),
+            ("credits-slash-wrap", "? for shortcuts   auto · Gemini Neon · xhigh · AI: 0\n(/credits to add more)"),
+            ("credits-split-mid", "? for shortcuts   auto · Gemin\ni Neon · xhigh · AI: 0 (/credi\nts to add more)"),
+            ("credits-plain", "? for shortcuts   auto · Gemini Neon · xhigh · AI Credits: 250"),
+            ("gem31-high-wrap", "? for shortcuts   auto · Gemini 3.1 Pro\n(High) · ▆ 69%(8m)"),
+            ("gem31-low-wrap", "? for shortcuts   auto · Gemini 3.1 Pro\n(Low) · ▆ 69%(8m)"),
+            ("orchestrator-default-wrap", "? for shortcuts   auto · Orchestrator · Default\n(Gemini Pro) · ▆ 69%(8m)"),
+            ("resets-only-wrap", "? for shortcuts   auto · Gemini Neon · xhigh\n· resets 4d"),
+            ("remote-wrap", "? for shortcuts   auto · Gemini Neon · xhigh\n· remote"),
+        ] {
+            let screen = format!("{top}\n{pe}\n{ctx}\n{footer}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&screen)), ComposerCheck::Ready, "{label} framed must be Ready");
+            let borderless = format!(">\n{footer}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&borderless)), ComposerCheck::Ready, "{label} borderless must be Ready");
+        }
+
+        // Quota-ending `)` wrap guard stays Unknown for trailing unrelated lines, while agent `)` + `/agents` passes.
+        for (label, screen) in [
+            ("quota-paren-then-press-key", ">\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%(5d)\nPress any key"),
+            ("quota-pct-then-press-key", ">\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%\nPress any key"),
+            ("resets-bad-tag", ">\n? for shortcuts   auto · Gemini Neon · xhigh · resets bad"),
+            ("bare-tasks-slash", ">\n? for shortcuts   auto · Gemini Neon · xhigh · /tasks"),
+        ] {
+            assert_eq!(Agy.composer_check_ansi(&lines(screen)), ComposerCheck::Unknown, "{label} must be Unknown");
+        }
+    }
+
+    #[test]
+    fn agy164_footer_strips_builtin_left_prefixes_and_rejects_indented_footers() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let tail = "auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+
+        for (label, footer) in [
+            ("vim-insert", format!("-- INSERT -- ? for shortcuts   {tail}")),
+            ("vim-visual", format!("-- VISUAL -- ? for shortcuts   {tail}")),
+            ("vim-vline", format!("-- V-LINE -- ? for shortcuts   {tail}")),
+            ("vim-short-fallback", "-- INSERT -- ? for shortcuts   auto · Gemini".to_string()),
+            ("memory-off", format!("memory off · ? for shortcuts   {tail}")),
+            ("needs-you-1", format!("⚑ 1 needs you · ? for shortcuts   {tail}")),
+            ("needs-you-2", format!("⚑ 2 need you · ? for shortcuts   {tail}")),
+            ("needs-you-agents-key", format!("⚑ 2 need you · g agents · ? for shortcuts   {tail}")),
+            ("needs-you-space-sep", format!("⚑ 1 needs you   ? for shortcuts   {tail}")),
+            ("combined-all-prefixes", format!("-- INSERT -- memory off · ⚑ 2 need you · g agents · ? for shortcuts   {tail}")),
+        ] {
+            let screen = format!("{top}\n{pe}\n{ctx}\n{footer}");
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "{label} must be Ready");
+            assert_eq!(Agy.composer_draft(&s), Some(false), "{label} must not be draft");
+            assert_eq!(agy_composer_draft(&s), Some(false), "{label} direct draft helper must agree");
+        }
+
+        // Indented left prefixes, invalid counts/keys, and custom multi-line status remain non-Ready.
+        for (label, footer) in [
+            ("indented-vim", format!("  -- INSERT -- ? for shortcuts   {tail}")),
+            ("indented-memory-off", format!("  memory off · ? for shortcuts   {tail}")),
+            ("indented-needs-you", format!("  ⚑ 1 needs you · ? for shortcuts   {tail}")),
+            ("zero-needs-you", format!("⚑ 0 needs you · ? for shortcuts   {tail}")),
+            ("bad-key-slash", format!("⚑ 2 need you · bad/key agents · ? for shortcuts   {tail}")),
+            ("custom-multiline", "? for shortcuts   my-custom-widget\nsecond custom status line".to_string()),
+        ] {
+            let screen = format!("{top}\n{pe}\n{ctx}\n{footer}");
+            assert_ne!(Agy.composer_check_ansi(&lines(&screen)), ComposerCheck::Ready, "{label} must not be Ready");
+        }
+    }
+
+    #[test]
+    fn agy164_footer_isolates_slash_menus_bad_continuations_and_agent_above_cards() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let plain_bot = "─".repeat(120);
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let nf = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let agent_foot = "? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)";
+        let agent_wrap_foot = "? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)\n/agents · ▆ 69%(8m)";
+        let workers_18 = std::iter::repeat_n("  ● worker", 18).collect::<Vec<_>>().join("\n");
+
+        // Slash menus between bottom border and footer (with or without ↑/↓ Navigate, even with long drafts or many active rows) must be Modal.
+        for (label, screen) in [
+            (
+                "slash-menu-with-nav",
+                format!("{top}\n{pe} /ag\n{ctx}\n> /agents       Manage and switch agents\n  ↑/↓ Navigate · enter Select · tab Complete\n{nf}"),
+            ),
+            (
+                "slash-menu-no-nav-ctx",
+                format!("{top}\n{pe} /ag\n{ctx}\n> /agents       Manage and switch agents\n{nf}"),
+            ),
+            (
+                "slash-menu-no-nav-plain-border",
+                format!("{top}\n{pe} /ag\n{plain_bot}\n> /agents       Manage and switch agents\n{nf}"),
+            ),
+            (
+                "slash-menu-7line-draft-plain-border",
+                format!("{top}\n{pe} /ag\nl1\nl2\nl3\nl4\nl5\nl6\n{plain_bot}\n> /agents Manage and switch agents\n{agent_foot}"),
+            ),
+            (
+                "slash-menu-above-18-active-rows",
+                format!("{top}\n{pe} /ag\n{ctx}\n> /agents Manage and switch agents\n{workers_18}\n{agent_foot}"),
+            ),
+            (
+                "slash-menu-chevron",
+                format!("{top}\n{pe} /t\n{ctx}\n❯ /tasks        List background tasks\n{nf}"),
+            ),
+            (
+                "slash-menu-angle",
+                format!("{top}\n{pe} /m\n{ctx}\n› /model        Switch model\n{nf}"),
+            ),
+            (
+                "dialog-ok-cancel-brackets",
+                ">\n? for shortcuts   [OK/Cancel]".to_string(),
+            ),
+            (
+                "quota-ok-cancel",
+                ">\n? for shortcuts   auto · Gemini 4 Neon · xhigh · ▇ 81%(OK/Cancel)".to_string(),
+            ),
+            (
+                "bad-slash-cont-foo",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh\n/foo · ▆ 69%(8m)"),
+            ),
+            (
+                "bad-slash-cont-agents-suffix",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)\n/agents-extra · ▆ 69%(8m)"),
+            ),
+        ] {
+            assert_eq!(Agy.composer_check_ansi(&lines(&screen)), ComposerCheck::Modal, "{label} must be Modal");
+        }
+
+        // Plain `> /ag` draft inside composer with NO menu below bottom border stays Draft (not Modal).
+        let slash_draft_only = format!("{top}\n{pe} /ag\n{ctx}\n{nf}");
+        assert_eq!(Agy.composer_check_ansi(&lines(&slash_draft_only)), ComposerCheck::Draft);
+
+        // With --agent footer (single-line or wrapped before `/agents`), all three quotaResetCard states,
+        // tree-tail-contiguous cards, standalone permission prompts, and standalone auth prompts remain blocked.
+        for (label, above) in [
+            (
+                "quota-menu",
+                "│ Quota reached · 1 banked reset available (4d)\n│ 1. Use banked reset & retry\n│ ↑/↓ navigate",
+            ),
+            (
+                "quota-confirm",
+                "│ Confirm banked quota reset?\n│ [y] Yes, reset & retry\n│ y/enter confirm · esc dismiss",
+            ),
+            ("quota-redeeming", "│ Redeeming banked reset..."),
+            ("tree-tail-then-redeeming", "├─ crates/\n│  └─ aca-core/\n│ Redeeming banked reset..."),
+            ("tree-tail-then-confirm", "├─ crates/\n│  └─ aca-core/\n│ Confirm banked quota reset?\n│ y/enter confirm · esc dismiss"),
+            ("tree-tail-then-unknown", "├─ crates/\n│  └─ aca-core/\n│ Unlisted future banner line"),
+            ("standalone-run-command", "Run this command?"),
+        ] {
+            for (flabel, footer) in [("agent", agent_foot), ("agent-wrap", agent_wrap_foot)] {
+                let screen = format!("{above}\n{top}\n{pe}\n{ctx}\n{footer}");
+                assert_eq!(
+                    Agy.composer_check_ansi(&lines(&screen)),
+                    ComposerCheck::Modal,
+                    "{label}/{flabel} must stay Modal"
+                );
+            }
+        }
+        let short_foot = "? for shortcuts   auto · Gemini";
+        let select_login_full =
+            "Welcome back! You are currently not signed in.\n\nSelect login method:\n> 1. Continue with Google\n  2. Continue with Google Cloud";
+        for (flabel, footer) in [
+            ("main", nf),
+            ("short-fallback", short_foot),
+            ("agent", agent_foot),
+            ("agent-wrap", agent_wrap_foot),
+        ] {
+            let auth_screen = format!("Select login method:\n{top}\n{pe}\n{ctx}\n{footer}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&auth_screen)), ComposerCheck::Auth, "auth/{flabel} must be Auth");
+            let auth_menu_screen = format!("{select_login_full}\n{top}\n{pe}\n{ctx}\n{footer}");
+            assert_eq!(
+                Agy.composer_check_ansi(&lines(&auth_menu_screen)),
+                ComposerCheck::Auth,
+                "select-login-full/{flabel} must be Auth"
+            );
+            let busy_screen = format!("(compacting context)\n{top}\n{pe}\n{ctx}\n{footer}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&busy_screen)), ComposerCheck::Busy, "busy/{flabel} must be Busy");
+            let full_cmd = format!(
+                "Run this command?\n> 1. Yes, run command\n  2. Yes, always\n  3. Yes, persist\n  4. No, cancel\n  ↑/↓ Navigate · tab Amend\nesc to cancel\n{top}\n{pe}\n{ctx}\n{footer}"
+            );
+            assert_eq!(Agy.composer_check_ansi(&lines(&full_cmd)), ComposerCheck::Modal, "full-cmd/{flabel} must be Modal");
+        }
+    }
+
+    #[test]
+    fn agy164_footer_handles_active_items_overflow_busy_draft_and_dual_path() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let nf = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let agent_foot = "? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)";
+        let short_foot = "? for shortcuts   auto · Gemini";
+        let workers_18 = std::iter::repeat_n("  ● worker", 18).collect::<Vec<_>>().join("\n");
+
+        // ActiveItemsModel rows (including overflow rows and >18 rows) with empty composer -> Ready & dual-path Some(false).
+        for (label, between, footer) in [
+            ("single-item", "  ● [15:04:05] npm run dev running", nf),
+            ("overflow-items", "  ↑ 2 more\n  ● [15:04:05] npm run dev running\n  ↓ 3 more", nf),
+            ("agent-footer", "  ● [15:04:05] worker task running", agent_foot),
+            ("short-fallback", "  ● [15:04:05] worker task running", short_foot),
+            ("eighteen-items-agent", workers_18.as_str(), agent_foot),
+            ("eighteen-items-short", workers_18.as_str(), short_foot),
+        ] {
+            let screen = format!("{top}\n{pe}\n{ctx}\n{between}\n{footer}");
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Ready, "{label} must be Ready");
+            assert_eq!(Agy.composer_draft(&s), Some(false), "{label} composer_draft must be Some(false)");
+            assert_eq!(agy_composer_draft(&s), Some(false), "{label} agy_composer_draft must be Some(false)");
+        }
+
+        // Active item rows carrying live cancel/interrupt/auth cues return their exact UI class (Busy / Auth),
+        // even when followed by 18+ additional active rows and a short fallback footer.
+        let busy_above_18 = format!("  ● task (esc to cancel)\n{workers_18}");
+        for (label, between, footer, expected) in [
+            ("busy-esc-cancel", "  ● [15:04:05] npm run dev running (esc to cancel)", nf, ComposerCheck::Busy),
+            ("busy-esc-interrupt", "  ● [15:04:05] cargo test (esc to interrupt)", nf, ComposerCheck::Busy),
+            ("busy-above-18-short", busy_above_18.as_str(), short_foot, ComposerCheck::Busy),
+            ("auth-between", "  Select login method:", nf, ComposerCheck::Auth),
+        ] {
+            let screen = format!("{top}\n{pe}\n{ctx}\n{between}\n{footer}");
+            assert_eq!(Agy.composer_check_ansi(&lines(&screen)), expected, "{label} must be {expected:?}");
+        }
+
+        // Active items with unsent drafts (1-line, 4-line, and multi-paragraph) stay Draft across both main & short footers.
+        for (label, screen) in [
+            (
+                "single-line-draft",
+                format!("{top}\n{pe} unsent reply\n{ctx}\n  ↑ 2 more\n  ● [15:04:05] npm run dev running\n{nf}"),
+            ),
+            (
+                "four-line-draft-short",
+                format!("{top}\n{pe} hi\none\ntwo\nthree\n{ctx}\n  ● task\n{short_foot}"),
+            ),
+            (
+                "four-line-draft-agent",
+                format!("{top}\n{pe} hi\none\ntwo\nthree\n{ctx}\n  ● task\n{agent_foot}"),
+            ),
+            (
+                "multi-para-draft-short",
+                format!("{top}\n{pe} para one\n\npara two\n{ctx}\n  ● task\n{short_foot}"),
+            ),
+        ] {
+            let s = lines(&screen);
+            assert_eq!(Agy.composer_check_ansi(&s), ComposerCheck::Draft, "{label} must be Draft");
+            assert_eq!(Agy.composer_draft(&s), Some(true), "{label} composer_draft must be Some(true)");
+            assert_eq!(agy_composer_draft(&s), Some(true), "{label} agy_composer_draft must be Some(true)");
+        }
+
+        // Non-indented item rows or arbitrary text between bottom border and footer must NOT be Ready.
+        for (label, between) in [
+            ("col0-bullet", "● [15:04:05] npm run dev running"),
+            ("col0-overflow", "↑ 2 more"),
+            ("unknown-text", "  unrecognized overlay row"),
+        ] {
+            let screen = format!("{top}\n{pe}\n{ctx}\n{between}\n{nf}");
+            assert_ne!(Agy.composer_check_ansi(&lines(&screen)), ComposerCheck::Ready, "{label} must not be Ready");
+        }
+
+        // Direct agy_composer_draft only strips active items when `saw_footer` and immediately after bottom border.
+        let no_footer = lines(&format!("{top}\n{pe}\n{ctx}\n  ● [15:04:05] npm run dev running"));
+        assert_eq!(agy_composer_draft(&no_footer), Some(true));
+        let no_border = lines(&format!("{top}\n{pe}\n  ● [15:04:05] npm run dev running\n{nf}"));
+        assert_eq!(agy_composer_draft(&no_border), Some(true));
+    }
+
+    #[test]
+    fn agy164_full_matrix_stays_sanitized_and_blocks_exposed_cards() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let top = format!("\x1b[90m{}\x1b[39m", "─".repeat(120));
+        let top_p = "─".repeat(120);
+        let ctx = format!("\x1b[90m{}\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m52%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──", "─".repeat(109));
+        let ctx_p = format!("{} ctx 52% ──", "─".repeat(109));
+        let pe = "\x1b[94m>\x1b[39m";
+        let ph = "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m";
+        let h60 = "─".repeat(60);
+        let nf = "? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)";
+        let ef = format!(
+            "? for shortcuts{}auto · custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)",
+            " ".repeat(140)
+        );
+
+        let matrix: Vec<(&str, String, ComposerCheck)> = vec![
+            // Custom-agent variants across modes, optional segments, wrapping, history, and drafts.
+            (
+                "agent-plain-unpainted-hint",
+                format!(
+                    "{}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{} ctx 52% ──\n{ef}",
+                    "─".repeat(228),
+                    "─".repeat(217)
+                ),
+                ComposerCheck::Draft,
+            ),
+            (
+                "agent-ansi-hint",
+                format!("{}\n{ph}\n{} ctx 52% ──\n{ef}", "─".repeat(228), "─".repeat(217)),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-default-mode",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   custom-agent (Gemini Neon · xhigh)  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-plan-no-quota",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   plan · custom-agent (Gemini Neon · high)  /agents"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-accept-edits",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   accept-edits · review-bot (Gemini Neon · medium)  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-best-of-n-no-timer",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   best-of-n · review-bot (Gemini Neon · xhigh)  /agents · ▆ 69%"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-no-effort",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini Neon)  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-no-model",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent  /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-with-history-reply",
+                format!("{h60}\n> summarize findings\n\n  1. First item\n  2. Second item\n{top}\n{pe}\n{ctx}\n{ef}"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-init-no-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (initializing...) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-wrap-before-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini Neon · xhigh)\n/agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-wrap-mid-no-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · custom-agent (Gemini\nNeon · xhigh) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-kw-approve-bot",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · approve-bot (Gemini Neon · xhigh) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "agent-real-draft",
+                format!("{top}\n{pe} unsent\n{ctx}\n{ef}"),
+                ComposerCheck::Draft,
+            ),
+            ("ctrl-ansi-hint", format!("{top}\n{ph}\n{ctx}\n{nf}"), ComposerCheck::Ready),
+            ("ctrl-plain-empty", format!("{top_p}\n>\n{ctx_p}\n{nf}"), ComposerCheck::Ready),
+            // Footer variants, left prefixes, wrapped statuses, and active items.
+            (
+                "tasks-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh · 1 task(s) · /tasks · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "subagent-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh · 2 subagents · /agents · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "credits-slash",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh · AI: 0 (/credits to add more)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "vim-insert",
+                format!("{top}\n{pe}\n{ctx}\n-- INSERT -- ? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "memory-off",
+                format!("{top}\n{pe}\n{ctx}\nmemory off · ? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "needs-you",
+                format!("{top}\n{pe}\n{ctx}\n⚑ 1 needs you · ? for shortcuts   auto · Gemini Neon · xhigh · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "gem31-wrap",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini 3.1 Pro\n(High) · ▆ 69%(8m)"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "resets-only-wrap",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   auto · Gemini Neon · xhigh\n· resets 4d"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "active-item-row",
+                format!("{top}\n{pe}\n{ctx}\n  ● [15:04:05] npm run dev running\n{nf}"),
+                ComposerCheck::Ready,
+            ),
+            (
+                "custom-multiline-status-unknown",
+                format!("{top}\n{pe}\n{ctx}\n? for shortcuts   custom-widget alpha\ncustom-widget beta"),
+                ComposerCheck::Unknown,
+            ),
+            // Slash completion menus & interactive overlay panels.
+            (
+                "slash-menu-agents",
+                format!("{top}\n{pe} /ag\n{ctx}\n> /agents       Manage and switch agents\n  ↑/↓ Navigate · enter Select · tab Complete\n{nf}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "slash-menu-no-nav",
+                format!("{top}\n{pe} /ag\n{ctx}\n> /agents       Manage and switch agents\n{nf}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-agents",
+                "Agents\n> 1. default\n  2. custom-agent\n  ↑/↓ Navigate · enter Select · esc to close".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-model",
+                "Select a model\n> 1. Gemini Neon\n  2. Gemini Flash\n  ↑/↓ Navigate · enter to select · esc to close".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-config",
+                "Settings\n> 1. Theme\n  2. Mode\n  ↑/↓ Navigate · esc to close".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "panel-quota-limit-reached",
+                "Quota limit reached\n> 1. Switch model\n  2. Wait for reset\n  ↑/↓ Navigate · enter Confirm · esc to dismiss".to_string(),
+                ComposerCheck::Modal,
+            ),
+            // Permission, ask-question, above-input cards, trust, auth, narrow history, and live busy.
+            (
+                "perm-allow-url",
+                "Allow access to this URL?\n> 1. Yes, allow access\n  2. No, deny access\n  ↑/↓ Navigate".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "ask-question",
+                "Question 1/2: Which target?\n  [ ] 1. main\n  [ ] 2. dev\n  space Toggle · enter Continue · esc Back".to_string(),
+                ComposerCheck::Unknown,
+            ),
+            (
+                "quota-card-menu",
+                format!(
+                    "│ Quota reached · 1 banked reset available (4d)\n│ 1. Use banked reset & retry  (uses 1 of 1)\n│ 2. Switch model (/model)\n│ 3. Dismiss\n│ ↑/↓ navigate\n{top}\n{pe}\n{ctx}\n{nf}"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "quota-card-confirm",
+                format!(
+                    "│ Confirm banked quota reset?\n│ [y] Yes, reset & retry\n│ [n] Cancel\n│ y/enter confirm · esc dismiss\n{top}\n{pe}\n{ctx}\n{nf}"
+                ),
+                ComposerCheck::Modal,
+            ),
+            (
+                "quota-card-redeeming",
+                format!("│ Redeeming banked reset...\n{top}\n{pe}\n{ctx}\n{ef}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "quota-card-agent",
+                format!("│ Confirm banked quota reset?\n│ [y] Yes, reset & retry\n│ y/enter confirm · esc dismiss\n{top}\n{pe}\n{ctx}\n{ef}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "btw-card-above",
+                format!("│ /btw quick answer\n│ Press Enter/Esc to dismiss\n{top}\n{pe}\n{ctx}\n{nf}"),
+                ComposerCheck::Modal,
+            ),
+            (
+                "trust-folder",
+                "Accessing workspace: /workspace/app\nDo you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm".to_string(),
+                ComposerCheck::Modal,
+            ),
+            (
+                "auth-select-login",
+                "Welcome back! You are currently not signed in.\n\nSelect login method:\n> 1. Continue with Google\n  2. Continue with Google Cloud".to_string(),
+                ComposerCheck::Auth,
+            ),
+            (
+                "hist-narrow-18-list",
+                format!("{}\n> ask\n\n  1. One\n  2. Two\n{}\n{pe}\n────── ctx 52% ──\n? for shortcuts", "─".repeat(16), "─".repeat(18)),
+                ComposerCheck::Ready,
+            ),
+            (
+                "hist-narrow-18-nolist",
+                format!("{}\n> ask\n\n  Plain answer line\n{}\n{pe}\n────── ctx 52% ──\n? for shortcuts", "─".repeat(16), "─".repeat(18)),
+                ComposerCheck::Ready,
+            ),
+            (
+                "busy-above-esc",
+                format!("{h60}\n> run\n\n● Running command… (4s · esc to cancel)\n{top}\n{pe}\n{ctx}\n{nf}"),
+                ComposerCheck::Busy,
+            ),
+            (
+                "busy-edit-borderless",
+                "● Editing files… (2s)\n>\n? for shortcuts".to_string(),
+                ComposerCheck::Busy,
+            ),
+        ];
+
+        assert!(matrix.len() >= 45);
+        for (label, screen, expected) in &matrix {
+            let s = lines(screen);
+            assert_eq!(Agy.composer_check_ansi(&s), *expected, "matrix case `{label}`");
+            match expected {
+                ComposerCheck::Ready => assert_eq!(Agy.composer_draft(&s), Some(false), "matrix draft `{label}`"),
+                ComposerCheck::Draft => assert_eq!(Agy.composer_draft(&s), Some(true), "matrix draft `{label}`"),
+                _ => assert!(!Agy.composer_visible(&s), "matrix non-ready `{label}` must not be visible"),
+            }
+        }
+        assert!(Agy.composer_visible(&lines(&format!("{top_p}\n>\n{ctx_p}\n{nf}"))));
+        assert_eq!(
+            Agy.trust_keys(&lines("Accessing workspace: /workspace/app\nDo you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm")),
+            Some(vec![Key::Enter])
+        );
+        assert_eq!(
+            Agy.screen(&lines("Allow access to this URL?\n> 1. Yes, allow access\n  2. No, deny access\n  ↑/↓ Navigate")),
+            Seen::Unsure
+        );
     }
 }
