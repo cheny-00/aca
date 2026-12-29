@@ -1250,7 +1250,7 @@ fn list_bar(app: &App, w: usize) -> Line<'static> {
     if !on_agent {
         right.push(("n", t!("新建", "new"), 8));
     }
-    right.extend([("/", t!("搜索", "search"), 9), ("?", t!("快捷键", "keys"), 0)]);
+    right.extend([("/", t!("搜索", "search"), 9), (",", t!("设置", "settings"), 9), ("?", t!("快捷键", "keys"), 0)]);
     split_bar(&left, &right, w)
 }
 

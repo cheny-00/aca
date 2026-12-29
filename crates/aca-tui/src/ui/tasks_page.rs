@@ -205,7 +205,7 @@ impl App {
             }
             // Space shows the groups' letters (no session is listed here to have one), ` too for a row of the rail; o is this
             // group's router
-            KeyCode::Char('a' | ' ' | 'o' | '`' | 'q' | 'S' | 'b' | '$' | 'M' | 'P' | 'L') => return false,
+            KeyCode::Char('a' | ' ' | 'o' | '`' | 'q' | 'S' | 'b' | '$' | 'M' | 'P' | 'L' | ',') => return false,
             _ => {}
         }
         true

@@ -538,7 +538,7 @@ pub struct App {
     /// The reference key (`[keys] ref`) as the list sees it: `prefix b` is two presses, tmux's prefix key then b (no tmux in
     /// between here); empty = none. How many of them were pressed so far
     pub ref_keys: Vec<(KeyCode, KeyModifiers)>,
-    ref_got: usize,
+    pub(super) ref_got: usize,
     /// The cursor is on the rail, not in the list (None = in the list). A screen too narrow to keep a rail shows one over its
     /// left for as long as this is set
     rail: Option<RailAt>,
@@ -945,7 +945,6 @@ impl App {
         self
     }
 
-    #[allow(dead_code)]
     pub fn with_config_unset(mut self, f: fn(&str, &str) -> Result<(), String>) -> Self {
         self.config_unset = f;
         self
@@ -1144,7 +1143,7 @@ impl App {
             KeyCode::Tab => true,
             KeyCode::Char('z' | 'l' | 'r' | 's' | 'n') if ctrl => true,
             KeyCode::Char(_) if ctrl => false,
-            KeyCode::Char(c) => c.is_ascii_digit() || " kjJKgGi/awOFhlqSvVW?$P".contains(c),
+            KeyCode::Char(c) => c.is_ascii_digit() || " kjJKgGi/awOFhlqSvVW?$P,".contains(c),
             _ => false,
         };
         if !pass {

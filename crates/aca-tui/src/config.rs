@@ -153,7 +153,6 @@ pub fn set_path_in(file: &Path, section: &[&str], key: &str, value: Value) -> Re
 }
 
 /// Remove one item at a structured `section` path in `file` so it falls back to its default.
-#[allow(dead_code)]
 pub fn unset_path_in(file: &Path, section: &[&str], key: &str) -> Result<(), String> {
     edit::edit_file(file, |text| edit::unset_value(text, section, key)).map(|_| ()).map_err(|e| e.to_string())
 }
@@ -164,7 +163,6 @@ pub fn set_path(section: &[&str], key: &str, value: Value) -> Result<(), String>
 }
 
 /// Remove one item at a structured `section` path in `config.toml`.
-#[allow(dead_code)]
 pub fn unset_path(section: &[&str], key: &str) -> Result<(), String> {
     unset_path_in(&path(), section, key)
 }
@@ -180,7 +178,6 @@ pub fn set(section: &str, key: &str, value: Value) -> Result<(), String> {
 }
 
 /// Remove one item: `[section] key`, restoring its default while leaving other content and comments intact.
-#[allow(dead_code)]
 pub fn unset(section: &str, key: &str) -> Result<(), String> {
     let segs = edit::parse_section_path(section)
         .ok_or_else(|| t!("config.toml 格式有误,未保存", "config.toml is malformed; not saved").to_string())?;

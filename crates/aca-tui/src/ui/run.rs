@@ -730,6 +730,77 @@ fn view_file(key: Option<&str>) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Resolves one `[keys]` entry (`next` / `ref`) against tmux hotkey syntax without invoking tmux.
+fn resolve_own_key(set: Option<&str>, default: &str) -> Result<Option<String>, String> {
+    let k = set.unwrap_or(default).trim();
+    if k.is_empty() {
+        return Ok(None);
+    }
+    aca_core::backend::of(aca_core::backend::Kind::Tmux).hotkey_ok(k).map(|_| Some(k.to_string()))
+}
+
+/// Recomputes `app.sync_failed`, `app.ref_keys` (clearing `app.ref_got`), and rebinds `[keys]`
+/// via `bind_fn` whenever `[keys]` changes or `rebind_flag` is set.
+///
+/// Injects both `bind_fn` (production: `aca_core::plugin::bind_hotkeys`) and `prefix_fn`
+/// (production: `crate::host::key_prefix`) so offline tests never touch a real tmux server,
+/// including default `prefix b` recomputation.
+pub(super) fn sync_config_runtime(
+    app: &mut App,
+    cfg_text: &str,
+    last_keys: &mut (Option<String>, Option<String>),
+    rebind_flag: bool,
+    mut bind_fn: impl FnMut() -> Vec<(String, String)>,
+    mut prefix_fn: impl FnMut() -> String,
+) {
+    app.sync_failed = aca_core::config::problem_in(cfg_text).into_iter().collect();
+    let cfg = aca_core::config::parse(cfg_text);
+    let next_key = resolve_own_key(cfg.keys.next.as_deref(), aca_core::config::NEXT_KEY);
+    let ref_key = resolve_own_key(cfg.keys.refer.as_deref(), aca_core::config::REF_KEY);
+    let same_key = matches!((&next_key, &ref_key), (Ok(Some(n)), Ok(Some(r))) if n == r);
+    if same_key {
+        app.ref_keys.clear();
+        app.ref_got = 0;
+    } else if let Ok(Some(k)) = &ref_key {
+        let prefix = if crate::host::strip_prefix_key(k).is_some() { prefix_fn() } else { String::new() };
+        app.ref_keys = list_keys(k, &prefix);
+        app.ref_got = 0;
+    } else {
+        app.ref_keys.clear();
+        app.ref_got = 0;
+    }
+    let cur_keys = (cfg.keys.next, cfg.keys.refer);
+    if rebind_flag || cur_keys != *last_keys {
+        *last_keys = cur_keys;
+        let notes = bind_fn();
+        if let Some((_, msg)) = notes.first() {
+            app.flash(msg);
+        } else if same_key
+            && let Ok(Some(k)) = &ref_key
+        {
+            app.flash(&tr!(
+                "config.toml [keys] ref:{k} 与 next 相同,「插入引用」未绑定",
+                "config.toml [keys] ref: {k} is the same as next; “insert a reference” isn't bound"
+            ));
+        } else if let Err(e) = &next_key {
+            app.flash(&tr!("config.toml [keys] next:{e}", "config.toml [keys] next: {e}"));
+        } else if let Err(e) = &ref_key {
+            app.flash(&tr!("config.toml [keys] ref:{e}", "config.toml [keys] ref: {e}"));
+        }
+    }
+}
+
+fn sync_config_from_disk(app: &mut App, last_keys: &mut (Option<String>, Option<String>), rebind_flag: bool) {
+    match aca_core::config::edit::read_strict(&crate::config::path()) {
+        Ok(text) => sync_config_runtime(app, &text, last_keys, rebind_flag, aca_core::plugin::bind_hotkeys, crate::host::key_prefix),
+        Err(e) => {
+            app.sync_failed = vec![e.to_string()];
+            app.ref_keys.clear();
+            app.ref_got = 0;
+        }
+    }
+}
+
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
@@ -787,6 +858,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         .with_accounts(|o| Box::new(crate::acctpage::Page::real(o)))
         .with_login_links(aca_core::paths::state_dir())
         .with_settings(crate::config::ime_auto, config_bad, crate::config::set, crate::accounts::all)
+        .with_config_unset(crate::config::unset)
         .with_mcp(crate::mcp::load)
         .with_groups(crate::groups::load)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true);
@@ -832,6 +904,16 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     app.observe_history(history);
     // config.toml is broken: treat accounts and tools as unset; the settings page's Problems says where
     app.sync_failed = aca_core::config::problem().into_iter().collect();
+    let startup_keys = aca_core::config::load().keys;
+    if let (Ok(Some(n)), Ok(Some(r))) = (
+        resolve_own_key(startup_keys.next.as_deref(), aca_core::config::NEXT_KEY),
+        resolve_own_key(startup_keys.refer.as_deref(), aca_core::config::REF_KEY),
+    ) && n == r
+    {
+        app.ref_keys.clear();
+        app.ref_got = 0;
+    }
+    let mut last_keys = (startup_keys.next, startup_keys.refer);
     let (req_tx, req_rx) = mpsc::channel();
     let mut controls = Controls::new(req_tx);
     if let Some(state) = &restarted {
@@ -1117,6 +1199,11 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     _ => {}
                 }
             }
+            let in_page_dirty = std::mem::take(&mut app.config_dirty);
+            let keys_dirty = std::mem::take(&mut app.keys_dirty);
+            if cfg_changed || in_page_dirty || keys_dirty {
+                sync_config_from_disk(&mut app, &mut last_keys, keys_dirty);
+            }
             if cfg_changed {
                 i18n::reload();
                 app.reload_settings();
@@ -1357,9 +1444,17 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 app.split = Some(sp);
             }
             if let Some(x) = app.external.take() {
+                let was_config = matches!(x, External::Config { .. });
                 suspend(&mut controls)?;
                 let err = run_external(&x);
+                let ok = err.is_none();
                 app.external_done(err);
+                if was_config && ok {
+                    let _ = theme::refresh();
+                    i18n::reload();
+                    sync_config_from_disk(&mut app, &mut last_keys, false);
+                    app.reload_settings();
+                }
                 resume(&mut terminal, &mut app, &mut controls)?;
             }
             if let Some(p) = app.pick_group.take() {
@@ -1958,5 +2053,345 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(view_file(None), aca_records::paths::state_file("view"));
         assert_ne!(Some(first), view_file(None));
+    }
+
+    #[test]
+    fn settings_entry_bottom_bar_shows_comma_on_desktop_and_drops_on_narrow() {
+        use crate::ui::tests::reader_rows;
+        i18n::with(i18n::Lang::Zh, || {
+            let mut app = fixture();
+            let wide = reader_rows(&mut app, 120, 30);
+            assert!(wide.iter().any(|r| r.contains(",  设置") && r.contains("?  快捷键")), "{wide:#?}");
+            let narrow = reader_rows(&mut app, 32, 20);
+            assert!(!narrow.iter().any(|r| r.contains(",  设置")) && narrow.iter().any(|r| r.contains("?  快捷键")), "{narrow:#?}");
+        });
+        i18n::with(i18n::Lang::En, || {
+            let mut app = fixture();
+            let wide = reader_rows(&mut app, 120, 30);
+            assert!(wide.iter().any(|r| r.contains(",  settings") && r.contains("?  keys")), "{wide:#?}");
+        });
+    }
+
+    #[test]
+    fn settings_entry_opens_from_main_list_rail_subagent_notes_and_tasks_with_comma_and_ctrl_s() {
+        use crate::ui::tests::{ctrl, press, with_agents};
+        // Main list
+        for via_comma in [true, false] {
+            let mut app = fixture();
+            if via_comma { press(&mut app, KeyCode::Char(',')); } else { ctrl(&mut app, 's'); }
+            assert!(app.settings.is_some(), "main list via_comma={via_comma}");
+        }
+        // Left rail
+        for via_comma in [true, false] {
+            let mut app = fixture();
+            app.screen = Rect::new(0, 0, 120, 30);
+            press(&mut app, KeyCode::Char('h'));
+            assert!(app.on_rail());
+            if via_comma { press(&mut app, KeyCode::Char(',')); } else { ctrl(&mut app, 's'); }
+            assert!(app.settings.is_some(), "rail via_comma={via_comma}");
+        }
+        // Subagent row
+        for via_comma in [true, false] {
+            let mut app = App::new(String::new(), with_agents());
+            let run_pos = app.view.iter().position(|&i| app.all[i].title == "跑").unwrap();
+            app.select(Some(run_pos));
+            press(&mut app, KeyCode::Char('l'));
+            press(&mut app, KeyCode::Char('l'));
+            assert!(app.current().is_some_and(|s| s.subagent.is_some()));
+            if via_comma { press(&mut app, KeyCode::Char(',')); } else { ctrl(&mut app, 's'); }
+            assert!(app.settings.is_some(), "subagent via_comma={via_comma}");
+        }
+        // Group notes page & tasks page
+        for page in [Page::Notes, Page::Tasks] {
+            for via_comma in [true, false] {
+                let mut app = fixture();
+                app.group = Some("work".into());
+                app.show_page("work", page);
+                app.rail = None;
+                assert!(if page == Page::Notes { app.in_notes() } else { app.in_tasks() });
+                if via_comma { press(&mut app, KeyCode::Char(',')); } else { ctrl(&mut app, 's'); }
+                assert!(app.settings.is_some(), "{page:?} via_comma={via_comma}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_entry_allows_comma_from_picking_jump_and_letters_modes() {
+        use crate::ui::tests::press;
+        // Multi-select (picking)
+        let mut app = fixture();
+        press(&mut app, KeyCode::Char('v'));
+        assert!(app.picking());
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_some());
+        // Space jump mode
+        let mut app = fixture();
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.jump.is_some());
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_some() && app.jump.is_none());
+        // Backtick group letters mode
+        let mut app = fixture();
+        app.screen = Rect::new(0, 0, 120, 30);
+        press(&mut app, KeyCode::Char('`'));
+        assert!(app.letters.is_some());
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_some() && app.letters.is_none());
+    }
+
+    #[test]
+    fn settings_entry_blocks_modifiers_insert_to_filtering_history_hit_and_inline_typing() {
+        use crate::settingspage::{Cat, Item};
+        use crate::ui::tests::{ctrl, press};
+        // Ctrl+, / Alt+, / Super+, must not open settings
+        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SUPER] {
+            let mut app = fixture();
+            app.on_key(KeyEvent::new(KeyCode::Char(','), mods));
+            assert!(app.settings.is_none(), "mods={mods:?}");
+        }
+        // insert_to (reference picker) is strictly read-only: blocks both `,` and `^S`
+        let mut app = fixture();
+        app.insert_to = Some("%9".into());
+        press(&mut app, KeyCode::Char(','));
+        ctrl(&mut app, 's');
+        assert!(app.settings.is_none());
+        // filtering: `,` types into filter instead of opening settings
+        let mut app = fixture();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_none() && app.filtering && app.filter == ",");
+        // history.hit: `,` is blocked
+        let mut app = fixture();
+        let entry = aca_records::history::Entry {
+            card: aca_records::history::Card { id: "h1".into(), title: "prior".into(), ..Default::default() },
+            ..Default::default()
+        };
+        app.history.hits.push(Arc::new(entry));
+        app.history.selected = Some(0);
+        assert!(app.history.hit().is_some());
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_none());
+        // In-page inline typing: `,` inserts comma into the input buffer and does not close settings
+        let mut app = fixture();
+        press(&mut app, KeyCode::Char(','));
+        app.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::ContextPresets);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.typing());
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_some() && app.typing());
+        assert!(app.settings.as_ref().unwrap().editing.as_ref().unwrap().text.ends_with(','));
+    }
+
+    #[test]
+    fn settings_entry_open_non_typing_closes_on_comma_and_ctrl_s() {
+        use crate::ui::tests::{ctrl, press};
+        let mut app = fixture();
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_some());
+        // Modifiers with comma do not close settings
+        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SUPER] {
+            app.on_key(KeyEvent::new(KeyCode::Char(','), mods));
+            assert!(app.settings.is_some(), "mods={mods:?}");
+        }
+        press(&mut app, KeyCode::Char(','));
+        assert!(app.settings.is_none());
+        ctrl(&mut app, 's');
+        assert!(app.settings.is_some());
+        ctrl(&mut app, 's');
+        assert!(app.settings.is_none());
+    }
+
+    #[test]
+    fn settings_entry_help_sheet_keeps_ctrl_s_and_comma_passes_through_without_plugin_conflict() {
+        use crate::ui::tests::{ctrl, press, reader_rows};
+        i18n::with(i18n::Lang::Zh, || {
+            let mut app = fixture();
+            press(&mut app, KeyCode::Char('?'));
+            // Multi-column wide sheet displays `^S` row with updated label (`设置 (也可 ,)`).
+            let rows = reader_rows(&mut app, 180, 46);
+            assert!(rows.iter().any(|r| r.contains("^S") && r.contains("设置 (也可 ,)")), "{rows:#?}");
+            // Pressing `,` inside `?` with no plugin binding `,` passes through and opens settings
+            press(&mut app, KeyCode::Char(','));
+            assert!(app.sheet.is_none() && app.settings.is_some());
+            // Pressing `^S` inside `?` opens settings
+            press(&mut app, KeyCode::Char(','));
+            press(&mut app, KeyCode::Char('?'));
+            ctrl(&mut app, 's');
+            assert!(app.sheet.is_none() && app.settings.is_some());
+            // Filtering to `^S` and pressing Enter inside `?` opens settings
+            press(&mut app, KeyCode::Char(','));
+            press(&mut app, KeyCode::Char('?'));
+            press(&mut app, KeyCode::Char('/'));
+            for c in "设置 (也可 ,)".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.sheet.is_none() && app.settings.is_some());
+        });
+    }
+
+    #[test]
+    fn settings_entry_help_sheet_plugin_binding_comma_takes_precedence() {
+        use aca_core::plugin::{ItemKind, MenuItem};
+        use crate::ui::tests::{ctrl, press};
+        let mut app = fixture().with_plugin_menu(|| {
+            vec![MenuItem {
+                plugin: "demo".into(),
+                plugin_name: "Demo".into(),
+                id: "comma_act".into(),
+                kind: ItemKind::Command,
+                title: "Comma plugin".into(),
+                key: Some(','),
+                contexts: vec!["session".into()],
+                args: vec![],
+                rows: false,
+                acts: vec![],
+            }]
+        });
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char(','));
+        // Plugin takes `,` inside `?`; settings is NOT opened
+        assert!(app.sheet.is_none() && app.settings.is_none());
+        assert!(app.plugin_q.iter().any(|r| r.item.id == "comma_act"));
+        // `^S` inside `?` still opens settings
+        press(&mut app, KeyCode::Char('?'));
+        ctrl(&mut app, 's');
+        assert!(app.sheet.is_none() && app.settings.is_some());
+    }
+
+    #[test]
+    fn settings_entry_ref_key_ctrl_s_intercepts_ctrl_s_and_sheet_enter_while_comma_still_opens() {
+        use crate::ui::tests::{ctrl, press};
+        i18n::with(i18n::Lang::Zh, || {
+            let mut app = fixture();
+            app.ref_keys = list_keys("C-s", "");
+            // `^S` on main list is intercepted by `[keys] ref = "C-s"` -> enters reference picker
+            ctrl(&mut app, 's');
+            assert!(app.insert_to.is_some() && app.settings.is_none());
+            app.end_insert();
+            // Pressing Enter on `?`'s `^S` row dispatches `^S` into `on_key`, so `ref_keys` intercepts it too
+            press(&mut app, KeyCode::Char('?'));
+            press(&mut app, KeyCode::Char('/'));
+            for c in "设置 (也可 ,)".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.sheet.is_none() && app.insert_to.is_some() && app.settings.is_none());
+            app.end_insert();
+            // `,` on main list bypasses `[keys] ref = "C-s"` and still opens settings so user can clear it
+            press(&mut app, KeyCode::Char(','));
+            assert!(app.settings.is_some() && app.insert_to.is_none());
+        });
+    }
+
+    #[test]
+    fn settings_entry_sync_runtime_recomputes_default_prefix_b_without_tmux() {
+        let mut app = fixture();
+        app.ref_got = 1;
+        let mut last_keys = (None, Some("C-r".into()));
+        let mut bind_calls = 0usize;
+        let mut prefix_calls = 0usize;
+        sync_config_runtime(
+            &mut app,
+            "",
+            &mut last_keys,
+            false,
+            || {
+                bind_calls += 1;
+                vec![]
+            },
+            || {
+                prefix_calls += 1;
+                "C-a".into()
+            },
+        );
+        assert_eq!(prefix_calls, 1, "default `prefix b` must query injected prefix_fn, never real tmux");
+        assert_eq!(bind_calls, 1);
+        assert_eq!(app.ref_keys, vec![(KeyCode::Char('a'), KeyModifiers::CONTROL), (KeyCode::Char('b'), KeyModifiers::NONE)]);
+        assert_eq!(app.ref_got, 0);
+        assert!(app.sync_failed.is_empty());
+        assert_eq!(last_keys, (None, None));
+    }
+
+    #[test]
+    fn settings_entry_sync_runtime_unbind_and_same_key_collision_clear_ref_keys_and_flash() {
+        let mut app = fixture();
+        app.ref_keys = list_keys("M-r", "");
+        app.ref_got = 1;
+        let mut last_keys = (None, Some("M-r".into()));
+        let mut bind_calls = 0usize;
+        // 1. Explicit unbind (`ref = ""`) clears ref_keys and zeros ref_got
+        sync_config_runtime(
+            &mut app,
+            "[keys]\nref = \"\"\n",
+            &mut last_keys,
+            true,
+            || {
+                bind_calls += 1;
+                vec![]
+            },
+            || panic!("prefix_fn must not be called when ref is unbound"),
+        );
+        assert_eq!(bind_calls, 1);
+        assert!(app.ref_keys.is_empty() && app.ref_got == 0);
+        assert_eq!(last_keys, (None, Some(String::new())));
+
+        // 2. Same-key collision (`next == ref`) clears ref_keys, zeros ref_got, and flashes diagnostic
+        app.ref_keys = list_keys("C-M-x", "");
+        app.ref_got = 1;
+        app.msg = None;
+        sync_config_runtime(
+            &mut app,
+            "[keys]\nnext = \"C-M-x\"\nref = \"C-M-x\"\n",
+            &mut last_keys,
+            false,
+            || {
+                bind_calls += 1;
+                vec![]
+            },
+            || panic!("prefix_fn must not be called on same-key collision"),
+        );
+        assert_eq!(bind_calls, 2);
+        assert!(app.ref_keys.is_empty() && app.ref_got == 0);
+        assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains("C-M-x")));
+    }
+
+    #[test]
+    fn settings_entry_sync_runtime_updates_sync_failed_and_rebind_flag_behavior() {
+        let mut app = fixture();
+        let mut last_keys = (None, None);
+        let mut bind_calls = 0usize;
+        // 1. Malformed config populates sync_failed without spuriously rebinding when keys didn't change
+        sync_config_runtime(
+            &mut app,
+            "[broken\n",
+            &mut last_keys,
+            false,
+            || {
+                bind_calls += 1;
+                vec![]
+            },
+            || "C-b".into(),
+        );
+        assert_eq!(app.sync_failed.len(), 1);
+        assert_eq!(bind_calls, 0);
+
+        // 2. Fixing config clears sync_failed; rebind_flag forces bind_fn and flashes first conflict note
+        app.msg = None;
+        sync_config_runtime(
+            &mut app,
+            "[keys]\nref = \"M-k\"\n",
+            &mut last_keys,
+            true,
+            || {
+                bind_calls += 1;
+                vec![("own".into(), "conflict: M-k already bound".into())]
+            },
+            || "C-b".into(),
+        );
+        assert!(app.sync_failed.is_empty());
+        assert_eq!(bind_calls, 1);
+        assert_eq!(app.ref_keys, list_keys("M-k", ""));
+        assert_eq!(app.msg.as_ref().map(|(m, _)| m.as_str()), Some("conflict: M-k already bound"));
     }
 }
