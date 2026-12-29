@@ -801,6 +801,23 @@ fn sync_config_from_disk(app: &mut App, last_keys: &mut (Option<String>, Option<
     }
 }
 
+/// Handles post-`$EDITOR` return for `External::Config`: preserves any config-change signal
+/// returned by `refresh_fn` in `app.ime_changed` so the next loop iteration still runs
+/// `ime::reconfigure()` and updates focus events after `refresh_fn` advances its mtime stamp.
+fn finish_external_config(
+    app: &mut App,
+    refresh_fn: impl FnOnce() -> bool,
+    reload_i18n: impl FnOnce(),
+    sync_fn: impl FnOnce(&mut App),
+) {
+    if refresh_fn() {
+        app.ime_changed = true;
+    }
+    reload_i18n();
+    sync_fn(app);
+    app.reload_settings();
+}
+
 pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) -> anyhow::Result<()> {
     let store = aca_core::store::Store::open_scoped().map_err(anyhow::Error::msg)?;
     let owner = store.is_owner();
@@ -859,6 +876,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         .with_login_links(aca_core::paths::state_dir())
         .with_settings(crate::config::ime_auto, config_bad, crate::config::set, crate::accounts::all)
         .with_config_unset(crate::config::unset)
+        .with_config_unset_many(crate::config::unset_many)
         .with_mcp(crate::mcp::load)
         .with_groups(crate::groups::load)
         .with_rehome(crate::rehome::quotas, crate::accounts::login, true);
@@ -1450,10 +1468,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 let ok = err.is_none();
                 app.external_done(err);
                 if was_config && ok {
-                    let _ = theme::refresh();
-                    i18n::reload();
-                    sync_config_from_disk(&mut app, &mut last_keys, false);
-                    app.reload_settings();
+                    finish_external_config(&mut app, theme::refresh, i18n::reload, |a| {
+                        sync_config_from_disk(a, &mut last_keys, false)
+                    });
                 }
                 resume(&mut terminal, &mut app, &mut controls)?;
             }
@@ -2393,5 +2410,28 @@ mod tests {
         assert_eq!(bind_calls, 1);
         assert_eq!(app.ref_keys, list_keys("M-k", ""));
         assert_eq!(app.msg.as_ref().map(|(m, _)| m.as_str()), Some("conflict: M-k already bound"));
+    }
+
+    #[test]
+    fn settings_entry_external_config_return_preserves_refresh_signal_for_ime_reconfigure() {
+        let mut app = fixture();
+        assert!(!app.ime_changed);
+        // Simulate theme::refresh(): returns true once (updating stamp), then false on subsequent calls.
+        let mut changed_once = true;
+        let mut poll_refresh = || std::mem::take(&mut changed_once);
+        let mut i18n_reloaded = false;
+        let mut synced = false;
+        finish_external_config(
+            &mut app,
+            &mut poll_refresh,
+            || i18n_reloaded = true,
+            |_| synced = true,
+        );
+        assert!(i18n_reloaded && synced);
+        // Even though the next loop tick's refresh() returns false, app.ime_changed preserves the signal.
+        let next_tick_cfg_changed = poll_refresh();
+        assert!(!next_tick_cfg_changed);
+        assert!(next_tick_cfg_changed || std::mem::take(&mut app.ime_changed));
+        assert!(!app.ime_changed);
     }
 }

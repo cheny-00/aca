@@ -133,6 +133,7 @@ impl App {
         if let Some(s) = self.settings.take() {
             let mut fresh = self.load_settings(s.focus, s.cat, s.sel_item);
             fresh.editing = s.editing;
+            fresh.problem_scroll = s.problem_scroll;
             self.settings = Some(fresh);
         }
     }
@@ -264,75 +265,87 @@ impl App {
                 }
             }
             Action::UnsetValues { targets, flash, keys_changed, refresh_list } => {
-                let mut changed = false;
-                let mut err = None;
-                for &(section, key) in &targets {
-                    match (self.config_unset)(section, key) {
-                        Ok(()) => {
-                            changed = true;
-                            if let Some(s) = self.settings.as_mut() {
-                                s.mirror_unset(section, key);
-                            }
-                            match (section, key) {
-                                ("ui", "lang") => {
-                                    i18n::set(Lang::En);
-                                    if let Some(s) = self.settings.as_mut() {
-                                        s.lang = Lang::En;
-                                    }
-                                }
-                                ("ime", "auto") => {
-                                    self.ime_changed = true;
-                                    if let Some(s) = self.settings.as_mut() {
-                                        s.ime = true;
-                                    }
-                                }
-                                ("new_group", "default_path") => {
-                                    let dir = (self.new_group_dir)();
-                                    if let Some(s) = self.settings.as_mut() {
-                                        s.group_dir = dir;
-                                    }
-                                }
-                                ("scratch", "dir") => {
-                                    if let Some(s) = self.settings.as_mut() {
-                                        s.scratch_dir.clear();
-                                    }
-                                }
-                                ("theme", "name") => {
-                                    if let Some(s) = self.settings.as_mut() {
-                                        s.theme = "latte".into();
-                                    }
-                                }
-                                _ => {}
-                            }
+                let res: Result<(), String> = if let Some(unset_many) = self.config_unset_many {
+                    unset_many(&targets)
+                } else if targets.len() > 1 {
+                    // Pre-validate every target sequentially against the same file text before
+                    // writing anything, so an unsupported secondary key never leaves a partial unset.
+                    (self.config_text)().and_then(|mut cur| {
+                        for &(section, key) in &targets {
+                            let segs = aca_core::config::edit::parse_section_path(section).ok_or_else(|| {
+                                t!("config.toml 格式有误,未保存", "config.toml is malformed; not saved").to_string()
+                            })?;
+                            let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                            cur = aca_core::config::edit::unset_value(&cur, &refs, key).map_err(|e| e.to_string())?;
                         }
-                        Err(e) => {
-                            err = Some(e);
-                            break;
+                        for &(section, key) in &targets {
+                            (self.config_unset)(section, key)?;
                         }
-                    }
-                }
-                if changed {
-                    self.config_dirty = true;
-                    if keys_changed {
-                        self.keys_dirty = true;
-                    }
-                    if refresh_list {
-                        self.refresh = true;
-                    }
-                    // Refresh extra feature rows (e.g., TrustRow / ModRow) after an unset.
-                    let extra: Vec<ExtraRow> = self
-                        .setting_rows
-                        .iter()
-                        .enumerate()
-                        .map(|(index, r)| ExtraRow { index, key: r.key(), name: r.name(), value: r.value(), mark: r.mark() })
-                        .collect();
-                    if let Some(s) = self.settings.as_mut() {
-                        s.extra = extra;
-                    }
-                }
-                if let Some(e) = err {
+                        Ok(())
+                    })
+                } else if let Some(&(section, key)) = targets.first() {
+                    (self.config_unset)(section, key)
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = res {
                     self.flash(&e);
-                } else if let Some(msg) = flash {
+                    return;
+                }
+                self.config_dirty = true;
+                if keys_changed {
+                    self.keys_dirty = true;
+                }
+                if refresh_list {
+                    self.refresh = true;
+                }
+                for &(section, key) in &targets {
+                    if let Some(s) = self.settings.as_mut() {
+                        s.mirror_unset(section, key);
+                    }
+                    match (section, key) {
+                        ("ui", "lang") => {
+                            i18n::set(Lang::En);
+                            if let Some(s) = self.settings.as_mut() {
+                                s.lang = Lang::En;
+                            }
+                        }
+                        ("ime", "auto") => {
+                            self.ime_changed = true;
+                            if let Some(s) = self.settings.as_mut() {
+                                s.ime = true;
+                            }
+                        }
+                        ("new_group", "default_path") => {
+                            let dir = (self.new_group_dir)();
+                            if let Some(s) = self.settings.as_mut() {
+                                s.group_dir = dir;
+                            }
+                        }
+                        ("scratch", "dir") => {
+                            if let Some(s) = self.settings.as_mut() {
+                                s.scratch_dir.clear();
+                            }
+                        }
+                        ("theme", "name") => {
+                            if let Some(s) = self.settings.as_mut() {
+                                s.theme = "latte".into();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Refresh extra feature rows (e.g., TrustRow / ModRow) after an unset.
+                let extra: Vec<ExtraRow> = self
+                    .setting_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, r)| ExtraRow { index, key: r.key(), name: r.name(), value: r.value(), mark: r.mark() })
+                    .collect();
+                if let Some(s) = self.settings.as_mut() {
+                    s.extra = extra;
+                }
+                if let Some(msg) = flash {
                     self.flash(&msg);
                 }
             }
@@ -495,7 +508,7 @@ mod tests {
                 UNSET.with(|u| u.borrow_mut().push((sec.into(), key.into())));
                 Ok(())
             })
-            .with_config_text(|| CFG_TEXT.with(|c| c.borrow().clone()))
+            .with_config_text(|| Ok(CFG_TEXT.with(|c| c.borrow().clone())))
     }
 
     #[test]
@@ -1007,9 +1020,15 @@ mod tests {
         ctrl(&mut app, 's');
         app.settings.as_mut().unwrap().cat = Cat::Catalogs;
         let rendered = reader_rows(&mut app, 120, 34).join("\n");
-        assert!(rendered.contains("skills 1") && rendered.contains("mcps 1"), "{rendered}");
-        // `e` on ToolsMap jumps to `[tools]`, on SandboxMap jumps to `[sandbox]`, on MountsMap jumps to `[mcps]`.
-        for (item, expected_sec) in [(Item::ToolsMap, "tools"), (Item::SandboxMap, "sandbox"), (Item::MountsMap, "mcps")] {
+        assert!(rendered.contains("技能 [skills.*]") && rendered.contains("MCP [mcps.*]"), "{rendered}");
+        // `e` on each of the 5 dynamic maps jumps to its own section (`accounts`, `skills`, `mcps`, `tools`, `sandbox`).
+        for (item, expected_sec) in [
+            (Item::AccountsMap, "accounts"),
+            (Item::SkillsMap, "skills"),
+            (Item::McpsMap, "mcps"),
+            (Item::ToolsMap, "tools"),
+            (Item::SandboxMap, "sandbox"),
+        ] {
             app.settings.as_mut().unwrap().select_item(Cat::Catalogs, item);
             press(&mut app, KeyCode::Char('e'));
             assert!(
@@ -1051,5 +1070,234 @@ mod tests {
             let rows = reader_rows(&mut app, 120, 32);
             shows(&rows, &["Settings", "Appearance & UI", "language"]);
         });
+    }
+
+    thread_local! {
+        static DISK_CFG: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct DiskGuard(std::path::PathBuf);
+    impl Drop for DiskGuard {
+        fn drop(&mut self) {
+            DISK_CFG.with(|p| *p.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn disk_app(name: &str, content: &str, with_many: bool) -> (DiskGuard, std::path::PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("aca-settings-disk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, content).unwrap();
+        DISK_CFG.with(|p| *p.borrow_mut() = Some(file.clone()));
+        let mut app = fixture()
+            .with_settings(
+                || true,
+                Vec::new,
+                |sec, key, v| {
+                    DISK_CFG.with(|p| {
+                        let path = p.borrow().clone().unwrap();
+                        let segs = aca_core::config::edit::parse_section_path(sec).unwrap();
+                        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                        crate::config::set_path_in(&path, &refs, key, v)
+                    })
+                },
+                Vec::new,
+            )
+            .with_config_unset(|sec, key| {
+                DISK_CFG.with(|p| {
+                    let path = p.borrow().clone().unwrap();
+                    let segs = aca_core::config::edit::parse_section_path(sec).unwrap();
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    crate::config::unset_path_in(&path, &refs, key)
+                })
+            })
+            .with_config_text(|| {
+                DISK_CFG.with(|p| {
+                    let path = p.borrow().clone().unwrap();
+                    aca_core::config::edit::read_strict(&path).map_err(|e| e.to_string())
+                })
+            });
+        if with_many {
+            app = app.with_config_unset_many(|targets| {
+                DISK_CFG.with(|p| {
+                    let path = p.borrow().clone().unwrap();
+                    crate::config::unset_many_in(&path, targets)
+                })
+            });
+        }
+        (DiskGuard(dir), file, app)
+    }
+
+    #[test]
+    fn settings_page_partial_section_error_preserves_healthy_sections_and_blocks_broken_section() {
+        let initial = "[trust]\nfolder = 1\n[inbox]\nnotify = ['failed', 'waiting']\n[context]\nextra = 'keep me'\n[keys]\nnext = 'M-j'\n";
+        let (_g, file, mut app) = disk_app("partial-err", initial, true);
+        ctrl(&mut app, 's');
+        // 1. Toggling `[inbox] notify` (`done`) preserves existing `failed` and `waiting` despite broken `[trust]`.
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::InboxNotify(0));
+        press(&mut app, KeyCode::Enter);
+        let after = std::fs::read_to_string(&file).unwrap();
+        let tbl: toml::Table = toml::from_str(&after).unwrap();
+        let notify: Vec<&str> = tbl["inbox"]["notify"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(notify, vec!["failed", "waiting", "done"], "{after}");
+
+        // 2. Entering inline edit on `[context] extra` and `[keys] next` and pressing Enter preserves real values.
+        app.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::ContextExtra);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        app.settings.as_mut().unwrap().select_item(Cat::Keys, Item::KeysNext);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let after2 = std::fs::read_to_string(&file).unwrap();
+        let tbl2: toml::Table = toml::from_str(&after2).unwrap();
+        assert_eq!(tbl2["context"]["extra"].as_str(), Some("keep me"), "{after2}");
+        assert_eq!(tbl2["keys"]["next"].as_str(), Some("M-j"), "{after2}");
+
+        // 3. Activating broken `[trust] folder = 1` refuses overwrite and guides to `e`.
+        app.msg = None;
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::TrustFolder);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains('e')), "{:?}", app.msg);
+        let after3 = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(after3, after2);
+    }
+
+    #[test]
+    fn settings_page_idle_unset_is_atomic_when_legacy_remove_after_is_unsupported() {
+        let multiline_legacy = "[idle]\nhistory_after = '30d'\nremove_after = \"\"\"\n1h\"\"\"\n";
+        // Test BOTH single-callback pre-validation (`with_many=false`) and atomic `unset_many` (`with_many=true`).
+        for (tag, with_many) in [("single", false), ("many", true)] {
+            let (_g, file, mut app) = disk_app(&format!("idle-atomic-{tag}"), multiline_legacy, with_many);
+            ctrl(&mut app, 's');
+            app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::IdleHistoryAfter);
+            press(&mut app, KeyCode::Char('-'));
+            assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains('e')), "tag={tag} msg={:?}", app.msg);
+            // File must remain byte-for-byte untouched: `history_after = '30d'` must NOT be deleted alone.
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), multiline_legacy, "tag={tag}");
+        }
+        // When both keys are single-line, `-` removes both atomically.
+        let both_single = "[idle]\nhistory_after = '30d'\nremove_after = '1h'\n";
+        let (_g, file, mut app) = disk_app("idle-atomic-both", both_single, true);
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().select_item(Cat::Automation, Item::IdleHistoryAfter);
+        press(&mut app, KeyCode::Char('-'));
+        let final_text = std::fs::read_to_string(&file).unwrap();
+        assert!(!final_text.contains("history_after") && !final_text.contains("remove_after"), "{final_text}");
+    }
+
+    #[test]
+    fn settings_page_context_csv_lists_fail_closed_on_commas_spaces_empty_and_noop_unchanged() {
+        let complex = "[context]\npresets = ['a,b', 'c']\ntools = [' claude ', '']\n";
+        let (_g, file, mut app) = disk_app("csv-complex", complex, true);
+        ctrl(&mut app, 's');
+        // Both presets (contains comma) and tools (outer spaces / empty element) refuse inline edit.
+        for item in [Item::ContextPresets, Item::ContextTools] {
+            app.msg = None;
+            app.settings.as_mut().unwrap().select_item(Cat::LoginContext, item);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.typing());
+            assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains('e')), "{item:?}: {:?}", app.msg);
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), complex);
+
+        // Lossless array `['a', 'b']`: immediate Enter-Enter is a no-op and preserves exact file bytes.
+        let simple = "[context]\npresets = ['a', 'b'] # keep\n";
+        let (_g, file2, mut app2) = disk_app("csv-noop", simple, true);
+        ctrl(&mut app2, 's');
+        app2.settings.as_mut().unwrap().select_item(Cat::LoginContext, Item::ContextPresets);
+        press(&mut app2, KeyCode::Enter);
+        assert!(app2.typing());
+        press(&mut app2, KeyCode::Enter);
+        assert!(!app2.typing());
+        assert_eq!(std::fs::read_to_string(&file2).unwrap(), simple);
+    }
+
+    #[test]
+    fn settings_page_skills_and_mcps_have_separate_section_jumps_without_appending_mcps() {
+        // Case 1: Only `[skills.s1]` exists -> SkillsMap `e` jumps to `"skills"`, open_at finds `[skills.s1]` without adding `[mcps]`.
+        let only_skills = "[skills.s1]\npath = \"~/s1\"\n";
+        let mut app = settings_app();
+        set_cfg_text(only_skills);
+        ctrl(&mut app, 's');
+        app.settings.as_mut().unwrap().select_item(Cat::Catalogs, Item::SkillsMap);
+        press(&mut app, KeyCode::Char('e'));
+        let Some(External::Config { section: Some(sec), .. }) = app.external.take() else { panic!("expected skills section") };
+        assert_eq!(sec, "skills");
+        let (out_text, line) = crate::config::open_at(only_skills, sec);
+        assert_eq!(line, 1);
+        assert!(out_text.is_none(), "must locate [skills.s1] in place without appending: {out_text:?}");
+        app.external_done(None);
+
+        // Case 2: Both `[skills.s1]` and `[mcps.m1]` exist -> each jumps to its own section, and `M` opens Mounts.
+        let both = "[skills.s1]\npath = \"~/s1\"\n\n[mcps.m1]\ncommand = \"m1\"\n";
+        let mut app2 = settings_app().with_mcp(|_| {
+            Ok(crate::mcp::View::group("work", Default::default(), &Default::default()))
+        });
+        set_cfg_text(both);
+        ctrl(&mut app2, 's');
+        app2.settings.as_mut().unwrap().select_item(Cat::Catalogs, Item::SkillsMap);
+        press(&mut app2, KeyCode::Char('e'));
+        let Some(External::Config { section: Some("skills"), .. }) = app2.external.take() else { panic!("expected skills") };
+        assert_eq!(crate::config::open_at(both, "skills").1, 1);
+        app2.external_done(None);
+
+        app2.settings.as_mut().unwrap().select_item(Cat::Catalogs, Item::McpsMap);
+        press(&mut app2, KeyCode::Char('e'));
+        let Some(External::Config { section: Some("mcps"), .. }) = app2.external.take() else { panic!("expected mcps") };
+        assert_eq!(crate::config::open_at(both, "mcps").1, 4);
+        app2.external_done(None);
+
+        // `M` shortcut still opens the Mounts page.
+        press(&mut app2, KeyCode::Char('M'));
+        assert!(app2.settings.is_none() && app2.modal_open());
+    }
+
+    #[test]
+    fn settings_page_problems_scrolls_all_diagnostics_on_narrow_screen() {
+        let mut app = settings_app();
+        app.sync_failed = (1..=15).map(|i| format!("err-{i:02}")).collect();
+        ctrl(&mut app, 's');
+        // Wrap up from top category to `Cat::Problems`.
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.settings.as_ref().unwrap().cat, Cat::Problems);
+        let text = |app: &App| {
+            app.settings
+                .as_ref()
+                .unwrap()
+                .lines_in(40, 14)
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let initial = text(&app);
+        assert!(initial.contains("err-01") && !initial.contains("err-15"), "{initial}");
+
+        // Enter focuses the right problems pane (full height on narrow screen) and stays on Cat::Problems.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Item);
+        assert_eq!(app.settings.as_ref().unwrap().cat, Cat::Problems);
+        let _ = text(&app);
+
+        // `j` / `PageDown` scroll downward without jumping back to Cat::Appearance, reaching err-15.
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.settings.as_ref().unwrap().cat, Cat::Problems);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::PageDown);
+        }
+        let bottom = text(&app);
+        assert!(bottom.contains("err-15"), "{bottom}");
+
+        // `g` returns to top (err-01), `G` jumps to end (err-15), `h` returns focus to category column.
+        press(&mut app, KeyCode::Char('g'));
+        assert!(text(&app).contains("err-01"));
+        press(&mut app, KeyCode::Char('G'));
+        assert!(text(&app).contains("err-15"));
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Cat);
+        assert_eq!(app.settings.as_ref().unwrap().cat, Cat::Problems);
     }
 }

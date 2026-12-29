@@ -185,6 +185,31 @@ pub fn unset(section: &str, key: &str) -> Result<(), String> {
     unset_path(&refs, key)
 }
 
+/// Atomically remove multiple `(section, key)` items from `file` in a single read-validate-write
+/// pass. If any target fails (e.g. unsupported multiline or inline table), the file stays unchanged.
+pub fn unset_many_in(file: &Path, targets: &[(&str, &str)]) -> Result<(), String> {
+    edit::edit_file(file, |text| {
+        let mut cur = text.to_string();
+        for &(section, key) in targets {
+            let segs = edit::parse_section_path(section).ok_or_else(|| {
+                edit::EditError::Malformed(
+                    t!("config.toml 格式有误,未保存", "config.toml is malformed; not saved").to_string(),
+                )
+            })?;
+            let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            cur = edit::unset_value(&cur, &refs, key)?;
+        }
+        Ok(cur)
+    })
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Atomically remove multiple `(section, key)` items from `config.toml`.
+pub fn unset_many(targets: &[(&str, &str)]) -> Result<(), String> {
+    unset_many_in(&path(), targets)
+}
+
 /// Set key under `[section]` to value: replace the line if there is one (indent and trailing `#` comment kept); if the
 /// section is there but the line isn't, add it under the header; if neither, append a section at the end.
 /// section may be nested (`conductor.discord` or `tools."a.b"`).

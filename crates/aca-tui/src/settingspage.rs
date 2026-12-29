@@ -10,6 +10,9 @@
 //! - Narrow screens (`< SPLIT_W`): stack categories above items when focusing the left pane, or
 //!   show items full width when focusing the right pane.
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -119,7 +122,8 @@ pub enum Item {
     Extra(usize),
     AccountsMap,
     PluginsPage,
-    MountsMap,
+    SkillsMap,
+    McpsMap,
     ToolsMap,
     SandboxMap,
     EditConfig,
@@ -165,32 +169,169 @@ pub enum Action {
 }
 
 /// Parsed snapshot of `config.toml` values displayed by the settings page.
+///
+/// Each section is parsed independently from the raw `toml::Table` so a type error in one section
+/// (e.g. `[trust] folder = 1`) never resets unrelated healthy sections to defaults.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub cfg: Config,
+    pub file_malformed: bool,
+    pub file_io_err: Option<String>,
+    pub bad_sections: BTreeSet<&'static str>,
     pub backend_kind: Option<String>,
     pub ui_menu: Vec<String>,
     pub ui_hide: Vec<String>,
     pub raw_keys_next: Option<String>,
     pub raw_keys_ref: Option<String>,
     pub raw_context_extra_multiline: bool,
+    pub context_presets_set: bool,
+    pub context_tools_set: bool,
+    pub skills_count: usize,
+    pub mcps_count: usize,
+    pub tools_count: usize,
+    pub sandbox_count: usize,
+}
+
+fn parse_section<T: serde::de::DeserializeOwned + Default>(
+    table: &toml::Table,
+    name: &'static str,
+    bad: &mut BTreeSet<&'static str>,
+) -> T {
+    let Some(val) = table.get(name) else {
+        return T::default();
+    };
+    match val.clone().try_into::<T>() {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            bad.insert(name);
+            T::default()
+        }
+    }
+}
+
+fn can_edit_csv_list(items: &[String]) -> bool {
+    items.iter().all(|s| !s.is_empty() && !s.contains(',') && s.trim() == s.as_str())
 }
 
 impl Snapshot {
+    pub fn from_read(res: Result<&str, &str>) -> Self {
+        match res {
+            Ok(text) => Self::from_text(text),
+            Err(err) => Self { file_io_err: Some(err.to_string()), ..Self::default() },
+        }
+    }
+
     pub fn from_text(text: &str) -> Self {
-        let cfg = config::parse(text);
-        let table = text.parse::<toml::Table>().ok();
-        let backend_kind = table
-            .as_ref()
-            .and_then(|t| t.get("backend")?.get("kind")?.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let Ok(table) = text.parse::<toml::Table>() else {
+            return Self { file_malformed: true, ..Self::default() };
+        };
+        let mut bad_sections = BTreeSet::new();
+        let mut cfg = Config {
+            trust: parse_section(&table, "trust", &mut bad_sections),
+            idle: parse_section(&table, "idle", &mut bad_sections),
+            inbox: parse_section(&table, "inbox", &mut bad_sections),
+            router: parse_section(&table, "router", &mut bad_sections),
+            keys: parse_section(&table, "keys", &mut bad_sections),
+            login: parse_section(&table, "login", &mut bad_sections),
+            context: parse_section(&table, "context", &mut bad_sections),
+            ..Config::default()
+        };
+        if let Some(idle_tbl) = table.get("idle").and_then(toml::Value::as_table) {
+            if idle_tbl.get("stop_after").is_some_and(|v| !v.is_str()) {
+                bad_sections.insert("idle.stop_after");
+            }
+            if idle_tbl.get("history_after").is_some_and(|v| !v.is_str())
+                || (idle_tbl.get("history_after").is_none() && idle_tbl.get("remove_after").is_some_and(|v| !v.is_str()))
+            {
+                bad_sections.insert("idle.history_after");
+            }
+        }
+        if let Some(r_tbl) = table.get("router").and_then(toml::Value::as_table) {
+            if r_tbl.get("tool").is_some_and(|v| !v.is_str()) {
+                bad_sections.insert("router.tool");
+            }
+            if r_tbl.get("model").is_some_and(|v| !v.is_str()) {
+                bad_sections.insert("router.model");
+            }
+            if r_tbl.get("effort").is_some_and(|v| !v.is_str()) {
+                bad_sections.insert("router.effort");
+            }
+            if r_tbl.get("idle").is_some_and(|v| !v.is_str()) {
+                bad_sections.insert("router.idle");
+            }
+            if r_tbl.get("compact_at").is_some_and(|v| !v.is_integer() && !v.is_str()) {
+                bad_sections.insert("router.compact_at");
+            }
+        }
+        let backend_kind = match table.get("backend") {
+            None => None,
+            Some(val) => match val.as_table() {
+                Some(tbl) => match tbl.get("kind") {
+                    None => None,
+                    Some(toml::Value::String(s)) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+                    Some(_) => {
+                        bad_sections.insert("backend");
+                        None
+                    }
+                },
+                None => {
+                    bad_sections.insert("backend");
+                    None
+                }
+            },
+        };
+        let mut tools_count = 0usize;
+        if let Some(t_val) = table.get("tools") {
+            if let Some(t_tbl) = t_val.as_table() {
+                tools_count = t_tbl.len();
+                for (name, val) in t_tbl {
+                    match val.clone().try_into::<config::Tool>() {
+                        Ok(tool) => {
+                            cfg.tools.insert(name.clone(), tool);
+                        }
+                        Err(_) => {
+                            if name == "claude" {
+                                bad_sections.insert("tools.claude");
+                            } else if name == "codex" {
+                                bad_sections.insert("tools.codex");
+                            }
+                        }
+                    }
+                }
+            } else {
+                bad_sections.insert("tools.claude");
+                bad_sections.insert("tools.codex");
+            }
+        }
+        let skills_count = table.get("skills").and_then(toml::Value::as_table).map_or(0, toml::Table::len);
+        let mcps_count = table.get("mcps").and_then(toml::Value::as_table).map_or(0, toml::Table::len);
+        let sandbox_count = table.get("sandbox").and_then(toml::Value::as_table).map_or(0, toml::Table::len);
+        let context_tbl = table.get("context").and_then(toml::Value::as_table);
+        let context_presets_set = context_tbl.is_some_and(|t| t.contains_key("presets"));
+        let context_tools_set = context_tbl.is_some_and(|t| t.contains_key("tools"));
         let ui_menu = crate::config::list_in(text, "ui", "menu");
         let ui_hide = crate::config::list_in(text, "ui", "hide");
         let raw_keys_next = cfg.keys.next.clone();
         let raw_keys_ref = cfg.keys.refer.clone();
         let raw_context_extra_multiline = cfg.context.extra.contains('\n');
-        Self { cfg, backend_kind, ui_menu, ui_hide, raw_keys_next, raw_keys_ref, raw_context_extra_multiline }
+        Self {
+            cfg,
+            file_malformed: false,
+            file_io_err: None,
+            bad_sections,
+            backend_kind,
+            ui_menu,
+            ui_hide,
+            raw_keys_next,
+            raw_keys_ref,
+            raw_context_extra_multiline,
+            context_presets_set,
+            context_tools_set,
+            skills_count,
+            mcps_count,
+            tools_count,
+            sandbox_count,
+        }
     }
 }
 
@@ -200,6 +341,9 @@ pub struct SettingsPage {
     pub focus: Focus,
     pub cat: Cat,
     pub sel_item: usize,
+    pub problem_scroll: usize,
+    problem_max: Cell<usize>,
+    problem_page: Cell<usize>,
     pub editing: Option<InlineEdit>,
     pub raw_toml: String,
     pub snap: Snapshot,
@@ -219,7 +363,7 @@ impl SettingsPage {
         focus: Focus,
         cat: Cat,
         sel_item: usize,
-        raw_toml: String,
+        raw_toml_res: Result<String, String>,
         theme: String,
         lang: Lang,
         ime: bool,
@@ -229,11 +373,20 @@ impl SettingsPage {
         accts: Vec<crate::accounts::Account>,
         extra: Vec<ExtraRow>,
     ) -> Self {
-        let snap = Snapshot::from_text(&raw_toml);
+        let (raw_toml, snap) = match raw_toml_res {
+            Ok(text) => {
+                let snap = Snapshot::from_text(&text);
+                (text, snap)
+            }
+            Err(err) => (String::new(), Snapshot::from_read(Err(&err))),
+        };
         let mut s = Self {
             focus,
             cat,
             sel_item,
+            problem_scroll: 0,
+            problem_max: Cell::new(0),
+            problem_page: Cell::new(0),
             editing: None,
             raw_toml,
             snap,
@@ -320,7 +473,8 @@ impl SettingsPage {
             Cat::Catalogs => vec![
                 Item::AccountsMap,
                 Item::PluginsPage,
-                Item::MountsMap,
+                Item::SkillsMap,
+                Item::McpsMap,
                 Item::ToolsMap,
                 Item::SandboxMap,
                 Item::EditConfig,
@@ -342,12 +496,14 @@ impl SettingsPage {
         if !cats.contains(&self.cat) {
             self.cat = Cat::Appearance;
             self.sel_item = 0;
+            self.problem_scroll = 0;
         }
         let items = self.cur_items();
         if items.is_empty() {
             self.sel_item = 0;
-            if self.cat == Cat::Problems {
+            if self.cat == Cat::Problems && self.bad.is_empty() {
                 self.focus = Focus::Cat;
+                self.problem_scroll = 0;
             }
         } else {
             self.sel_item = self.sel_item.min(items.len() - 1);
@@ -392,7 +548,8 @@ impl SettingsPage {
             Item::ClaudeMod => Some('m'),
             Item::AccountsMap => Some('a'),
             Item::PluginsPage => Some('P'),
-            Item::MountsMap => Some('M'),
+            Item::SkillsMap => None,
+            Item::McpsMap => Some('M'),
             Item::EditConfig => Some('e'),
             Item::Extra(idx) => self.extra.iter().find(|r| r.index == idx && !r.value.is_empty()).map(|r| r.key),
             _ => None,
@@ -435,7 +592,8 @@ impl SettingsPage {
             Item::Extra(idx) => self.extra.iter().find(|r| r.index == idx).map_or("", |r| r.name).into(),
             Item::AccountsMap => t!("账号 [accounts.*]", "accounts [accounts.*]").into(),
             Item::PluginsPage => t!("插件 plugins.toml", "plugins (plugins.toml)").into(),
-            Item::MountsMap => t!("挂载 [skills.*] / [mcps.*]", "mounts [skills.*] / [mcps.*]").into(),
+            Item::SkillsMap => t!("技能 [skills.*]", "skills [skills.*]").into(),
+            Item::McpsMap => t!("MCP [mcps.*]", "MCP [mcps.*]").into(),
             Item::ToolsMap => t!("工具定义 [tools.*]", "tools [tools.*]").into(),
             Item::SandboxMap => t!("特殊环境 [sandbox.*]", "sandboxes [sandbox.*]").into(),
             Item::EditConfig => "config.toml".into(),
@@ -468,7 +626,8 @@ impl SettingsPage {
             Item::CodexHookTrust => Some("tools.codex"),
             Item::ProgramStatus | Item::ToolsMap => Some("tools"),
             Item::AccountsMap => Some("accounts"),
-            Item::MountsMap => Some("mcps"),
+            Item::SkillsMap => Some("skills"),
+            Item::McpsMap => Some("mcps"),
             Item::SandboxMap => Some("sandbox"),
             Item::PluginsPage | Item::EditConfig | Item::Extra(_) => None,
         }
@@ -637,9 +796,14 @@ impl SettingsPage {
                 "Manage plugins, settings and hotkeys (kept in plugins.toml). Enter or P opens the plugins page."
             )
             .into(),
-            Item::MountsMap => t!(
-                "查看与挂载项目 Skills / MCP 目录（[skills.*] / [mcps.*]）。回车或按 M 打开挂载页；按 e 跳至 [mcps]。",
-                "View and bind Skills / MCP catalogs ([skills.*] / [mcps.*]). Enter or M opens mounts; e jumps to [mcps]."
+            Item::SkillsMap => t!(
+                "查看与挂载项目 Skills 目录（[skills.*]）。回车打开挂载页（或按 M）；按 e 跳至 [skills] 编辑。",
+                "View and bind project Skills catalogs ([skills.*]). Enter opens mounts (or press M); e jumps to [skills]."
+            )
+            .into(),
+            Item::McpsMap => t!(
+                "查看与挂载项目 MCP 目录（[mcps.*]）。回车或按 M 打开挂载页；按 e 跳至 [mcps] 编辑。",
+                "View and bind project MCP catalogs ([mcps.*]). Enter or M opens mounts; e jumps to [mcps]."
             )
             .into(),
             Item::ToolsMap => t!(
@@ -893,12 +1057,10 @@ impl SettingsPage {
                 )
             }
             Item::PluginsPage => (vec![Span::styled(t!("打开插件页", "open plugins"), dim())], "›"),
-            Item::MountsMap => (
-                vec![Span::styled(format!("skills {} · mcps {}", cfg.skills.len(), cfg.mcps.len()), dim())],
-                "›",
-            ),
-            Item::ToolsMap => (vec![Span::styled(tr!("{} 项", "{} entries", cfg.tools.len()), dim())], "↗"),
-            Item::SandboxMap => (vec![Span::styled(tr!("{} 项", "{} entries", cfg.sandbox.len()), dim())], "↗"),
+            Item::SkillsMap => (vec![Span::styled(tr!("{} 项", "{} entries", self.snap.skills_count), dim())], "›"),
+            Item::McpsMap => (vec![Span::styled(tr!("{} 项", "{} entries", self.snap.mcps_count), dim())], "›"),
+            Item::ToolsMap => (vec![Span::styled(tr!("{} 项", "{} entries", self.snap.tools_count), dim())], "↗"),
+            Item::SandboxMap => (vec![Span::styled(tr!("{} 项", "{} entries", self.snap.sandbox_count), dim())], "↗"),
             Item::EditConfig => (vec![Span::styled(words::tilde(&crate::config::path().to_string_lossy()), dim())], "↗"),
         }
     }
@@ -1021,18 +1183,50 @@ impl SettingsPage {
                     KeyCode::Down | KeyCode::Char('j') => {
                         self.cat = cats[(idx + 1) % n];
                         self.sel_item = 0;
+                        self.problem_scroll = 0;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.cat = cats[(idx + n - 1) % n];
                         self.sel_item = 0;
+                        self.problem_scroll = 0;
+                    }
+                    KeyCode::PageDown if self.cat == Cat::Problems && !self.bad.is_empty() => {
+                        self.scroll_problems(self.problem_page.get().max(4) as isize);
+                    }
+                    KeyCode::PageUp if self.cat == Cat::Problems && !self.bad.is_empty() => {
+                        self.scroll_problems(-(self.problem_page.get().max(4) as isize));
                     }
                     KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                        if !self.cur_items().is_empty() {
+                        if self.cat == Cat::Problems && !self.bad.is_empty() {
+                            self.focus = Focus::Item;
+                        } else if !self.cur_items().is_empty() {
                             self.focus = Focus::Item;
                             self.sel_item = self.sel_item.min(self.cur_items().len() - 1);
                         }
                     }
                     KeyCode::Esc | KeyCode::Char('q') => return Action::Close,
+                    _ => {}
+                }
+                Action::None
+            }
+            Focus::Item if self.cat == Cat::Problems => {
+                match k.code {
+                    KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('q') | KeyCode::Tab | KeyCode::BackTab => {
+                        self.focus = Focus::Cat;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => self.scroll_problems(1),
+                    KeyCode::Up | KeyCode::Char('k') => self.scroll_problems(-1),
+                    KeyCode::PageDown => self.scroll_problems(self.problem_page.get().max(4) as isize),
+                    KeyCode::PageUp => self.scroll_problems(-(self.problem_page.get().max(4) as isize)),
+                    KeyCode::Home | KeyCode::Char('g') => self.problem_scroll = 0,
+                    KeyCode::End | KeyCode::Char('G') => {
+                        let end = if self.problem_page.get() > 0 {
+                            self.problem_max.get()
+                        } else {
+                            self.bad.len().saturating_mul(4)
+                        };
+                        self.problem_scroll = end;
+                    }
                     _ => {}
                 }
                 Action::None
@@ -1067,6 +1261,59 @@ impl SettingsPage {
         }
     }
 
+    fn scroll_problems(&mut self, delta: isize) {
+        let rendered = self.problem_page.get() > 0;
+        let max_off = self.problem_max.get();
+        let cur = if rendered { self.problem_scroll.min(max_off) } else { self.problem_scroll };
+        let next = cur.saturating_add_signed(delta);
+        self.problem_scroll = if rendered { next.min(max_off) } else { next };
+    }
+
+    fn unreadable_reason(&self, item: Item) -> Option<String> {
+        let bad_tags: &[&str] = match item {
+            Item::BackendKind => &["backend"],
+            Item::TrustFolder => &["trust"],
+            Item::IdleStopAfter => &["idle", "idle.stop_after"],
+            Item::IdleHistoryAfter => &["idle", "idle.history_after"],
+            Item::InboxNotify(_) => &["inbox"],
+            Item::RouterTool => &["router", "router.tool"],
+            Item::RouterModel => &["router", "router.model"],
+            Item::RouterEffort => &["router", "router.effort"],
+            Item::RouterIdle => &["router", "router.idle"],
+            Item::RouterCompactAt => &["router", "router.compact_at"],
+            Item::KeysNext | Item::KeysRef => &["keys"],
+            Item::LoginRemote => &["login"],
+            Item::ContextEnabled
+            | Item::ContextPresets
+            | Item::ContextTools
+            | Item::ContextTern
+            | Item::ContextTmux
+            | Item::ContextRex
+            | Item::ContextDefault
+            | Item::ContextExtra => &["context"],
+            Item::ClaudeMod => &["tools.claude"],
+            Item::CodexHookTrust => &["tools.codex"],
+            Item::Lang | Item::Ime => &[],
+            _ => return None,
+        };
+        if let Some(err) = &self.snap.file_io_err {
+            return Some(err.clone());
+        }
+        if self.snap.file_malformed {
+            return Some(t!("config.toml 语法有误，无法可靠读取，请按 e 手动编辑", "config.toml is malformed; press e to edit").into());
+        }
+        for tag in bad_tags {
+            if self.snap.bad_sections.contains(tag) {
+                let sec = tag.split('.').next().unwrap_or(tag);
+                return Some(tr!(
+                    "config.toml [{sec}] 格式有误，无法可靠读取，请按 e 手动编辑",
+                    "config.toml [{sec}] can't be read reliably; press e to edit"
+                ));
+            }
+        }
+        None
+    }
+
     fn find_shortcut(&self, c: char) -> Option<(Cat, Item)> {
         if c == 'e' {
             return Some((Cat::Catalogs, Item::EditConfig));
@@ -1082,6 +1329,9 @@ impl SettingsPage {
     }
 
     fn activate(&mut self, item: Item) -> Action {
+        if let Some(reason) = self.unreadable_reason(item) {
+            return Action::Flash(reason);
+        }
         let cfg = &self.snap.cfg;
         match item {
             Item::Theme => Action::OpenThemes,
@@ -1213,7 +1463,7 @@ impl SettingsPage {
             Item::Extra(idx) => Action::RunExtra(idx),
             Item::AccountsMap => Action::OpenAccounts,
             Item::PluginsPage => Action::OpenPlugins,
-            Item::MountsMap => Action::OpenMounts,
+            Item::SkillsMap | Item::McpsMap => Action::OpenMounts,
             Item::SandboxMap => Action::OpenEditor(Some("sandbox")),
             Item::EditConfig => Action::OpenEditor(None),
             Item::IdleStopAfter
@@ -1236,6 +1486,24 @@ impl SettingsPage {
                         t!(
                             "config.toml [context] extra 为多行写法暂不支持页内修改,请按 e 手动编辑",
                             "[context] extra is multiline; press e to edit it manually"
+                        )
+                        .into(),
+                    );
+                }
+                if item == Item::ContextPresets && !can_edit_csv_list(&cfg.context.presets) {
+                    return Action::Flash(
+                        t!(
+                            "config.toml [context] presets 含逗号、首尾空白或空项，暂不支持页内修改，请按 e 手动编辑",
+                            "[context] presets has commas, outer spaces, or empty items; press e to edit"
+                        )
+                        .into(),
+                    );
+                }
+                if item == Item::ContextTools && !can_edit_csv_list(&cfg.context.tools) {
+                    return Action::Flash(
+                        t!(
+                            "config.toml [context] tools 含逗号、首尾空白或空项，暂不支持页内修改，请按 e 手动编辑",
+                            "[context] tools has commas, outer spaces, or empty items; press e to edit"
                         )
                         .into(),
                     );
@@ -1521,13 +1789,21 @@ impl SettingsPage {
                 })
             }
             Item::ContextPresets | Item::ContextTools => {
-                let key = if item == Item::ContextPresets { "presets" } else { "tools" };
-                let arr: Vec<toml::Value> = trimmed
+                let (key, orig, was_set) = if item == Item::ContextPresets {
+                    ("presets", &self.snap.cfg.context.presets, self.snap.context_presets_set)
+                } else {
+                    ("tools", &self.snap.cfg.context.tools, self.snap.context_tools_set)
+                };
+                let parsed: Vec<String> = trimmed
                     .split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| toml::Value::String(s.to_string()))
+                    .map(String::from)
                     .collect();
+                if was_set && parsed == *orig {
+                    return Ok(Action::None);
+                }
+                let arr: Vec<toml::Value> = parsed.into_iter().map(toml::Value::String).collect();
                 Ok(Action::SetValue {
                     section: "context",
                     key,
@@ -1569,7 +1845,12 @@ impl SettingsPage {
     pub fn sheet_keys(&self) -> Vec<crate::sheet::Key> {
         use crate::sheet::{key, more};
         if self.cat == Cat::Problems {
-            return vec![key("e", t!("编辑 config.toml", "edit config.toml")), more("Esc", t!("关闭", "close"))];
+            return vec![
+                key("e", t!("编辑 config.toml", "edit config.toml")),
+                more("⏎ / l", t!("进入滚动", "scroll errors")),
+                more("↑↓ / PgDn", t!("滚动错误清单", "scroll diagnostics")),
+                more("Esc", t!("关闭 / 返回", "close / back")),
+            ];
         }
         let mut v = vec![
             key("⏎", t!("修改 / 进入", "edit / enter")),
@@ -1596,7 +1877,18 @@ impl SettingsPage {
             return vec![("⏎", t!("保存", "save")), ("^U", t!("清空", "clear")), ("Esc", t!("取消", "cancel"))];
         }
         if self.cat == Cat::Problems {
-            return vec![("e", t!("编辑 config.toml", "edit config.toml")), ("Esc", t!("关闭", "close"))];
+            return match self.focus {
+                Focus::Cat => vec![
+                    ("⏎ / l", t!("滚动查看", "scroll")),
+                    ("e", t!("编辑 config.toml", "edit config.toml")),
+                    ("Esc", t!("关闭", "close")),
+                ],
+                Focus::Item => vec![
+                    ("↑↓ / PgDn", t!("滚动", "scroll")),
+                    ("e", t!("编辑", "edit")),
+                    ("h / Esc", t!("返回分类", "categories")),
+                ],
+            };
         }
         match self.focus {
             Focus::Cat => vec![
@@ -1661,9 +1953,32 @@ impl SettingsPage {
 
     fn right_in(&self, w: usize, h: usize) -> Vec<Line<'static>> {
         if self.cat == Cat::Problems {
-            let mut out = vec![Line::styled(tr!("⚠ 共 {} 处配置错误", "⚠ {} config problem(s)", self.bad.len()), theme::warn().add_modifier(Modifier::BOLD)), Line::raw("")];
-            for b in &self.bad {
-                out.extend(wrap_width(b, w).into_iter().map(|l| Line::styled(l, theme::warn())));
+            let mut body: Vec<Line<'static>> = Vec::new();
+            for (i, b) in self.bad.iter().enumerate() {
+                let numbered = format!("{}. {b}", i + 1);
+                body.extend(wrap_width(&numbered, w).into_iter().map(|l| Line::styled(l, theme::warn())));
+            }
+            let head_h = if h >= 2 { 2 } else { h.min(1) };
+            let avail = h.saturating_sub(head_h).max(1);
+            let max_off = body.len().saturating_sub(avail);
+            self.problem_max.set(max_off);
+            self.problem_page.set(avail);
+            let off = self.problem_scroll.min(max_off);
+            let title_left = vec![Span::styled(
+                tr!("⚠ 共 {} 处配置错误", "⚠ {} config problem(s)", self.bad.len()),
+                theme::warn().add_modifier(Modifier::BOLD),
+            )];
+            let title_right = if max_off > 0 {
+                vec![Span::styled(format!("{}-{}/{}", off + 1, (off + avail).min(body.len()), body.len()), dim())]
+            } else {
+                vec![]
+            };
+            let mut out = vec![spread(title_left, title_right, w)];
+            if h >= 2 {
+                out.push(Line::styled("─".repeat(w), theme::faint()));
+            }
+            if h > head_h {
+                out.extend(body.into_iter().skip(off).take(avail));
             }
             out.resize(h, Line::raw(""));
             out.truncate(h);

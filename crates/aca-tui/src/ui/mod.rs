@@ -683,7 +683,8 @@ pub struct App {
     config_bad: fn() -> Vec<String>,
     config_set: fn(&str, &str, toml::Value) -> Result<(), String>,
     config_unset: fn(&str, &str) -> Result<(), String>,
-    config_text: fn() -> String,
+    config_unset_many: Option<ConfigUnsetMany>,
+    config_text: fn() -> Result<String, String>,
     accounts_lister: fn() -> Vec<crate::accounts::Account>,
     /// Feature popups (see overlay.rs), keys go to the top one; `M`'s MCP is the first
     overlays: Vec<Box<dyn Overlay>>,
@@ -710,6 +711,9 @@ pub struct App {
     /// All required backends answered on the latest list refresh.
     healthy: bool,
 }
+
+/// Multi-target atomic config unset callback (`[section] key` pairs).
+pub type ConfigUnsetMany = fn(&[(&str, &str)]) -> Result<(), String>;
 
 impl App {
     pub fn new(filter: String, sessions: Vec<Session>) -> Self {
@@ -871,10 +875,11 @@ impl App {
             config_bad: Vec::new,
             config_set: |_, _, _| Err(t!("这里不写配置", "no config writing here").into()),
             config_unset: |_, _| Err(t!("这里不写配置", "no config writing here").into()),
+            config_unset_many: None,
             config_text: if cfg!(test) {
-                String::new
+                || Ok(String::new())
             } else {
-                || aca_core::config::edit::read_strict(&crate::config::path()).unwrap_or_default()
+                || aca_core::config::edit::read_strict(&crate::config::path()).map_err(|e| e.to_string())
             },
             accounts_lister: Vec::new,
             overlays: vec![],
@@ -950,8 +955,13 @@ impl App {
         self
     }
 
+    pub fn with_config_unset_many(mut self, f: ConfigUnsetMany) -> Self {
+        self.config_unset_many = Some(f);
+        self
+    }
+
     #[cfg(test)]
-    pub(super) fn with_config_text(mut self, f: fn() -> String) -> Self {
+    pub(super) fn with_config_text(mut self, f: fn() -> Result<String, String>) -> Self {
         self.config_text = f;
         self
     }
