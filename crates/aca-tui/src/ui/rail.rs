@@ -516,6 +516,7 @@ mod tests {
         );
         v.push(crate::data::blank_row("空", 5));
         let mut app = App::new(String::new(), v);
+        crate::ui::tests::to_scope(&mut app, Scope::Open);
         // 「lab」 is no group itself: a label over its two subgroups, written once. An empty group is a row without a number,
         // plain tmux sessions come last
         let want = ["全部 7", "", "fun 1", "  probe 1", "lab", "  x 1", "  y 1", "work 2", "空", "其他 tmux 会话 1", "", "历史 1"];
@@ -932,7 +933,7 @@ mod tests {
         let (row, lit) = top_row(&mut app, 150);
         assert!(row.ends_with("─ 所有 3 ") && lit == "会话所有", "{row} / {lit}");
         crate::ui::tests::ctrl(&mut app, 'w');
-        assert_eq!((app.scope, top_row(&mut app, 150).1.as_str()), (Scope::Week, "会话近 5 天"));
+        assert_eq!((app.scope, top_row(&mut app, 150).1.as_str()), (Scope::Open, "会话未停止"));
         only(&mut app, '1');
         let row = top_row(&mut app, 150).0;
         assert!(row.starts_with(" 任务 0   会话 1   笔记 0 ─") && row.ends_with("─ 仅 ● 运行中 1 "), "{row}");
@@ -952,17 +953,17 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('2'));
         let row = top_row(&mut app, 150).0;
-        assert!(row.starts_with(" 任务 0   会话 3   笔记 0  #2 ─") && row.ends_with("─ 近 5 天 3 "), "{row}");
+        assert!(row.starts_with(" 任务 0   会话 3   笔记 0  #2 ─") && row.ends_with("─ 未停止 3 "), "{row}");
         // Broken plugins come last
         let p =
             |plugin: &str| aca_core::plugin::health::Problem { plugin: plugin.into(), what: "钩子".into(), detail: "1".into(), at: 0 };
         app.plugin_alerts = vec![p("aca.bark")];
         app.digits.clear();
         let row = top_row(&mut app, 213).0;
-        assert!(row.ends_with("─ 近 5 天 3   ⚠ 1 插件出错(P) "), "{row}");
+        assert!(row.ends_with("─ 未停止 3   ⚠ 1 插件出错(P) "), "{row}");
         // At narrower widths the plugin warning shortens first. The active scope and pages stay.
-        let row = top_row(&mut app, 150).0;
-        assert!(row.ends_with("─ 近 5 天 3   ⚠1 "), "{row}");
+        let row = top_row(&mut app, 146).0;
+        assert!(row.ends_with("─ 未停止 3   ⚠1 "), "{row}");
         press(&mut app, KeyCode::Char('0'));
         let row = top_row(&mut app, 130).0;
         assert!(row.starts_with(" 任务 0   会话 3   笔记 0 ─") && row.ends_with("─ 所有 3   ⚠1 "), "{row}");
@@ -1244,6 +1245,7 @@ mod tests {
         v.push(crate::data::blank_row("lab", 2));
         v.push(mk("旧", "old", State::Dead, 10 * 86400));
         let mut app = App::new(String::new(), v);
+        crate::ui::tests::to_scope(&mut app, Scope::Open);
         reader_rows(&mut app, 150, 40);
         keys(&mut app, " L");
         assert_eq!((app.group.as_deref(), rail_on(&app).as_deref(), app.jump.is_none()), (Some("lab"), Some("lab"), true));
@@ -1255,8 +1257,9 @@ mod tests {
         select(&mut app, "问");
         keys(&mut app, "vaW");
         assert!(app.picking() && app.group.as_deref() == Some("work"));
-        // Nothing listed at all (every session stopped long ago): Space still shows the groups' letters
+        // Nothing listed at all (every session stopped under open-only scope): Space still shows the groups' letters
         let mut app = App::new(String::new(), vec![mk("旧", "old", State::Dead, 10 * 86400)]);
+        crate::ui::tests::to_scope(&mut app, Scope::Open);
         reader_rows(&mut app, 150, 40);
         assert!(app.view.is_empty());
         press(&mut app, KeyCode::Char(' '));

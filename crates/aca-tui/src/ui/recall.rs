@@ -198,11 +198,10 @@ impl App {
         let Some(c) = self.history.current().map(|e| &e.card) else { return };
         let id = c.id.clone();
         let group = if c.group.is_empty() { crate::data::UNGROUPED.to_string() } else { c.group.clone() };
-        // Locating an old session must not widen the main list to every stopped row.
-        let pos = self.main_pos(&id).filter(|&i| open(&self.all[i]));
+        let pos = self.main_pos(&id);
         let space = pos
             .map(|i| self.all[i].space)
-            .or_else(|| self.all.iter().find(|s| s.space == self.space && s.group == group && !s.blank && open(s)).map(|s| s.space));
+            .or_else(|| self.all.iter().find(|s| s.space == self.space && s.group == group && !s.blank).map(|s| s.space));
         let Some(space) = space else {
             let group = c.group.clone();
             let p = self.history.page.as_mut().unwrap();
@@ -231,7 +230,7 @@ impl App {
             tree: self.tree.clone(),
         }));
         self.space = space;
-        self.scope = Scope::Open;
+        self.scope = Scope::All;
         self.rail = None;
         self.head = None;
         self.set_group(Some(group.clone()));

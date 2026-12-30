@@ -41,7 +41,7 @@ fn scope_cells(app: &App) -> Vec<Span<'static>> {
             }
             return v;
         }
-        None if app.scope != Scope::Open => crate::kit::tab(app.scope.name(), app.scope_count(app.scope), true),
+        None if app.scope != Scope::All => crate::kit::tab(app.scope.name(), app.scope_count(app.scope), true),
         None => vec![],
     };
     if let Some(bf) = app.backend_filter {
@@ -556,9 +556,9 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         } else if app.hidden == 0 {
             t!(" 没有会话", " no sessions").into()
         } else if app.scope == Scope::Open {
-            t!(" 暂无未停止的会话 · b 历史", " nothing open · b History").into()
+            t!(" 暂无未停止的会话 · ^W 显示已停 · b 历史", " nothing open · ^W show stopped · b History").into()
         } else {
-            t!(" 近 5 天暂无会话 · b 历史", " nothing in 5 days · b History").into()
+            t!(" 暂无会话 · b 历史", " no sessions · b History").into()
         };
         f.render_widget(Paragraph::new(msg).style(dim()), list_area);
         app.on_screen = Some((app.view_mark(), vec![]));

@@ -625,8 +625,8 @@ fn the_tasks_page_makes_hands_over_finishes_and_deletes_tickets_in_the_real_inte
     ui.keys(&["c"]);
     assert!(sb.until(|| task("1")["state"] == "done"), "{}", ui.screen());
     assert!(sb.until(|| ui.screen().contains("✓ 告警规则上测试集群  #1") && ui.screen().contains("任务 1   会话 ")), "{}", ui.screen());
-    // Include recently stopped sessions. The held worker has no visits to list under w.
-    ui.keys(&["Tab", "C-w"]);
+    // Stopped sessions stay in the default list. The held worker has no visits to list under w.
+    ui.keys(&["Tab"]);
     assert!(sb.until(|| ui.screen().contains("fix-alert  ✓ #1")), "{}", ui.screen());
     ui.keys(&["Tab", "Tab"]);
     // d asks; y deletes the one under the cursor (#2: the first not done)
@@ -11234,7 +11234,7 @@ fn v03_a1_private_hidden() {
         assert!(v03_a1_ok(&sb, caller, &["ref", priv_peer_s]).contains(priv_peer_s));
         assert!(v03_a1_ok(&sb, caller, &["ref", priv_held_s]).contains(priv_held_s));
         assert!(!v03_a1_call(&sb, caller, &["show", "TwinAlpha", "--json"]).status.success(), "caller={caller:?} must see TwinAlpha ambiguity");
-        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["ui", "-l", "--json"])["rows"], "id"), v03_a1_set(&live_ids));
+        assert_eq!(v03_a1_id_set(&v03_a1_json(&sb, caller, &["ui", "-l", "--json"])["rows"], "id"), v03_a1_set(&all_ids));
         // Keyword search in `ui -l` also includes stopped/held sessions (e.g., `priv_held_s` = `TwinAlphaSecret`).
         assert_eq!(
             v03_a1_id_set(&v03_a1_json(&sb, caller, &["ui", "-l", "--json", "TwinAlpha"])["rows"], "id"),

@@ -263,6 +263,7 @@ mod tests {
         app.tree.auto = true;
         app.rebuild();
         assert_eq!(order(&app), ["parent", "peer"]);
+        assert_eq!(app.scope_count(Scope::All), 6);
         assert_eq!(app.scope_count(Scope::Open), 6);
         let screen = reader_rows(&mut app, 120, 30).join("\n");
         assert!(screen.contains("▸4 ◆1 ✕1 ◐1 ●1"), "{screen}");

@@ -1581,7 +1581,7 @@ mod tests {
         let mut up = by("闲");
         up.state = State::Idle;
         assert_eq!(session_icon(&up).0, "○");
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         let rows = reader_rows(&mut app, 100, 30);
         shows(&rows, &["☾", "自动停止 · 2 小时前"]);
@@ -1670,7 +1670,7 @@ mod tests {
     #[test]
     fn shift_arrows_on_a_group_header_move_the_whole_group() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         jump_to_group(&mut app, "work");
         shift(&mut app, KeyCode::Up);
         assert_eq!(order(&app), ["跑", "闲", "错", "问", "未读"]);
@@ -1702,7 +1702,7 @@ mod tests {
         v.push(other);
         let v = regrouped(v, &["fun", "work", "work/a", "work/b"]);
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错", "甲", "乙", "壳"]);
         jump_to_group(&mut app, "fun");
         shift(&mut app, KeyCode::Down); // jumps over the whole of work
@@ -1731,7 +1731,7 @@ mod tests {
         v.push(Session { up: Up::Under("错".into(), "错".into()), ..mk("派", "work", State::Idle, 10) });
         v.iter_mut().find(|s| s.title == "错").unwrap().router = true;
         let mut app = App::new(String::new(), regrouped(v, &["fun", "work", "work/a"]));
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         let got = layout(&app);
         assert_eq!(got, ["[fun]", "问", "未读", "[work]", "错", "派", "跑", "闲", "[work/a]", "乙", "甲"], "{got:#?}");
         let view = app.visible().0;
@@ -1742,7 +1742,7 @@ mod tests {
     #[test]
     fn a_failed_group_write_puts_the_groups_back() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         jump_to_group(&mut app, "work");
         shift(&mut app, KeyCode::Up);
         let job = app.take_job().unwrap();
@@ -2004,7 +2004,7 @@ mod tests {
     #[test]
     fn groups_no_longer_fold() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         let was = layout(&app);
         press(&mut app, KeyCode::Char('O'));
         assert_eq!(layout(&app), was);
@@ -2016,6 +2016,7 @@ mod tests {
         let mut v = sessions();
         v.iter_mut().filter(|s| s.title == "未读" || s.title == "错").for_each(|s| s.state = State::Stopped);
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         assert_eq!(layout(&app), ["[fun]", "问", "[work]", "跑", "闲"]);
         // Header: the group name followed by how many this section has
         let view = app.visible().0;
@@ -2084,6 +2085,7 @@ mod tests {
             replied: String::new(),
             idle_for: 0,
             active_at: 0,
+            interaction_at: 0,
             ran: 0,
             attached: false,
             screen: screen.iter().map(|s| s.to_string()).collect(),
@@ -2467,7 +2469,7 @@ mod tests {
         let mut v = sessions();
         v.push(mk("崩", "work", State::Crashed, 60));
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
         t.draw(|f| draw(f, &mut app)).unwrap();
         let buf = t.backend().buffer();

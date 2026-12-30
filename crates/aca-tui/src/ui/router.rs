@@ -992,6 +992,9 @@ mod tests {
         assert_eq!(drawn(&mut app)[..5], ["○ 查电压", "○ 订机票", "└ ○ 比价", "○ 孤儿", "○ 订阅"]);
         // A desk that isn't listed (stopped, and only the open ones show): flat too
         let mut app = loose(Some(State::Stopped));
+        // In default Scope::All, a stopped desk remains visible in its group.
+        assert_eq!(drawn(&mut app)[0], "@ 总台");
+        crate::ui::tests::to_scope(&mut app, Scope::Open);
         assert_eq!(drawn(&mut app)[..3], ["○ 查电压", "○ 订机票", "└ ○ 比价"]);
         // Pinned, the desk is in the pinned block: nothing is drawn under it there or in its group
         let mut app = loose(Some(State::Running));

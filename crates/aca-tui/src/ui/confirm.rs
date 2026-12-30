@@ -1962,7 +1962,8 @@ mod tests {
         assert!(t.contains("▪cx "), "{t}");
         // The count in the section header counts sessions only
         assert!(has_head(&rows, "work", 3), "{rows:#?}");
-        // A running window stays visible after its parent exits. The stopped parent stays out.
+        // A running window stays visible after its parent exits. Under Scope::Open, the stopped parent stays out.
+        to_scope(&mut app, Scope::Open);
         let mut v = app.all.clone();
         v.iter_mut().find(|s| s.title == "错").unwrap().state = State::Dead;
         app.set_sessions(v);
@@ -2002,6 +2003,7 @@ mod tests {
     #[test]
     fn big_d_on_a_window_stops_just_that_pane_and_enter_brings_it_back_in_place() {
         let mut app = with_windows();
+        to_scope(&mut app, Scope::Open);
         reader_rows(&mut app, 120, 30);
         // Window row: stops only it, stays in place
         select(&mut app, "zsh");
@@ -2046,6 +2048,7 @@ mod tests {
         let h = v.iter_mut().find(|s| s.title == "闲").unwrap();
         (h.state, h.pane) = (State::Dead, "%0".into());
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         assert!(!order(&app).contains(&"闲".into()));
         press(&mut app, KeyCode::Char('0'));
         select(&mut app, "闲");
@@ -2074,7 +2077,7 @@ mod tests {
         );
         s.state = State::Dead;
         let mut app = App::new(String::new(), vec![s]);
-        to_scope(&mut app, Scope::Week); // stopped: no longer among the open ones
+        to_scope(&mut app, Scope::All); // stopped: no longer among the open ones
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.respawn.take(), app.start.take()), (Some(("外".to_string(), p)), None));
     }
@@ -2149,6 +2152,7 @@ mod tests {
     #[test]
     fn children_hang_under_the_session_that_sent_them() {
         let mut app = with_children(10);
+        to_scope(&mut app, Scope::Open);
         // Follows its parent session (and its windows); a child stopped three days ago isn't among the open ones
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "错"]);
         for (w, two) in [(46, false), (120, true)] {
@@ -2158,7 +2162,7 @@ mod tests {
             // Count in the section header: a child session is a session too
             assert!(has_head(&rows, "work", 4), "{two}: {rows:#?}");
         }
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "子旧", "错"]);
         // Removing the parent: the children aren't removed with it, say so (hidden ones count too)
         select(&mut app, "闲");
@@ -2174,6 +2178,7 @@ mod tests {
     #[test]
     fn sub_sessions_of_sub_sessions_hang_one_level_further_in() {
         let mut app = with_grandchildren();
+        to_scope(&mut app, Scope::Open);
         // A session is followed by its whole family: windows, children (with their windows and what they spawned), and only
         // then the next one
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "孙", "top", "曾孙", "错"]);
@@ -2184,7 +2189,7 @@ mod tests {
             }
         }
         // 子跑 has a sibling after it (子旧): its level's vertical line runs down to the last row of its family
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "孙", "top", "曾孙", "子旧", "错"]);
         let rows = reader_rows(&mut app, 46, 30);
         let wants = ["├ ● 子跑", "│ ├ ○ #2 zsh", "│ └ ● 孙", "│   ├ ○ #3 top", "│   └ ● 曾孙", "└ ■ 子旧"];
@@ -2220,11 +2225,13 @@ mod tests {
             v.into_iter()
                 .map(|mut s| {
                     s.active_at = epoch() - s.idle_for;
+                    s.interaction_at = s.active_at;
                     s
                 })
                 .collect()
         };
         let mut app = App::new(String::new(), real(sessions()));
+        to_scope(&mut app, Scope::Open);
         select(&mut app, "闲");
         press(&mut app, KeyCode::Char('D'));
         shows(&reader_rows(&mut app, 46, 16), &["停止会话？", "y 停止"]);
@@ -2239,7 +2246,7 @@ mod tests {
             .into_iter()
             .map(|mut s| {
                 if s.title == "闲" {
-                    (s.state, s.idle_for, s.active_at) = (State::Stopped, 9_000_000, 0);
+                    (s.state, s.idle_for, s.active_at, s.interaction_at) = (State::Stopped, 9_000_000, 0, 0);
                 }
                 s
             })
@@ -2248,9 +2255,9 @@ mod tests {
         // After stopping it leaves the open ones; the highlight goes on to the row after it
         assert!(!titles(&app).contains(&"闲".to_string()));
         assert_eq!(app.current().unwrap().title, "错");
-        // Listed from the last 7 days on, marked ■: the tmux activity time is gone, keep using what was seen before stopping, so
+        // Listed in Scope::All, marked ■: the tmux activity time is gone, keep using what was seen before stopping, so
         // it isn't taken for one stopped long ago
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         let s = app.current().unwrap();
         assert_eq!((s.title.as_str(), s.state), ("闲", State::Stopped));
@@ -2271,8 +2278,9 @@ mod tests {
         v[3].state = State::Crashed; // 「闲」: the last turn ended in an error, gone from tmux too
         v[4].state = State::Idle; // 「错」: leave just one with an error, to see whether the top bar counts it
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         assert!(!titles(&app).contains(&"闲".to_string())); // not among the open ones
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         assert!(row_of(&reader_rows(&mut app, 46, 16), "闲").contains("✕ 闲"));
         shows(&reader_rows(&mut app, 120, 16), &["出错 · 已停止", caps("⏎ 启动 • Z 记录 • d 删除").as_str()]);
@@ -2749,7 +2757,7 @@ mod tests {
             app.notes.set(&format!("id-{t}"), &format!("给{t}的")).unwrap();
         }
         app.set_sessions(sessions());
-        to_scope(&mut app, Scope::Week); // 7 days (「未读」 has been quiet for five days)
+        to_scope(&mut app, Scope::All); // 7 days (「未读」 has been quiet for five days)
         select(&mut app, "闲");
         press(&mut app, KeyCode::Enter); // ⏎: the note stays a note
         assert_eq!((app.attach.take().as_deref(), app.fill.take()), (Some("闲"), None));
@@ -3021,7 +3029,7 @@ mod tests {
     #[test]
     fn s_where_nothing_could_be_sent_opens_nothing_and_says_why() {
         let mut app = three();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "错"); // Stopped
         press(&mut app, KeyCode::Char('s'));
         assert!(app.prompt.is_none());

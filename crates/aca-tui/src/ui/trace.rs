@@ -1221,7 +1221,7 @@ mod tests {
     #[test]
     fn enter_on_a_subagent_row_opens_the_record_at_that_subagent() {
         let mut app = App::new(String::new(), with_agents());
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Char('l'));

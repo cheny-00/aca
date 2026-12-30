@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn v_stretches_a_range_and_d_moves_them_to_history_as_one_step() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('v'));
         keys(&mut app, "jj");
@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn space_jumps_until_something_is_selected_and_then_ticks() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         // Nothing selected: Space is the letter jump, nothing gets ticked
         press(&mut app, KeyCode::Char(' '));
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn v_and_shift_v_stretch_runs_that_select_and_unselect_as_in_yazi() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         // (wide enough for all four keys after the first act: each cap is two cells wider than the words were)
         let foot = |app: &mut App| reader_rows(app, 90, 20).pop().unwrap();
         // What the green block says, then keys (as caps)
@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn p_u_and_q_on_the_selection_are_one_step_each() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         let pinned = |app: &App| app.all.iter().filter(|s| s.pinned).map(|s| s.title.clone()).collect::<Vec<_>>();
         let st = |app: &App, t: &str| app.all.iter().find(|s| s.title == t).unwrap().state;
         // p: if any aren't pinned, pin them all

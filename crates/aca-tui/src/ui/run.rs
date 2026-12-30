@@ -538,11 +538,9 @@ pub(super) fn idle_note(v: &[aca_core::session::Idled], scope: Scope) -> String 
     if v.len() > 3 {
         names.push(tr!("等 {} 个", "and {} more", v.len() - 3));
     }
-    let recent = v.iter().all(|s| s.idle < RECENT_WINDOW);
     let next = match scope {
-        Scope::Week if recent => t!("⏎ 启动", "⏎ resumes"),
-        Scope::Open if recent => t!("b 历史", "b History"),
-        _ => t!("F 查看", "F shows them"),
+        Scope::All => t!("⏎ 启动", "⏎ resumes"),
+        Scope::Open => t!("^W 显示已停", "^W show stopped"),
     };
     tr!(
         "{} 自动停止了 {} 个:{} · {next}",

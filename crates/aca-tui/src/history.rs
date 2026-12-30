@@ -283,13 +283,14 @@ impl LayoutMode {
 }
 
 fn seed_entry(s: &Session, tasks: &HashMap<String, Vec<String>>, existing: Option<&Entry>) -> Entry {
+    let seeded_active = aca_core::runtime::try_load(&s.id).unwrap_or_default().activity_at(s.created);
     let mut card = existing.map(|e| e.card.clone()).unwrap_or_else(|| Card {
         version: 1,
         id: s.id.clone(),
         conv: s.conv.clone(),
         resumable: !s.conv.is_empty() && !matches!(s.tool.as_str(), "" | "shell"),
         created_at: s.created,
-        active_at: s.created,
+        active_at: seeded_active,
         ..Card::default()
     });
     card.id = s.id.clone();
@@ -303,6 +304,7 @@ fn seed_entry(s: &Session, tasks: &HashMap<String, Vec<String>>, existing: Optio
     }
     card.created_at = s.created;
     card.history_at = s.history;
+    card.active_at = card.active_at.max(seeded_active);
     if card.active_at == 0 {
         card.active_at = s.created;
     }
@@ -1637,4 +1639,30 @@ pub fn copy_info(c: &Card) -> String {
 
 pub fn reference_for(c: &Card, agent: Agent) -> Option<String> {
     (!c.id.is_empty() && agent != Agent::None).then(|| crate::data::reference_text(&c.id, &c.title, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dormant_default_view_seed_entry_uses_runtime_activity_and_keeps_higher_existing() {
+        crate::test_home();
+        let id = format!("seed-act-{}", paths::short_id());
+        let s = Session { id: id.clone(), title: "demo".into(), group: "work".into(), tool: "claude".into(), created: 50, ..Default::default() };
+        aca_core::runtime::try_update(&id, |r| {
+            r.status = "waiting".into();
+            r.ts = 900;
+            r.last_active = 320;
+            r.done = 200;
+        })
+        .unwrap();
+        let seeded = seed_entry(&s, &HashMap::new(), None);
+        assert_eq!(seeded.card.active_at, 320);
+        // Existing card with a higher active_at keeps its higher value.
+        let mut higher = seeded.clone();
+        higher.card.active_at = 450;
+        assert_eq!(seed_entry(&s, &HashMap::new(), Some(&higher)).card.active_at, 450);
+        aca_core::runtime::remove(&id);
+    }
 }
