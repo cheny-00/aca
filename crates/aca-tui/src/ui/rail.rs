@@ -52,6 +52,8 @@ pub(super) struct RailRow {
     pub n: usize,
     /// How many of them are in each of [`TALLY_MARKS`]
     pub marks: [usize; 4],
+    /// Mutually exclusive stopped counts: `(auto-stopped ☾, other stopped ■)`
+    pub off: (usize, usize),
     /// A group that has a router: the color of its router's state, for the @ before the name. The row for all groups has
     /// the desk's; the scratch group's own row has none (the desk is its router)
     pub router: Option<Style>,
@@ -68,7 +70,18 @@ const MARK_ORDER: [usize; 4] = [0, 2, 3, 1];
 
 impl RailRow {
     fn plain(kind: RailKind, name: &str) -> Self {
-        Self { kind, depth: 0, name: name.to_string(), n: 0, marks: [0; 4], router: None, scratch: false, tasks: None, private: false }
+        Self {
+            kind,
+            depth: 0,
+            name: name.to_string(),
+            n: 0,
+            marks: [0; 4],
+            off: (0, 0),
+            router: None,
+            scratch: false,
+            tasks: None,
+            private: false,
+        }
     }
 }
 
@@ -76,14 +89,22 @@ impl App {
     /// The rail's rows top to bottom. Numbers follow the scope, the state picked and the search, as the list does; a pinned
     /// session counts in its own group (going there lists it), and in the pinned row
     pub(super) fn rail_rows(&self) -> Vec<RailRow> {
+        type GroupTally = (usize, [usize; 4], (usize, usize));
         let view = self.listing(None).1;
-        let mut tally: HashMap<&str, (usize, [usize; 4])> = HashMap::new();
+        let mut tally: HashMap<&str, GroupTally> = HashMap::new();
+        let mut all_off = (0usize, 0usize);
         let mut pinned = 0;
         for s in view.iter().map(|&i| &self.all[i]).filter(|s| counted(s)) {
             let e = tally.entry(s.group.as_str()).or_default();
             e.0 += usize::from(s.sub.is_none());
             if let Some(k) = TALLY_MARKS.iter().position(|&st| st == s.state) {
                 e.1[k] += 1;
+            } else if reaped(s) {
+                e.2.0 += 1;
+                all_off.0 += 1;
+            } else if !s.state.is_open() {
+                e.2.1 += 1;
+                all_off.1 += 1;
             }
             pinned += usize::from(s.pinned && s.sub.is_none());
         }
@@ -99,17 +120,17 @@ impl App {
         let (n, marks) = self.group_tally(None);
         // The desk dispatches for every group: its @ leads this row
         let desk = self.desk().map(|s| session_icon(s).1);
-        let mut rows = vec![RailRow { n, marks, router: desk, ..RailRow::plain(RailKind::All, t!("全部", "All")) }];
+        let mut rows = vec![RailRow { n, marks, off: all_off, router: desk, ..RailRow::plain(RailKind::All, t!("全部", "All")) }];
         let mut labelled: HashSet<String> = HashSet::new();
         // A group's row, after rows for the levels of its path that are no groups. `base`: how many levels of the path aren't
         // drawn (the scratch group stands flush left whatever it's under)
         let routers = self.group_routers();
         let scratch = self.scratch.as_deref();
         let mut push = |rows: &mut Vec<RailRow>, g: &str, base: usize| {
-            let (n, marks) = tally.get(g).copied().unwrap_or_default();
+            let (n, marks, off) = tally.get(g).copied().unwrap_or_default();
             // Plain tmux sessions and ungrouped ones have a name of their own, not a path
             if group_label(g) != g {
-                return rows.push(RailRow { n, marks, ..RailRow::plain(RailKind::Group(g.to_string()), group_label(g)) });
+                return rows.push(RailRow { n, marks, off, ..RailRow::plain(RailKind::Group(g.to_string()), group_label(g)) });
             }
             let router = routers.iter().find(|(x, _)| x == g).map(|(_, st)| *st);
             let parts: Vec<&str> = g.split('/').collect();
@@ -123,7 +144,7 @@ impl App {
             let (kind, depth) = (RailKind::Group(g.to_string()), parts.len() - 1 - base);
             let tasks = Some(self.tickets.tally(g)).filter(|t| t.1 > 0);
             let private = self.all.iter().any(|s| s.group == g && s.group_private);
-            rows.push(RailRow { kind, depth, name, n, marks, router, scratch: scratch == Some(g), tasks, private });
+            rows.push(RailRow { kind, depth, name, n, marks, off, router, scratch: scratch == Some(g), tasks, private });
         };
         // The scratch group and what's under it come right after all groups, before the pinned ones (the list's order too)
         let under_scratch = |g: &str| scratch.is_some_and(|s| groups::within(g, s));
@@ -353,14 +374,55 @@ pub(super) fn mark_spans(marks: &[usize; 4]) -> Vec<Span<'static>> {
     v
 }
 
+/// Minimum group-name width preserved before appending muted `☾`/`■` counts in the rail.
+const MIN_NAME_W: usize = 6;
+
+fn off_mark_spans(off: (usize, usize)) -> Vec<Span<'static>> {
+    let muted = Style::new().fg(theme::pal().muted);
+    let mut v: Vec<Span<'static>> = vec![];
+    for (ic, n) in [(aca_core::status::IDLE_STOPPED, off.0), ("■", off.1)] {
+        if n == 0 {
+            continue;
+        }
+        if !v.is_empty() {
+            v.push(Span::raw(" "));
+        }
+        v.push(Span::styled(ic, muted));
+        if n > 1 {
+            v.push(Span::styled(n.to_string(), muted));
+        }
+    }
+    v
+}
+
 fn rail_line(r: &RailRow, here: bool, lit: bool, key: Option<char>, w: usize) -> Line<'static> {
     if r.kind == RailKind::Gap {
         return Line::default();
     }
-    let mut right = mark_spans(&r.marks);
+    let live = mark_spans(&r.marks);
     // The number has its own 4 columns at the edge, so numbers line up down the rail whatever the marks
     let count = if r.n > 0 || r.kind == RailKind::History { format!("{:>4}", r.n) } else { " ".repeat(4) };
-    right.push(Span::styled(count, dim()));
+    let indent = 2 * r.depth;
+    let lock = if r.private { " 🔒" } else { "" };
+    let off = off_mark_spans(r.off);
+    let mut right = live;
+    if !off.is_empty() {
+        let mut cand = right.clone();
+        if !cand.is_empty() {
+            cand.push(Span::raw(" "));
+        }
+        cand.extend(off);
+        cand.push(Span::styled(count.clone(), dim()));
+        let cand_w: usize = cand.iter().map(|s| s.content.width()).sum();
+        let need = 2 + 2 + indent + cand_w + usize::from(cand_w > 4) + lock.width() + MIN_NAME_W;
+        if need <= w {
+            right = cand;
+        } else {
+            right.push(Span::styled(count, dim()));
+        }
+    } else {
+        right.push(Span::styled(count, dim()));
+    }
     let right_w: usize = right.iter().map(|s| s.content.width()).sum();
     let name_st = match r.kind {
         RailKind::Label => theme::faint(),
@@ -379,7 +441,6 @@ fn rail_line(r: &RailRow, here: bool, lit: bool, key: Option<char>, w: usize) ->
         (None, _, Some(st)) if r.depth == 0 => vec![at(st)],
         (None, _, _) => vec![Span::raw("  ")],
     };
-    let indent = 2 * r.depth;
     let room = w.saturating_sub(2 + 2 + indent + right_w + usize::from(right_w > 4));
     // The bar is the cursor's, in the accent color like the list's; faint when the cursor is in the list and the row only
     // says which group the list is in
@@ -395,7 +456,6 @@ fn rail_line(r: &RailRow, here: bool, lit: bool, key: Option<char>, w: usize) ->
         None => v.push(Span::raw(" ".repeat(indent))),
     }
     // Private group badge + task ticket tally after the group name when room allows
-    let lock = if r.private { " 🔒" } else { "" };
     let name_room = room.saturating_sub(lock.width());
     let tally = r.tasks.map(|(done, all)| format!("  {done}/{all}")).filter(|t| r.name.width() + t.width() <= name_room);
     match tally {
@@ -1328,6 +1388,89 @@ mod tests {
         // A list another frame drew (it changed, and the key came before it was drawn): every stop has a letter
         app.set_group(Some("work".into()));
         assert_eq!(app.jump_stops().len(), 60);
+    }
+
+    #[test]
+    fn dormant_counts_rail_rows_and_all_show_mutually_exclusive_off_at_rail_w_28() {
+        let mut dormant = mk("睡", "work", State::Stopped, 600);
+        dormant.idle_stopped = 500;
+        let stopped1 = mk("停一", "work", State::Stopped, 900);
+        let stopped2 = mk("停二", "fun", State::Dead, 1200);
+        let live = mk("跑", "work", State::Running, 10);
+        let app = App::new(String::new(), vec![live, dormant, stopped1, stopped2]);
+        let rows = app.rail_rows();
+        let all = rows.iter().find(|r| r.kind == RailKind::All).unwrap();
+        let work = rows.iter().find(|r| r.kind == RailKind::Group("work".into())).unwrap();
+        let fun = rows.iter().find(|r| r.kind == RailKind::Group("fun".into())).unwrap();
+        assert_eq!(all.off, (1, 2));
+        assert_eq!(work.off, (1, 1));
+        assert_eq!(fun.off, (0, 1));
+        let work_line = rail_line(work, false, false, None, RAIL_W as usize);
+        let work_text = work_line.to_string();
+        assert_eq!(work_text.width(), RAIL_W as usize, "{work_text:?}");
+        assert!(work_text.contains("● ☾ ■") && work_text.ends_with("   3"), "{work_text:?}");
+        let all_line = rail_line(all, true, false, None, RAIL_W as usize);
+        let all_text = all_line.to_string();
+        assert_eq!(all_text.width(), RAIL_W as usize, "{all_text:?}");
+        assert!(all_text.contains("● ☾ ■2") && all_text.ends_with("   4"), "{all_text:?}");
+        // Muted style on ☾ and ■ spans
+        let muted = Style::new().fg(theme::pal().muted);
+        assert!(work_line.spans.iter().any(|s| s.content == "☾" && s.style == muted));
+        assert!(work_line.spans.iter().any(|s| s.content == "■" && s.style == muted));
+    }
+
+    #[test]
+    fn dormant_counts_rail_line_omits_off_when_deep_or_full_live_marks_would_crowd_name() {
+        let base = RailRow {
+            kind: RailKind::Group("a/b/c/deepname".into()),
+            depth: 3,
+            name: "deepname".into(),
+            n: 9,
+            marks: [1, 1, 1, 1],
+            off: (0, 0),
+            router: None,
+            scratch: false,
+            tasks: None,
+            private: false,
+        };
+        let with_off = RailRow { off: (2, 3), ..base.clone() };
+        for w in [RAIL_W as usize - 1, RAIL_W as usize] {
+            let plain = rail_line(&base, false, false, None, w).to_string();
+            let got = rail_line(&with_off, false, false, None, w).to_string();
+            assert_eq!(got, plain, "off must be omitted instead of shrinking name below MIN_NAME_W at width {w}");
+            assert!(!got.contains('☾') && !got.contains('■'), "{got:?}");
+            assert!(got.width() <= w, "{got:?}");
+        }
+        // Full live marks at depth 0 also omit off at drawn rail width 27 (RAIL_W - 1) so name keeps >= 6 cols
+        let crowded = RailRow {
+            kind: RailKind::Group("project".into()),
+            depth: 0,
+            name: "project".into(),
+            n: 9,
+            marks: [1, 1, 1, 1],
+            off: (2, 3),
+            router: None,
+            scratch: false,
+            tasks: None,
+            private: false,
+        };
+        let got = rail_line(&crowded, false, false, None, RAIL_W as usize - 1).to_string();
+        assert!(!got.contains('☾') && !got.contains('■'), "{got:?}");
+        assert_eq!(got.width(), RAIL_W as usize - 1, "{got:?}");
+    }
+
+    #[test]
+    fn dormant_counts_rail_history_row_keeps_stopped_and_history_count() {
+        let mut dormant = mk("睡", "work", State::Stopped, 600);
+        dormant.idle_stopped = 500;
+        let stopped = mk("停", "work", State::Stopped, 900);
+        let live = mk("跑", "work", State::Running, 10);
+        let app = App::new(String::new(), vec![live, dormant, stopped]);
+        let rows = app.rail_rows();
+        let hist = rows.iter().find(|r| r.kind == RailKind::History).unwrap();
+        assert_eq!(hist.off, (0, 0));
+        assert_eq!(hist.n, app.history.count(app.in_group(None)));
+        assert_eq!(hist.n, 2);
     }
 
     #[test]

@@ -283,8 +283,14 @@ pub(super) fn list_rows_keyed(
 ) -> Vec<Row> {
     let mut rows = vec![];
     let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut off_counts: HashMap<&str, (usize, usize)> = HashMap::new();
     for s in view.iter().filter(|s| !s.pinned && s.sub.is_none() && !s.blank) {
         *counts.entry(s.group.as_str()).or_default() += 1;
+        if reaped(s) {
+            off_counts.entry(s.group.as_str()).or_default().0 += 1;
+        } else if !s.state.is_open() {
+            off_counts.entry(s.group.as_str()).or_default().1 += 1;
+        }
     }
     let nums = desk || width >= NUM_MIN_W;
     let trees = tree_marks(view, sections);
@@ -358,10 +364,16 @@ pub(super) fn list_rows_keyed(
                     let own = s.scratch > 0 && s.scratch == s.group.len();
                     let mark = router.or_else(|| own.then(|| (SCRATCH, group_style())));
                     let name = group_shown(&s.group, s.scratch);
+                    let folded_group = folds.headings.contains_key(&s.group);
+                    let off = if folded_group {
+                        (0, 0)
+                    } else {
+                        folds.group_off.get(&s.group).or_else(|| off_counts.get(s.group.as_str())).copied().unwrap_or_default()
+                    };
                     let name = if let Some(b) = folds.headings.get(&s.group) { format!("{}{name}", b.badge()) } else { name.to_string() };
                     let line = match desk {
-                        true => desk_section_line(&name, n, s.group_noted, s.group_private, edge, hint, mark),
-                        false => section_line(&name, n, s.group_noted, s.group_private, width, hint, mark),
+                        true => desk_section_line(&name, n, s.group_noted, s.group_private, off, edge, hint, mark),
+                        false => section_line(&name, n, s.group_noted, s.group_private, off, width, hint, mark),
                     };
                     (line, Some(pos))
                 }
@@ -524,14 +536,30 @@ impl Boxed {
     }
 }
 
+fn off_summary(off: (usize, usize)) -> String {
+    let mut out = String::new();
+    if off.0 > 0 {
+        out.push_str(&format!("{}{}", aca_core::status::IDLE_STOPPED, off.0));
+    }
+    if off.1 > 0 {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!("■{}", off.1));
+    }
+    out
+}
+
 /// " ▾ group name  4": the section's count follows the name (as it's written on screen), then a ✎ if the group has a note.
 /// In jump mode with no rail on screen the group's letter goes before ▾. `mark` stands where ▾ is: a group with a router
 /// has its @ (in the color of its state), the scratch group its own mark
+#[allow(clippy::too_many_arguments)]
 fn section_line(
     name: &str,
     n: usize,
     noted: bool,
     private: bool,
+    off: (usize, usize),
     width: usize,
     hint: Option<Vec<(String, Style)>>,
     mark: Option<(&str, Style)>,
@@ -544,8 +572,17 @@ fn section_line(
     };
     let count = format!("  {n}");
     let note = group_marks(noted, private);
-    let name = clip(name, width.saturating_sub(4 + count.width() + note.0.width())).trim_end().to_string();
+    let raw_off = off_summary(off);
+    let off_part = if !raw_off.is_empty() && 4 + count.width() + note.0.width() + 2 + raw_off.width() + 4 <= width {
+        format!("  {raw_off}")
+    } else {
+        String::new()
+    };
+    let name = clip(name, width.saturating_sub(4 + count.width() + note.0.width() + off_part.width())).trim_end().to_string();
     v.extend([(name, group_style()), (count, dim()), note]);
+    if !off_part.is_empty() {
+        v.push((off_part, Style::new().fg(theme::pal().muted)));
+    }
     v
 }
 
@@ -554,11 +591,13 @@ fn section_line(
 /// In jump mode with no rail on screen the group's letter comes first. `mark` stands in the two cells before the name,
 /// which the letter takes while the letters show: a group with a router has its @ (in the color of its state), the scratch
 /// group its own mark
+#[allow(clippy::too_many_arguments)]
 fn desk_section_line(
     name: &str,
     n: usize,
     noted: bool,
     private: bool,
+    off: (usize, usize),
     edge: usize,
     hint: Option<Vec<(String, Style)>>,
     mark: Option<(&str, Style)>,
@@ -568,17 +607,36 @@ fn desk_section_line(
         (None, Some((m, st))) => vec![(" ".into(), Style::new()), (format!("{m} "), st)],
         (None, None) => vec![("   ".into(), Style::new())],
     };
-    headed(lead, (name, group_style()), group_marks(noted, private), n, edge)
+    headed(lead, (name, group_style()), group_marks(noted, private), n, off, edge)
 }
 
-/// A header row: what leads it, the name (cut when it doesn't fit), a mark right after it, then the number ending at `edge`
-fn headed(lead: Vec<(String, Style)>, name: (&str, Style), mark: (String, Style), n: usize, edge: usize) -> Vec<(String, Style)> {
+/// A header row: what leads it, the name (cut when it doesn't fit), a mark right after it, then optional muted off counts and
+/// the number ending at `edge`
+fn headed(
+    lead: Vec<(String, Style)>,
+    name: (&str, Style),
+    mark: (String, Style),
+    n: usize,
+    off: (usize, usize),
+    edge: usize,
+) -> Vec<(String, Style)> {
     let count = if n > 0 { n.to_string() } else { String::new() };
     let lead_w: usize = lead.iter().map(|(t, _)| t.width()).sum();
-    let shown = clip(name.0, edge.saturating_sub(lead_w + mark.0.width() + 2 + count.width())).trim_end().to_string();
-    let gap = edge.saturating_sub(lead_w + shown.width() + mark.0.width() + count.width());
+    let raw_off = off_summary(off);
+    let off_part = if !raw_off.is_empty() && lead_w + mark.0.width() + 2 + raw_off.width() + 2 + count.width() + 4 <= edge {
+        format!("{raw_off}  ")
+    } else {
+        String::new()
+    };
+    let right_w = off_part.width() + count.width();
+    let shown = clip(name.0, edge.saturating_sub(lead_w + mark.0.width() + 2 + right_w)).trim_end().to_string();
+    let gap = edge.saturating_sub(lead_w + shown.width() + mark.0.width() + right_w);
     let mut v = lead;
-    v.extend([(shown, name.1), mark, (" ".repeat(gap), Style::new()), (count, dim())]);
+    v.extend([(shown, name.1), mark, (" ".repeat(gap), Style::new())]);
+    if !off_part.is_empty() {
+        v.push((off_part, Style::new().fg(theme::pal().muted)));
+    }
+    v.push((count, dim()));
     v
 }
 
@@ -588,7 +646,7 @@ fn pinned_line(desk: Option<(usize, usize)>) -> Vec<(String, Style)> {
     let lead = vec![(" ★ ".into(), theme::warn())];
     let name = t!("置顶", "Pinned");
     match desk {
-        Some((n, edge)) => headed(lead, (name, group_style()), (String::new(), Style::new()), n, edge),
+        Some((n, edge)) => headed(lead, (name, group_style()), (String::new(), Style::new()), n, (0, 0), edge),
         None => [lead, vec![(name.into(), group_style())]].concat(),
     }
 }
@@ -2541,5 +2599,35 @@ mod tests {
         assert!(full.contains("🔒"), "expected private group lock badge in rendered list:\n{full}");
         // Preview header includes host and backend metadata
         assert!(full.contains("gpu01") && full.contains("·") && full.contains("tmux"), "expected host · backend in preview header:\n{full}");
+    }
+
+    #[test]
+    fn dormant_counts_unfolded_header_shows_group_off_and_folded_group_does_not_duplicate() {
+        let parent = mk("parent", "fun", State::Running, 5);
+        let mut child = Session { up: Up::Under("parent".into(), "parent".into()), ..mk("sleep", "fun", State::Stopped, 600) };
+        child.idle_stopped = 400;
+        let mut app = App::new(String::new(), vec![parent, child]);
+        // Fold parent branch (group itself stays unfolded): header still reflects pre-projection total 2 and ☾1
+        select(&mut app, "parent");
+        crate::ui::tests::keys(&mut app, "h");
+        let view: Vec<&Session> = app.view.iter().map(|&i| &app.all[i]).collect();
+        let desk_rows = list_rows_keyed(&view, true, 60, None, &[], &[], 0, true, &app.tree);
+        let desk_head: String = desk_rows[0].lines[0].iter().map(|(t, _)| t.as_str()).collect();
+        assert!(desk_head.contains("fun") && desk_head.contains("☾1") && desk_head.ends_with("2"), "{desk_head:?}");
+        let narrow_rows = list_rows_keyed(&view, true, 40, None, &[], &[], 0, false, &app.tree);
+        let narrow_head: String = narrow_rows[0].lines[0].iter().map(|(t, _)| t.as_str()).collect();
+        assert!(narrow_head.contains("fun") && narrow_head.contains("2") && narrow_head.contains("☾1"), "{narrow_head:?}");
+        // Very narrow header drops off counts rather than overflowing width
+        let tight = section_line("fun", 2, false, false, (1, 0), 10, None, None);
+        let tight_text: String = tight.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(!tight_text.contains('☾') && tight_text.width() <= 10, "{tight_text:?}");
+        // Fold the group itself: badge shows ☾1 once, never duplicated at the right end of the header
+        app.select_head(0);
+        crate::ui::tests::keys(&mut app, "h");
+        let view: Vec<&Session> = app.view.iter().map(|&i| &app.all[i]).collect();
+        let folded_desk = list_rows_keyed(&view, true, 60, None, &[], &[], 0, true, &app.tree);
+        let folded_head: String = folded_desk[0].lines[0].iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(folded_head.matches("☾1").count(), 1, "{folded_head:?}");
+        assert!(folded_head.contains("▸2 ●1 ☾1 fun"), "{folded_head:?}");
     }
 }
