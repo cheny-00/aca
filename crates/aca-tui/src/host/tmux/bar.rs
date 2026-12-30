@@ -331,6 +331,7 @@ mod tests {
             order: 0,
             tokens: BTreeMap::new(),
             idle_stopped: 0,
+            stopped_at: 0,
             context: None,
         }
     }

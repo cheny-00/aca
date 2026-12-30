@@ -98,6 +98,8 @@ pub struct Row {
     pub tokens: BTreeMap<String, String>,
     /// When aca stopped it for sitting idle (see [`crate::session::stop_idle`]); 0 otherwise (running, stopped by a person)
     pub idle_stopped: u64,
+    /// When the session stopped (for exited/stopped rows); 0 otherwise
+    pub stopped_at: u64,
     /// How full its context is (Claude, Codex): only filled in by [`with_context`], for what's read by people and routers
     /// (`aca ls` / `show`, a router's view of its project and the desk's handoff); None otherwise
     pub context: Option<crate::agent::context::Usage>,
@@ -339,7 +341,7 @@ fn row(s: &Session, pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64)
             // An agent that isn't running but is still open goes by what the hook reported (see [`Run::hook_at`]): an idle one
             // redrawing would make the window's activity time "just now"
             at if at > 0 && matches!(state, State::Idle | State::Unread | State::Ask | State::Error) => at,
-            _ => pane.map_or(0, |p| p.seen.touched).max(r.ts).max(r.restored).max(s.created),
+            _ => pane.filter(|p| !p.dead).map_or(0, |p| p.seen.touched).max(r.activity_at(s.created)),
         },
         bg: r.bg,
         locked: s.title_locked,
@@ -347,6 +349,7 @@ fn row(s: &Session, pane: Option<&Pane>, r: &Run, seen: Option<&Seen>, now: u64)
         order: s.order,
         tokens: r.live_tokens(now),
         idle_stopped: if matches!(state, State::Exited | State::Stopped) { r.idle_stopped } else { 0 },
+        stopped_at: if matches!(state, State::Exited | State::Stopped) { r.stopped_at } else { 0 },
         context: None,
     }
 }
@@ -647,6 +650,7 @@ mod tests {
             order: 0,
             tokens: BTreeMap::new(),
             idle_stopped: 0,
+            stopped_at: 0,
             context: None,
         };
         for (file, docs, from, to) in [
@@ -825,5 +829,39 @@ mod tests {
         assert_eq!(title(&s, &r), "修登录 bug");
         assert_eq!(title(&s, &Run::default()), "aca");
         assert_eq!(title(&Session { title_locked: true, ..s }, &r), "aca");
+    }
+
+    #[test]
+    fn dormant_activity_status_row_exposes_stopped_at_and_uses_activity_at() {
+        let s = Session { id: "s1".into(), title: "demo".into(), created: 10, ..Default::default() };
+        let r = Run {
+            status: "waiting".into(),
+            ts: 900,
+            done: 200,
+            last_active: 300,
+            idle_stopped: 800,
+            stopped_at: 850,
+            ..Default::default()
+        };
+        let stopped = row(&s, None, &r, None, 1_000);
+        assert_eq!(stopped.state, State::Stopped);
+        assert_eq!(stopped.active, 300);
+        assert_eq!(stopped.stopped_at, 850);
+        assert_eq!(stopped.idle_stopped, 800);
+        assert_eq!(serde_json::to_value(&stopped).unwrap()["stopped_at"], 850);
+
+        // Dead pane must not contribute p.seen.touched or r.ts to active.
+        let dead = Pane { dead: true, seen: Attention { touched: 999, ..Default::default() }, ..pane() };
+        let exited = row(&s, Some(&dead), &r, None, 1_000);
+        assert_eq!(exited.state, State::Exited);
+        assert_eq!(exited.active, 300);
+        assert_eq!(exited.stopped_at, 850);
+
+        // Live row keeps stopped_at == 0 and preserves hook_at behavior.
+        let live = row(&s, Some(&pane()), &Run { status: "idle".into(), ..r }, None, 1_000);
+        assert_eq!(live.state, State::Idle);
+        assert_eq!(live.stopped_at, 0);
+        assert_eq!(live.idle_stopped, 0);
+        assert_eq!(live.active, 200);
     }
 }

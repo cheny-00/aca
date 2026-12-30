@@ -1417,13 +1417,21 @@ fn halt_confirmed(kind: backend::Kind, p: &Pane) -> Res<()> {
     Ok(())
 }
 
-fn record_stop(store: &Store, s: &Session, idle: Option<u64>) -> Res<()> {
+pub(super) fn stop_activity(p: &Pane, r: &Run, created: u64, now: u64) -> u64 {
+    let raw = [r.activity_at(created), p.seen.touched, p.seen.last_attached].into_iter().max().unwrap_or(0);
+    paths::not_future(raw, now)
+}
+
+fn record_stop(store: &Store, s: &Session, idle: Option<u64>, last_active: Option<u64>) -> Res<()> {
     revoke_mount(&s.id)?;
     let now = paths::now();
     runtime::try_update(&s.id, |r| {
         r.status = "ended".into();
         r.stopped_at = now;
         r.idle_stopped = if idle.is_some() { now } else { 0 };
+        if let Some(at) = last_active.map(|t| paths::not_future(t, now)).filter(|&t| t > 0) {
+            r.last_active = r.last_active.max(at);
+        }
     })?;
     try_sync_conv(store, s)?;
     event::emit("session.stopped", &s.id, idle.map_or_else(|| json!({}), |secs| json!({ "idle": secs })));
@@ -1439,8 +1447,9 @@ pub fn stop(store: &Store, key: &str) -> Res<()> {
     let cfg = crate::config::load();
     let (_guard, s, _) = lock_session(store, &cfg, key)?;
     let (kind, p) = close_target(&s.id)?.ok_or(t!("未运行", "not running"))?;
+    let last_active = (!p.dead).then(|| stop_activity(&p, &runtime::load(&s.id), s.created, paths::now()));
     halt_confirmed(kind, &p)?;
-    record_stop(store, &s, None)?;
+    record_stop(store, &s, None, last_active)?;
     backend::of(kind).close_after_stop(&s.id, &p.sid, &p.pane, p.dead)
 }
 
@@ -1500,8 +1509,9 @@ fn hand_over_locked(store: &Store, cfg: &Config, s: &Session, owner: &location::
         return Err(why);
     }
     owner.recheck()?;
+    let last_active = (!p.dead).then(|| stop_activity(p, &runtime::load(&s.id), s.created, paths::now()));
     halt_confirmed(owner.kind, p)?;
-    record_stop(store, s, None)?;
+    record_stop(store, s, None, last_active)?;
     backend::of(owner.kind).release_session_pane(&s.id, &p.sid, &p.pane)
 }
 
@@ -1623,8 +1633,9 @@ pub fn stop_idle(store: &Store, cfg: &Config, after: Option<u64>, spare: &dyn Fn
         if p.dead {
             continue;
         }
+        let last_active = (!p.dead).then(|| stop_activity(&p, &runtime::load(&s.id), s.created, paths::now()));
         halt_confirmed(kind, &p)?;
-        record_stop(store, &s, Some(idle))?;
+        record_stop(store, &s, Some(idle), last_active)?;
         backend::of(kind).close_after_stop(&s.id, &p.sid, &p.pane, p.dead)?;
         out.push(Idled { id: s.id.clone(), title: row.title.clone(), idle });
     }
@@ -3091,6 +3102,7 @@ mod tests {
             order: 0,
             tokens: Default::default(),
             idle_stopped: 0,
+            stopped_at: 0,
             context: None,
         };
         let now = 100_000;
@@ -3180,6 +3192,38 @@ mod tests {
         std::fs::write(dir.join("c1/subagents/agent-a1.jsonl"), "{}\n").unwrap();
         assert!(stirred(&p, &hooked, 500, now + 120) >= now);
         assert_eq!(written(&Run::default()), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dormant_activity_stop_activity_ignores_redraw_mtime_and_waiting_reminder() {
+        let dir = std::env::temp_dir().join(format!("aca-stop-act-{}", paths::short_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("c1.jsonl");
+        std::fs::write(&t, "{}\n").unwrap();
+        let now = paths::now();
+        let r = Run {
+            status: "waiting".into(),
+            event: "Notification".into(),
+            ts: now - 5,
+            turn: now - 600,
+            done: now - 500,
+            started: now - 700,
+            transcript: t.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let p = Pane {
+            seen: Attention { touched: now - 400, last_attached: now - 450, output: now - 2, ..Default::default() },
+            ..Default::default()
+        };
+        // stop_activity uses pure interaction timestamps and ignores redraw output, transcript mtime, and waiting reminder ts.
+        assert_eq!(stop_activity(&p, &r, now - 800, now), now - 400);
+        // stirred() still sees fresh redraw/transcript activity unchanged.
+        assert!(stirred(&p, &r, now - 800, now) >= now - 5);
+        // Future pane timestamp is discarded by not_future.
+        let future_pane = Pane { seen: Attention { touched: now + 90_000, last_attached: now - 450, output: now - 2, ..Default::default() }, ..Default::default() };
+        assert_eq!(stop_activity(&future_pane, &r, now - 800, now), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

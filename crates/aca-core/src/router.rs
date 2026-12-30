@@ -467,6 +467,7 @@ mod tests {
             order: 0,
             tokens: Default::default(),
             idle_stopped: 0,
+            stopped_at: 0,
             context: None,
         };
         let group = |path: &str| crate::store::Group { path: path.into(), default_path: "/p".into(), ..Default::default() };
@@ -539,6 +540,7 @@ mod tests {
             order: 0,
             tokens: Default::default(),
             idle_stopped: 0,
+            stopped_at: 0,
             context: None,
         };
         let tasks = [Task { n: 3, group: "app".into(), session: "w1".into(), ..Default::default() }];

@@ -2088,6 +2088,7 @@ mod tests {
             order: 0,
             tokens: Default::default(),
             idle_stopped: 0,
+            stopped_at: 0,
             context: None,
         }
     }

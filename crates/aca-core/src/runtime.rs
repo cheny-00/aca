@@ -498,6 +498,9 @@ pub struct Run {
     /// Actual stop or first verified observation of an exit, independent of last activity.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stopped_at: u64,
+    /// Last real user/agent interaction timestamp captured before stopping (excludes idle reminders, redraws, and transcript mtimes).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_active: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub history_token: String,
     /// When the session was restored or restarted.
@@ -679,6 +682,23 @@ impl Run {
         [self.turn, self.done, self.started, asked].into_iter().max().unwrap_or(0)
     }
 
+    /// Last real activity timestamp for sorting, history cards, and stopped rows.
+    /// Excludes `ts` (which idle reminders bump), `idle_stopped`, and `stopped_at`.
+    pub fn activity_at(&self, created: u64) -> u64 {
+        [
+            self.last_active,
+            self.turn,
+            self.done,
+            self.started,
+            self.restored,
+            self.user_words.as_ref().map_or(0, |w| w.ts),
+            created,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+
     /// The ones not expired yet
     pub fn live_tokens(&self, now: u64) -> BTreeMap<String, String> {
         self.tokens.iter().filter(|(_, t)| t.until == 0 || t.until > now).map(|(k, t)| (k.clone(), t.value.clone())).collect()
@@ -836,6 +856,7 @@ impl Run {
             &mut self.started,
             &mut self.idle_stopped,
             &mut self.stopped_at,
+            &mut self.last_active,
             &mut self.restored,
             &mut self.compacting,
             &mut self.compacted,
@@ -846,6 +867,9 @@ impl Run {
         }
         if let Some(ps) = &mut self.ps {
             f(&mut ps.at);
+        }
+        if let Some(w) = &mut self.user_words {
+            f(&mut w.ts);
         }
     }
 }
@@ -1074,5 +1098,60 @@ mod tests {
     fn an_old_file_without_newer_fields_still_reads() {
         let r: Run = serde_json::from_str(r#"{"status":"done","conv":"x"}"#).unwrap();
         assert_eq!((r.status.as_str(), r.seen, r.tokens.len()), ("done", 0, 0));
+    }
+
+    #[test]
+    fn dormant_activity_excludes_waiting_reminder_and_stop_timestamps() {
+        let r = Run {
+            status: "waiting".into(),
+            event: "Notification".into(),
+            ts: 900,
+            turn: 100,
+            done: 200,
+            started: 50,
+            restored: 80,
+            idle_stopped: 1_500,
+            stopped_at: 1_600,
+            last_active: 250,
+            user_words: Some(UserWords { text: "hi".into(), chars: 2, via: String::new(), ts: 220, sent_to: vec![] }),
+            ..Default::default()
+        };
+        assert_eq!(r.hook_at(), 900);
+        assert_eq!(r.activity_at(30), 250);
+        let from_words = Run { last_active: 0, ..r.clone() };
+        assert_eq!(from_words.activity_at(30), 220);
+        let only_created = Run {
+            status: "waiting".into(),
+            ts: 900,
+            idle_stopped: 1_500,
+            stopped_at: 1_600,
+            ..Default::default()
+        };
+        assert_eq!(only_created.activity_at(42), 42);
+        assert!(!serde_json::to_string(&Run::default()).unwrap().contains("last_active"));
+    }
+
+    #[test]
+    fn dormant_activity_forget_future_clears_last_active_and_user_words_ts() {
+        let now = 1_796_287_535;
+        let glitch = now + paths::CLOCK_JUMP;
+        let mut r = Run {
+            ts: glitch,
+            last_active: glitch,
+            done: now - 60,
+            user_words: Some(UserWords { text: "hello".into(), chars: 5, via: String::new(), ts: glitch, sent_to: vec![] }),
+            ..Default::default()
+        };
+        r.forget_future(now);
+        assert_eq!(r.last_active, 0);
+        assert_eq!(r.user_words.as_ref().unwrap().ts, 0);
+        assert_eq!(r.activity_at(10), now - 60);
+        // A valid past last_active survives forget_future and respects the 365-day clock_sane boundary.
+        let mut past = Run { last_active: now - paths::CLOCK_JUMP + 1, ..Default::default() };
+        past.forget_future(now);
+        assert_eq!(past.last_active, now - paths::CLOCK_JUMP + 1);
+        assert!(paths::clock_sane(now, past.activity_at(0)));
+        let stale = Run { last_active: now - paths::CLOCK_JUMP, ..Default::default() };
+        assert!(!paths::clock_sane(now, stale.activity_at(0)));
     }
 }

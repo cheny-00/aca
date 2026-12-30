@@ -66,11 +66,12 @@ case "$3" in
 list-panes|display-message)
     touch probed
     if test -f offline; then echo "offline" >&2; exit 1; fi
-    if test -f panes; then cat panes
+    if test -f panes_pid && test -f panes_dead && ! kill -0 "$(cat panes_pid)" 2>/dev/null; then cat panes_dead
+    elif test -f panes; then cat panes
     elif test -f claim; then mv claim "$(cat destination)"; fi ;;
 if-shell)
     if test -f refuse; then exit 1; fi
-    if ! test -f stuck; then rm -f panes; fi ;;
+    if ! test -f stuck; then rm -f panes panes_dead panes_pid; fi ;;
 new-session)
     if test -f fail; then echo "spawn failed" >&2; exit 1; fi
     touch spawned && echo %1 ;;
@@ -179,7 +180,7 @@ fn start_commits_after_spawn_and_auto_rechecks_a_queued_restart() {
     let cfg = Config::default();
     let id = "startme";
     let s = session(&st, id);
-    record_stop(&st, &s, Some(3 * DAY)).unwrap();
+    record_stop(&st, &s, Some(3 * DAY), None).unwrap();
     let r = runtime::load(id);
     assert!(r.stopped_at > 0 && r.stopped_at == r.idle_stopped);
     let ToHistoryOutcome::Moved { token, history_at, .. } = to_history(&st, &cfg, id, MANUAL).unwrap() else { panic!() };
@@ -326,4 +327,111 @@ fn failed_probes_and_unreleased_panes_keep_the_registration() {
     fs::remove_file(home.join("world")).unwrap();
     assert!(drop_history(&st, &cfg, id).is_err());
     assert!(st.get(id).unwrap().history > 0);
+}
+
+#[test]
+fn dormant_activity_old_enough_clock_sane_boundary_with_last_active_and_user_words() {
+    let now = 2_000_000_000;
+    // Pin every non-last_active timestamp at >= CLOCK_JUMP (365 days) ago so that
+    // `last_active` alone determines whether `old_enough` passes `clock_sane`.
+    let old = now - paths::CLOCK_JUMP;
+    let s = Session { created: old - 10, ..Default::default() };
+    let mut r = Run {
+        started: old - 10,
+        restored: old - 5,
+        stopped_at: old,
+        ts: old - 2,
+        done: old - 2,
+        last_active: old,
+        ..Default::default()
+    };
+    assert!(!old_enough(&s, &r, now, 7 * DAY), "all timestamps >= 365d old must fail clock_sane");
+    // Crossing inside the 365-day boundary by 1s via last_active alone flips old_enough to true.
+    r.last_active = old + 1;
+    assert!(old_enough(&s, &r, now, 7 * DAY), "last_active alone inside 365d boundary must flip old_enough");
+    // Stepping back by 1s to the exact 365-day mark flips it back to false.
+    r.last_active = old;
+    assert!(!old_enough(&s, &r, now, 7 * DAY), "last_active at exact 365d mark must fail clock_sane");
+
+    // A future last_active or user_words.ts dropped by try_load/forget_future cannot bypass clock_sane.
+    let real_now = paths::now();
+    let dir = std::env::temp_dir().join(format!("aca-clock-sane-{}", paths::short_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let run_file = dir.join("future.json");
+    let future_run = Run {
+        started: 100,
+        stopped_at: 200,
+        last_active: real_now + 90_000,
+        user_words: Some(runtime::UserWords {
+            text: "hi".into(),
+            chars: 2,
+            via: String::new(),
+            ts: real_now + 90_000,
+            sent_to: vec![],
+        }),
+        ..Default::default()
+    };
+    fs::write(&run_file, serde_json::to_string(&future_run).unwrap()).unwrap();
+    let loaded = runtime::try_load_from(&run_file).unwrap();
+    assert_eq!(loaded.last_active, 0);
+    assert_eq!(loaded.user_words.as_ref().unwrap().ts, 0);
+    assert!(!old_enough(&Session { created: 100, ..Default::default() }, &loaded, real_now, 7 * DAY));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dormant_activity_to_history_and_record_stop_capture_last_active() {
+    if isolated() {
+        return;
+    }
+    let st = Store::open().unwrap();
+    let cfg = Config::default();
+    let now = paths::now();
+
+    // 1) record_stop persists pure last_active and ignores None / future timestamps.
+    let s1 = session(&st, "recstop");
+    runtime::update(&s1.id, |r| {
+        r.done = now - 500;
+        r.ts = now - 10;
+    });
+    record_stop(&st, &s1, Some(300), Some(now - 200)).unwrap();
+    assert_eq!(runtime::load(&s1.id).last_active, now - 200);
+    record_stop(&st, &s1, None, Some(now + 90_000)).unwrap();
+    assert_eq!(runtime::load(&s1.id).last_active, now - 200);
+
+    // 2) Manual to_history stopping a live pane captures pure touched/last_attached before halt,
+    //    ignoring pane redraw output and waiting reminder ts.
+    let s2 = session(&st, "livehist");
+    runtime::update(&s2.id, |r| {
+        r.status = "waiting".into();
+        r.ts = now - 5;
+        r.done = now - 600;
+        r.started = now - 700;
+    });
+    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = child.id();
+    let reaper = std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    let touched = now - 300;
+    let last_attached = now - 350;
+    let output = now - 1;
+    let live_row = format!(
+        "{id}\t1\t$1\tname\t%9\t{pid}\tsh\t0\t0\t{last_attached}\t{touched}\t1\t0\t/\t{output}\t1\tname\t\ttitle\n",
+        id = s2.id
+    );
+    let dead_row = format!(
+        "{id}\t1\t$1\tname\t%9\t{pid}\tsh\t1\t0\t{last_attached}\t{touched}\t1\t0\t/\t{output}\t1\tname\t\ttitle\n",
+        id = s2.id
+    );
+    let home = paths::home();
+    fs::write(home.join("panes"), live_row).unwrap();
+    fs::write(home.join("panes_dead"), dead_row).unwrap();
+    fs::write(home.join("panes_pid"), pid.to_string()).unwrap();
+    let out = to_history(&st, &cfg, &s2.id, MANUAL).unwrap();
+    reaper.join().unwrap();
+    assert!(matches!(out, ToHistoryOutcome::Moved { was_running: true, .. }));
+    let r2 = runtime::load(&s2.id);
+    assert_eq!(r2.last_active, touched);
+    assert_eq!(r2.activity_at(s2.created), touched);
 }

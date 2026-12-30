@@ -105,7 +105,7 @@ pub fn observe_stopped(store: &Store, id: &str, now: u64) -> Res<u64> {
 }
 
 fn old_enough(s: &Session, r: &Run, now: u64, min_stopped_secs: u64) -> bool {
-    let newest = s.created.max(r.ts).max(r.hook_at()).max(r.stopped_at).max(r.restored).max(r.started);
+    let newest = s.created.max(r.ts).max(r.hook_at()).max(r.last_active).max(r.stopped_at).max(r.restored).max(r.started);
     r.stopped_at != 0
         && r.stopped_at >= r.started.max(r.restored)
         && r.stopped_at <= now
@@ -134,22 +134,28 @@ pub(super) fn has_live_children(store: &Store, s: &Session) -> Res<bool> {
     Ok(false)
 }
 
-fn release(store: &Store, s: &Session, mode: HistoryMode, resources: Vec<(Kind, Pane)>) -> Res<(bool, Option<runtime::BackendState>)> {
+fn release(store: &Store, s: &Session, mode: HistoryMode, resources: Vec<(Kind, Pane)>) -> Res<(bool, Option<runtime::BackendState>, Option<u64>)> {
     let manual = mode == HistoryMode::Manual;
     let mut stopped = false;
+    let mut captured_active: Option<u64> = None;
     for (kind, p) in resources {
         if !p.dead {
             if !manual {
                 return Err(location_conflict(&s.id));
             }
             let fresh = panes(&s.id, &runtime::try_load(&s.id)?)?;
-            if !fresh
+            let Some((_, current)) = fresh
                 .iter()
-                .any(|(k, current)| *k == kind && current.pane == p.pane && current.sid == p.sid && !current.dead && current.pid == p.pid)
-            {
+                .find(|(k, current)| *k == kind && current.pane == p.pane && current.sid == p.sid && !current.dead && current.pid == p.pid)
+            else {
                 return Err(location_conflict(&s.id));
-            }
+            };
             store.may_detach(&s.id)?;
+            let run = runtime::try_load(&s.id)?;
+            let at = stop_activity(current, &run, s.created, paths::now());
+            if at > 0 {
+                captured_active = Some(captured_active.map_or(at, |prev| prev.max(at)));
+            }
             halt_confirmed(kind, &p)?;
             stopped = true;
         }
@@ -176,7 +182,7 @@ fn release(store: &Store, s: &Session, mode: HistoryMode, resources: Vec<(Kind, 
     if stopped {
         try_sync_conv(store, s)?;
     }
-    Ok((stopped, observed.backend))
+    Ok((stopped, observed.backend, captured_active))
 }
 
 pub fn to_history(store: &Store, cfg: &Config, key: &str, mode: HistoryMode) -> Res<ToHistoryOutcome> {
@@ -207,7 +213,7 @@ pub fn to_history(store: &Store, cfg: &Config, key: &str, mode: HistoryMode) -> 
         return Ok(Skipped);
     }
     try_sync_conv(store, &s)?;
-    let (stopped, observed) = match release(store, &s, mode, resources) {
+    let (stopped, observed, captured_active) = match release(store, &s, mode, resources) {
         Ok(result) => result,
         Err(_) if !manual => return Ok(Skipped),
         Err(e) => return Err(e),
@@ -228,6 +234,9 @@ pub fn to_history(store: &Store, cfg: &Config, key: &str, mode: HistoryMode) -> 
                 return Ok(false);
             }
             store.set_history(&s.id, now)?;
+            if let Some(at) = captured_active.map(|t| paths::not_future(t, now)).filter(|&t| t > 0) {
+                r.last_active = r.last_active.max(at);
+            }
             if stopped || r.stopped_at == 0 {
                 r.stopped_at = now;
             }

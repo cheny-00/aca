@@ -549,7 +549,7 @@ aca plugin service restart <插件.能力>  # 停止它的命令并立即重新�
   `fork_of`(分叉出来的会话的来源;分叉出来的没有 `parent`)
   `tmux`(tmux 会话名)`pane`(agent 所在的窗格)`attached`(连着的终端数)`conv`(对话 id)`ask`(等待回应时的提问)
   `ran`(这一轮已运行的秒数)`active`(最近有动静的时间)`bg`(后台任务数)`locked` `created` `order` `tokens`(`meta set` 设置的文字)
-  `idle_stopped`(因空闲被 aca 停止的时间,列表里显示 ☾;其他情况为 0)
+  `idle_stopped`(因空闲被 aca 停止的时间,列表里显示 ☾;其他情况为 0) `stopped_at`(会话停止的时间,已退出 / 已停止行填写;其他情况为 0)
   `context`(上下文用量,只有 Claude 和 Codex 有,其他为 null:`tokens` 最近一次请求发出的 token 数、`window` 窗口(不知道时为 null)、
   `percent` 占窗口的百分比、`compacted` 压缩后还没再请求过(这时没有数)、`over` 到了 `[router] compact_at`:交新活之前先压缩它)。
   `aca show --json` 另有 `work`:它真正在干活的目录
