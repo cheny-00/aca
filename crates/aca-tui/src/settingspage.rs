@@ -533,6 +533,11 @@ impl SettingsPage {
         self.sel_item = self.items_of(cat).iter().position(|&it| it == item).unwrap_or(0);
     }
 
+    fn point_item(&mut self, cat: Cat, item: Item) {
+        self.cat = cat;
+        self.sel_item = self.items_of(cat).iter().position(|&it| it == item).unwrap_or(0);
+    }
+
     /// Re-parses the in-memory `raw_toml` mirror after a successful in-page write/unset so tests
     /// using fake `config_set`/`config_unset` immediately reflect the new value without touching disk.
     pub fn mirror_set(&mut self, section: &str, key: &str, value: &toml::Value) {
@@ -1191,7 +1196,11 @@ impl SettingsPage {
                 }
                 return Action::OpenEditor(None);
             }
-            self.select_item(cat, item);
+            if matches!(item, Item::Lang | Item::Ime | Item::TrustFolder | Item::ClaudeMod) {
+                self.select_item(cat, item);
+            } else {
+                self.point_item(cat, item);
+            }
             return self.activate(item);
         }
 
@@ -1803,7 +1812,7 @@ impl SettingsPage {
             Item::KeysNext | Item::KeysRef => {
                 let key = if item == Item::KeysNext { "next" } else { "ref" };
                 if !trimmed.is_empty() {
-                    aca_core::backend::of(aca_core::backend::Kind::Tmux).hotkey_ok(trimmed)?;
+                    config::validate_hotkey(trimmed)?;
                 }
                 Ok(Action::SetValue {
                     section: "keys",

@@ -640,10 +640,8 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.overlays.is_empty());
         let s = app.settings.as_ref().unwrap();
-        assert_eq!((s.cat, s.cur_item()), (Cat::ToolsChannels, Some(Item::Extra(0))));
-        // Esc from right pane returns to left pane; second Esc closes settings.
-        press(&mut app, KeyCode::Esc);
-        assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Cat);
+        assert_eq!((s.focus, s.cat, s.cur_item()), (Focus::Cat, Cat::ToolsChannels, Some(Item::Extra(0))));
+        // Direct shortcut launched from category focus returns to category focus so one Esc closes settings.
         press(&mut app, KeyCode::Esc);
         assert!(!app.modal_open() && !app.quit);
     }
@@ -696,8 +694,7 @@ mod tests {
         assert!(app.settings.is_none());
         app.external_done(None);
         assert!(app.settings.as_ref().is_some_and(|s| s.cur_item() == Some(Item::UiMenuHide)));
-        // Returning focus to category list and pressing `e` opens at the top of config.toml.
-        press(&mut app, KeyCode::Esc);
+        // Returning from a direct shortcut stays on category focus, so `e` opens at the top of config.toml.
         press(&mut app, KeyCode::Char('e'));
         assert!(matches!(app.external.take(), Some(External::Config { path, section: None, .. }) if path.ends_with("config.toml")));
         app.external_done(None);

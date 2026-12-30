@@ -736,7 +736,7 @@ fn resolve_own_key(set: Option<&str>, default: &str) -> Result<Option<String>, S
     if k.is_empty() {
         return Ok(None);
     }
-    aca_core::backend::of(aca_core::backend::Kind::Tmux).hotkey_ok(k).map(|_| Some(k.to_string()))
+    aca_core::config::validate_hotkey(k).map(|_| Some(k.to_string()))
 }
 
 /// Recomputes `app.sync_failed`, `app.ref_keys` (clearing `app.ref_got`), and rebinds `[keys]`

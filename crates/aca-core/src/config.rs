@@ -816,6 +816,11 @@ pub(crate) fn parse_ro(text: &str) -> paths::Res<Config> {
     Ok(cfg)
 }
 
+/// Validates a `[keys]` tmux hotkey name without invoking tmux or coupling callers to a backend kind.
+pub fn validate_hotkey(k: &str) -> paths::Res<()> {
+    crate::backend::of(crate::backend::Kind::Tmux).hotkey_ok(k)
+}
+
 /// Resolves a `[router] tool` value (optionally `tool:account`) to its effective kind
 /// from `[tools.*]` and built-in tool names without depending on `crate::agent`.
 pub fn router_tool_supported(cfg: &Config, raw: &str) -> bool {

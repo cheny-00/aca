@@ -1250,7 +1250,15 @@ fn list_bar(app: &App, w: usize) -> Line<'static> {
     if !on_agent {
         right.push(("n", t!("新建", "new"), 8));
     }
-    right.extend([("/", t!("搜索", "search"), 9), (",", t!("设置", "settings"), 9), ("?", t!("快捷键", "keys"), 0)]);
+    let bar_w = |v: &[MenuItem]| v.iter().map(|(k, d, _)| cap_width(k, d)).sum::<usize>() + v.len().saturating_sub(1) * CAP_GAP;
+    let comma = (",", t!("设置", "settings"), 9);
+    let mut with_comma = right.clone();
+    with_comma.extend([("/", t!("搜索", "search"), 9), comma, ("?", t!("快捷键", "keys"), 0)]);
+    let mut without_comma = right;
+    without_comma.push(("/", t!("搜索", "search"), 9));
+    without_comma.push(("?", t!("快捷键", "keys"), 0));
+    let fits_wide = |r: &[MenuItem]| bar_w(&left) + (CAP_GAP + 1) + bar_w(r) <= w;
+    let right = if fits_wide(&with_comma) || !fits_wide(&without_comma) { with_comma } else { without_comma };
     split_bar(&left, &right, w)
 }
 
