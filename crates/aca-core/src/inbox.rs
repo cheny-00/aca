@@ -2630,17 +2630,27 @@ pub(crate) fn connected_bell(cfg: &Config, s: &Session) -> bool {
     runtime::load(&s.id).bell && agent::of(cfg, s).is_ok_and(|(a, _)| a.delivery() == Delivery::Bell)
 }
 
-/// Running / waiting for a confirmation: don't deliver yet, usually wait for its own end-of-turn hook. If the screen looks
-/// like running but no hook said a turn is running (just started and loading, the startup gates), that hook never comes:
-/// look again by itself after a while
-fn wait_turn(id: &str, retry: bool, why: &str) -> Res<Sent> {
-    wait_turn_after(id, retry, why, RETRY_SECS)
+/// Running / waiting for a confirmation: don't deliver yet; its own end-of-turn hook stays the primary 1s flush path,
+/// while `schedule_on_hold` also arms the single-locked fallback backoff chain unless the caller handles wake-up itself
+/// (e.g. a connected doorbell).
+fn wait_turn(id: &str, schedule_on_hold: bool, why: &str) -> Res<Sent> {
+    wait_turn_after(id, schedule_on_hold, why, RETRY_SECS)
 }
 
-fn wait_turn_after(id: &str, _retry: bool, why: &str, secs: u64) -> Res<Sent> {
-    if !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
+fn wait_turn_after(id: &str, schedule_on_hold: bool, why: &str, secs: u64) -> Res<Sent> {
+    wait_turn_after_with(id, schedule_on_hold, why, secs, schedule_hold_retry_after)
+}
+
+fn wait_turn_after_with<F: FnOnce(&str, Option<u64>, bool)>(
+    id: &str,
+    schedule_on_hold: bool,
+    why: &str,
+    secs: u64,
+    schedule: F,
+) -> Res<Sent> {
+    if schedule_on_hold {
         let initial = (secs < RETRY_BACKOFF_SECS[0]).then_some(secs.max(1));
-        schedule_hold_retry_after(id, initial, false);
+        schedule(id, initial, false);
     }
     Ok(Sent::Held(why.into()))
 }
@@ -3187,13 +3197,13 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             match status::one_in(cfg, &s, backend::of(loc.kind), Some(&loc.pane), true).state {
                 State::Running => {
                     log_queue_hold(&pending_ids, "busy_running", Some(&r.conv));
-                    return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
+                    return wait_turn(&s.id, true, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
                 }
                 State::Ask => {
                     log_queue_hold(&pending_ids, "busy_asking", Some(&r.conv));
                     return wait_turn(
                         &s.id,
-                        retry,
+                        true,
                         t!(
                             "它正在等待确认:确认后、本轮结束时再排入",
                             "it's waiting for a confirmation: queued once that's answered and the turn ends"
@@ -4018,7 +4028,7 @@ fn type_in_locked(
     if let Some((block, wait_secs)) = check_type_ready() {
         record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "held", "held", "none", Some(block.error_class), None, None, thread);
         if matches!(block.error_class, "busy_running" | "busy_asking") {
-            return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+            return wait_turn_after(&s.id, schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
         }
         if schedule_on_hold {
             schedule_hold_retry(&s.id, false);
@@ -4089,7 +4099,7 @@ fn type_in_locked(
         }
         if let Some((block, wait_secs)) = post_block {
             if matches!(block.error_class, "busy_running" | "busy_asking") {
-                return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+                return wait_turn_after(&s.id, schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
             }
             if schedule_on_hold {
                 schedule_hold_retry(&s.id, false);
@@ -7018,6 +7028,75 @@ mod tests {
         assert!(!paths::retry_lock_file(&s.id).exists());
         assert!(!paths::notice_dir(&s.id).exists());
         assert!(!paths::notice_pending_file(&s.id).exists());
+    }
+
+    #[test]
+    fn busy_fallback_retry_wait_turn_after_with_covers_status_flag_and_secs() {
+        run_isolated_inbox_test(
+            "inbox::tests::busy_fallback_retry_wait_turn_after_with_covers_status_flag_and_secs",
+            "ACA_TEST_BUSY_FALLBACK_WITH",
+            || {
+                let id = "busywith";
+                for st in ["running", "waiting", "idle"] {
+                    runtime::update(id, |r| {
+                        r.run_gen = 1;
+                        r.status = st.into();
+                    });
+                    for (schedule_on_hold, secs, expected) in [
+                        (true, 20, Some((id.to_string(), None, false))),
+                        (true, 3, Some((id.to_string(), Some(3), false))),
+                        (true, 0, Some((id.to_string(), Some(1), false))),
+                        (false, 20, None),
+                        (false, 3, None),
+                        (false, 0, None),
+                    ] {
+                        let mut seen = None;
+                        let res = wait_turn_after_with(id, schedule_on_hold, "busy", secs, |sid, initial, sandbox_ro| {
+                            seen = Some((sid.to_string(), initial, sandbox_ro));
+                        });
+                        assert_eq!(res.unwrap(), Sent::Held("busy".into()));
+                        assert_eq!(seen, expected, "status={st} schedule_on_hold={schedule_on_hold} secs={secs}");
+                    }
+                }
+                remove(id);
+            },
+        );
+    }
+
+    #[test]
+    fn busy_fallback_retry_wait_turn_real_path_sets_reschedule_only_when_allowed() {
+        run_isolated_inbox_test(
+            "inbox::tests::busy_fallback_retry_wait_turn_real_path_sets_reschedule_only_when_allowed",
+            "ACA_TEST_BUSY_FALLBACK_REAL",
+            || {
+                let id = "busyreal";
+                let _guard = RetryLockGuard::acquire(id, 1, paths::now()).expect("retry lock must be acquired");
+                for st in ["running", "waiting"] {
+                    runtime::update(id, |r| {
+                        r.run_gen = 1;
+                        r.status = st.into();
+                    });
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn(id, true, "busy").unwrap(), Sent::Held("busy".into()));
+                    assert!(RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn(true) must reschedule while {st}");
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn(id, false, "busy").unwrap(), Sent::Held("busy".into()));
+                    assert!(!RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn(false) must not reschedule while {st}");
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn_after(id, true, "busy", 3).unwrap(), Sent::Held("busy".into()));
+                    assert!(RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn_after(true) must reschedule while {st}");
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn_after(id, false, "busy", 3).unwrap(), Sent::Held("busy".into()));
+                    assert!(!RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn_after(false) must not reschedule while {st}");
+                }
+                drop(_guard);
+                remove(id);
+            },
+        );
     }
 
     fn run_isolated_inbox_test(name: &str, env_key: &str, body: impl FnOnce()) {
