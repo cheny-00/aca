@@ -25,11 +25,11 @@ hook_trust = "bypass"                     # don't ask "Hooks need review" (see G
 folder = true                             # answer "do you trust this folder?" for you
 
 [idle]
-stop_after = "3h"                         # while the interface is open, stop ordinary sessions idle this long (they
+stop_after = "3h"                         # while the interface is open, stop ordinary sessions idle this long ("never" disables; pinned/busy/attached/draft/scheduled exempt; Claude routers use [router] idle independently; they stay in the main list as ☾ and
                                           # resume their conversation with ⏎); idle agents still use CPU
 history_after = "5d"                      # move stopped sessions to History after this long (default: 5d; "never"
                                           # disables; accepts the legacy remove_after key). Pinned sessions, ones
-                                          # with a note, and ones with open dispatched workers stay in the main list
+                                          # with a note, and ones with open dispatched workers are exempt from auto-history and stay in the main list
 
 [router]                                  # Claude project routers and the desk; defaults shown
 model = "sonnet"

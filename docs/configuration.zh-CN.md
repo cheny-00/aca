@@ -24,10 +24,10 @@ hook_trust = "bypass"                     # 不再询问「Hooks need review」(
 folder = true                             # 替你回答「是否信任这个目录」
 
 [idle]
-stop_after = "3h"                         # 界面打开时,停止空闲超过这么久的普通会话(⏎ 重新启动并继续原来的对话);
+stop_after = "3h"                         # 界面打开时,停止空闲超过这么久的普通会话("never" 关闭;置顶/运行中/有人连接/有未发送输入或定时任务除外;Claude router 单独受 [router] idle 控制;停后仍留主列表显 ☾,⏎ 启动并进入,R 后台启动);
                                           # 空闲的 agent 也会一直占用 CPU
 history_after = "5d"                      # 已停止的会话超过这么久自动收进历史(默认 5d;写 "never" 不自动收;
-                                          # 兼容旧键名 remove_after)。置顶、有便签或派出的子会话未停的除外
+                                          # 兼容旧键名 remove_after)。此阶段与空闲自动停止独立：置顶、有便签或派出的子会话未停的免收进历史
 
 [router]                                  # Claude 的项目 router 和总台,以下是默认值
 model = "sonnet"
