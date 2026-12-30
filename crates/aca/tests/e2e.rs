@@ -17966,3 +17966,630 @@ fn idle_drain_in_chain_router_shift_wake_does_not_self_deadlock() {
     sb.aca(&["rm", &router]);
     assert!(!lock_path.exists());
 }
+
+fn wait_for(timeout_secs: u64, mut ok: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let done = ok();
+        let now = std::time::Instant::now();
+        if done && now <= deadline {
+            return true;
+        }
+        if now >= deadline {
+            return false;
+        }
+        let sleep_for = std::time::Duration::from_millis(100).min(deadline.saturating_duration_since(now));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
+fn retry_lock_held(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+fn retry_lock_free(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    f.try_lock().is_ok()
+}
+
+fn diag_phase_count(sb: &Sandbox, id: &str, channel: &str, phase: &str) -> usize {
+    let path = sb.home.join(format!("state/inbox/{id}.diag.jsonl"));
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["channel"].as_str() == Some(channel) && v["phase"].as_str() == Some(phase))
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+fn proc_has_fd_pointing_to(pid: u32, target: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let target_canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let target_meta = std::fs::metadata(target).ok();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(link) = std::fs::read_link(&p)
+            && (link == target_canon || link == target)
+        {
+            return true;
+        }
+        if let (Some(tm), Ok(fm)) = (&target_meta, std::fs::metadata(&p))
+            && fm.dev() == tm.dev()
+            && fm.ino() == tm.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn find_stop_deliver_pid(id: &str, exclude_pid: u32, target_lock: &Path) -> Option<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let parts: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+        let is_deliver = parts.windows(3).any(|w| w[0] == b"inbox" && w[1] == b"deliver" && w[2] == id.as_bytes());
+        let is_retry_attempt = parts.iter().any(|p| *p == b"--attempt");
+        if is_deliver && !is_retry_attempt && proc_has_fd_pointing_to(pid, target_lock) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn read_retry_lock_pid(path: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let pid = v["pid"].as_u64()?;
+    (pid > 1).then_some(pid as u32)
+}
+
+fn wait_both_exit_zero_and_lock_free(
+    stop: &mut std::process::Child,
+    retry: &mut std::process::Child,
+    retry_lock: &Path,
+    timeout_secs: u64,
+    label: &str,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut stop_code = None;
+    let mut retry_code = None;
+    loop {
+        if stop_code.is_none()
+            && let Some(status) = stop.try_wait().unwrap()
+        {
+            stop_code = Some(status.code());
+        }
+        if retry_code.is_none()
+            && let Some(status) = retry.try_wait().unwrap()
+        {
+            retry_code = Some(status.code());
+        }
+        let lock_free = retry_lock_free(retry_lock);
+        let now = std::time::Instant::now();
+        if now <= deadline
+            && let (Some(sc), Some(rc)) = (stop_code, retry_code)
+            && lock_free
+        {
+            assert_eq!(sc, Some(0), "{label}: stop child expected rc=0, got {sc:?}");
+            assert_eq!(rc, Some(0), "{label}: retry child expected rc=0, got {rc:?}");
+            return;
+        }
+        if now >= deadline {
+            if stop_code.is_none() {
+                let _ = stop.kill();
+                let _ = stop.wait();
+            }
+            if retry_code.is_none() {
+                let _ = retry.kill();
+                let _ = retry.wait();
+            }
+            panic!(
+                "{label}: did not finish within shared {timeout_secs}s deadline (stop={stop_code:?}, retry={retry_code:?}, lock_free={lock_free})"
+            );
+        }
+        let sleep_for = std::time::Duration::from_millis(100).min(deadline.saturating_duration_since(now));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
+#[test]
+fn busy_fallback_e2e_type_and_codex_queue_recover_without_stop_hook() {
+    let Some(sb) = Sandbox::new("busy-fallback-recover") else { return };
+    sb.screen_tools();
+
+    // 1. Delivery::Type while busy_running (r.status == "running")
+    let cl_run = sb.aca(&["new", "scr", &sb.proj()]);
+    let pane_run = sb.pane(&cl_run);
+    sb.set_screen(&cl_run, &pane_run, "RUNBUSY\n✻ Pondering… (3s · ↓ 1k tokens)");
+    sb.hook(&cl_run, &pane_run, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c-run","prompt":"work"}"#);
+    assert_eq!(sb.run_json(&cl_run)["status"], "running");
+    let out_run = sb.aca(&["msg", &cl_run, "FALLBACK-TYPE-RUNNING"]);
+    assert!(out_run.contains("正在运行") || out_run.contains("running"), "{out_run}");
+    let lock_run = sb.home.join(format!("state/inbox/retry/{cl_run}.lock"));
+    assert!(sb.until(|| retry_lock_held(&lock_run)), "retry lock must be held for busy_running scr");
+
+    // 2. Delivery::Type while busy_asking (r.status == "waiting")
+    let cl_ask = sb.aca(&["new", "scr", &sb.proj()]);
+    let pane_ask = sb.pane(&cl_ask);
+    sb.set_screen(
+        &cl_ask,
+        &pane_ask,
+        " ☐ Pick option\nChoose A or B?\n❯ 1. A\n  2. B\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+    );
+    sb.hook(
+        &cl_ask,
+        &pane_ask,
+        r#"{"hook_event_name":"PreToolUse","session_id":"c-ask","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Choose A or B?","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}}"#,
+    );
+    assert_eq!(sb.run_json(&cl_ask)["status"], "waiting");
+    let out_ask = sb.aca(&["msg", &cl_ask, "FALLBACK-TYPE-ASKING"]);
+    assert!(out_ask.contains("等待确认") || out_ask.contains("confirmation"), "{out_ask}");
+    let lock_ask = sb.home.join(format!("state/inbox/retry/{cl_ask}.lock"));
+    assert!(sb.until(|| retry_lock_held(&lock_ask)), "retry lock must be held for busy_asking scr");
+
+    // 3. Codex Delivery::Queue while busy_running (r.status == "running", bound to th-1)
+    let cx = sb.aca(&["new", "fcx", &sb.proj()]);
+    let pane_cx = sb.pane(&cx);
+    sb.hook_as("codex", &cx, &pane_cx, r#"{"hook_event_name":"SessionStart","session_id":"th-1","source":"startup"}"#);
+    sb.hook_as("codex", &cx, &pane_cx, r#"{"hook_event_name":"UserPromptSubmit","session_id":"th-1","prompt":"work"}"#);
+    sb.set_screen(&cx, &pane_cx, "• Working (5s • esc to interrupt)");
+    assert_eq!(sb.run_json(&cx)["status"], "running");
+    let out_cx = sb.aca(&["msg", &cx, "FALLBACK-CODEX-QUEUE"]);
+    assert!(out_cx.contains("正在运行") || out_cx.contains("running"), "{out_cx}");
+    let lock_cx = sb.home.join(format!("state/inbox/retry/{cx}.lock"));
+    assert!(sb.until(|| retry_lock_held(&lock_cx)), "retry lock must be held for busy_running fcx");
+
+    // Switch all three panes to idle WITHOUT sending any Stop hook; wait up to 25s across the 3s/5s quiet grace + backoff.
+    sb.set_screen(&cl_run, &pane_run, "READYRUN\n❯ ");
+    sb.set_screen(&cl_ask, &pane_ask, "READYASK\n❯ ");
+    sb.set_screen(&cx, &pane_cx, "READYCX\n› ");
+
+    assert!(
+        wait_for(25, || sb.tmux(&["capture-pane", "-p", "-t", &pane_run]).contains("FALLBACK-TYPE-RUNNING")),
+        "busy_running scr did not recover without Stop hook: {}",
+        sb.tmux(&["capture-pane", "-p", "-t", &pane_run])
+    );
+    assert!(
+        wait_for(25, || sb.tmux(&["capture-pane", "-p", "-t", &pane_ask]).contains("FALLBACK-TYPE-ASKING")),
+        "busy_asking scr did not recover without Stop hook: {}",
+        sb.tmux(&["capture-pane", "-p", "-t", &pane_ask])
+    );
+    assert!(
+        wait_for(25, || sb.queued().contains("FALLBACK-CODEX-QUEUE")),
+        "busy_running fcx did not recover without Stop hook: {}",
+        sb.queued()
+    );
+
+    assert!(wait_for(15, || retry_lock_free(&lock_run)), "lock_run must be released");
+    assert!(wait_for(15, || retry_lock_free(&lock_ask)), "lock_ask must be released");
+    assert!(wait_for(15, || retry_lock_free(&lock_cx)), "lock_cx must be released");
+
+    assert_eq!(sb.tmux(&["capture-pane", "-p", "-t", &pane_run]).matches("FALLBACK-TYPE-RUNNING").count(), 1);
+    assert_eq!(diag_phase_count(&sb, &cl_run, "type", "typed"), 1);
+    assert_eq!(sb.tmux(&["capture-pane", "-p", "-t", &pane_ask]).matches("FALLBACK-TYPE-ASKING").count(), 1);
+    assert_eq!(diag_phase_count(&sb, &cl_ask, "type", "typed"), 1);
+    assert_eq!(sb.queued().matches("FALLBACK-CODEX-QUEUE").count(), 1);
+    assert_eq!(diag_phase_count(&sb, &cx, "queue", "queued"), 1);
+}
+
+#[test]
+fn busy_fallback_e2e_concurrent_stop_and_retry_chain_deliver_once_without_deadlock() {
+    let Some(sb) = Sandbox::new("busy-fallback-race") else { return };
+    sb.screen_tools();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // 1. Direct lock-contention race on Delivery::Type (scr)
+    let ty = sb.aca(&["new", "scr", &sb.proj()]);
+    let ty_pane = sb.pane(&ty);
+    sb.hook(&ty, &ty_pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c-race-ty","prompt":"work"}"#);
+    let ty_run_path = sb.run_path(&ty);
+    let mut ty_run: Value = serde_json::from_str(&std::fs::read_to_string(&ty_run_path).unwrap()).unwrap();
+    ty_run["turn"] = serde_json::json!(now.saturating_sub(60));
+    ty_run["ts"] = serde_json::json!(now.saturating_sub(60));
+    write(&ty_run_path, &ty_run.to_string());
+    let ty_gen = ty_run["run_gen"].as_u64().unwrap_or(0);
+    sb.set_screen(&ty, &ty_pane, "RACETYPEIDLE\n❯ ");
+    let ty_msg = serde_json::json!({
+        "id": "mrace1",
+        "ts": now.saturating_sub(10),
+        "from": "you",
+        "who": "you",
+        "to": ty,
+        "kind": "msg",
+        "what": "",
+        "wake": true,
+        "text": "CONCURRENT-TYPE-ONCE",
+        "at": 0,
+        "via": ""
+    });
+    write(&sb.home.join(format!("state/inbox/{ty}.jsonl")), &format!("{ty_msg}\n"));
+
+    let ty_mail_lock_path = sb.home.join(format!("state/inbox/{ty}.lock"));
+    std::fs::create_dir_all(ty_mail_lock_path.parent().unwrap()).unwrap();
+    let ty_mail_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&ty_mail_lock_path)
+        .unwrap();
+    ty_mail_lock.lock().unwrap();
+
+    let mut ty_stop = sb
+        .cmd()
+        .args(["inbox", "deliver", &ty, "--after", "0"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ty_retry = sb
+        .cmd()
+        .args(["inbox", "deliver", &ty, "--after", "1", "--attempt", "1", "--expect-gen", &ty_gen.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ty_retry_lock = sb.home.join(format!("state/inbox/retry/{ty}.lock"));
+    let t_ty = std::time::Instant::now();
+    assert!(
+        wait_for(10, || {
+            let time_ok = t_ty.elapsed() >= std::time::Duration::from_millis(1500);
+            let locks_ok = retry_lock_held(&ty_retry_lock);
+            #[cfg(target_os = "linux")]
+            let fd_ok = proc_has_fd_pointing_to(ty_stop.id(), &ty_mail_lock_path)
+                && proc_has_fd_pointing_to(ty_retry.id(), &ty_mail_lock_path);
+            #[cfg(not(target_os = "linux"))]
+            let fd_ok = true;
+            time_ok && locks_ok && fd_ok
+        }),
+        "type race children did not both block on mailbox flock"
+    );
+    assert!(retry_lock_held(&ty_retry_lock), "type retry lock must stay held before unlock");
+    assert!(ty_stop.try_wait().unwrap().is_none(), "type stop child must still block on _mail lock");
+    assert!(ty_retry.try_wait().unwrap().is_none(), "type retry child must still block on _mail lock");
+    assert!(!sb.tmux(&["capture-pane", "-p", "-t", &ty_pane]).contains("CONCURRENT-TYPE-ONCE"));
+    assert_eq!(diag_phase_count(&sb, &ty, "type", "typed"), 0);
+
+    drop(ty_mail_lock);
+    wait_both_exit_zero_and_lock_free(&mut ty_stop, &mut ty_retry, &ty_retry_lock, 25, "type race");
+    assert_eq!(sb.tmux(&["capture-pane", "-p", "-t", &ty_pane]).matches("CONCURRENT-TYPE-ONCE").count(), 1);
+    assert_eq!(diag_phase_count(&sb, &ty, "type", "typed"), 1);
+
+    // 2. Direct lock-contention race on Codex Delivery::Queue (fcx + slow-queue)
+    write(&sb.home.join("slow-queue"), "1");
+    let qx = sb.aca(&["new", "fcx", &sb.proj()]);
+    let qx_pane = sb.pane(&qx);
+    sb.hook_as("codex", &qx, &qx_pane, r#"{"hook_event_name":"SessionStart","session_id":"th-1","source":"startup"}"#);
+    sb.hook_as("codex", &qx, &qx_pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"th-1","prompt":"work"}"#);
+    let qx_run_path = sb.run_path(&qx);
+    let mut qx_run: Value = serde_json::from_str(&std::fs::read_to_string(&qx_run_path).unwrap()).unwrap();
+    qx_run["turn"] = serde_json::json!(now.saturating_sub(60));
+    qx_run["ts"] = serde_json::json!(now.saturating_sub(60));
+    write(&qx_run_path, &qx_run.to_string());
+    let qx_gen = qx_run["run_gen"].as_u64().unwrap_or(0);
+    sb.set_screen(&qx, &qx_pane, "RACEQUEUEIDLE\n› ");
+    let qx_msg = serde_json::json!({
+        "id": "mrace2",
+        "ts": now.saturating_sub(10),
+        "from": "you",
+        "who": "you",
+        "to": qx,
+        "kind": "msg",
+        "what": "",
+        "wake": true,
+        "text": "CONCURRENT-QUEUE-ONCE",
+        "at": 0,
+        "via": "",
+        "target_thread": "th-1"
+    });
+    write(&sb.home.join(format!("state/inbox/{qx}.jsonl")), &format!("{qx_msg}\n"));
+
+    let qx_mail_lock_path = sb.home.join(format!("state/inbox/{qx}.lock"));
+    let qx_mail_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&qx_mail_lock_path)
+        .unwrap();
+    qx_mail_lock.lock().unwrap();
+
+    let mut qx_stop = sb
+        .cmd()
+        .args(["inbox", "deliver", &qx, "--after", "0"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut qx_retry = sb
+        .cmd()
+        .args(["inbox", "deliver", &qx, "--after", "1", "--attempt", "1", "--expect-gen", &qx_gen.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let qx_retry_lock = sb.home.join(format!("state/inbox/retry/{qx}.lock"));
+    let t_qx = std::time::Instant::now();
+    assert!(
+        wait_for(10, || {
+            let time_ok = t_qx.elapsed() >= std::time::Duration::from_millis(1500);
+            let locks_ok = retry_lock_held(&qx_retry_lock);
+            #[cfg(target_os = "linux")]
+            let fd_ok = proc_has_fd_pointing_to(qx_stop.id(), &qx_mail_lock_path)
+                && proc_has_fd_pointing_to(qx_retry.id(), &qx_mail_lock_path);
+            #[cfg(not(target_os = "linux"))]
+            let fd_ok = true;
+            time_ok && locks_ok && fd_ok
+        }),
+        "queue race children did not both block on mailbox flock"
+    );
+    assert!(retry_lock_held(&qx_retry_lock), "queue retry lock must stay held before unlock");
+    assert!(qx_stop.try_wait().unwrap().is_none(), "queue stop child must still block on _mail lock");
+    assert!(qx_retry.try_wait().unwrap().is_none(), "queue retry child must still block on _mail lock");
+    assert!(!sb.queued().contains("CONCURRENT-QUEUE-ONCE"));
+    assert_eq!(diag_phase_count(&sb, &qx, "queue", "queued"), 0);
+
+    drop(qx_mail_lock);
+    // Single shared 25s deadline from unlocking _mail so a retry chain that sees Held on attempt==0 after Stop promotes can cleanly finish its 10s second beat.
+    wait_both_exit_zero_and_lock_free(&mut qx_stop, &mut qx_retry, &qx_retry_lock, 25, "queue race");
+    assert_eq!(sb.queued().matches("CONCURRENT-QUEUE-ONCE").count(), 1);
+    assert_eq!(diag_phase_count(&sb, &qx, "queue", "queued"), 1);
+
+    // 3. Real Stop hook colliding with a live background fallback retry chain
+    let live = sb.aca(&["new", "scr", &sb.proj()]);
+    let live_pane = sb.pane(&live);
+    sb.set_screen(&live, &live_pane, "LIVERACEBUSY\n✻ Pondering… (3s · ↓ 1k tokens)");
+    sb.hook(&live, &live_pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c-live-race","prompt":"work"}"#);
+    sb.aca(&["msg", &live, "CONCURRENT-REAL-STOP-LIVE-CHAIN"]);
+    let live_retry_lock = sb.home.join(format!("state/inbox/retry/{live}.lock"));
+    let mut live_retry_pid = None;
+    assert!(
+        sb.until(|| {
+            if retry_lock_held(&live_retry_lock)
+                && let Some(pid) = read_retry_lock_pid(&live_retry_lock)
+            {
+                live_retry_pid = Some(pid);
+                return true;
+            }
+            false
+        }),
+        "live fallback chain must hold retry lock and write valid pid"
+    );
+    let live_retry_pid = live_retry_pid.unwrap();
+
+    let live_mail_lock_path = sb.home.join(format!("state/inbox/{live}.lock"));
+    let live_mail_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&live_mail_lock_path)
+        .unwrap();
+    live_mail_lock.lock().unwrap();
+    let t_live = std::time::Instant::now();
+
+    sb.set_screen(&live, &live_pane, "LIVERACEIDLE\n❯ ");
+    sb.hook(&live, &live_pane, r#"{"hook_event_name":"Stop","session_id":"c-live-race","last_assistant_message":"done"}"#);
+
+    assert!(
+        wait_for(12, || {
+            let time_ok = t_live.elapsed() >= std::time::Duration::from_secs(6);
+            let retry_ok = retry_lock_held(&live_retry_lock);
+            #[cfg(target_os = "linux")]
+            let fd_ok = proc_has_fd_pointing_to(live_retry_pid, &live_mail_lock_path)
+                && find_stop_deliver_pid(&live, live_retry_pid, &live_mail_lock_path).is_some();
+            #[cfg(not(target_os = "linux"))]
+            let fd_ok = true;
+            time_ok && retry_ok && fd_ok
+        }),
+        "real Stop and live fallback chain did not both reach mailbox flock"
+    );
+    assert!(retry_lock_held(&live_retry_lock), "live retry lock must still be held before unlock");
+    assert!(!sb.tmux(&["capture-pane", "-p", "-t", &live_pane]).contains("CONCURRENT-REAL-STOP-LIVE-CHAIN"));
+    assert_eq!(diag_phase_count(&sb, &live, "type", "typed"), 0);
+
+    drop(live_mail_lock);
+    assert!(
+        wait_for(25, || {
+            sb.tmux(&["capture-pane", "-p", "-t", &live_pane]).contains("CONCURRENT-REAL-STOP-LIVE-CHAIN")
+                && retry_lock_free(&live_retry_lock)
+        }),
+        "real Stop + live fallback chain did not settle cleanly"
+    );
+    assert_eq!(sb.tmux(&["capture-pane", "-p", "-t", &live_pane]).matches("CONCURRENT-REAL-STOP-LIVE-CHAIN").count(), 1);
+    assert_eq!(diag_phase_count(&sb, &live, "type", "typed"), 1);
+    assert!(retry_lock_free(&live_retry_lock));
+}
+
+#[test]
+fn busy_fallback_e2e_claude_bell_guard_and_compaction_exclusion() {
+    let Some(sb) = Sandbox::new("busy-fallback-guards") else { return };
+    sb.screen_tools();
+
+    // 1. Connected-bell Claude while busy uses the doorbell and must NOT create retry/<w>.lock
+    let w = bell_worker(&sb);
+    sb.aca(&["start", &w]);
+    let w_pane = sb.pane(&w);
+    assert!(sb.wait_screen(&w_pane, "ready").contains("ready"));
+    assert!(sb.aca(&["msg", &w, "FIRST-USER-TURN"]).contains("已按回车,收件未确认"));
+    assert!(sb.until(|| session_events(&sb, &w, "turn.started").iter().any(|e| e["prompt"] == "FIRST-USER-TURN")));
+
+    let second = sb.aca(&["msg", &w, "BUSY-USER-BELL"]);
+    assert!(second.contains("已按门铃"), "{second}");
+    assert!(sb.until(|| session_events(&sb, &w, "turn.started").len() == 2));
+    assert_eq!(delivery_methods(&sb, &w), ["bell"]);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(
+        !sb.home.join(format!("state/inbox/retry/{w}.lock")).exists(),
+        "connected-bell Claude must not arm background retry lock on busy_running"
+    );
+
+    // 2. held_for_compaction (--after-turn) stays excluded from busy fallback chain and lets /compact go first
+    let cid = sb.aca(&["new", "scr", &sb.proj()]);
+    let cpane = sb.pane(&cid);
+    sb.set_screen(&cid, &cpane, "COMPACTBUSY\n✻ Pondering… (3s · ↓ 1k tokens)");
+    sb.hook(&cid, &cpane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c-cmp","prompt":"work"}"#);
+    assert_eq!(sb.aca(&["compact", &cid, "--after-turn"]), "这一轮结束后压缩");
+
+    let held_msg = sb.aca(&["msg", &cid, "MAIL-AFTER-COMPACT"]);
+    assert!(
+        held_msg.contains("这一轮结束后要压缩上下文") || held_msg.contains("compacts its context once this turn ends"),
+        "expected HELD_AFTER_TURN message, got: {held_msg}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        !sb.home.join(format!("state/inbox/retry/{cid}.lock")).exists(),
+        "held_for_compaction must not spawn background retry lock while busy"
+    );
+
+    sb.set_screen(&cid, &cpane, "COMPACTIDLE\n❯ ");
+    sb.hook(&cid, &cpane, r#"{"hook_event_name":"Stop","session_id":"c-cmp","last_assistant_message":"done"}"#);
+    assert!(
+        sb.until(|| sb.tmux(&["capture-pane", "-p", "-t", &cpane]).contains("/compact")),
+        "expected /compact after Stop: {}",
+        sb.tmux(&["capture-pane", "-p", "-t", &cpane])
+    );
+    assert!(
+        !sb.tmux(&["capture-pane", "-p", "-t", &cpane]).contains("MAIL-AFTER-COMPACT"),
+        "mail must stay held until PostCompact"
+    );
+
+    sb.hook(&cid, &cpane, r#"{"hook_event_name":"PreCompact","session_id":"c-cmp"}"#);
+    sb.hook(&cid, &cpane, r#"{"hook_event_name":"PostCompact","session_id":"c-cmp"}"#);
+    assert!(
+        wait_for(15, || sb.tmux(&["capture-pane", "-p", "-t", &cpane]).contains("MAIL-AFTER-COMPACT")),
+        "mail did not deliver after PostCompact: {}",
+        sb.tmux(&["capture-pane", "-p", "-t", &cpane])
+    );
+    let final_screen = sb.tmux(&["capture-pane", "-p", "-t", &cpane]);
+    let compact_pos = final_screen.find("/compact").unwrap();
+    let mail_pos = final_screen.find("MAIL-AFTER-COMPACT").unwrap();
+    assert!(compact_pos < mail_pos, "/compact must precede mail on pane: {final_screen}");
+}
+
+#[test]
+fn busy_fallback_e2e_inbox_shows_ttl_expired_warning_until_delivered() {
+    let Some(sb) = Sandbox::new("busy-fallback-ttl-warn") else { return };
+    sb.screen_tools();
+    let id = sb.aca(&["new", "scr", &sb.proj()]);
+    let pane = sb.pane(&id);
+    sb.set_screen(&id, &pane, "TTLBUSY\n✻ Pondering… (3s · ↓ 1k tokens)");
+    sb.hook(&id, &pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c-ttl","prompt":"work"}"#);
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let expired_secs = now.saturating_sub(100);
+    let run_path = sb.run_path(&id);
+    let mut run_json: Value = serde_json::from_str(&std::fs::read_to_string(&run_path).unwrap()).unwrap();
+    run_json["started"] = serde_json::json!(expired_secs.saturating_sub(30));
+    run_json["status"] = serde_json::json!("running");
+    run_json["idle_stopped"] = serde_json::json!(0);
+    write(&run_path, &run_json.to_string());
+
+    let msg = serde_json::json!({
+        "id": "mttl1",
+        "ts": expired_secs.saturating_sub(10),
+        "from": "you",
+        "who": "you",
+        "to": id,
+        "kind": "msg",
+        "what": "",
+        "wake": true,
+        "text": "STALE-TTL-PENDING",
+        "at": 0,
+        "via": ""
+    });
+    write(&sb.home.join(format!("state/inbox/{id}.jsonl")), &format!("{msg}\n"));
+    let diag = serde_json::json!({
+        "ts": expired_secs * 1000 + 250,
+        "msg_id": "__session__",
+        "attempt_id": "rttl9",
+        "channel": "retry",
+        "phase": "retry_ttl_expired",
+        "outcome": "held",
+        "effect": "none",
+        "error_class": "retry_ttl_expired"
+    });
+    write(&sb.home.join(format!("state/inbox/{id}.diag.jsonl")), &format!("{diag}\n"));
+
+    let run_lang = |lang: &str, args: &[&str]| -> String {
+        let out = sb.cmd().env("ACA_LANG", lang).args(args).output().unwrap();
+        assert!(out.status.success(), "lang={lang} args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let sum_zh = run_lang("zh", &["inbox"]);
+    assert!(sum_zh.contains("[保底重试曾逾30m停止]"), "{sum_zh}");
+    let sum_en = run_lang("en", &["inbox"]);
+    assert!(sum_en.contains("[fallback retry expired after 30m]"), "{sum_en}");
+
+    let one_zh = run_lang("zh", &["inbox", &id]);
+    assert!(
+        one_zh.contains(&format!(
+            "⚠ 曾有后台保底重试达 30 分钟上限停止,仍有未送达消息待处理(用 aca inbox {id} --diag 查看诊断)"
+        )),
+        "{one_zh}"
+    );
+    let one_en = run_lang("en", &["inbox", &id]);
+    assert!(
+        one_en.contains(&format!(
+            "! a background fallback retry stopped at the 30m limit with undelivered mail still pending (run: aca inbox {id} --diag)"
+        )),
+        "{one_en}"
+    );
+
+    let json_raw = run_lang("en", &["inbox", &id, "--json"]);
+    let parsed: Value = serde_json::from_str(&json_raw).expect("inbox --json must remain a pure JSON array");
+    assert_eq!(parsed.as_array().map(Vec::len), Some(1), "{json_raw}");
+    assert!(!json_raw.contains("30m limit"), "{json_raw}");
+
+    // Deliver the pending message via Stop hook -> warning must vanish automatically
+    sb.set_screen(&id, &pane, "TTLIDLE\n❯ ");
+    sb.hook(&id, &pane, r#"{"hook_event_name":"Stop","session_id":"c-ttl","last_assistant_message":"done"}"#);
+    assert!(
+        wait_for(15, || sb.tmux(&["capture-pane", "-p", "-t", &pane]).contains("STALE-TTL-PENDING")),
+        "pending mail did not deliver after Stop: {}",
+        sb.tmux(&["capture-pane", "-p", "-t", &pane])
+    );
+    assert!(
+        wait_for(10, || sb.json(&["inbox", &id, "--json"])[0]["stage"] != "pending"),
+        "{}",
+        sb.json(&["inbox", &id, "--json"])
+    );
+
+    let after_sum_en = run_lang("en", &["inbox"]);
+    assert!(!after_sum_en.contains("[fallback retry expired after 30m]"), "{after_sum_en}");
+    let after_one_zh = run_lang("zh", &["inbox", &id]);
+    assert!(!after_one_zh.contains("30 分钟上限停止"), "{after_one_zh}");
+    let after_one_en = run_lang("en", &["inbox", &id]);
+    assert!(!after_one_en.contains("30m limit"), "{after_one_en}");
+}
