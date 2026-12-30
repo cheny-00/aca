@@ -1300,4 +1300,115 @@ mod tests {
         assert_eq!(app.settings.as_ref().unwrap().focus, Focus::Cat);
         assert_eq!(app.settings.as_ref().unwrap().cat, Cat::Problems);
     }
+
+    #[test]
+    fn settings_page_official_trust_and_claude_mod_rows_follow_per_section_snapshot() {
+        let with_official = |name: &str, content: &str| {
+            let (g, file, app) = disk_app(name, content, true);
+            let app = app
+                .with_setting(Box::new(crate::modrow::ModRow::real()))
+                .with_setting(Box::new(crate::trust::TrustRow::real()));
+            (g, file, app)
+        };
+        let row_line = |app: &mut App, cat: Cat, needle: &str| -> String {
+            app.settings.as_mut().unwrap().cat = cat;
+            reader_rows(app, 120, 34)
+                .into_iter()
+                .find(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in {:?}", reader_rows(app, 120, 34)))
+        };
+
+        // 1. Broken sibling `[keys] next = 4` + `[trust] folder = true`: `,f` turns it OFF (not stuck on true).
+        let (_g, file, mut app) = with_official("trust-on-bad-keys", "[keys]\nnext = 4\n[trust]\nfolder = true\n");
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("开"));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.config_dirty);
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("关"));
+        let tbl: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl["trust"]["folder"].as_bool(), Some(false));
+
+        // 2. Broken sibling `[keys] next = 4` + `[trust] folder = false`: `,ff` flips true then back to false.
+        let (_g, file, mut app) = with_official("trust-off-bad-keys", "[keys]\nnext = 4\n[trust]\nfolder = false\n");
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("关"));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("开"));
+        let tbl1: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl1["trust"]["folder"].as_bool(), Some(true));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("关"));
+        let tbl2: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl2["trust"]["folder"].as_bool(), Some(false));
+
+        // 3. Broken sibling `[keys] next = 4` + `[tools.claude] mod = true`: `,m` turns it OFF.
+        let (_g, file, mut app) = with_official("mod-on-bad-keys", "[keys]\nnext = 4\n[tools.claude]\nmod = true\n");
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("开"));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("关"));
+        let tbl: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl["tools"]["claude"]["mod"].as_bool(), Some(false));
+
+        // 4. Broken sibling `[keys] next = 4` + `[tools.claude] mod = false`: `,mm` flips true then back to false.
+        let (_g, file, mut app) = with_official("mod-off-bad-keys", "[keys]\nnext = 4\n[tools.claude]\nmod = false\n");
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("关"));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("开"));
+        assert_eq!(app.msg.as_ref().map(|(m, _)| m.as_str()), Some("已保存,新会话生效"));
+        let tbl1: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl1["tools"]["claude"]["mod"].as_bool(), Some(true));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("关"));
+        let tbl2: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl2["tools"]["claude"]["mod"].as_bool(), Some(false));
+
+        // 5. Custom `[tools.claude] cmd` preserves Claude mod "no effect" warning even with broken `[keys]`.
+        let (_g, file, mut app) = with_official(
+            "mod-custom-cmd",
+            "[keys]\nnext = 4\n[tools.claude]\ncmd = [\"my-claude\"]\nmod = false\n",
+        );
+        press(&mut app, KeyCode::Char(','));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains("已自定义命令")), "{:?}", app.msg);
+        let mod_line = row_line(&mut app, Cat::ToolsChannels, "Claude mod");
+        assert!(mod_line.contains("开") && mod_line.contains("不生效"), "{mod_line}");
+        let tbl: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl["tools"]["claude"]["mod"].as_bool(), Some(true));
+
+        // 6. Healthy controls (no broken `[keys]`): both `true` flip cleanly to `false`.
+        let (_g, file, mut app) = with_official("healthy-trust", "[trust]\nfolder = true\n");
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("开"));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("关"));
+        let tbl: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl["trust"]["folder"].as_bool(), Some(false));
+
+        let (_g, file, mut app) = with_official("healthy-mod", "[tools.claude]\nmod = true\n");
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("开"));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("关"));
+        let tbl: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(tbl["tools"]["claude"]["mod"].as_bool(), Some(false));
+
+        // 7. Broken target section itself: shows invalid state, refuses write, guides to `e`, file bytes untouched.
+        let bad_trust = "[trust]\nfolder = 1\n";
+        let (_g, file, mut app) = with_official("bad-trust", bad_trust);
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::Automation, "自动信任目录").contains("配置有误"));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains('e')), "{:?}", app.msg);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bad_trust);
+
+        let bad_mod = "[tools.claude]\nmod = \"yes\"\n";
+        let (_g, file, mut app) = with_official("bad-mod", bad_mod);
+        press(&mut app, KeyCode::Char(','));
+        assert!(row_line(&mut app, Cat::ToolsChannels, "Claude mod").contains("配置有误"));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.msg.as_ref().is_some_and(|(m, _)| m.contains('e')), "{:?}", app.msg);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bad_mod);
+    }
 }

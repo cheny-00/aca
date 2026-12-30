@@ -213,6 +213,23 @@ fn can_edit_csv_list(items: &[String]) -> bool {
     items.iter().all(|s| !s.is_empty() && !s.contains(',') && s.trim() == s.as_str())
 }
 
+/// Mirrors `modrow::ModRow::not_carried` using the reliable per-section `[tools.claude]` snapshot
+/// so Claude mod compatibility notices remain accurate even when another section fails `config::load()`.
+fn claude_mod_not_carried(tool: Option<&config::Tool>) -> Option<(String, String)> {
+    if tool.is_some_and(|t| !t.cmd.is_empty()) {
+        return Some((
+            t!("已自定义命令", "custom command").into(),
+            t!("已自定义命令,mod 不生效", "a custom command is set; the mod has no effect").into(),
+        ));
+    }
+    match aca_core::agent::claude_mod::verdict() {
+        Some(v) if !v.ok => {
+            Some((format!("Claude {}", v.build), tr!("Claude {} 未加载 mod:{}", "Claude {} won't load the mod: {}", v.build, v.why)))
+        }
+        _ => None,
+    }
+}
+
 impl Snapshot {
     pub fn from_read(res: Result<&str, &str>) -> Self {
         match res {
@@ -826,6 +843,9 @@ impl SettingsPage {
 
     fn item_value(&self, item: Item) -> (Vec<Span<'static>>, &'static str) {
         let bold = Style::new().add_modifier(Modifier::BOLD);
+        if !matches!(item, Item::Lang | Item::Ime) && self.unreadable_reason(item).is_some() {
+            return (vec![Span::styled(t!("配置有误，请按 e", "invalid, press e"), theme::warn())], "");
+        }
         let forced = |on: bool, label: &'static str| {
             if on { vec![Span::styled(label, dim())] } else { vec![] }
         };
@@ -882,12 +902,8 @@ impl SettingsPage {
                 (spans, "")
             }
             Item::TrustFolder => {
-                if let Some(row) = self.extra_by_key('f') {
-                    (row.value.clone(), row.mark)
-                } else {
-                    let st = if cfg.trust.folder { t!("开", "on") } else { t!("关", "off") };
-                    (vec![Span::styled(st, bold)], "")
-                }
+                let st = if cfg.trust.folder { t!("开", "on") } else { t!("关", "off") };
+                (vec![Span::styled(st, bold)], "")
             }
             Item::IdleStopAfter => {
                 let spans = match cfg.idle.stop_after() {
@@ -1018,11 +1034,16 @@ impl SettingsPage {
                 }
             }
             Item::ClaudeMod => {
-                if let Some(row) = self.extra_by_key('m') {
-                    (row.value.clone(), row.mark)
+                let tool = cfg.tools.get("claude");
+                let on = tool.is_some_and(|t| t.mods);
+                if !on {
+                    (vec![Span::styled(t!("关", "off"), bold)], "")
                 } else {
-                    let on = cfg.tools.get("claude").is_some_and(|t| t.mods);
-                    (vec![Span::styled(if on { t!("开", "on") } else { t!("关", "off") }, bold)], "")
+                    let mut spans = vec![Span::styled(t!("开", "on"), bold)];
+                    if let Some((short, _)) = claude_mod_not_carried(tool) {
+                        spans.push(Span::styled(tr!(" · 不生效({short})", " · no effect ({short})"), theme::warn()));
+                    }
+                    (spans, "")
                 }
             }
             Item::CodexHookTrust => {
@@ -1361,17 +1382,24 @@ impl SettingsPage {
                 }
             }
             Item::TrustFolder => {
-                if let Some(row) = self.extra_by_key('f') {
-                    Action::RunExtra(row.index)
+                let next = !cfg.trust.folder;
+                let flash = if next {
+                    t!(
+                        "新建或重启的会话中,Claude / Codex 询问是否信任目录时将自动选择信任",
+                        "new and restarted sessions: \"trust this folder?\" from Claude / Codex is answered for you"
+                    )
                 } else {
-                    let next = !cfg.trust.folder;
-                    Action::SetValue {
-                        section: "trust",
-                        key: "folder",
-                        value: toml::Value::Boolean(next),
-                        flash: None,
-                        keys_changed: false,
-                    }
+                    t!(
+                        "已关闭:首次进入目录时需要手动确认信任",
+                        "not answered for you any more: a session waits for you the first time in a folder"
+                    )
+                };
+                Action::SetValue {
+                    section: "trust",
+                    key: "folder",
+                    value: toml::Value::Boolean(next),
+                    flash: Some(flash.into()),
+                    keys_changed: false,
                 }
             }
             Item::InboxNotify(i) => {
@@ -1427,17 +1455,18 @@ impl SettingsPage {
                 keys_changed: false,
             },
             Item::ClaudeMod => {
-                if let Some(row) = self.extra_by_key('m') {
-                    Action::RunExtra(row.index)
-                } else {
-                    let on = !cfg.tools.get("claude").is_some_and(|t| t.mods);
-                    Action::SetValue {
-                        section: "tools.claude",
-                        key: "mod",
-                        value: toml::Value::Boolean(on),
-                        flash: Some(t!("已保存,新会话生效", "saved; new sessions use it").into()),
-                        keys_changed: false,
-                    }
+                let tool = cfg.tools.get("claude");
+                let on = !tool.is_some_and(|t| t.mods);
+                let flash = match claude_mod_not_carried(tool) {
+                    Some((_, why)) if on => why,
+                    _ => t!("已保存,新会话生效", "saved; new sessions use it").into(),
+                };
+                Action::SetValue {
+                    section: "tools.claude",
+                    key: "mod",
+                    value: toml::Value::Boolean(on),
+                    flash: Some(flash),
+                    keys_changed: false,
                 }
             }
             Item::CodexHookTrust => {
