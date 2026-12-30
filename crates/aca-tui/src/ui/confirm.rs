@@ -316,7 +316,8 @@ impl App {
         true
     }
 
-    /// R: running / waiting for your choice asks first (a restart interrupts it), others restart directly
+    /// R: running / waiting for your choice asks first (a restart interrupts it), stopped registered main sessions start in the
+    /// background, others restart directly
     pub(super) fn ask_restart(&mut self) {
         let why = match self.current().map(|s| s.state) {
             Some(State::Running) => t!("正在运行,将被中断", "it's running; this interrupts it"),
@@ -324,6 +325,11 @@ impl App {
             _ => "",
         };
         let Some(t) = self.deck_target(t!("重启", "restart")) else { return };
+        if self.current().is_some_and(|s| s.sub.is_none() && s.subagent.is_none() && !s.deck_id.is_empty() && list::starts(s)) {
+            self.recall.stay = true;
+            self.job = Some(Job::StartMain { id: t.id, title: t.title });
+            return;
+        }
         if why.is_empty() {
             self.job = Some(Job::Restart { t, force: false });
         } else {
@@ -2263,7 +2269,7 @@ mod tests {
         assert_eq!((s.title.as_str(), s.state), ("闲", State::Stopped));
         assert!(s.idle_for < 60, "{}", s.idle_for);
         app.msg = None; // the message saying it stopped covers the bottom bar for a moment
-        shows(&reader_rows(&mut app, 120, 16), &["已停止", caps("⏎ 启动 • Z 记录 • d 删除").as_str()]);
+        shows(&reader_rows(&mut app, 120, 16), &["已停止", caps("⏎ 启动 • R 后台启动 • Z 记录 • d 删除").as_str()]);
         // D again: already stopped; ⏎ starts it first, then goes in, no direct attach
         press(&mut app, KeyCode::Char('D'));
         assert!(app.confirm.is_none());
@@ -2283,12 +2289,100 @@ mod tests {
         to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         assert!(row_of(&reader_rows(&mut app, 46, 16), "闲").contains("✕ 闲"));
-        shows(&reader_rows(&mut app, 120, 16), &["出错 · 已停止", caps("⏎ 启动 • Z 记录 • d 删除").as_str()]);
+        shows(&reader_rows(&mut app, 120, 16), &["出错 · 已停止", caps("⏎ 启动 • R 后台启动 • Z 记录 • d 删除").as_str()]);
         assert!(!top_bar(&app, 80).to_string().contains("出错")); // one that isn't running doesn't count as an error
         press(&mut app, KeyCode::Char('D'));
         assert!(app.confirm.is_none());
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.start.take(), app.attach.take()), (Some(target("闲")), None));
+    }
+
+    #[test]
+    fn dormant_resume_own_stopped_reaped_and_crashed_r_starts_in_background_and_stays_on_list() {
+        for (state, idle_stopped) in [(State::Stopped, 0), (State::Stopped, 500), (State::Dead, 0), (State::Crashed, 0)] {
+            let mut s = mk("睡", "work", state, 600);
+            s.deck_id = "id-dormant".into();
+            s.idle_stopped = idle_stopped;
+            let mut app = App::new(String::new(), vec![s.clone()]);
+            press(&mut app, KeyCode::Char('R'));
+            assert!(app.confirm.is_none(), "{state:?}/{idle_stopped}");
+            assert!(app.recall.stay, "{state:?}/{idle_stopped}");
+            let job = app.take_job().unwrap();
+            assert_eq!(job, Job::StartMain { id: "id-dormant".into(), title: "睡".into() });
+            let mut live = s.clone();
+            live.state = State::Idle;
+            live.idle_stopped = 0;
+            app.job_done(&job, Outcome::Done("已启动「睡」".into()), vec![live]);
+            assert!(app.attach.is_none() && app.start.is_none(), "background start must stay on list");
+            assert!(!app.recall.stay, "job_done must clear recall.stay");
+        }
+    }
+
+    #[test]
+    fn dormant_resume_non_own_dead_pane_and_unregistered_keep_respawn_and_reject_r() {
+        let mut parent = mk("主", "work", State::Idle, 10);
+        parent.deck_id = "id-main".into();
+        let dead_sub = Session {
+            sub: Some(Sub { parent: parent.name.clone(), parent_title: parent.title.clone(), win: 2, pane: 0, split: false }),
+            pane: "%22".into(),
+            ..mk("zsh", "work", State::Dead, 60)
+        };
+        let mut plain_dead = mk("普", "-", State::Dead, 60);
+        plain_dead.deck_id.clear();
+        plain_dead.pane = "%33".into();
+
+        // Sub-pane: row_keys has neither R nor Z, R rejected, ⏎ respawns
+        let sub_keys = list::row_keys(&dead_sub, false);
+        assert!(!sub_keys.iter().any(|(k, _)| matches!(*k, "R" | "Z")), "{sub_keys:?}");
+        let mut app = App::new(String::new(), vec![parent.clone(), dead_sub.clone(), plain_dead.clone()]);
+        select(&mut app, "zsh");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(app.job.is_none() && !app.recall.stay);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.respawn.take().is_some() && app.start.is_none());
+
+        // Plain unregistered dead tmux session: row_keys has neither R nor Z, R rejected, ⏎ respawns
+        let plain_keys = list::row_keys(&plain_dead, false);
+        assert!(!plain_keys.iter().any(|(k, _)| matches!(*k, "R" | "Z")), "{plain_keys:?}");
+        select(&mut app, "普");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(app.job.is_none() && !app.recall.stay);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.respawn.take().is_some() && app.start.is_none());
+    }
+
+    #[test]
+    fn dormant_resume_live_r_and_batch_restart_unchanged() {
+        let mut v = sessions();
+        v.iter_mut().find(|s| s.title == "错").unwrap().state = State::Stopped;
+        let mut app = App::new(String::new(), v.clone());
+        // Live Idle -> Job::Restart
+        select(&mut app, "闲");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(!app.recall.stay);
+        let j1 = app.take_job().unwrap();
+        assert_eq!(j1, Job::Restart { t: target("闲"), force: false });
+        app.job_done(&j1, Outcome::Done(String::new()), v.clone());
+        // Live Running -> Confirm::Restart
+        select(&mut app, "跑");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(!app.recall.stay && app.job.is_none());
+        assert!(matches!(app.confirm, Some(Confirm::Restart { .. })));
+        press(&mut app, KeyCode::Esc);
+        // Multi-select Idle + Stopped -> Batch::Restart (Job::Many of Job::Restart, never StartMain)
+        select(&mut app, "闲");
+        keys(&mut app, "vj⎋");
+        assert_eq!(app.picked.len(), 2);
+        press(&mut app, KeyCode::Char('R'));
+        assert!(!app.recall.stay);
+        let batch = app.take_job().unwrap();
+        match batch {
+            Job::Many(jobs) => {
+                assert_eq!(jobs.len(), 2);
+                assert!(jobs.iter().all(|j| matches!(j, Job::Restart { .. })), "{jobs:?}");
+            }
+            other => panic!("expected Job::Many(Restart), got {other:?}"),
+        }
     }
 
     #[test]

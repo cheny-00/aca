@@ -425,6 +425,13 @@ impl App {
                 sheet.rename("⏎", t!("启动新一班", "start a new shift"));
             }
         }
+        let own = row.is_some_and(|s| s.sub.is_none() && s.subagent.is_none() && !s.deck_id.is_empty());
+        if !self.picking() && self.filter.is_empty() && !self.on_group_row() && own && row.is_some_and(list::starts) {
+            sheet.rename("R", t!("后台启动", "start in background"));
+            if row.is_some_and(|s| !list::wakes_on_send(s)) {
+                sheet.rename("⏎", t!("启动并进入", "start and open"));
+            }
+        }
         // On a row waiting for you, s answers it
         if asks {
             sheet.rename("s", t!("回答", "answer"));
@@ -615,6 +622,75 @@ mod tests {
         let req = app.history.pending.take().unwrap();
         assert!(req.id.is_none());
         app.history_done(req, Ok(history::Data::Cards(entries)));
+    }
+
+    #[test]
+    fn dormant_resume_help_sheet_bilingual_labels_for_stopped_main_row() {
+        let mut s = mk("停", "work", State::Stopped, 600);
+        s.deck_id = "id-stop".into();
+        for (lang, want_r, want_enter) in
+            [(Lang::Zh, "后台启动", "启动并进入"), (Lang::En, "start in background", "start and open")]
+        {
+            i18n::with(lang, || {
+                let mut app = App::new(String::new(), vec![s.clone()]);
+                press(&mut app, KeyCode::Char('?'));
+                let rows = reader_rows(&mut app, 200, 70).join("\n");
+                assert!(rows.contains(want_r) && rows.contains(want_enter), "{lang:?}:\n{rows}");
+            });
+        }
+    }
+
+    #[test]
+    fn dormant_resume_wakes_on_send_router_row_keys_has_r_and_sheet_keeps_new_shift() {
+        let mut router = mk("路由", "work", State::Stopped, 600);
+        router.deck_id = "id-router".into();
+        router.router = true;
+        router.agent = Agent::Claude;
+        assert!(list::wakes_on_send(&router));
+        for (lang, bar_r, sheet_r, sheet_enter, forbidden_enter) in [
+            (Lang::Zh, "后台启动", "后台启动", "启动新一班", "启动并进入"),
+            (Lang::En, "start bg", "start in background", "start a new shift", "start and open"),
+        ] {
+            i18n::with(lang, || {
+                let rk = list::row_keys(&router, false);
+                assert!(rk.contains(&("R", bar_r)), "{lang:?}: {rk:?}");
+                let mut app = App::new(String::new(), vec![router.clone()]);
+                press(&mut app, KeyCode::Char('?'));
+                let rows = reader_rows(&mut app, 200, 70).join("\n");
+                assert!(rows.contains(sheet_r), "{lang:?} missing {sheet_r}:\n{rows}");
+                assert!(rows.contains(sheet_enter), "{lang:?} missing {sheet_enter}:\n{rows}");
+                assert!(!rows.contains(forbidden_enter), "{lang:?} should not overwrite {sheet_enter}:\n{rows}");
+            });
+        }
+    }
+
+    #[test]
+    fn dormant_resume_help_sheet_guards_picking_and_search_mode() {
+        let mut idle = mk("闲", "work", State::Idle, 100);
+        idle.deck_id = "id-idle".into();
+        let mut stopped = mk("停", "work", State::Stopped, 600);
+        stopped.deck_id = "id-stop".into();
+        i18n::with(Lang::Zh, || {
+            // Multi-select (Idle + Stopped): ? must keep R as 重启, never rename to 后台启动
+            let mut app = App::new(String::new(), vec![idle.clone(), stopped.clone()]);
+            keys(&mut app, "vj⎋");
+            assert!(app.picking());
+            select(&mut app, "停");
+            press(&mut app, KeyCode::Char('?'));
+            let pick_sheet = reader_rows(&mut app, 200, 70).join("\n");
+            assert!(pick_sheet.contains("重启"), "{pick_sheet}");
+            assert!(!pick_sheet.contains("后台启动") && !pick_sheet.contains("启动并进入"), "{pick_sheet}");
+            press(&mut app, KeyCode::Esc);
+
+            // Search mode (/filter): ? must keep R as 重启, never rename to 后台启动
+            let mut app = App::new(String::new(), vec![idle.clone(), stopped.clone()]);
+            keys(&mut app, "/停⏎");
+            assert!(!app.filter.is_empty());
+            press(&mut app, KeyCode::Char('?'));
+            let search_sheet = reader_rows(&mut app, 200, 70).join("\n");
+            assert!(search_sheet.contains("重启"), "{search_sheet}");
+            assert!(!search_sheet.contains("后台启动") && !search_sheet.contains("启动并进入"), "{search_sheet}");
+        });
     }
 
     #[test]

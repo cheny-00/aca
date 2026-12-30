@@ -1215,6 +1215,9 @@ fn list_bar(app: &App, w: usize) -> Line<'static> {
         }
         None => {
             let mut keys = app.current().map(|s| row_keys(s, s.noted)).unwrap_or_default();
+            if !app.filter.is_empty() && app.current().is_some_and(crate::ui::list::starts) {
+                keys.retain(|(k, _)| *k != "R");
+            }
             // Following: it's already beside
             if let Some(k) = keys.first_mut().filter(|_| app.following.is_some() && !on_agent) {
                 k.1 = t!("留下", "stay");
@@ -1691,5 +1694,25 @@ mod model_tests {
         crate::ui::tests::only(&mut app, '6');
         let f6 = top_bar(&app, 140).to_string();
         assert!(f6.contains("☾ 1 自动停止") && !f6.contains("■"), "{f6:?}");
+    }
+
+    #[test]
+    fn dormant_resume_search_completed_list_bar_hides_r_for_stopped_row() {
+        let mut s = crate::ui::tests::mk("停", "work", State::Stopped, 600);
+        s.deck_id = "id-stop".into();
+        let mut app = App::new(String::new(), vec![s]);
+        // Without filter: list_bar shows R 后台启动
+        let normal = list_bar(&app, 120).to_string();
+        assert!(normal.contains("后台启动"), "{normal:?}");
+        // After completing /search: list_bar omits R on stopped row
+        crate::ui::tests::keys(&mut app, "/停⏎");
+        assert!(!app.filter.is_empty() && !app.filtering);
+        let filtered = list_bar(&app, 120).to_string();
+        assert!(!filtered.contains("后台启动"), "{filtered:?}");
+        // Clearing filter restores R 后台启动
+        crate::ui::tests::press(&mut app, KeyCode::Esc);
+        assert!(app.filter.is_empty());
+        let restored = list_bar(&app, 120).to_string();
+        assert!(restored.contains("后台启动"), "{restored:?}");
     }
 }

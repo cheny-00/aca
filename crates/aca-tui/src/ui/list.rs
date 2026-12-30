@@ -952,8 +952,10 @@ pub(super) fn row_keys(s: &Session, noted: bool) -> Vec<(&'static str, &'static 
     let reply = cant_fill(s).is_none().then_some(("s", t!("回话", "reply")));
     let mut v = vec![enter];
     match s.state {
-        _ if wakes_on_send(s) => v.extend([("s", t!("发话", "send")), ("Z", t!("记录", "record")), ("d", t!("删除", "delete"))]),
-        _ if starts(s) => v.extend([("Z", t!("记录", "record")), ("d", t!("删除", "delete"))]),
+        _ if wakes_on_send(s) => {
+            v.extend([("s", t!("发话", "send")), ("R", t!("后台启动", "start bg")), ("Z", t!("记录", "record")), ("d", t!("删除", "delete"))])
+        }
+        _ if starts(s) => v.extend([("R", t!("后台启动", "start bg")), ("Z", t!("记录", "record")), ("d", t!("删除", "delete"))]),
         State::Ask => v.extend([("s", t!("回答", "answer")), output]),
         State::Running => v.extend([output, ("x", t!("改动", "diff")), ("D", t!("停止", "stop"))]),
         State::Unread => v.extend(reply.into_iter().chain([output, ("u", t!("已读", "mark read"))])),
@@ -2480,9 +2482,9 @@ mod tests {
         // X only when it stopped for its account
         assert_eq!(keys(&own(State::Error), false), "⏎ 打开 • R 重启");
         assert_eq!(keys(&Session { error_kind: "account".into(), ..own(State::Error) }, false), "⏎ 打开 • R 重启 • X 换账号");
-        // Stopped, auto-stopped, gone from tmux, crashed: ⏎ starts it again
+        // Stopped, auto-stopped, gone from tmux, crashed: ⏎ starts it again, R starts in background
         for st in [State::Stopped, State::Dead, State::Crashed] {
-            assert_eq!(keys(&own(st), false), "⏎ 启动 • Z 记录 • d 删除", "{st:?}");
+            assert_eq!(keys(&own(st), false), "⏎ 启动 • R 后台启动 • Z 记录 • d 删除", "{st:?}");
         }
         // A window inside a session and an ordinary tmux session: only ⏎ d D / A
         let win =
