@@ -7,7 +7,7 @@ aca 的配置文件里能设置什么,以及每一部分的详细说明在哪里
 所有配置都是可选的。没有配置文件 aca 也能正常使用。
 
 配置写在 `~/.config/aca/config.toml` 里,aca 会在用到时读取。Claude router 的模型和档位在下一班启动时生效。文件不是合法的 TOML 时,aca 会提示一次,
-然后按空配置继续运行。一般不需要手动编辑:大多数设置都能在设置页(`Ctrl+S`)里修改,并自动写入这个文件;
+然后按空配置继续运行。一般不需要手动编辑:大多数设置都能在设置页(`,` / `Ctrl+S`)里修改,并自动写入这个文件;
 在设置页按 `e` 会用编辑器打开它。
 
 下面是最常改的几项:
@@ -30,6 +30,7 @@ history_after = "5d"                      # 已停止的会话超过这么久自
                                           # 兼容旧键名 remove_after)。置顶、有便签或派出的子会话未停的除外
 
 [router]                                  # Claude 的项目 router 和总台,以下是默认值
+tool = "claude"                           # 默认 router 工具(支持 claude / codex / agy 或 tool:account)
 model = "sonnet"
 effort = "high"                           # 可选 low、medium、high、xhigh、max
 idle = "1h"                               # "never" 关闭空闲换班
@@ -64,18 +65,19 @@ busy = ['Working\.\.\.']
 | `[trust]` | 替你回答「是否信任这个目录」 | [上手指南](onboarding.zh-CN.md#第一次会被问到的两个问题) |
 | `[idle]` | 把空闲了一段时间的会话停掉 | `aca help stop` |
 | `[context]` | 按后端向 Codex / Claude Code 注入 `SessionStart` 启动上下文 | [按后端注入启动上下文](#按后端注入启动上下文) |
-| `[router]` | Claude router 每一班启动时使用的模型、档位。界面和投递来话时按它自己的时限判闲。会话的上下文多满时 router 先压缩它再交新活 | [router 换班](many-sessions.zh-CN.md#让一个会话替你分发) |
+| `[router]` | 默认 router `tool`（`claude` / `codex` / `agy`）以及 Claude router 每一班启动时使用的模型、档位。界面和投递来话时按它自己的时限判闲。会话的上下文多满时 router 先压缩它再交新活 | [router 换班](many-sessions.zh-CN.md#让一个会话替你分发) |
 | `[inbox]` | 派出去的会话在哪些情况下通知派它的会话:完成、失败等 | `aca help msg` |
 | `[keys]` | aca 绑定在 tmux 上、进入下一个待处理会话的键 | [按键](keys.zh-CN.md) |
 | `[login]` | 登录链接可以用哪些浏览器打开;通过 SSH 连接时改为在其他设备上完成登录 | `aca help config` |
 | `[ui]` | 语言;`n` 菜单的顺序,以及要隐藏的项 | `aca help config` |
 | `[sandbox.<名字>]` | 经 ssh 进入的笼子,Mac 上的目录用同一个路径挂进去;绑定它的账号只在里面启动 | [账号](accounts.zh-CN.md#放在沙箱里的账号) |
+| `[skills.<名字>]` | 本地 skill 或 skills 目录，可按 `M` 挂载到项目或由 `aca skill` 管理 | [英文配置说明](configuration.md#skills-and-mcp-servers) |
 | `[mcps.<名字>]` | 你的 MCP server 目录:用 `M` 挂到某个项目上,或者通过 gateway 插件提供给所有 agent | [docs/plugins.zh-CN.md](plugins.zh-CN.md) |
-| `[theme]` `[ime]` `[new_group]` | 主题、自动切换输入法(只有 macOS)、新分组的默认目录 | 在设置页(`Ctrl+S`)里改 |
+| `[theme]` `[ime]` `[new_group]` `[scratch]` `[backend]` | 主题、自动切换输入法(只有 macOS)、新分组的默认目录、随手问目录、会话后端(`auto` / `tmux` / `rex` / `tern`，改后按 `Ctrl+L` 重启) | 在设置页(`,` / `Ctrl+S`)里改 |
 
 - `aca help config` 列出每一项配置并附有示例;`aca names` 列出现在能用的账号名和工具名。
 - 插件的设置单独放在 `~/.config/aca/plugins.toml` 里,在插件页(`P`)里改。见 [docs/plugins.zh-CN.md](plugins.zh-CN.md)。
-- 环境变量在当前终端里优先于配置文件:`ACA_LANG`(`en` / `zh`)、`ACA_THEME`、`ACA_IME`。
+- 环境变量在当前终端里优先于配置文件:`ACA_LANG`(`en` / `zh`)、`ACA_THEME`、`ACA_IME`、`ACA_BACKEND`。
   `ACA_HOME` 把 aca 的所有文件放到另一个目录,适合用来测试。
 
 ## 按后端注入启动上下文

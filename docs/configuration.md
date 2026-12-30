@@ -8,7 +8,7 @@ Everything is optional. aca works with no configuration file at all.
 
 Settings live in `~/.config/aca/config.toml`. aca reads changes as needed. A Claude router picks up its model and effort at the start of its next shift. If the
 file is not valid TOML, aca says so and carries on as if it were empty. You rarely need to edit it by
-hand: the settings page (`Ctrl+S`) changes most things and writes this file for you, and `e` on that page
+hand: the settings page (`,` or `Ctrl+S`) changes most things and writes this file for you, and `e` on that page
 opens the file in your editor.
 
 An example with the settings people change most:
@@ -32,6 +32,7 @@ history_after = "5d"                      # move stopped sessions to History aft
                                           # with a note, and ones with open dispatched workers stay in the main list
 
 [router]                                  # Claude project routers and the desk; defaults shown
+tool = "claude"                           # default router tool (claude / codex / agy or tool:account)
 model = "sonnet"
 effort = "high"                           # low, medium, high, xhigh or max
 idle = "1h"                               # "never" turns off idle shift changes
@@ -67,7 +68,7 @@ Every section, and where to read more:
 | `[trust]` | Answer "do you trust this folder?" for you | [Getting started](onboarding.md#two-questions-you-will-be-asked-the-first-time) |
 | `[idle]` | Stop sessions that have been idle for a while | `aca help stop` |
 | `[context]` | Inject backend-aware `SessionStart` context into Codex and Claude Code | [Backend SessionStart context](#backend-sessionstart-context) |
-| `[router]` | Model and effort at the start of each Claude router shift. The interface and incoming messages check its own idle limit. How full a session's context has to be before routers compact it ahead of new work | [Router shifts](many-sessions.md#let-one-session-dispatch-for-you) |
+| `[router]` | Default router `tool` (`claude` / `codex` / `agy`), model and effort at the start of each Claude router shift. The interface and incoming messages check its own idle limit. How full a session's context has to be before routers compact it ahead of new work | [Router shifts](many-sessions.md#let-one-session-dispatch-for-you) |
 | `[inbox]` | What a session that was handed work tells the session that handed it over: done, failed, and so on | `aca help msg` |
 | `[keys]` | The key aca binds in tmux to go to the next session waiting for you | [Keys](keys.md) |
 | `[login]` | Which browsers a login link can open in; logging in on another device when you are on SSH | `aca help config` |
@@ -75,13 +76,13 @@ Every section, and where to read more:
 | `[sandbox.<name>]` | A cage reached over ssh, with directories of this Mac mounted at the same path; an account bound to it starts only inside | [Accounts](accounts.md#an-account-kept-in-a-sandbox) |
 | `[skills.<name>]` | A local skill or directory of skills | [Skills and MCP servers](#skills-and-mcp-servers) |
 | `[mcps.<name>]` | A server you can share across sessions or attach directly | [Skills and MCP servers](#skills-and-mcp-servers) |
-| `[theme]` `[ime]` `[new_group]` | Theme, input method switching (macOS only), default directory for new groups | Set on the settings page (`Ctrl+S`) |
+| `[theme]` `[ime]` `[new_group]` `[scratch]` `[backend]` | Theme, input method switching (macOS only), default directory for new groups, scratch directory, session backend (`auto` / `tmux` / `rex` / `tern`; restart with `Ctrl+L`) | Set on the settings page (`,` / `Ctrl+S`) |
 
 - `aca help config` shows every setting with an example, and `aca names` the account and tool names you can
   use right now.
 - Plugin settings are kept apart, in `~/.config/aca/plugins.toml`, and changed on the plugins page (`P`). See
   [docs/plugins.md](plugins.md).
-- Environment variables win over the file for one terminal: `ACA_LANG` (`en` / `zh`), `ACA_THEME`, `ACA_IME`.
+- Environment variables win over the file for one terminal: `ACA_LANG` (`en` / `zh`), `ACA_THEME`, `ACA_IME`, `ACA_BACKEND`.
   `ACA_HOME` moves all of aca's files to another directory, which is handy for trying things out.
 
 ## Backend SessionStart context

@@ -2143,7 +2143,7 @@ const CONFIG: &str = "\
   mod = true                       # 启动 Claude 时带上 aca 的 mod:不靠状态栏获取订阅额度(不写:不带;也可在界面 ^S 里按 m 开关)
   context_window = 1000000         # 算上下文用量时的窗口(token 数)。不写:Codex 用它自己报的;Claude 照 Claude Code 的
                                    # 规矩,查账号目录里它缓存的模型目录(cache/model-catalog/),查不到就只显示 token 数
-  program_status = false           # 启动时经不经 aca 中转,收它自己报的状态(OSC 7501);false 只靠屏幕和 hook(不写:只有 claude、codex 经中转;shell 从不)
+  program_status = false           # 启动时经不经 aca 中转,收它自己报的状态(OSC 7501);false 只靠屏幕和 hook(不写:只有 claude、codex、omp 经中转,rex / tern 宿主已中继;shell 从不)
   [tools.codex]
   cmd = [\"~/bin/codex-wrapper.sh\"] # 自己套了一层脚本时
   hook_trust = \"bypass\"            # 不让 Codex 询问「Hooks need review」(不写:每个账号询问一次)
@@ -2165,6 +2165,7 @@ const CONFIG: &str = "\
 
 Claude router 的每一班(以下为默认值)
   [router]
+  tool = \"claude\"                  # 默认 router 工具(支持 claude / codex / agy 或 tool:account)
   model = \"sonnet\"
   effort = \"high\"
   idle = \"1h\"                      # never 关闭空闲换班
@@ -2207,8 +2208,8 @@ aca 绑定在 tmux 上的键(只在 aca 的会话里拦截;不写入你的 tmux.
   args = [\"-y\", \"web-mcp\"]
   description = \"搜网页\"
   scope = \"session\"                # 在 gateway 里每个会话一份(有状态的,比如浏览器);不写 = 所有会话共用一份
-  [theme] name · [ime] auto · [new_group] default_path · [scratch] dir · [hooks] url / token
-                                   # 这几项在界面的 ^S 设置页里修改,不用手写
+  [theme] name · [ime] auto · [new_group] default_path · [scratch] dir · [backend] kind (环境变量 ACA_BACKEND 优先,改后需 ^L 重启)
+                                   # 这几项在界面的 , / ^S 设置页里修改,不用手写
 
 当前可用的名字:aca names。账号的每个选项、防止账号混用的规则:https://github.com/cheny-00/aca/blob/main/docs/accounts.zh-CN.md";
 
@@ -2258,7 +2259,7 @@ Tools
   context_window = 1000000         # the window context usage is counted against, in tokens. Unset: Codex's own; Claude's by
                                    # Claude Code's rule, from the model catalog it caches in the account's config directory
                                    # (cache/model-catalog/); not found there: only the tokens are shown
-  program_status = false           # start it behind aca's relay to get its own state reports (OSC 7501); false: screen + hooks only (unset: claude, codex only; never shell)
+  program_status = false           # start it behind aca's relay to get its own state reports (OSC 7501); false: screen + hooks only (unset: claude, codex, omp only; rex / tern hosts relay natively; never shell)
   [tools.codex]
   cmd = [\"~/bin/codex-wrapper.sh\"] # wrapped in a script of your own
   hook_trust = \"bypass\"            # keep Codex from asking \"Hooks need review\" (default: asks once per account)
@@ -2281,6 +2282,7 @@ Startup gates
 
 Claude router shifts (defaults shown)
   [router]
+  tool = \"claude\"                  # default router tool (claude / codex / agy or tool:account)
   model = \"sonnet\"
   effort = \"high\"
   idle = \"1h\"                      # never disables idle shift changes
@@ -2329,8 +2331,8 @@ Interface
   args = [\"-y\", \"web-mcp\"]       # agent through the gateway (aca help plugin)
   description = \"web search\"
   scope = \"session\"                # one per session in the gateway (stateful ones, a browser); default: one shared
-  [theme] name · [ime] auto · [new_group] default_path · [scratch] dir · [hooks] url / token
-                                   # these are set in the interface's ^S settings page, no need to write them
+  [theme] name · [ime] auto · [new_group] default_path · [scratch] dir · [backend] kind (ACA_BACKEND overrides it; press ^L to restart)
+                                   # these are set in the interface's , / ^S settings page, no need to write them
 
 Which names work now: aca names. Every account option and the rules that keep accounts apart: https://github.com/cheny-00/aca/blob/main/docs/accounts.md";
 
