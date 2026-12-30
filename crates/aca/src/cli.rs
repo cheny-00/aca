@@ -2043,6 +2043,15 @@ fn in_secs(v: &str) -> Res<u64> {
     })
 }
 
+fn format_inbox_summary_row(id: &str, title: &str, waiting: usize, ttl_expired: bool) -> String {
+    let base = tr!("{}  {}  {waiting} 条未送达", "{}  {}  {waiting} not delivered", id, title);
+    if ttl_expired {
+        format!("{base}{}", t!("  [保底重试曾逾30m停止]", "  [fallback retry expired after 30m]"))
+    } else {
+        base
+    }
+}
+
 /// `aca inbox [SESSION]`: what a session has received (the last few, with whether each was delivered); with no session given
 /// and not inside one: which sessions have undelivered messages
 fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
@@ -2058,14 +2067,12 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         }
         let mut any = false;
         for s in store.sessions(false)? {
-            let waiting =
-                inbox::list_for(store, &s)?.iter().filter(|(_, st)| matches!(st, inbox::Stage::Pending | inbox::Stage::Unconfirmed)).count();
+            let items = inbox::list_for(store, &s)?;
+            let waiting = items.iter().filter(|(_, st)| matches!(st, inbox::Stage::Pending | inbox::Stage::Unconfirmed)).count();
             if waiting > 0 {
                 any = true;
-                println!(
-                    "{}",
-                    tr!("{}  {}  {waiting} 条未送达", "{}  {}  {waiting} not delivered", s.id, status::title(&s, &runtime::load(&s.id)))
-                );
+                let ttl_expired = inbox::retry_ttl_expired_warning(store, &s, &items).is_some();
+                println!("{}", format_inbox_summary_row(&s.id, &status::title(&s, &runtime::load(&s.id)), waiting, ttl_expired));
             }
         }
         if !any {
@@ -2108,6 +2115,14 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
         return Ok(0);
     }
     let all = inbox::list_for(store, &s)?;
+    let ttl_warn = if json_out {
+        None
+    } else if let Some(want) = &msg_id {
+        let scoped: Vec<_> = all.iter().filter(|(m, _)| m.id == *want).cloned().collect();
+        inbox::retry_ttl_expired_warning(store, &s, &scoped)
+    } else {
+        inbox::retry_ttl_expired_warning(store, &s, &all)
+    };
     let filtered: Vec<_> = match &msg_id {
         Some(want) => all.into_iter().filter(|(m, _)| m.id == *want).collect(),
         None => {
@@ -2154,6 +2169,9 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             "{}",
             tr!("[{}] {}  {}前  {who} · {what}:{}", "[{}] {}  {} ago  {who} · {what}: {}", st, m.id, ago, one_line(&m.text, 120))
         );
+    }
+    if let Some(warn) = ttl_warn {
+        println!("{warn}");
     }
     Ok(0)
 }
@@ -3788,6 +3806,165 @@ mod tests {
         assert!(event_visible(&a_plain, &pol_plain, &ids_plain, &pub_line));
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_session));
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_from));
+    }
+
+    #[test]
+    fn inbox_ttl_warning_cli_formats_summary_row_bilingually() {
+        i18n::with(Lang::Zh, || {
+            assert_eq!(format_inbox_summary_row("s1", "worker", 2, false), "s1  worker  2 条未送达");
+            assert_eq!(
+                format_inbox_summary_row("s1", "worker", 2, true),
+                "s1  worker  2 条未送达  [保底重试曾逾30m停止]"
+            );
+        });
+        i18n::with(Lang::En, || {
+            assert_eq!(format_inbox_summary_row("s1", "worker", 2, false), "s1  worker  2 not delivered");
+            assert_eq!(
+                format_inbox_summary_row("s1", "worker", 2, true),
+                "s1  worker  2 not delivered  [fallback retry expired after 30m]"
+            );
+        });
+    }
+
+    #[test]
+    fn inbox_ttl_warning_cli_json_stays_plain_array_when_ttl_expired() {
+        use std::io::Write;
+        let test_name = "cli::tests::inbox_ttl_warning_cli_json_stays_plain_array_when_ttl_expired";
+        if std::env::var_os("ACA_TEST_INBOX_TTL_CLI").is_some() {
+            let st = Store::open_scoped().unwrap();
+            let s = aca_core::store::Session {
+                id: "ttlcli1".into(),
+                title: "worker".into(),
+                group: "team".into(),
+                tool: "claude".into(),
+                ..Default::default()
+            };
+            st.insert(&s).unwrap();
+            let expired_secs: u64 = 4_000;
+            runtime::update(&s.id, |r| {
+                r.run_gen = 1;
+                r.status = "running".into();
+                r.started = expired_secs - 10;
+                r.idle_stopped = 0;
+            });
+            std::fs::create_dir_all(paths::inbox_dir()).unwrap();
+            let old_msg = inbox::Msg {
+                id: "m_old1".into(),
+                ts: expired_secs - 5,
+                from: "you".into(),
+                who: "you".into(),
+                to: s.id.clone(),
+                kind: "msg".into(),
+                what: String::new(),
+                wake: true,
+                text: "stale".into(),
+                at: 0,
+                via: String::new(),
+                quoted: false,
+                target_thread: String::new(),
+                target_launch: String::new(),
+                type_target: None,
+                peer: None,
+            };
+            let new_msg = inbox::Msg {
+                id: "m_new1".into(),
+                ts: expired_secs + 5,
+                ..old_msg.clone()
+            };
+            std::fs::write(
+                paths::inbox_dir().join(format!("{}.jsonl", s.id)),
+                format!("{}\n{}\n", serde_json::to_string(&old_msg).unwrap(), serde_json::to_string(&new_msg).unwrap()),
+            )
+            .unwrap();
+            let diag = inbox::DeliveryDiag {
+                ts: expired_secs * 1000 + 500,
+                msg_id: inbox::SESSION_DIAG_ID.into(),
+                attempt_id: "rcli1".into(),
+                channel: "retry".into(),
+                mode: None,
+                phase: "retry_ttl_expired".into(),
+                outcome: "held".into(),
+                effect: "none".into(),
+                error_class: Some("retry_ttl_expired".into()),
+                exit_code: None,
+                signal: None,
+                thread: None,
+                batch_size: None,
+            };
+            std::fs::write(
+                paths::inbox_dir().join(format!("{}.diag.jsonl", s.id)),
+                format!("{}\n", serde_json::to_string(&diag).unwrap()),
+            )
+            .unwrap();
+
+            println!("__JSON_BEGIN__");
+            assert_eq!(inbox_cmd(&st, args(&s.id), true), Ok(0));
+            println!("__JSON_END__");
+
+            println!("__HUMAN_ZH_BEGIN__");
+            i18n::with(Lang::Zh, || assert_eq!(inbox_cmd(&st, args(&s.id), false), Ok(0)));
+            println!("__HUMAN_ZH_END__");
+
+            println!("__HUMAN_EN_BEGIN__");
+            i18n::with(Lang::En, || assert_eq!(inbox_cmd(&st, args(&s.id), false), Ok(0)));
+            println!("__HUMAN_EN_END__");
+
+            println!("__NEW_ID_BEGIN__");
+            i18n::with(Lang::En, || assert_eq!(inbox_cmd(&st, args(&format!("{} --id m_new1", s.id)), false), Ok(0)));
+            println!("__NEW_ID_END__");
+
+            println!("__SUMMARY_EN_BEGIN__");
+            i18n::with(Lang::En, || assert_eq!(inbox_cmd(&st, args(""), false), Ok(0)));
+            println!("__SUMMARY_EN_END__");
+
+            let _ = std::io::stdout().flush();
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("aca-cli-ttl-{}", paths::short_id()));
+        std::fs::create_dir(&root).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+            .env_clear()
+            .env("ACA_TEST_INBOX_TTL_CLI", "1")
+            .env("ACA_HOME", &root)
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .env("ACA_BACKEND", "tmux")
+            .env("ACA_LANG", "zh")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+        let section = |tag: &str| -> String {
+            let begin = format!("__{tag}_BEGIN__\n");
+            let end = format!("__{tag}_END__");
+            let rest = stdout.split_once(&begin).unwrap_or_else(|| panic!("missing {begin} in {stdout}")).1;
+            rest.split_once(&end).unwrap_or_else(|| panic!("missing {end} in {stdout}")).0.trim().to_string()
+        };
+
+        let json_body = section("JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json_body).expect("json output must remain a valid JSON array");
+        assert_eq!(parsed.as_array().map(Vec::len), Some(2), "expected 2 items in JSON array: {json_body}");
+        assert!(!json_body.contains("30m") && !json_body.contains("30 分钟"), "json must not carry warning text: {json_body}");
+
+        let human_zh = section("HUMAN_ZH");
+        assert!(
+            human_zh.contains("⚠ 曾有后台保底重试达 30 分钟上限停止,仍有未送达消息待处理(用 aca inbox ttlcli1 --diag 查看诊断)"),
+            "{human_zh}"
+        );
+        let human_en = section("HUMAN_EN");
+        assert!(
+            human_en.contains("! a background fallback retry stopped at the 30m limit with undelivered mail still pending (run: aca inbox ttlcli1 --diag)"),
+            "{human_en}"
+        );
+        let new_id = section("NEW_ID");
+        assert!(!new_id.contains("30m limit"), "newer message --id view must not show stale TTL warning: {new_id}");
+        let summary_en = section("SUMMARY_EN");
+        assert!(summary_en.contains("ttlcli1  worker  2 not delivered  [fallback retry expired after 30m]"), "{summary_en}");
     }
 
     #[test]

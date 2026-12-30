@@ -109,7 +109,7 @@ aca wait "$id" && aca output "$id"
 
 当投递因草稿或忙碌等暂时受阻时,aca 对每个会话仅维护唯一一把重试锁(`<ACA_HOME>/state/inbox/retry/<id>.lock`),
 按 5 秒起指数退避至 60 秒封顶,最长重试 30 分钟(到期记录 `retry_ttl_expired`),并在窗格退出或执行
-`start`、`stop`、`rm`、`release` 时主动停止清理。标为 `unconfirmed` 的消息绝不会自动重发。
+`start`、`stop`、`rm`、`release` 时主动停止清理。忙碌暂存会与回合结束 hook 双轨协作,通过同一把单锁保底重试链续投;若 30 分钟上限到期后仍有未送达消息,`aca inbox` 会显示告警。标为 `unconfirmed` 的消息绝不会自动重发。
 
 ```sh
 aca msg 3f2a 'API 文档改了,看 docs/api.md'
