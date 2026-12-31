@@ -44,6 +44,7 @@ Put each project in its own group. A new session goes into the group of the sess
 | Key | What it does |
 |---|---|
 | `m` | Move the session to another group. Type a name that does not exist to create it under the session's group, with a directory of its own (`Tab` changes the directory first; `/name` creates it at the top) |
+| `U` | Reparent or detach a registered session (owner-only, including shell; pick "Standalone" to detach). Press `→` in the picker to also edit notify events (`none`, `default`, or an event set) without restarting; single or multi-select changes undo with `Ctrl+Z` |
 | `Ctrl+N` | New group: name it, pick its directory, and start the first session in it |
 | `J` `K` | Next / previous group |
 | `W` | Into the highlighted session's group; `W` again goes back to all groups |
@@ -51,7 +52,10 @@ Put each project in its own group. A new session goes into the group of the sess
 | `h` | Onto the rail down the left: one row per group, saying how many `◆` `◐` `✕` `●` it holds and how many sessions. `j` `k` go to the next group and the list follows; `Enter` goes in. A screen under 130 columns keeps no rail: `h` lays it over the left, and `Esc` puts it away |
 
 On the command line, `aca new claude . -g work` starts a session in the group `work` (created if missing),
-and `aca move <id> work` moves one.
+and `aca move <id> work` moves one. To reparent, detach, or change notify events without restarting (owner-only;
+also works on shell sessions), use `aca parent <id> <NEW-PARENT>`, `aca parent <id> --none`, or
+`aca parent <id> --notify <EVENTS|all|none|default>`. `answer` / `interrupt` rights follow the new parent;
+notices already queued still deliver after detaching, and watched-ticket `task.*` notices are unaffected.
 
 ## Let one session dispatch for you
 

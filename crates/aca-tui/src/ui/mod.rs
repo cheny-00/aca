@@ -111,7 +111,8 @@ mod tree;
 
 use bill::{BillView, draw_bill, read_bill};
 use confirm::{
-    Ask, Batch, Confirm, GroupPick, GroupRemoval, NoteEdit, Pending, Prompt, adopt_plan, draw_answer, draw_confirm, draw_prompt, reply_keys,
+    Ask, Batch, Confirm, GroupPick, GroupRemoval, NoteEdit, ParentPick, Pending, Prompt, adopt_plan, draw_answer, draw_confirm, draw_prompt,
+    reply_keys,
 };
 use draft::draw_draft;
 use jobs::{Vanish, target_of};
@@ -664,9 +665,14 @@ pub struct App {
     reorder_writing: bool,
     /// m pressed: the run loop opens fzf to pick a group (gives up the terminal; not in unit tests)
     pub pick_group: Option<GroupPick>,
+    /// U pressed: the run loop opens fzf to pick a new parent session (gives up the terminal; not in unit tests)
+    pub pick_parent: Option<ParentPick>,
     /// Where the hints for picking a group from a path come from when creating (`with_group_hints`); none by default,
     /// unit tests don't touch the real database
     group_hints: fn() -> crate::data::GroupHints,
+    /// Where `U` and `^Z` read full-registry parent links and runtime notify rules (`with_parent_facts`); empty by default,
+    /// unit tests don't touch the real database
+    parent_facts: fn() -> crate::data::ParentFacts,
     /// How `A` identifies the tmux session before adopting (`with_adopt`): given `$session` / `%pane`; can't by default,
     /// unit tests don't touch real tmux or processes
     adopt_planner: fn(&str) -> Result<aca_core::adopt::Plan, String>,
@@ -848,6 +854,7 @@ impl App {
             reorders: VecDeque::new(),
             reorder_writing: false,
             pick_group: None,
+            pick_parent: None,
             tools_loader: || Ok(vec![]),
             accounts_page: None,
             tool_menu: None,
@@ -868,6 +875,7 @@ impl App {
             rehome_ask: |_, _| crate::accounts::Login::Unknown(String::new()),
             rehome_background: false,
             group_hints: crate::data::GroupHints::default,
+            parent_facts: crate::data::ParentFacts::default,
             adopt_planner: |_| Err(t!("这里认不了", "can't recognize it here").into()),
             new_group_dir: || "~/workspace".into(),
             scratch_dir: String::new,
@@ -920,6 +928,11 @@ impl App {
 
     pub fn with_group_hints(mut self, f: fn() -> crate::data::GroupHints) -> Self {
         self.group_hints = f;
+        self
+    }
+
+    pub fn with_parent_facts(mut self, f: fn() -> crate::data::ParentFacts) -> Self {
+        self.parent_facts = f;
         self
     }
 
@@ -1197,6 +1210,7 @@ impl App {
             || self.settings.is_some()
             || self.confirm.is_some()
             || self.pick_group.is_some()
+            || self.pick_parent.is_some()
     }
 
     /// The layout in use for this screen size
