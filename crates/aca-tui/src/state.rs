@@ -33,7 +33,7 @@ impl Default for View {
     fn default() -> Self {
         View {
             group: None,
-            scope: Scope::Open,
+            scope: Scope::All,
             session_order: SessionOrder::Manual,
             preview: Preview::Auto,
             preview_narrow: Preview::Auto,
@@ -88,8 +88,8 @@ impl View {
         v.scope = match (list, old_scope) {
             (Some(s), _) => s,
             (None, _) if old_open => Scope::Open,
-            (None, Some(_)) => Scope::Week,
-            (None, None) => Scope::Open,
+            (None, Some(_)) => Scope::All,
+            (None, None) => Scope::All,
         };
         v
     }
@@ -138,9 +138,10 @@ mod tests {
         assert_eq!(View::default().session_order, SessionOrder::Manual);
         View { session_order: SessionOrder::Recent, ..View::default() }.save(&path).unwrap();
         assert_eq!(View::load(&path).session_order, SessionOrder::Recent);
+        let open = Scope::Open;
         let v = View {
             group: Some("work/sub".into()),
-            scope: Scope::Week,
+            scope: open,
             session_order: SessionOrder::Manual,
             preview: Preview::Below,
             preview_narrow: Preview::Focus,
@@ -148,10 +149,14 @@ mod tests {
             space: 'l',
         };
         v.save(&path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("list=active\n"));
         assert_eq!(View::load(&path), v);
+        // Legacy `list=open` upgrades automatically to `Scope::All`; `list=all` and `list=week` land on `Scope::All`.
+        std::fs::write(&path, "list=open\n").unwrap();
+        assert_eq!(View::load(&path).scope, Scope::All);
         // What old / new versions wrote still reads (groups could be folded once: that line is skipped)
         std::fs::write(&path, "list=all\ngarbage\nnew_key=1\nlast_space=h\nfolded=a b\twork/sub\n").unwrap();
-        assert_eq!(View::load(&path), View { scope: Scope::Week, ..View::default() }); // all was a step once
+        assert_eq!(View::load(&path), View::default());
         std::fs::write(&path, "space=q\n").unwrap(); // q can't be a workspace
         assert_eq!(View::load(&path).space, '1');
         std::fs::write(&path, "space=ab\n").unwrap();
@@ -175,16 +180,19 @@ mod tests {
         // Only open ones, whatever the days and the range under it
         assert_eq!(scope("scope=all\nopen=1\nback=recent\ndays=3\n"), Scope::Open);
         assert_eq!(scope("scope=working\n"), Scope::Open); // even older: open ones were a range
-        assert_eq!(scope("scope=all\nopen=0\nback=\ndays=1\n"), Scope::Week); // everything isn't a step any more
+        assert_eq!(scope("scope=all\nopen=0\nback=\ndays=1\n"), Scope::All);
         // Recent days, any number of them
-        assert_eq!(scope("scope=recent\nopen=0\nback=\ndays=1\n"), Scope::Week);
-        assert_eq!(scope("open=0\nscope=recent\ndays=7\n"), Scope::Week); // order doesn't matter
+        assert_eq!(scope("scope=recent\nopen=0\nback=\ndays=1\n"), Scope::All);
+        assert_eq!(scope("open=0\nscope=recent\ndays=7\n"), Scope::All); // order doesn't matter
         // Written by this version, then by an older one still installed (it drops `list`), then read here again
-        View { scope: Scope::Week, ..View::default() }.save(&path).unwrap();
-        assert_eq!(View::load(&path).scope, Scope::Week);
+        let open = Scope::Open;
+        View { scope: open, ..View::default() }.save(&path).unwrap();
+        assert_eq!(View::load(&path).scope, Scope::Open);
         assert_eq!(scope("group=\nscope=recent\nopen=1\nback=all\ndays=1\npreview=auto\n"), Scope::Open);
         // `list` wins over leftovers of the old keys
-        assert_eq!(scope("scope=all\nopen=1\nlist=week\n"), Scope::Week);
+        assert_eq!(scope("scope=all\nopen=1\nlist=week\n"), Scope::All);
+        assert_eq!(scope("scope=all\nopen=1\nlist=open\n"), Scope::All);
+        assert_eq!(scope("scope=all\nopen=0\nlist=active\n"), Scope::Open);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -102,10 +102,10 @@ set).
 | `0` | Every session, however long ago it stopped (`F` then `0` too). `0` again or `Esc` goes back |
 | `w` | Recent lists open sessions in this workspace by your last visit or reply. Background output leaves the order unchanged |
 | `b` | History lists stopped and stored sessions by last activity. `Tab` changes scope, `O` changes the time field, `S` reverses |
-| `Ctrl+w` | Temporarily include stopped sessions active in the last 5 days. Press again to go back |
+| `Ctrl+w` | Toggle between all sessions (default, including stopped `■` and auto-stopped `☾`) and open sessions only; saved in the view file |
 | `h` / `l` | Fold or expand branches and groups. `-` folds all dispatched sessions and `+` expands all |
 
-The main list and Recent show open sessions by default, including idle, waiting, unread and live error states. Find stopped sessions with `b`. Pins are preserved across restarts.
+The main list shows all non-archived, non-history sessions by default—including open, auto-stopped (`☾`), and stopped (`■`) rows (press `Enter` to start and open or `R` to start in background, and `Ctrl+w` to filter to open sessions only). Recent (`w`) still lists open sessions only, while `b` opens History for stopped and stored sessions. Pins are preserved across restarts and stay visible in the main list.
 
 Branches with four or more visible descendants start folded. With branches folded, `i` reveals questions, errors and unread sessions in turn. `Esc` restores your position and folds.
 

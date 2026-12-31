@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn shift_arrows_swap_within_the_group_right_away_and_write_one_at_a_time() {
         let mut app = fixture().restore(View { session_order: SessionOrder::Manual, ..View::default() });
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错"]);
         select(&mut app, "闲");
         shift(&mut app, KeyCode::Up);
@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn a_router_leads_its_group_whatever_the_registry_orders_and_its_worker_follows_it() {
         let mut app = App::new(String::new(), routed());
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["未读", "问", "错", "派", "跑", "闲"]);
         // The 2-second refresh reads the registry's order again: it stays
         app.set_sessions(routed());
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn the_router_doesnt_move_and_nothing_moves_above_it() {
         let mut app = App::new(String::new(), routed()).restore(View { session_order: SessionOrder::Manual, ..View::default() });
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         // The router itself: stays, and says why
         for d in [KeyCode::Up, KeyCode::Down] {
             select(&mut app, "错");
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(said(&app), "暂无待处理会话");
 
         app.set_group(None);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert!(header(&app).contains("◐ 1 未读") && header(&app).contains("✕ 1 出错"));
         keys(&mut app, "/未读⏎");
         assert!(header(&app).contains("◐ 1 未读"));
@@ -543,7 +543,7 @@ mod tests {
         let mut v = sessions();
         v.extend([mk("停", "work", State::Stopped, 10), mk("老停", "lab", State::Stopped, 9 * 86_400)]);
         let mut app = App::new(String::new(), v);
-        assert_eq!(app.scope, Scope::Open);
+        assert_eq!(app.scope, Scope::All);
         // The row of a group: the number on its header in the list; all groups: the top bar's; a group with none here has none.
         // Written as the name, the number, then how many are ◆ ● ◐ ✕
         let row = |app: &App, name: &str| -> String {
@@ -554,19 +554,19 @@ mod tests {
             [vec![name.to_string(), r.n.to_string()], marks].concat().join(" ")
         };
         let list = reader_rows(&mut app, 80, 24);
-        assert!(list.iter().any(|r| r.contains("▾ work  3")) && !list[0].contains("未停止") && !list[0].contains("w 最近"), "{list:#?}");
-        assert_eq!(row(&app, "work"), "work 3 ●1 ✕1");
-        assert_eq!(row(&app, "全部"), "全部 5 ◆1 ●1 ◐1 ✕1");
-        assert_eq!(row(&app, "lab"), "lab 0");
+        assert!(list.iter().any(|r| r.contains("▾ work  4")) && !list[0].contains("未停止") && !list[0].contains("w 最近"), "{list:#?}");
+        assert_eq!(row(&app, "work"), "work 4 ●1 ✕1");
+        assert_eq!(row(&app, "全部"), "全部 7 ◆1 ●1 ◐1 ✕1");
+        assert_eq!(row(&app, "lab"), "lab 1");
         // Going there lists that many
         app.set_group(Some("work".into()));
-        assert_eq!(titles(&app).len(), 3);
+        assert_eq!(titles(&app).len(), 4);
         app.set_group(None);
-        // 7 days: 「停」 too, not 「老停」 from nine days ago
-        to_scope(&mut app, Scope::Week);
+        // Open-only scope hides both stopped rows.
+        to_scope(&mut app, Scope::Open);
         assert_eq!(
             (row(&app, "work"), row(&app, "全部"), row(&app, "lab")),
-            ("work 4 ●1 ✕1".into(), "全部 6 ◆1 ●1 ◐1 ✕1".into(), "lab 0".into())
+            ("work 3 ●1 ✕1".into(), "全部 5 ◆1 ●1 ◐1 ✕1".into(), "lab 0".into())
         );
         // A state picked: only that state
         only(&mut app, '1');

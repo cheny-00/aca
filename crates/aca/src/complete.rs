@@ -586,7 +586,7 @@ fn sessions(cmd: &str) -> Vec<Cand> {
         .map(|s| {
             let r = runtime::load(&s.id);
             let group = if s.group.is_empty() { tr!("未分组", "no group") } else { s.group.clone() };
-            (r.ts.max(s.created), ("session", s.id.clone(), format!("{} · {group}", status::title(&s, &r))))
+            (r.activity_at(s.created), ("session", s.id.clone(), format!("{} · {group}", status::title(&s, &r))))
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -964,5 +964,39 @@ mod tests {
         assert!(has("adopt ", "tmux", "<tmux>") && has("adopt a b ", "tmux", "<tmux>"));
         // unarchive completes sessions too (the real one lists only archived ones)
         assert!(has("unarchive ", "session", "<会话>"));
+    }
+
+    #[test]
+    fn dormant_complete_orders_sessions_by_activity_at_not_waiting_ts() {
+        crate::isolated(|st| {
+            for (id, created) in [("reminded", 10), ("active", 10)] {
+                st.insert(&aca_core::store::Session {
+                    id: id.into(),
+                    title: id.into(),
+                    group: "team".into(),
+                    created,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            runtime::try_update("reminded", |r| {
+                r.status = "waiting".into();
+                r.ts = 900;
+                r.last_active = 100;
+            })
+            .unwrap();
+            runtime::try_update("active", |r| {
+                r.status = "done".into();
+                r.ts = 500;
+                r.done = 500;
+            })
+            .unwrap();
+            let ids: Vec<_> = complete(&w("show "))
+                .into_iter()
+                .filter(|c| c.0 == "session")
+                .map(|c| c.1)
+                .collect();
+            assert_eq!(ids, ["active", "reminded"]);
+        });
     }
 }

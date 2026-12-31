@@ -3333,6 +3333,7 @@ mod tests {
             .unwrap();
             runtime::try_update("abcd", |r| {
                 r.ts = 4;
+                r.last_active = 4;
                 r.transcript = record.display().to_string();
             })
             .unwrap();

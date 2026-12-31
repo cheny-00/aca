@@ -12,7 +12,7 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | Key | What it does |
 |---|---|
 | `↑` `↓` or `j` `k` | Move. A number jumps to that row |
-| `Enter` | Go into the session. A stopped one (`■`) starts first. A Claude router opens a fresh conversation |
+| `Enter` | Go into the session. On a stopped or auto-stopped one (`■` / `☾`), starts and opens it. A Claude router opens a fresh conversation |
 | `F` then `r` / `t` / `m` | Filter by Rex / Tern / tmux. Clear with `Esc` |
 | `←` | Choose a backend in the tool menu or directory field. Use `↑↓` and press Enter to apply it to this session only. |
 | `B` | Move a registered session. Choose a backend with `↑↓` or `Tab` and confirm with `y` |
@@ -32,11 +32,11 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `f` | Fork: a new session that continues from this conversation |
 | `H` | Hand off: a new session, with any tool or account, picks up where this one is |
 | `X` | Switch accounts when this one runs out of quota. A Claude router starts a new shift on the new account |
-| `r` / `R` / `D` | Rename / restart / stop |
+| `r` / `R` / `D` | Rename / restart (on a stopped or auto-stopped registered main row, `R` starts in background and stays on the list) / stop |
 | `d` | Confirm moving to History. On a group this affects the group. `Ctrl+Z` undoes it |
-| `w` / `b` | [Recent and History](many-sessions.md). `F` searches groups, `W` locates one, `;` opens launch and reference actions |
+| `w` / `b` / `Ctrl+W` | [Recent (open only) and History](many-sessions.md); `Ctrl+W` toggles and saves open-only vs all (default includes stopped). `F` searches groups, `W` locates one, `;` opens launch and reference actions |
 | `h` / `l` | Fold or expand groups and parent sessions. `-` folds dispatched sessions and `+` expands all |
-| `m` / `p` | Move to another group / pin to the top |
+| `m` / `p` | Move to another group / pin to the top (exempt from both idle auto-stop and auto-history; stays visible when stopped) |
 | `v` `V` | Select several (as in yazi): `v` then move to stretch a range (`Esc` ends it), `V` stretches one that unselects, `Space` selects one; then `d` `D` `R` `m` `u` `p` `Q` act on all of them, `Ctrl+Z` undoes the batch in one step |
 | `h` | Onto the rail down the left, to pick a group to show, or all of them (under 130 columns it is laid over the left); on a rail group row, `Shift+↑` / `Shift+↓` or `K` / `J` move the group up / down |
 | `o` | On a group's row: into the group's router (the session that hands the group's work to the right sessions; an `@` leads the group's name), or start one when it has none. The exchange with it is beside the list, and `s` there says something to it. On the rail's All row: into the desk (the scratch group's router, which passes on what you don't know whom to give to), and `s` says something to it the same way. On a session's row, and on a group's tasks and notes pages: that group's router (another group's: `` ` ``, its letter, then `o`) |

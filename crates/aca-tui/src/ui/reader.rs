@@ -1031,6 +1031,7 @@ mod tests {
         let a = mk_tern("甲", "101", State::Idle);
         let b = mk_tern("乙", "102", State::Dead);
         let mut app = App::new(String::new(), vec![a.clone(), b.clone()]);
+        crate::ui::tests::ctrl(&mut app, 'w');
         assert_eq!(app.preview_target(), Some((aca_core::backend::Kind::Tern, "101".into())));
         assert_eq!(app.preview_capture_request(), Some(("甲".into(), aca_core::backend::Kind::Tern, "101".into())));
 
@@ -1044,7 +1045,7 @@ mod tests {
         assert_eq!(app.all.iter().find(|s| s.name == "甲").unwrap().screen, ["hello A"]);
         assert!(app.all.iter().find(|s| s.name == "甲").unwrap().screen_stale);
 
-        // Moving onto the dead stale session (visible under 7-day scope) waits for capture before falling back to turn_lines
+        // Moving onto the dead stale session (visible under default Scope::All) waits for capture before falling back to turn_lines
         crate::ui::tests::ctrl(&mut app, 'w');
         select(&mut app, "乙");
         assert!(!shows_turn(app.all.iter().find(|s| s.name == "乙").unwrap()));

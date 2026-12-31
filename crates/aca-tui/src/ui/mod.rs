@@ -65,7 +65,9 @@ use crate::theme;
 use crate::tools::Tool;
 use crate::history;
 use crate::undo::{self, Undo};
-use crate::view::{External, Preview, RECENT_WINDOW, Scope, Split, TermReq};
+#[cfg(test)]
+use crate::view::RECENT_WINDOW;
+use crate::view::{External, Preview, Scope, Split, TermReq};
 
 /// Registered id -> (stopped_at, restored) from a healthy idle observation.
 type StopTimes = HashMap<String, (u64, u64)>;
@@ -296,8 +298,8 @@ fn open(s: &Session) -> bool {
 /// Pins and focus only affect ordering and selection. Blank rows represent group headings.
 fn in_scope(scope: Scope, s: &Session) -> bool {
     match scope {
+        Scope::All => true,
         Scope::Open => s.blank || open(s),
-        Scope::Week => in_scope(Scope::Open, s) || s.idle_for < RECENT_WINDOW,
     }
 }
 
@@ -717,7 +719,7 @@ impl App {
             disp: ListState::default(),
             drawn: vec![],
             selected: None,
-            scope: Scope::Open,
+            scope: Scope::All,
             session_order: SessionOrder::default(),
             status: None,
             group: None,
@@ -1016,9 +1018,10 @@ impl App {
     pub fn set_sessions(&mut self, mut v: Vec<Session>) {
         for s in &mut v {
             if !s.state.gone() {
-                self.last_live.insert(s.name.clone(), s.active_at);
+                self.last_live.insert(s.name.clone(), s.interaction_at);
             } else if let Some(&at) = self.last_live.get(&s.name).filter(|&&at| at > s.active_at) {
                 s.active_at = at;
+                s.interaction_at = s.interaction_at.max(at);
                 s.idle_for = epoch().saturating_sub(at);
             }
         }
@@ -1231,7 +1234,7 @@ impl App {
     pub fn view_state(&self) -> View {
         View {
             group: self.group.clone(),
-            scope: Scope::Open,
+            scope: self.scope,
             session_order: self.session_order,
             preview: self.preview,
             preview_narrow: self.preview_narrow,
@@ -1240,10 +1243,9 @@ impl App {
         }
     }
 
-    /// Restore layout, workspace and selection, always starting on open sessions across all groups.
-    /// Older clients persisted the temporary expanded scope in the same view file.
+    /// Restore scope, layout, workspace and selection, opening on all groups.
     pub fn restore(mut self, v: View) -> Self {
-        self.scope = Scope::Open;
+        self.scope = v.scope;
         self.session_order = v.session_order;
         self.preview = v.preview;
         self.preview_narrow = v.preview_narrow;
@@ -1551,11 +1553,9 @@ impl App {
             Some(Pick::Every) if bf.is_none() => base.clone(),
             Some(Pick::Every) => families(&on_backend),
             Some(p) => families(&|s| !s.blank && p.hit(s) && on_backend(s)),
-            None if scope == Scope::Open => {
-                base.iter().copied().filter(|&i| in_scope(scope, &self.all[i]) && on_backend(&self.all[i])).collect()
-            }
-            None if bf.is_some() => families(&|s| in_scope(scope, s) && on_backend(s)),
-            None => families(&|s| in_scope(scope, s)),
+            None if scope == Scope::All && bf.is_none() => base.clone(),
+            None if scope == Scope::All => families(&on_backend),
+            None => base.iter().copied().filter(|&i| in_scope(scope, &self.all[i]) && on_backend(&self.all[i])).collect(),
         };
         (base, view)
     }
@@ -2146,6 +2146,7 @@ mod tests {
             replied: String::new(),
             idle_for,
             active_at: 1_000_000 - idle_for,
+            interaction_at: 1_000_000 - idle_for,
             ran: 0,
             attached: false,
             screen: vec![],
@@ -2227,7 +2228,9 @@ mod tests {
     pub(super) fn three() -> App {
         let mut v = sessions();
         v.iter_mut().filter(|s| s.title == "未读" || s.title == "错").for_each(|s| s.state = State::Stopped);
-        App::new(String::new(), v)
+        let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
+        app
     }
 
     /// In list order, unsorted
@@ -2253,7 +2256,7 @@ mod tests {
     fn restore_brings_back_the_view_on_all_groups_and_drops_what_is_gone() {
         let v = View {
             group: Some("work".into()),
-            scope: Scope::Week,
+            scope: Scope::Open,
             session_order: SessionOrder::Manual,
             preview: Preview::Off,
             preview_narrow: Preview::Focus,
@@ -2262,7 +2265,7 @@ mod tests {
         };
         // It opens on all groups whichever group was being viewed, on the session that was highlighted
         let app = fixture().restore(v.clone());
-        assert_eq!(app.view_state(), View { group: None, scope: Scope::Open, ..v.clone() });
+        assert_eq!(app.view_state(), View { group: None, ..v.clone() });
         assert_eq!((app.current().unwrap().title.as_str(), layout(&app)[0].as_str()), ("错", "[fun]"));
         // Session gone → highlight the first
         let gone = View { selected: Some("没了".into()), ..v };
@@ -2505,14 +2508,14 @@ mod tests {
     #[test]
     fn idle_stopping_says_how_many_which_and_how_to_resume() {
         let one = |t: &str| aca_core::session::Idled { id: t.into(), title: t.into(), idle: 3 * 86_400 };
-        assert_eq!(idle_note(&[one("甲"), one("乙")], Scope::Week), "☾ 自动停止了 2 个:「甲」「乙」 · ⏎ 启动");
+        assert_eq!(idle_note(&[one("甲"), one("乙")], Scope::All), "☾ 自动停止了 2 个:「甲」「乙」 · ⏎ 启动");
         let many: Vec<_> = ["a", "b", "c", "d", "e"].map(one).into_iter().collect();
-        assert_eq!(idle_note(&many, Scope::Week), "☾ 自动停止了 5 个:「a」「b」「c」等 2 个 · ⏎ 启动");
-        // Where they've left the list, the key is the one that shows them
-        assert_eq!(idle_note(&[one("甲")], Scope::Open), "☾ 自动停止了 1 个:「甲」 · b 历史");
-        let old = aca_core::session::Idled { idle: 6 * 86_400, ..one("老") }; // idle longer than the last 5 days reach
-        assert_eq!(idle_note(&[one("甲"), old.clone()], Scope::Open), "☾ 自动停止了 2 个:「甲」「老」 · F 查看");
-        assert_eq!(idle_note(&[old], Scope::Week), "☾ 自动停止了 1 个:「老」 · F 查看");
+        assert_eq!(idle_note(&many, Scope::All), "☾ 自动停止了 5 个:「a」「b」「c」等 2 个 · ⏎ 启动");
+        // When open-only filtering hides stopped rows, point to ^W to reveal them.
+        assert_eq!(idle_note(&[one("甲")], Scope::Open), "☾ 自动停止了 1 个:「甲」 · ^W 显示已停");
+        let old = aca_core::session::Idled { idle: 6 * 86_400, ..one("老") };
+        assert_eq!(idle_note(&[one("甲"), old.clone()], Scope::Open), "☾ 自动停止了 2 个:「甲」「老」 · ^W 显示已停");
+        assert_eq!(idle_note(&[old], Scope::All), "☾ 自动停止了 1 个:「老」 · ⏎ 启动");
     }
 
     #[test]
@@ -2803,6 +2806,7 @@ mod tests {
             state,
             idle_for,
             active_at: 1_000_000 - idle_for,
+            interaction_at: 1_000_000 - idle_for,
             deck_id: String::new(),
             pane: format!("%{win}"),
             sub: Some(crate::data::Sub {
@@ -2823,7 +2827,7 @@ mod tests {
     #[test]
     fn pressing_on_at_the_edge_still_says_so_when_the_write_starts_after() {
         let mut app = fixture().restore(View { session_order: SessionOrder::Manual, ..View::default() });
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         shift(&mut app, KeyCode::Up);
         shift(&mut app, KeyCode::Up); // both moves arrive together; only now does the run loop start writing the first
@@ -2834,7 +2838,7 @@ mod tests {
     #[test]
     fn a_failed_write_drops_the_queue_and_the_list_goes_back() {
         let mut app = fixture().restore(View { session_order: SessionOrder::Manual, ..View::default() });
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "错");
         shift(&mut app, KeyCode::Up);
         let job = app.take_job().unwrap();
@@ -2857,7 +2861,7 @@ mod tests {
             v.push(k);
         }
         let mut app = App::new(String::new(), v).restore(View { session_order: SessionOrder::Manual, ..View::default() });
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "zsh", "子一", "子二", "错"]);
         select(&mut app, "子二");
         shift(&mut app, KeyCode::Up);
@@ -2878,7 +2882,7 @@ mod tests {
         let mut v = sessions();
         v[4].deck_id.clear(); // 「错」: a plain tmux session
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "错");
         shift(&mut app, KeyCode::Up);
         assert_eq!(app.msg.as_ref().unwrap().0, "普通 tmux 会话 · A 接管后才能移动");
@@ -2932,7 +2936,7 @@ mod tests {
     pub(super) fn with_children(parent_idle: u64) -> App {
         let mut v = sessions();
         let idle = v.iter_mut().find(|s| s.title == "闲").unwrap();
-        (idle.idle_for, idle.active_at) = (parent_idle, 1_000_000 - parent_idle);
+        (idle.idle_for, idle.active_at, idle.interaction_at) = (parent_idle, 1_000_000 - parent_idle, 1_000_000 - parent_idle);
         let child = |title: &str, state: State, idle_for: u64, order: i64| Session {
             up: Up::Under("闲".into(), "闲".into()),
             slot: (1, order, 0),
@@ -2957,6 +2961,7 @@ mod tests {
         let mut v = app.all.clone();
         v.iter_mut().find(|s| s.title == "闲").unwrap().state = State::Stopped;
         app.set_sessions(v);
+        to_scope(&mut app, Scope::Open);
         assert_eq!(order(&app), ["问", "未读", "跑", "错", "子跑", "zsh"]);
         assert!(!row_of(&reader_rows(&mut app, 46, 30), "子跑").contains('└'));
         // Searching a child: the parent comes along; searching the parent: the children don't
@@ -2973,6 +2978,7 @@ mod tests {
         let p = v.iter_mut().find(|s| s.title == "闲").unwrap();
         (p.state, p.question) = (State::Ask, "Allow?".into());
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         let rows = reader_rows(&mut app, 46, 30);
         // Its question sits between parent and child: the vertical line passes beside it, the question lines up with the title
         let at = |t: &str| rows.iter().position(|r| r.contains(t)).unwrap_or_else(|| panic!("{t}: {rows:#?}"));
@@ -2987,11 +2993,12 @@ mod tests {
     #[test]
     fn children_follow_a_pinned_parent_and_stand_alone_when_pinned_themselves() {
         let mut app = with_children(10);
+        to_scope(&mut app, Scope::Open);
         pin(&mut app, "闲");
         assert_eq!(order(&app)[..3], ["闲", "子跑", "zsh"]);
         assert!(!order(&app).contains(&"子旧".into()));
         // A wider scope also shows the stopped sibling, still attached to its pinned parent.
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         let rr = reader_rows(&mut app, 46, 30);
         for want in ["├ ● 子跑", "│ └ ○ #2 zsh", "└ ■ 子旧"] {
             assert!(row_of(&rr, want).contains(want), "{rr:#?}");
@@ -3029,6 +3036,7 @@ mod tests {
     #[test]
     fn a_pin_carries_every_level_below_it_and_p_down_there_undoes_the_nearest_one() {
         let mut app = with_grandchildren();
+        to_scope(&mut app, Scope::Open);
         pin(&mut app, "闲");
         assert_eq!(order(&app)[..6], ["闲", "子跑", "zsh", "孙", "top", "曾孙"]);
         // p on 曾孙, which went up along: unpins the topmost pinned one
@@ -3056,7 +3064,7 @@ mod tests {
     #[test]
     fn shift_arrows_move_a_sub_session_with_everything_under_it() {
         let mut app = with_grandchildren().restore(View { session_order: SessionOrder::Manual, ..View::default() });
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         // 子跑 down: skips its own levels below, swaps with its sibling (子旧), the whole family moves together
         select(&mut app, "子跑");
         shift(&mut app, KeyCode::Down);
@@ -3165,7 +3173,7 @@ mod tests {
     #[test]
     fn shift_w_jumps_to_the_sessions_group_and_back() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week); // 7 days: fun[问 未读] work[跑 闲 错]
+        to_scope(&mut app, Scope::All); // 7 days: fun[问 未读] work[跑 闲 错]
         select(&mut app, "闲");
         press(&mut app, KeyCode::Char('W'));
         assert_eq!(app.group.as_deref(), Some("work"));
@@ -3378,30 +3386,30 @@ mod tests {
         v.push(mk("老停", "work", State::Stopped, 9 * 86_400)); // stopped nine days ago
         v.push(mk("老闲", "work", State::Idle, 9 * 86_400)); // idle nine days, still open
         let mut app = App::new(String::new(), v);
-        // Open ones by default, however long they've been idle
-        assert_eq!((app.scope, titles(&app)), (Scope::Open, names(&["未读", "老闲", "跑", "错", "问", "闲"])));
+        // Default Scope::All includes open, recently stopped, and older stopped rows with no top-bar tab.
+        assert_eq!((app.scope, titles(&app)), (Scope::All, names(&["停", "未读", "老停", "老闲", "跑", "错", "问", "闲"])));
         assert!(active_tab(&mut app).is_empty());
         ctrl(&mut app, 'w');
-        assert_eq!((app.scope, titles(&app)), (Scope::Week, names(&["停", "未读", "老闲", "跑", "错", "问", "闲"])));
-        assert_eq!(active_tab(&mut app), "近 5 天 7");
+        assert_eq!((app.scope, titles(&app)), (Scope::Open, names(&["未读", "老闲", "跑", "错", "问", "闲"])));
+        assert_eq!(active_tab(&mut app), "未停止 6");
         assert!(app.msg.is_none()); // lit in the top bar, nothing extra in the bottom bar
         let top = reader_rows(&mut app, 120, 20)[0].clone();
-        assert!(top.contains("近 5 天 7") && !top.contains("未停止") && !top.contains("全部 "), "{top}");
-        // Back to open ones: one stopped nine days ago is never listed by w, only by F's ■
+        assert!(top.contains("未停止 6") && !top.contains("近 5 天") && !top.contains("全部 "), "{top}");
+        // Back to all: stopped nine days ago returns in Scope::All and F's ■ still filters stopped only.
         ctrl(&mut app, 'w');
-        assert_eq!(app.scope, Scope::Open);
+        assert_eq!(app.scope, Scope::All);
         only(&mut app, '5');
         assert_eq!(titles(&app), ["停", "老停"]);
-        // Including stopped sessions is temporary.
+        // Explicit open-only filter persists across view_state/restore.
         ctrl(&mut app, 'w');
-        assert_eq!(app.scope, Scope::Week);
+        assert_eq!(app.scope, Scope::Open);
         let again = App::new(String::new(), sessions()).restore(app.view_state());
         assert_eq!(again.scope, Scope::Open);
         // The keys that used to change the days and pick states on the list do nothing now
         let mut app = App::new(String::new(), sessions());
         for c in ['*', '!', '@', '#', '&', '^', '%'] {
             press(&mut app, KeyCode::Char(c));
-            assert_eq!((app.scope, app.status, app.only_menu), (Scope::Open, None, None), "{c}");
+            assert_eq!((app.scope, app.status, app.only_menu), (Scope::All, None, None), "{c}");
         }
     }
 
@@ -3414,18 +3422,18 @@ mod tests {
         v.push(mk("停", "work", State::Stopped, 9 * 86_400));
         v.push(mk("钉", "fun", State::Stopped, 9 * 86_400));
         app.set_sessions(v);
-        only(&mut app, '5'); // 「钉」 stopped nine days ago: only ■ lists it
+        only(&mut app, '5');
         pin(&mut app, "钉");
         to_scope(&mut app, Scope::Open);
         let f = |p| app.pick_count(p);
         assert_eq!(app.scope_count(Scope::Open), f(Pick::Run) + f(Pick::Wait) + f(Pick::Idle) + f(Pick::Err));
-        assert_eq!(Scope::ALL.map(|s| app.scope_count(s)), [6, 8]);
+        assert_eq!(Scope::ALL.map(|s| app.scope_count(s)), [10, 6]);
         assert!(!titles(&app).contains(&"闲".to_string()));
         assert!(!titles(&app).contains(&"钉".to_string()));
-        assert!(active_tab(&mut app).is_empty());
+        assert_eq!(active_tab(&mut app), "未停止 6");
         // In one group: that group's
         app.set_group(Some("work".into()));
-        assert_eq!(Scope::ALL.map(|s| app.scope_count(s)), [4, 6]);
+        assert_eq!(Scope::ALL.map(|s| app.scope_count(s)), [7, 4]);
     }
 
     #[test]
@@ -3436,18 +3444,21 @@ mod tests {
         (unread.idle_for, unread.active_at) = (6 * 86_400, 1_000_000 - 6 * 86_400);
         v.iter_mut().for_each(|s| s.state = State::Stopped);
         let mut app = App::new(String::new(), v);
-        assert_eq!((titles(&app).len(), app.hidden), (0, 5));
-        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · b 历史"]);
+        // Default Scope::All keeps all stopped sessions visible.
+        assert_eq!((titles(&app).len(), app.hidden), (5, 0));
         ctrl(&mut app, 'w');
-        assert_eq!(titles(&app), ["跑", "错", "闲"]);
-        // Nothing in the last 5 days either
+        assert_eq!((app.scope, titles(&app).len(), app.hidden), (Scope::Open, 0, 5));
+        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · ^W 显示已停 · b 历史"]);
+        ctrl(&mut app, 'w');
+        assert_eq!(titles(&app).len(), 5);
+        // Single old stopped session: hidden under Scope::Open, shown under Scope::All and F 5.
         let mut v = sessions();
         v.retain(|s| s.title == "问");
         v[0].state = State::Stopped;
         let mut app = App::new(String::new(), v);
-        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · b 历史"]); // w would list nothing either
+        assert_eq!(titles(&app), ["问"]);
         ctrl(&mut app, 'w');
-        shows(&reader_rows(&mut app, 60, 20), &["近 5 天暂无会话 · b 历史"]);
+        shows(&reader_rows(&mut app, 60, 20), &["暂无未停止的会话 · ^W 显示已停 · b 历史"]);
         only(&mut app, '5');
         assert_eq!(titles(&app), ["问"]);
         // No sessions at all: no key to point at
@@ -3478,9 +3489,9 @@ mod tests {
         reaped.idle_stopped = 1;
         v.push(reaped);
         let mut app = App::new(String::new(), v);
-        // ■ from open ones, which have none: every stopped one, however old; the top bar says so in place of the scopes
+        // ■ lists every stopped one, however old; the top bar says so in place of the scopes
         only(&mut app, '5');
-        assert_eq!((app.scope, titles(&app)), (Scope::Open, names(&["停", "睡", "老停"])));
+        assert_eq!((app.scope, titles(&app)), (Scope::All, names(&["停", "睡", "老停"])));
         assert_eq!(lit_counts(&mut app, 120), "■ 3 已停止");
         let rows = reader_rows(&mut app, 120, 20);
         assert!(rows[0].contains("仅 ■ 已停止 3") && !rows[0].contains("未停止"), "{}", rows[0]);
@@ -3490,16 +3501,16 @@ mod tests {
         assert_eq!(titles(&app), ["睡"]);
         // The same one again, or Esc, goes back to the scope as it was
         only(&mut app, '6');
-        assert_eq!((app.status, app.scope, titles(&app).len()), (None, Scope::Open, 5));
-        to_scope(&mut app, Scope::Week);
+        assert_eq!((app.status, app.scope, titles(&app).len()), (None, Scope::All, 8));
+        to_scope(&mut app, Scope::Open);
         only(&mut app, '1');
         assert_eq!(titles(&app), ["跑"]);
         press(&mut app, KeyCode::Esc);
-        assert_eq!((app.status, app.scope), (None, Scope::Week));
+        assert_eq!((app.status, app.scope), (None, Scope::Open));
         // w with a state picked: the state goes, on to the other scope from the one it set aside
         only(&mut app, '3');
         ctrl(&mut app, 'w');
-        assert_eq!((app.status, app.scope), (None, Scope::Open));
+        assert_eq!((app.status, app.scope), (None, Scope::All));
         // Esc at the bottom doesn't quit (only popups do), quitting is q q
         press(&mut app, KeyCode::Esc);
         assert!(!app.quit);
@@ -3512,8 +3523,9 @@ mod tests {
     fn f_then_0_lists_every_session_however_long_ago_it_stopped_until_cleared() {
         let mut v = sessions();
         v.push(mk("停", "work", State::Stopped, 10));
-        v.push(mk("老停", "work", State::Stopped, 9 * 86_400)); // past what w reaches
+        v.push(mk("老停", "work", State::Stopped, 9 * 86_400));
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         only(&mut app, '0');
         assert_eq!((app.status, titles(&app).len()), (Some(Pick::Every), 7));
         assert!(titles(&app).contains(&"老停".to_string()));
@@ -3535,7 +3547,7 @@ mod tests {
         only(&mut app, '0');
         press(&mut app, KeyCode::Esc);
         assert_eq!((app.status, titles(&app).len()), (None, 5));
-        // Not kept for next time: it opens on the scope
+        // Status is not kept for next time, while scope is preserved.
         only(&mut app, '0');
         let again = App::new(String::new(), sessions()).restore(app.view_state());
         assert_eq!((again.status, again.scope), (None, Scope::Open));
@@ -3545,8 +3557,9 @@ mod tests {
     fn zero_on_the_list_lists_every_session_and_again_or_esc_goes_back() {
         let mut v = sessions();
         v.push(mk("停", "work", State::Stopped, 10));
-        v.push(mk("老停", "work", State::Stopped, 9 * 86_400)); // past what w reaches
+        v.push(mk("老停", "work", State::Stopped, 9 * 86_400));
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('0'));
         assert_eq!((app.status, titles(&app).len(), at(&app)), (Some(Pick::Every), 7, "跑".to_string()));
@@ -3565,7 +3578,7 @@ mod tests {
         // w from there: on to the other scope from the one it set aside, as with a state picked in F
         keys(&mut app, "0");
         ctrl(&mut app, 'w');
-        assert_eq!((app.status, app.scope, active_tab(&mut app).as_str()), (None, Scope::Week, "近 5 天 6"));
+        assert_eq!((app.status, app.scope, active_tab(&mut app).as_str()), (None, Scope::All, ""));
         // Over a state picked in F it takes that state's place
         only(&mut app, '1');
         press(&mut app, KeyCode::Char('0'));
@@ -3620,7 +3633,9 @@ mod tests {
         assert_eq!((titles(&app), lit_counts(&mut app, 120)), (vec!["错".to_string()], "✕ 1 出错".to_string()));
         only(&mut app, '5');
         assert_eq!((titles(&app), lit_counts(&mut app, 120)), (vec!["闲".to_string()], "■ 1 已停止".to_string()));
-        press(&mut app, KeyCode::Esc); // nor as open
+        press(&mut app, KeyCode::Esc); // back to default Scope::All, crashed stays visible
+        assert!(titles(&app).contains(&"闲".to_string()));
+        to_scope(&mut app, Scope::Open); // nor as open
         assert!(!titles(&app).contains(&"闲".to_string()));
     }
 
@@ -3629,6 +3644,7 @@ mod tests {
         let mut v = sessions();
         (v[3].state, v[3].attached) = (State::Dead, true); // 「闲」: its program exited, you're in its pane
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         app.highlight_here("$闲", "");
         assert_eq!(app.scope, Scope::Open);
         assert!(!order(&app).contains(&"闲".into()));
@@ -3904,15 +3920,15 @@ mod tests {
         v[3].state = State::Stopped; // 「闲」
         let mut app = App::new(String::new(), v);
         app.set_group(Some("work".into()));
-        assert_eq!(titles(&app), ["跑", "错"]); // only work's open ones
-        ctrl(&mut app, 'w');
         assert_eq!(titles(&app), ["跑", "错", "闲"]);
+        ctrl(&mut app, 'w');
+        assert_eq!(titles(&app), ["跑", "错"]); // only work's open ones
     }
 
     #[test]
     fn activity_reorders_sessions_on_refresh_and_keeps_the_highlight() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "错"]);
         let mut v = sessions();
@@ -3964,7 +3980,7 @@ mod tests {
     #[test]
     fn ctrl_z_takes_back_pin_read_workspace_and_note_one_step_at_a_time() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         ctrl(&mut app, 'z');
         assert_eq!(said(&app), "没有可撤销的操作");
         let st = |app: &App, t: &str| app.all.iter().find(|s| s.title == t).unwrap().state;
@@ -4100,7 +4116,7 @@ mod tests {
             assert!(!matches!(out, Outcome::Failed(_)), "{job:?} {out:?}");
             app.job_done(&job, out, crate::data::collect_first().sessions);
         };
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "a1");
         keys(&mut app, "pQwSw");
         select(&mut app, "a1");
@@ -4170,7 +4186,7 @@ mod tests {
             assert!(!matches!(out, Outcome::Failed(_)), "{job:?} {out:?}");
             app.job_done(&job, out, crate::data::collect_first().sessions);
         };
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         jump_to_group(&mut app, group);
         keys(&mut app, "dy");
         finish(&mut app);
@@ -4328,7 +4344,7 @@ mod tests {
         plain.deck_id = String::new();
         v.push(plain);
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "裸");
         press(&mut app, KeyCode::Char('v'));
         assert!(!app.picking());
@@ -4350,7 +4366,7 @@ mod tests {
         let mut v = sessions();
         v.iter_mut().filter(|s| s.title == "错").for_each(|s| s.state = State::Stopped);
         let mut app = App::new(String::new(), v.clone());
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         keys(&mut app, "vjj"); // 跑 闲 错 (错 already stopped)
         press(&mut app, KeyCode::Char('D'));
@@ -4390,7 +4406,7 @@ mod tests {
     #[test]
     fn m_on_the_selection_moves_them_together_and_ctrl_z_puts_each_back() {
         let mut app = fixture().with_group_hints(hints);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "未读");
         press(&mut app, KeyCode::Char('v'));
         select(&mut app, "跑"); // 未读 (fun) to 跑 (work)
@@ -4506,7 +4522,7 @@ mod tests {
     #[test]
     fn children_of_a_deleted_parent_stay_listed() {
         let mut app = with_children(10);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         keys(&mut app, "dy");
         let job = app.take_job().unwrap();
@@ -4924,7 +4940,7 @@ mod tests {
     #[test]
     fn shift_j_k_jump_between_sections() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week); // 7 days: fun[问 未读] work[跑 闲 错]
+        to_scope(&mut app, Scope::All); // 7 days: fun[问 未读] work[跑 闲 错]
         press(&mut app, KeyCode::Char('J'));
         assert_eq!(at(&app), "跑");
         press(&mut app, KeyCode::Char('J')); // No next section → the last one
@@ -4958,7 +4974,7 @@ mod tests {
         k.slot.1 = 10;
         v.push(k);
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "zsh", "子", "错"]);
         select(&mut app, "zsh");
         press(&mut app, KeyCode::Left); // ← same as h: window → the session it belongs to
@@ -5233,7 +5249,7 @@ mod tests {
         v[2].screen = vec!["⏺ 还在跑".into()];
         (v[3].state, v[3].screen) = (State::Stopped, vec![]); // 「闲」: gone from tmux
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         let (key, _, turn) = app.glance_request(false).unwrap();
         assert_eq!(turn.as_deref(), Some(app.current().unwrap().deck_id.as_str()));
@@ -5367,6 +5383,7 @@ mod tests {
     #[test]
     fn desktop_has_margins_one_line_a_session_and_no_dim_or_terminal_yellow() {
         let mut v = three().all;
+        v.retain(|s| s.state.is_open());
         let at = |v: &[Session], t: &str| v.iter().position(|s| s.title == t).unwrap();
         let (ask, run) = (at(&v, "问"), at(&v, "跑"));
         v[ask].question = "Allow edit?".into();
@@ -5604,7 +5621,7 @@ mod tests {
         let mut v = sessions();
         v.iter_mut().find(|s| s.title == "跑").unwrap().subagents = agents;
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Char('l'));
@@ -5621,7 +5638,7 @@ mod tests {
     #[test]
     fn l_unfolds_a_sessions_subagents_into_rows_under_it_and_h_folds_them_back() {
         let mut app = App::new(String::new(), with_agents());
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         // Folded: that row says how many are running, plus a line atop the preview; they take no rows
         let rows = reader_rows(&mut app, 120, 30);
@@ -5694,7 +5711,7 @@ mod tests {
         run.subagents[0].screen = long("派给它的");
         (run.subagents[2].screen, run.subagents[2].reported) = (long("交回来的"), true);
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Char('l'));
@@ -5715,7 +5732,7 @@ mod tests {
     #[test]
     fn subagent_rows_follow_the_refresh_and_go_back_under_cover_when_none_are_left() {
         let mut app = App::new(String::new(), with_agents());
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑");
         press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Char('l'));
@@ -5805,7 +5822,7 @@ mod tests {
     #[test]
     fn preview_holds_still_while_sliding_and_catches_up_after() {
         let mut app = fixture();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "跑"); // The next two down are both sessions, no group header in between
         let border = |app: &mut App| beside(app, 100, 24).remove(0);
         let cur = |app: &App| app.current().unwrap().title.clone();
@@ -5827,7 +5844,7 @@ mod tests {
     #[test]
     fn a_group_header_passed_mid_slide_keeps_the_held_preview() {
         let mut app = fixture(); // [fun] 问 未读 [work] 跑 闲 错
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "问");
         let border = |app: &mut App| beside(app, 100, 24).remove(0);
         border(&mut app);
@@ -5849,7 +5866,7 @@ mod tests {
     fn on_a_local_terminal_the_preview_follows_every_step_of_a_slide() {
         let mut app = fixture();
         app.preview_follows = true;
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "问");
         let border = |app: &mut App| beside(app, 100, 24).remove(0);
         border(&mut app);
@@ -6045,5 +6062,107 @@ mod tests {
         v[3].fork = Fork::Gone;
         let mut app = App::new(String::new(), v);
         assert!(!reader_rows(&mut app, 100, 30).iter().any(|r| r.contains("分叉自")));
+    }
+
+    #[test]
+    fn dormant_default_view_shows_pinned_stopped_and_30_day_old_rows_by_default() {
+        let mut v = sessions();
+        let mut dormant = Session { idle_for: 30 * 86_400, active_at: 100, interaction_at: 100, ..mk("休眠老", "work", State::Stopped, 0) };
+        dormant.idle_stopped = 1;
+        let pinned_stopped = Session { idle_for: 45 * 86_400, active_at: 90, interaction_at: 90, ..mk("钉停", "fun", State::Stopped, 0) };
+        v.push(dormant);
+        v.push(pinned_stopped);
+        let mut app = App::new(String::new(), v);
+        pin(&mut app, "钉停");
+        assert_eq!((app.scope, app.hidden), (Scope::All, 0));
+        assert!(active_tab(&mut app).is_empty());
+        let rows = order(&app);
+        assert_eq!(rows[0], "钉停");
+        assert!(rows.contains(&"休眠老".to_string()));
+    }
+
+    #[test]
+    fn dormant_default_view_ctrl_w_persists_open_and_migrates_legacy_list_open() {
+        let dir = std::env::temp_dir().join(format!("aca-dormant-view-{}", std::process::id()));
+        let path = dir.join("view");
+        let mut app = fixture();
+        assert_eq!(app.scope, Scope::All);
+        ctrl(&mut app, 'w');
+        assert_eq!(app.scope, Scope::Open);
+        app.view_state().save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("list=active\n"), "{text}");
+        let restored = fixture().restore(View::load(&path));
+        assert_eq!(restored.scope, Scope::Open);
+
+        // Legacy view file with `list=open` migrates automatically to `Scope::All`.
+        std::fs::write(&path, "list=open\n").unwrap();
+        let migrated = fixture().restore(View::load(&path));
+        assert_eq!(migrated.scope, Scope::All);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dormant_default_view_navigate_uses_temporary_every_without_mutating_scope() {
+        let mut v = sessions();
+        v.push(Session { idle_for: 15 * 86_400, active_at: 100, interaction_at: 100, ..mk("旧停", "work", State::Stopped, 0) });
+        let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
+        assert_eq!(app.scope, Scope::Open);
+        assert_eq!(app.select_session_by_id("id-旧停"), NavigateResult::Applied);
+        assert_eq!(app.current().unwrap().title, "旧停");
+        assert_eq!(app.status, Some(Pick::Every));
+        assert_eq!(app.scope, Scope::Open);
+        assert_eq!(app.view_state().scope, Scope::Open);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((app.status, app.scope), (None, Scope::Open));
+    }
+
+    #[test]
+    fn dormant_default_view_open_scope_hidden_count_and_empty_hint() {
+        let mut v = sessions();
+        v.iter_mut().for_each(|s| s.state = State::Stopped);
+        let mut app = App::new(String::new(), v);
+        assert_eq!((app.scope, app.hidden, titles(&app).len()), (Scope::All, 0, 5));
+        ctrl(&mut app, 'w');
+        assert_eq!((app.scope, app.hidden, titles(&app).len()), (Scope::Open, 5, 0));
+        shows(&reader_rows(&mut app, 80, 20), &["暂无未停止的会话 · ^W 显示已停 · b 历史"]);
+    }
+
+    #[test]
+    fn dormant_default_view_recent_order_uses_real_activity_timestamps() {
+        let mut a = mk("旧停", "work", State::Stopped, 0);
+        a.active_at = 200;
+        a.interaction_at = 200;
+        let mut b = mk("新停", "work", State::Stopped, 0);
+        b.active_at = 600;
+        b.interaction_at = 600;
+        let mut c = mk("中活", "work", State::Idle, 0);
+        c.active_at = 400;
+        c.interaction_at = 400;
+        let app = App::new(String::new(), vec![a, c, b]).restore(View { session_order: SessionOrder::Recent, ..View::default() });
+        assert_eq!(order(&app), ["新停", "中活", "旧停"]);
+    }
+
+    #[test]
+    fn dormant_default_view_last_live_does_not_leak_waiting_reminder_on_stop() {
+        // Same App instance sees live A with real interaction 100 + waiting idle reminder active_at 900,
+        // and B with real activity 500. After A stops, Recent order must place B before A ([B, A]).
+        let mut a_live = mk("A", "work", State::Ask, 0);
+        a_live.active_at = 900;
+        a_live.interaction_at = 100;
+        let mut b_live = mk("B", "work", State::Idle, 0);
+        b_live.active_at = 500;
+        b_live.interaction_at = 500;
+        let mut app = App::new(String::new(), vec![a_live, b_live.clone()])
+            .restore(View { session_order: SessionOrder::Recent, ..View::default() });
+
+        let mut a_stopped = mk("A", "work", State::Stopped, 0);
+        a_stopped.active_at = 100;
+        a_stopped.interaction_at = 100;
+        app.set_sessions(vec![a_stopped, b_live]);
+        let a_after = app.all.iter().find(|s| s.title == "A").unwrap();
+        assert_eq!(a_after.active_at, 100);
+        assert_eq!(order(&app), ["B", "A"]);
     }
 }

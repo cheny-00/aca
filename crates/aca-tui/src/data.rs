@@ -94,6 +94,9 @@ pub struct Session {
     /// When there was last activity (epoch seconds): for a registered agent that isn't running it's what the hook reported
     /// (see `Run::hook_at`), otherwise the last window output or, when unavailable, the last recorded activity.
     pub active_at: u64,
+    /// Pure user/agent interaction timestamp (excludes waiting idle-reminder `r.ts` / `hook_at()`), used to preserve
+    /// live activity across stop transitions without leaking reminder timestamps into `Recent` ordering.
+    pub interaction_at: u64,
     /// In the Running state, how many seconds it has been running (read off the screen, 0 = unknown)
     pub ran: u64,
     /// A terminal elsewhere is attached (e.g. the desktop); control-mode clients don't count
@@ -1255,6 +1258,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
                 replied: String::new(),
                 idle_for: now.saturating_sub(act),
                 active_at: act,
+                interaction_at: act,
                 ran: scr_ran,
                 attached: adapter.tracks_attached() && attached.contains(&p.sid),
                 screen,
@@ -1317,9 +1321,15 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
         // An agent that isn't running but is still open counts idle time from what the hook reported (see `Run::hook_at`): otherwise
         // one unused for days would turn into minutes ago on a redraw
         let act = match r.hook_at() {
+            _ if p.dead => r.activity_at(s.created),
             at if at > 0 && !shell && matches!(state, State::Idle | State::Unread | State::Ask | State::Error) => at,
             // Tern doesn't supply pane timestamps. A refresh alone shouldn't make every such session recent.
-            _ => output_at(p, r.ts.max(r.restored).max(s.created)),
+            _ => output_at(p, r.activity_at(s.created)),
+        };
+        let interaction_at = if p.dead {
+            r.activity_at(s.created)
+        } else {
+            r.activity_at(s.created).max(p.seen.touched).max(p.seen.last_attached)
         };
         let (agent, who) = match running.filter(|_| shell) {
             Some((tool, pid)) => identify(tool, home_of(pid, kind_of(tool)), &cfg),
@@ -1352,6 +1362,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             replied: first_sentence(&r.last),
             idle_for: now.saturating_sub(act),
             active_at: act,
+            interaction_at,
             ran,
             attached: crate::host::adapter(kind).tracks_attached() && attached.contains(&p.sid),
             screen,
@@ -1434,6 +1445,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             replied: String::new(),
             idle_for: now.saturating_sub(act),
             active_at: act,
+            interaction_at: act,
             ran,
             attached: false,
             screen,
@@ -1468,7 +1480,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
         let r = run(&s.id);
         let (agent, who) = registered(&cfg, s);
         // Restoring counts as recent activity in the list. Only stopped_at controls History.
-        let at = r.ts.max(r.restored).max(s.created);
+        let at = r.activity_at(s.created);
         let conv = if r.conv.is_empty() { s.conv.clone() } else { r.conv.clone() };
         let group = group_name(&s.group);
         out.push(Session {
@@ -1489,6 +1501,7 @@ pub fn build(inp: Inputs, run: &dyn Fn(&str) -> Run, home_of: &dyn Fn(u32, Agent
             replied: first_sentence(&r.last),
             idle_for: now.saturating_sub(at),
             active_at: at,
+            interaction_at: at,
             ran: 0,
             attached: false,
             screen: vec![],
@@ -1562,6 +1575,7 @@ pub fn blank_row(group: &str, rank: usize) -> Session {
         replied: String::new(),
         idle_for: 0,
         active_at: 0,
+        interaction_at: 0,
         ran: 0,
         attached: false,
         screen: vec![],
@@ -1749,6 +1763,7 @@ pub(crate) mod tests {
             replied: String::new(),
             idle_for: 0,
             active_at: 0,
+            interaction_at: 0,
             ran: 0,
             attached: false,
             screen: vec![],
@@ -1800,6 +1815,7 @@ pub(crate) mod tests {
             title: title.into(),
             state: st,
             active_at,
+            interaction_at: active_at,
             slot,
             ..mk_session()
         };
@@ -2249,7 +2265,7 @@ account = \"alt\"
         let kids: Kids = [(200, vec![(201, "codex".to_string())])].into_iter().collect();
         let run = |id: &str| match id {
             "aa11" => Run { status: "running".into(), turn: 935, conv: "c-1".into(), ..Default::default() },
-            "cc33" => Run { status: "error".into(), ts: 500, ..Default::default() },
+            "cc33" => Run { status: "error".into(), ts: 500, last_active: 500, ..Default::default() },
             _ => Run::default(),
         };
         let home_of = |pid: u32, a: Agent| (pid == 201 && a == Agent::Codex).then(|| "/h/.dd".to_string());
@@ -2328,7 +2344,7 @@ account = \"alt\"
         let cfg = aca_core::config::parse(CONFIG);
         let sessions = vec![reg("aa11", "claude", "", 1, 10), reg("bb22", "claude", "", 2, 20)];
         let run = |id: &str| match id {
-            "aa11" => Run { status: "ended".into(), ts: 300, ..Default::default() },
+            "aa11" => Run { status: "ended".into(), ts: 300, last_active: 300, ..Default::default() },
             _ => Run { status: "ended".into(), ts: 300, restored: 990, ..Default::default() },
         };
         let inp = Inputs { now: 1000, cfg, sessions, groups: vec![], panes: vec![], pane_kinds: vec![], screens: vec![], captured: vec![], attached: HashSet::new(), kids: Kids::new() };
@@ -2419,7 +2435,7 @@ account = \"alt\"
 
         let t1 = by("t1");
         // No pane timestamps: use the runtime or creation time, never this refresh's timestamp.
-        assert_eq!((t1.active_at, by("m1").active_at), (120, 20));
+        assert_eq!((t1.active_at, by("m1").active_at), (100, 20));
         assert_eq!(out[..3].iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["t1", "s1", "m1"]);
         assert_eq!((t1.host.as_str(), t1.backend), ("local", Some(aca_core::backend::Kind::Tern)));
         let m1 = by("m1");
@@ -2517,5 +2533,62 @@ account = \"alt\"
         let run = |_: &str| Run { status: "running".into(), turn: 900, ..Default::default() };
         let out = build(inp, &run, &|_, _| None);
         assert_eq!((out[0].state, out[0].screen_stale), (State::Running, true));
+    }
+
+    #[test]
+    fn dormant_default_view_dead_and_missing_pane_ignore_waiting_r_ts() {
+        let cfg = aca_core::config::parse(CONFIG);
+        let sessions = vec![
+            reg("live-wait", "claude", "work", 1, 10),
+            reg("dead-wait", "claude", "work", 2, 10),
+            reg("gone-wait", "claude", "work", 3, 10),
+        ];
+        let panes = vec![
+            Pane {
+                id: "live-wait".into(),
+                sid: "$1".into(),
+                pane: "%1".into(),
+                agent: true,
+                seen: Attention { touched: 80, last_attached: 90, output: 950, ..Default::default() },
+                ..Default::default()
+            },
+            Pane {
+                id: "dead-wait".into(),
+                sid: "$2".into(),
+                pane: "%2".into(),
+                agent: true,
+                dead: true,
+                seen: Attention { touched: 980, last_attached: 970, output: 990, ..Default::default() },
+                ..Default::default()
+            },
+        ];
+        let run = |_: &str| Run {
+            status: "waiting".into(),
+            event: "Notification".into(),
+            ts: 900,
+            done: 100,
+            idle_stopped: 950,
+            stopped_at: 960,
+            ..Default::default()
+        };
+        let inp = Inputs {
+            now: 1000,
+            cfg,
+            sessions,
+            groups: vec![],
+            panes,
+            pane_kinds: vec![],
+            screens: vec![vec![], vec![]],
+            captured: vec![false, false],
+            attached: HashSet::new(),
+            kids: Kids::new(),
+        };
+        let out = build(inp, &run, &|_, _| None);
+        let by = |id: &str| out.iter().find(|s| s.name == id).unwrap();
+        // Live waiting row keeps hook_at (900) for active_at, while interaction_at stays pure at 100 (excluding r.ts).
+        assert_eq!((by("live-wait").active_at, by("live-wait").interaction_at), (900, 100));
+        // Dead pane and missing pane both ignore r.ts (900), idle_stopped, stopped_at, and dead pane timestamps.
+        assert_eq!((by("dead-wait").state, by("dead-wait").active_at, by("dead-wait").interaction_at), (State::Dead, 100, 100));
+        assert_eq!((by("gone-wait").state, by("gone-wait").active_at, by("gone-wait").interaction_at), (State::Stopped, 100, 100));
     }
 }

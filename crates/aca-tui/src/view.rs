@@ -7,49 +7,51 @@ use aca_records::workdir::Where;
 /// Output within this many seconds after coming back from viewing doesn't count as "new activity" (detach may redraw once)
 pub(crate) const SEEN_SLACK: u64 = 3;
 
-/// "Last 5 days" (matches `DEFAULT_HISTORY_AFTER`): stopped sessions idle for less than this are listed too
+/// "Last 5 days" (matches `DEFAULT_HISTORY_AFTER`): kept for compatibility with callers referencing the window duration
+#[allow(dead_code)]
 pub const RECENT_WINDOW: u64 = aca_core::config::DEFAULT_HISTORY_AFTER;
 
-/// Which sessions the list shows. The second lists everything the first does and more; `Ctrl+w` switches between them. Older
-/// stopped ones are reached through `F` and search, so the list never grows to every session ever started. Picking one state
-/// with `F` sets this aside until it's cleared (see `App::status`)
+/// Which sessions the list shows: `All` lists every main-list session (open, dormant, and manually stopped); `Open` hides
+/// stopped rows. `Ctrl+w` switches between them and persists in the view file. Picking one state with `F` sets this aside
+/// until it's cleared (see `App::status`)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
-    /// The default: open sessions (● ◆ ◐ ○ ✕), excluding stopped panes and stopped pins.
+    /// The default: all main-list sessions (open, auto-stopped ☾, and stopped ■).
+    All,
+    /// Open sessions only (● ◆ ◐ ○ ✕), excluding stopped panes and stopped pins.
     Open,
-    /// The above, plus stopped ones idle for less than [`RECENT_WINDOW`]
-    Week,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 2] = [Scope::Open, Scope::Week];
+    pub const ALL: [Scope; 2] = [Scope::All, Scope::Open];
 
     pub fn next(self) -> Scope {
         match self {
-            Scope::Open => Scope::Week,
-            Scope::Week => Scope::Open,
+            Scope::All => Scope::Open,
+            Scope::Open => Scope::All,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Scope::All => t!("全部", "All"),
             Scope::Open => t!("未停止", "Open"),
-            Scope::Week => t!("近 5 天", "5 days"),
         }
     }
 
     /// What the view file calls it
     pub fn key(self) -> &'static str {
         match self {
-            Scope::Open => "open",
-            Scope::Week => "week",
+            Scope::All => "all",
+            Scope::Open => "active",
         }
     }
 
-    /// `all` was a third step once; a view file saved on it lands on the wider one left
+    /// Older versions wrote `list=open` unconditionally; upgrading migrates it to `Scope::All`.
+    /// An explicit open-only filter is saved as `list=active`.
     pub fn from_key(k: &str) -> Option<Scope> {
-        if k == "all" {
-            return Some(Scope::Week);
+        if matches!(k, "week" | "open") {
+            return Some(Scope::All);
         }
         Scope::ALL.into_iter().find(|s| s.key() == k)
     }

@@ -28,6 +28,10 @@ pub struct CardFingerprint {
     pub transcript_mtime: u64,
     pub transcript_len: u64,
     pub runtime_ts: u64,
+    #[serde(default)]
+    pub last_active: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_activity: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<transcript::VerifiedHeader>,
 }
@@ -181,6 +185,8 @@ pub(super) fn peek(cfg: &Config, s: &Session) -> (Card, bool) {
             && fp.group == s.group
             && fp.history_at == s.history
             && fp.runtime_ts == r.ts
+            && fp.last_active == r.last_active
+            && fp.runtime_activity == Some(r.activity_at(s.created))
             && card.resumable == resumable
         {
             return (card, true);
@@ -205,7 +211,7 @@ fn fallback_card(agent: Agent, s: &Session, r: &runtime::Run, title: String, con
         conv,
         resumable,
         created_at: s.created,
-        active_at: r.ts.max(r.restored).max(s.created),
+        active_at: r.activity_at(s.created),
         history_at: s.history,
         updated_at: paths::now(),
         ..Card::default()
@@ -260,6 +266,8 @@ pub(super) fn load_with(
         transcript_mtime: meta.as_ref().and_then(|m| m.modified().ok()?.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64),
         transcript_len: meta.as_ref().map_or(0, fs::Metadata::len),
         runtime_ts: r.ts,
+        last_active: r.last_active,
+        runtime_activity: Some(r.activity_at(s.created)),
         header: if record.is_some() { header } else { None },
     };
     let resumable = builtin(agent).is_some_and(|a| a.resume(&fingerprint.conv, &r) != How::Fresh);
@@ -284,7 +292,7 @@ pub(super) fn load_with(
         conv: fingerprint.conv.clone(),
         resumable,
         created_at: s.created,
-        active_at: r.ts.max(r.restored).max(s.created),
+        active_at: r.activity_at(s.created),
         history_at: s.history,
         fingerprint,
         updated_at: paths::now(),

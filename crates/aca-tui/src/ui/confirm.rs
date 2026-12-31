@@ -316,7 +316,8 @@ impl App {
         true
     }
 
-    /// R: running / waiting for your choice asks first (a restart interrupts it), others restart directly
+    /// R: running / waiting for your choice asks first (a restart interrupts it), stopped registered main sessions start in the
+    /// background, others restart directly
     pub(super) fn ask_restart(&mut self) {
         let why = match self.current().map(|s| s.state) {
             Some(State::Running) => t!("正在运行,将被中断", "it's running; this interrupts it"),
@@ -324,6 +325,11 @@ impl App {
             _ => "",
         };
         let Some(t) = self.deck_target(t!("重启", "restart")) else { return };
+        if self.current().is_some_and(|s| s.sub.is_none() && s.subagent.is_none() && !s.deck_id.is_empty() && list::starts(s)) {
+            self.recall.stay = true;
+            self.job = Some(Job::StartMain { id: t.id, title: t.title });
+            return;
+        }
         if why.is_empty() {
             self.job = Some(Job::Restart { t, force: false });
         } else {
@@ -1962,7 +1968,8 @@ mod tests {
         assert!(t.contains("▪cx "), "{t}");
         // The count in the section header counts sessions only
         assert!(has_head(&rows, "work", 3), "{rows:#?}");
-        // A running window stays visible after its parent exits. The stopped parent stays out.
+        // A running window stays visible after its parent exits. Under Scope::Open, the stopped parent stays out.
+        to_scope(&mut app, Scope::Open);
         let mut v = app.all.clone();
         v.iter_mut().find(|s| s.title == "错").unwrap().state = State::Dead;
         app.set_sessions(v);
@@ -2002,6 +2009,7 @@ mod tests {
     #[test]
     fn big_d_on_a_window_stops_just_that_pane_and_enter_brings_it_back_in_place() {
         let mut app = with_windows();
+        to_scope(&mut app, Scope::Open);
         reader_rows(&mut app, 120, 30);
         // Window row: stops only it, stays in place
         select(&mut app, "zsh");
@@ -2046,6 +2054,7 @@ mod tests {
         let h = v.iter_mut().find(|s| s.title == "闲").unwrap();
         (h.state, h.pane) = (State::Dead, "%0".into());
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         assert!(!order(&app).contains(&"闲".into()));
         press(&mut app, KeyCode::Char('0'));
         select(&mut app, "闲");
@@ -2074,7 +2083,7 @@ mod tests {
         );
         s.state = State::Dead;
         let mut app = App::new(String::new(), vec![s]);
-        to_scope(&mut app, Scope::Week); // stopped: no longer among the open ones
+        to_scope(&mut app, Scope::All); // stopped: no longer among the open ones
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.respawn.take(), app.start.take()), (Some(("外".to_string(), p)), None));
     }
@@ -2149,6 +2158,7 @@ mod tests {
     #[test]
     fn children_hang_under_the_session_that_sent_them() {
         let mut app = with_children(10);
+        to_scope(&mut app, Scope::Open);
         // Follows its parent session (and its windows); a child stopped three days ago isn't among the open ones
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "错"]);
         for (w, two) in [(46, false), (120, true)] {
@@ -2158,7 +2168,7 @@ mod tests {
             // Count in the section header: a child session is a session too
             assert!(has_head(&rows, "work", 4), "{two}: {rows:#?}");
         }
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "子旧", "错"]);
         // Removing the parent: the children aren't removed with it, say so (hidden ones count too)
         select(&mut app, "闲");
@@ -2174,6 +2184,7 @@ mod tests {
     #[test]
     fn sub_sessions_of_sub_sessions_hang_one_level_further_in() {
         let mut app = with_grandchildren();
+        to_scope(&mut app, Scope::Open);
         // A session is followed by its whole family: windows, children (with their windows and what they spawned), and only
         // then the next one
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "孙", "top", "曾孙", "错"]);
@@ -2184,7 +2195,7 @@ mod tests {
             }
         }
         // 子跑 has a sibling after it (子旧): its level's vertical line runs down to the last row of its family
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         assert_eq!(order(&app), ["问", "未读", "跑", "闲", "子跑", "zsh", "孙", "top", "曾孙", "子旧", "错"]);
         let rows = reader_rows(&mut app, 46, 30);
         let wants = ["├ ● 子跑", "│ ├ ○ #2 zsh", "│ └ ● 孙", "│   ├ ○ #3 top", "│   └ ● 曾孙", "└ ■ 子旧"];
@@ -2220,11 +2231,13 @@ mod tests {
             v.into_iter()
                 .map(|mut s| {
                     s.active_at = epoch() - s.idle_for;
+                    s.interaction_at = s.active_at;
                     s
                 })
                 .collect()
         };
         let mut app = App::new(String::new(), real(sessions()));
+        to_scope(&mut app, Scope::Open);
         select(&mut app, "闲");
         press(&mut app, KeyCode::Char('D'));
         shows(&reader_rows(&mut app, 46, 16), &["停止会话？", "y 停止"]);
@@ -2239,7 +2252,7 @@ mod tests {
             .into_iter()
             .map(|mut s| {
                 if s.title == "闲" {
-                    (s.state, s.idle_for, s.active_at) = (State::Stopped, 9_000_000, 0);
+                    (s.state, s.idle_for, s.active_at, s.interaction_at) = (State::Stopped, 9_000_000, 0, 0);
                 }
                 s
             })
@@ -2248,15 +2261,15 @@ mod tests {
         // After stopping it leaves the open ones; the highlight goes on to the row after it
         assert!(!titles(&app).contains(&"闲".to_string()));
         assert_eq!(app.current().unwrap().title, "错");
-        // Listed from the last 7 days on, marked ■: the tmux activity time is gone, keep using what was seen before stopping, so
+        // Listed in Scope::All, marked ■: the tmux activity time is gone, keep using what was seen before stopping, so
         // it isn't taken for one stopped long ago
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         let s = app.current().unwrap();
         assert_eq!((s.title.as_str(), s.state), ("闲", State::Stopped));
         assert!(s.idle_for < 60, "{}", s.idle_for);
         app.msg = None; // the message saying it stopped covers the bottom bar for a moment
-        shows(&reader_rows(&mut app, 120, 16), &["已停止", caps("⏎ 启动 • Z 记录 • d 删除").as_str()]);
+        shows(&reader_rows(&mut app, 120, 16), &["已停止", caps("⏎ 启动 • R 后台启动 • Z 记录 • d 删除").as_str()]);
         // D again: already stopped; ⏎ starts it first, then goes in, no direct attach
         press(&mut app, KeyCode::Char('D'));
         assert!(app.confirm.is_none());
@@ -2271,16 +2284,105 @@ mod tests {
         v[3].state = State::Crashed; // 「闲」: the last turn ended in an error, gone from tmux too
         v[4].state = State::Idle; // 「错」: leave just one with an error, to see whether the top bar counts it
         let mut app = App::new(String::new(), v);
+        to_scope(&mut app, Scope::Open);
         assert!(!titles(&app).contains(&"闲".to_string())); // not among the open ones
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "闲");
         assert!(row_of(&reader_rows(&mut app, 46, 16), "闲").contains("✕ 闲"));
-        shows(&reader_rows(&mut app, 120, 16), &["出错 · 已停止", caps("⏎ 启动 • Z 记录 • d 删除").as_str()]);
+        shows(&reader_rows(&mut app, 120, 16), &["出错 · 已停止", caps("⏎ 启动 • R 后台启动 • Z 记录 • d 删除").as_str()]);
         assert!(!top_bar(&app, 80).to_string().contains("出错")); // one that isn't running doesn't count as an error
         press(&mut app, KeyCode::Char('D'));
         assert!(app.confirm.is_none());
         press(&mut app, KeyCode::Enter);
         assert_eq!((app.start.take(), app.attach.take()), (Some(target("闲")), None));
+    }
+
+    #[test]
+    fn dormant_resume_own_stopped_reaped_and_crashed_r_starts_in_background_and_stays_on_list() {
+        for (state, idle_stopped) in [(State::Stopped, 0), (State::Stopped, 500), (State::Dead, 0), (State::Crashed, 0)] {
+            let mut s = mk("睡", "work", state, 600);
+            s.deck_id = "id-dormant".into();
+            s.idle_stopped = idle_stopped;
+            let mut app = App::new(String::new(), vec![s.clone()]);
+            press(&mut app, KeyCode::Char('R'));
+            assert!(app.confirm.is_none(), "{state:?}/{idle_stopped}");
+            assert!(app.recall.stay, "{state:?}/{idle_stopped}");
+            let job = app.take_job().unwrap();
+            assert_eq!(job, Job::StartMain { id: "id-dormant".into(), title: "睡".into() });
+            let mut live = s.clone();
+            live.state = State::Idle;
+            live.idle_stopped = 0;
+            app.job_done(&job, Outcome::Done("已启动「睡」".into()), vec![live]);
+            assert!(app.attach.is_none() && app.start.is_none(), "background start must stay on list");
+            assert!(!app.recall.stay, "job_done must clear recall.stay");
+        }
+    }
+
+    #[test]
+    fn dormant_resume_non_own_dead_pane_and_unregistered_keep_respawn_and_reject_r() {
+        let mut parent = mk("主", "work", State::Idle, 10);
+        parent.deck_id = "id-main".into();
+        let dead_sub = Session {
+            sub: Some(Sub { parent: parent.name.clone(), parent_title: parent.title.clone(), win: 2, pane: 0, split: false }),
+            pane: "%22".into(),
+            ..mk("zsh", "work", State::Dead, 60)
+        };
+        let mut plain_dead = mk("普", "-", State::Dead, 60);
+        plain_dead.deck_id.clear();
+        plain_dead.pane = "%33".into();
+
+        // Sub-pane: row_keys has neither R nor Z, R rejected, ⏎ respawns
+        let sub_keys = list::row_keys(&dead_sub, false);
+        assert!(!sub_keys.iter().any(|(k, _)| matches!(*k, "R" | "Z")), "{sub_keys:?}");
+        let mut app = App::new(String::new(), vec![parent.clone(), dead_sub.clone(), plain_dead.clone()]);
+        select(&mut app, "zsh");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(app.job.is_none() && !app.recall.stay);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.respawn.take().is_some() && app.start.is_none());
+
+        // Plain unregistered dead tmux session: row_keys has neither R nor Z, R rejected, ⏎ respawns
+        let plain_keys = list::row_keys(&plain_dead, false);
+        assert!(!plain_keys.iter().any(|(k, _)| matches!(*k, "R" | "Z")), "{plain_keys:?}");
+        select(&mut app, "普");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(app.job.is_none() && !app.recall.stay);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.respawn.take().is_some() && app.start.is_none());
+    }
+
+    #[test]
+    fn dormant_resume_live_r_and_batch_restart_unchanged() {
+        let mut v = sessions();
+        v.iter_mut().find(|s| s.title == "错").unwrap().state = State::Stopped;
+        let mut app = App::new(String::new(), v.clone());
+        // Live Idle -> Job::Restart
+        select(&mut app, "闲");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(!app.recall.stay);
+        let j1 = app.take_job().unwrap();
+        assert_eq!(j1, Job::Restart { t: target("闲"), force: false });
+        app.job_done(&j1, Outcome::Done(String::new()), v.clone());
+        // Live Running -> Confirm::Restart
+        select(&mut app, "跑");
+        press(&mut app, KeyCode::Char('R'));
+        assert!(!app.recall.stay && app.job.is_none());
+        assert!(matches!(app.confirm, Some(Confirm::Restart { .. })));
+        press(&mut app, KeyCode::Esc);
+        // Multi-select Idle + Stopped -> Batch::Restart (Job::Many of Job::Restart, never StartMain)
+        select(&mut app, "闲");
+        keys(&mut app, "vj⎋");
+        assert_eq!(app.picked.len(), 2);
+        press(&mut app, KeyCode::Char('R'));
+        assert!(!app.recall.stay);
+        let batch = app.take_job().unwrap();
+        match batch {
+            Job::Many(jobs) => {
+                assert_eq!(jobs.len(), 2);
+                assert!(jobs.iter().all(|j| matches!(j, Job::Restart { .. })), "{jobs:?}");
+            }
+            other => panic!("expected Job::Many(Restart), got {other:?}"),
+        }
     }
 
     #[test]
@@ -2749,7 +2851,7 @@ mod tests {
             app.notes.set(&format!("id-{t}"), &format!("给{t}的")).unwrap();
         }
         app.set_sessions(sessions());
-        to_scope(&mut app, Scope::Week); // 7 days (「未读」 has been quiet for five days)
+        to_scope(&mut app, Scope::All); // 7 days (「未读」 has been quiet for five days)
         select(&mut app, "闲");
         press(&mut app, KeyCode::Enter); // ⏎: the note stays a note
         assert_eq!((app.attach.take().as_deref(), app.fill.take()), (Some("闲"), None));
@@ -3021,7 +3123,7 @@ mod tests {
     #[test]
     fn s_where_nothing_could_be_sent_opens_nothing_and_says_why() {
         let mut app = three();
-        to_scope(&mut app, Scope::Week);
+        to_scope(&mut app, Scope::All);
         select(&mut app, "错"); // Stopped
         press(&mut app, KeyCode::Char('s'));
         assert!(app.prompt.is_none());

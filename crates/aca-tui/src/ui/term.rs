@@ -189,11 +189,7 @@ impl App {
             self.rebuild();
         }
         if !self.view.contains(&idx) {
-            if in_scope(Scope::Week, &self.all[idx]) {
-                self.scope = Scope::Week;
-            } else {
-                self.status = Some(Pick::Every);
-            }
+            self.status = Some(Pick::Every);
             self.rebuild();
         }
         let Some(pos) = self.view.iter().position(|&i| i == idx) else { return NavigateResult::Missing };
@@ -298,7 +294,7 @@ mod tests {
         let mut v = sessions();
         v[3].state = State::Stopped; // 「闲」
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week); // stopped: listed from the last 7 days on
+        to_scope(&mut app, Scope::All); // stopped: visible in default scope
         select(&mut app, "闲");
         press(&mut app, KeyCode::Char('T'));
         assert!(app.split.is_none() && app.msg.as_ref().unwrap().0.contains("未运行"), "{:?}", app.msg);
@@ -344,7 +340,7 @@ mod tests {
         let mut v = sessions();
         v[3].state = State::Stopped; // 「闲」
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week); // stopped: listed from the last 7 days on
+        to_scope(&mut app, Scope::All); // stopped: visible in default scope
         select(&mut app, "闲");
         press(&mut app, KeyCode::Char('y'));
         let Some(External::Yazi(sp)) = app.external.take() else { panic!("{:?}", app.msg) };
@@ -412,7 +408,7 @@ mod tests {
         let mut v = sessions();
         v[2].state = State::Stopped; // 「跑」
         let mut app = App::new(String::new(), v);
-        to_scope(&mut app, Scope::Week); // stopped: listed from the last 7 days on
+        to_scope(&mut app, Scope::All); // stopped: visible in default scope
         select(&mut app, "闲");
         app.follow_from("$闲", "");
         select(&mut app, "跑");

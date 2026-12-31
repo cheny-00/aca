@@ -82,6 +82,7 @@ fn log(s: &Session) -> PathBuf {
 fn point_at(s: &Session, path: &Path) {
     runtime::try_update(&s.id, |r| {
         r.ts = 7;
+        r.last_active = 7;
         r.prompt = "runtime question".into();
         r.last = "runtime answer".into();
         r.transcript = path.display().to_string();
@@ -264,6 +265,7 @@ fn fingerprint_reuses_and_invalidates_cards_and_rebuilds_from_sources() {
     st.set_history(&s.id, 55).unwrap();
     runtime::try_update(&s.id, |r| {
         r.ts = 8;
+        r.last_active = 8;
         r.conv = "other".into();
     })
     .unwrap();
@@ -722,4 +724,145 @@ fn parallel_limits_match_exhaustive_search_including_ties_and_misses() {
             assert_eq!(hits, expected[..limit.min(expected.len())], "{text} {limit}");
         }
     }
+}
+
+#[test]
+fn dormant_card_fp_invalidates_legacy_card_missing_runtime_activity_even_when_created_zero() {
+    if isolated() {
+        return;
+    }
+    let st = Store::memory();
+    let cfg = Config::default();
+    let dir = paths::home().join("legacy-zero");
+    fs::create_dir_all(&dir).unwrap();
+    let s = Session {
+        id: "zero0".into(),
+        title: "zero0".into(),
+        tool: "shell".into(),
+        group: "team".into(),
+        dir: dir.display().to_string(),
+        conv: "conv-zero0".into(),
+        created: 0,
+        history: 3,
+        ..Default::default()
+    };
+    st.insert(&s).unwrap();
+    runtime::try_update(&s.id, |r| {
+        r.status = "ended".into();
+        r.ts = 8;
+        r.last_active = 0;
+    })
+    .unwrap();
+    // Legacy on-disk card has no `runtime_activity` field (deserializes as None != Some(0)).
+    let legacy = json!({
+        "version": 1,
+        "id": s.id,
+        "title": s.title,
+        "group": s.group,
+        "tool": s.tool,
+        "account": s.account,
+        "dir": s.dir,
+        "branch": "",
+        "conv": s.conv,
+        "resumable": false,
+        "created_at": 0,
+        "active_at": 8,
+        "history_at": 3,
+        "turn_count": 0,
+        "first_prompt": "",
+        "last_reply": "",
+        "files": [],
+        "fingerprint": {
+            "conv": s.conv,
+            "account": s.account,
+            "dir": s.dir,
+            "title": s.title,
+            "group": s.group,
+            "history_at": 3,
+            "transcript_mtime": 0,
+            "transcript_len": 0,
+            "runtime_ts": 8
+        },
+        "updated_at": 17
+    });
+    write(&cache(&s.id), &legacy.to_string());
+    let (peeked, hit) = card::peek(&cfg, &s);
+    assert!(!hit, "legacy card missing runtime_activity must miss peek even when created == 0");
+    assert_eq!(peeked.active_at, 0);
+    let rebuilt = refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+    assert_ne!(rebuilt.updated_at, 17);
+    assert_eq!(rebuilt.active_at, 0);
+    assert_eq!(rebuilt.fingerprint.runtime_activity, Some(0));
+    let (peeked2, hit2) = card::peek(&cfg, &s);
+    assert!(hit2);
+    assert_eq!(peeked2.active_at, 0);
+}
+
+#[test]
+fn dormant_card_fp_invalidates_both_paths_when_last_active_changes_with_same_ts() {
+    if isolated() {
+        return;
+    }
+    let st = Store::memory();
+    let cfg = Config::default();
+    let s = register(&st, "same-ts", "shell", "team");
+    runtime::try_update(&s.id, |r| {
+        r.status = "ended".into();
+        r.ts = 500;
+        r.last_active = 100;
+    })
+    .unwrap();
+    let first = refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+    assert_eq!(first.active_at, 100);
+    assert_eq!(first.fingerprint.last_active, 100);
+    assert_eq!(first.fingerprint.runtime_activity, Some(100));
+    let mut marked = first.clone();
+    marked.updated_at = 23;
+    write(&cache(&s.id), &serde_json::to_string(&marked).unwrap());
+    assert!(card::peek(&cfg, &s).1);
+
+    // Bump last_active while keeping r.ts identical.
+    runtime::try_update(&s.id, |r| {
+        r.last_active = 250;
+    })
+    .unwrap();
+    let (peeked, hit) = card::peek(&cfg, &s);
+    assert!(!hit);
+    assert_eq!(peeked.active_at, 250);
+    let rebuilt = refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+    assert_ne!(rebuilt.updated_at, 23);
+    assert_eq!(rebuilt.active_at, 250);
+    assert_eq!(rebuilt.fingerprint.last_active, 250);
+    assert_eq!(rebuilt.fingerprint.runtime_activity, Some(250));
+}
+
+#[test]
+fn dormant_card_fp_ignores_transcript_mtime_and_waiting_reminder_ts() {
+    if isolated() {
+        return;
+    }
+    let st = Store::memory();
+    let cfg = Config::default();
+    let s = register(&st, "mtime-no", "claude", "team");
+    let path = log(&s);
+    let body = json!({"type":"user","sessionId":s.conv,"cwd":s.dir,"message":{"content":"hello"}}).to_string();
+    write(&path, &body);
+    let later = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    runtime::try_update(&s.id, |r| {
+        r.status = "waiting".into();
+        r.event = "Notification".into();
+        r.ts = 9_000;
+        r.done = 300;
+        r.last_active = 400;
+        r.stopped_at = 8_000;
+        r.idle_stopped = 8_000;
+        r.transcript = path.display().to_string();
+    })
+    .unwrap();
+    let (peeked, _) = card::peek(&cfg, &s);
+    assert_eq!(peeked.active_at, 400);
+    let loaded = refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+    assert_eq!(loaded.active_at, 400);
+    assert_eq!(loaded.fingerprint.runtime_activity, Some(400));
 }

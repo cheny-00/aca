@@ -200,7 +200,7 @@ Creating, taking over
             afterwards: aca help adopt). Once adopted it can be renamed, moved, restarted, forked
 
 On sessions
-  D         Confirm with y to stop. The session leaves the default list and Recent. Press b to find it in History
+  D         Confirm with y to stop. The session stays in the default main list (marked ■) and leaves Recent; press R to start in background, b for History,
             and Enter to restart it. The registration, last screen and other windows remain. Claude routers start fresh.
             Codex resumes if it has a conversation ID. History also includes sessions missing from tmux after a reboot.
             ✕ marks a session whose last turn ended in an error.
@@ -208,10 +208,10 @@ On sessions
             ([idle] stop_after = "3d"). The check skips sessions mid-turn, attached, with background tasks, with unsent text in the
             input box or with something scheduled not yet due (CronCreate, /loop, aca msg --in) (see aca help stop).
             After 5 days stopped, sessions move to History by default ([idle] history_after = "5d").
-            Pinned sessions and those with drafts stay in the main list.
+            Pinned sessions are also exempt from idle auto-stop (Claude routers follow [router] idle independently of stop_after = "never"); pinned sessions, sessions with drafts, and ones with open child sessions skip auto-history.
             D on a window / pane opened inside a session, or on an ordinary tmux session: stops only that pane (the
             program stops, the pane stays, shows ■), ⏎ starts its original command again in place
-  R         restart in place (a Claude router starts fresh; other sessions resume by default): asks first if it's running / needs you
+  R         restart in place; on a stopped / auto-stopped (■ / ☾) registered main session, start in background and stay on the list (a Claude router starts fresh; others resume): asks first if running / needs you
   r         rename (in a popup with the title prefilled; the tmux session name follows, and it stops following the
             agent's own title).
             On a group (its heading / its rail row) r edits the group: rename first (“parent/name” = move under another
@@ -257,7 +257,7 @@ On sessions
             .mcp.json for the next launch. New files go in the local .git/info/exclude. Detaching all removes an empty
             file and preserves tracked files. The account's .claude.json and Codex's CODEX_HOME/config.toml are
             read-only. The project list omits MCPs already served by the gateway.
-  p         pin / unpin. Pinned ones sit in their own block at the top (earliest pinned first), listed even after a
+  p         pin / unpin. Pinned ones sit in their own block at the top (earliest pinned first), exempt from idle auto-stop and auto-history, and stay listed even when stopped or after a
             day without activity
   u         seen / unread: on ◐ marks it seen, on ○ marks it unread (◐ until you open it); opening it counts as
             seen too (passing through the one you just left on the way into another, so ^` gets you back, does not),
@@ -342,9 +342,9 @@ A group's router (the session that hands the group's work to the right sessions 
 Seeing only part
   W        into the highlighted session's group (the highlight stays on that session), W again there goes back to
             all groups. For another group: h, onto the rail
-  w         Recent lists open sessions by your last visit or reply across groups in this workspace. Like the main
-            list, it leaves stopped sessions in History (b). Background output leaves the order unchanged.
-  ^W        Temporarily include stopped sessions active in the last 5 days. Press again to return to open sessions.
+  w         Recent lists open sessions by your last visit or reply across groups in this workspace. Unlike the default
+            main list (which keeps stopped sessions visible), Recent shows open ones only (stopped ones stay in main list and History b). Background output leaves the order unchanged.
+  ^W        Toggle between all sessions (default, including stopped / auto-stopped) and open sessions only; the choice is saved.
   h / l     Fold or expand a parent or group. - folds dispatched sessions, + expands all. With folds, i reveals items
             needing attention. Esc restores the previous folds.
   0         show every session, however long ago it stopped. The top bar shows the total, for example

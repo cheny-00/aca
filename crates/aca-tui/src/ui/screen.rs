@@ -41,7 +41,7 @@ fn scope_cells(app: &App) -> Vec<Span<'static>> {
             }
             return v;
         }
-        None if app.scope != Scope::Open => crate::kit::tab(app.scope.name(), app.scope_count(app.scope), true),
+        None if app.scope != Scope::All => crate::kit::tab(app.scope.name(), app.scope_count(app.scope), true),
         None => vec![],
     };
     if let Some(bf) = app.backend_filter {
@@ -125,10 +125,11 @@ pub(super) fn mid_bar(app: &App, w: usize) -> Line<'static> {
 pub(super) fn top_bar(app: &App, w: usize) -> Line<'static> {
     let chip = vec![Span::styled(chip_text(app), theme::chip()), Span::raw("  ")];
     let extra = typed_number(app, 2);
-    // State picked in F: those cells get the selection background (search ignores status, so no background then). Idle, ■, ☾
-    // aren't counted normally; listed when picked, even at 0. All picked is no one state: no cell gets it
+    // State picked in F: those cells get the selection background (search ignores status, so no background then). Idle isn't
+    // counted normally; listed when picked, even at 0. All picked is no one state: no cell gets it
     let pick = app.status.filter(|&p| app.filter.is_empty() && p != Pick::Every);
-    // Count what the list lists (the group, scope, state picked, search). The ■ cell counts everything F's ■ picks (exited, errored and not running, ☾ too), the ☾ cell only auto-stopped ones
+    // Count what the list lists (the group, scope, state picked, search). Normally ■ and ☾ are shown when non-zero and are
+    // mutually exclusive; when F picks ■ (Pick::Off), ■ keeps its combined F 5 count (including ☾) and ☾ is not added alongside it
     let count = |hit: &dyn Fn(&Session) -> bool| app.view.iter().filter(|&&i| counted(&app.all[i]) && hit(&app.all[i])).count();
     let counts = |long: bool| -> Vec<Span<'static>> {
         let mut v = vec![];
@@ -142,11 +143,13 @@ pub(super) fn top_bar(app: &App, w: usize) -> Line<'static> {
             (None, t!("自动停止", "auto-stopped")),
         ] {
             let (n, on, (ic, sty)) = match st {
+                Some(State::Stopped) if pick.is_none() => (count(&|s| !s.state.is_open() && !reaped(s)), false, icon(State::Stopped)),
                 Some(State::Stopped) => (count(&|s| Pick::Off.covers(s.state)), pick == Some(Pick::Off), icon(State::Stopped)),
                 Some(st) => (count(&|s| s.state == st), pick.is_some_and(|p| p.covers(st)), icon(st)),
                 None => (count(&reaped), pick == Some(Pick::Reaped), (aca_core::status::IDLE_STOPPED, Style::new().fg(theme::pal().muted))),
             };
-            if !on && (n == 0 || !matches!(st, Some(State::Ask | State::Running | State::Unread | State::Error))) {
+            let show_off = pick.is_none() && matches!(st, Some(State::Stopped) | None);
+            if !on && (n == 0 || (!show_off && !matches!(st, Some(State::Ask | State::Running | State::Unread | State::Error)))) {
                 continue;
             }
             if !v.is_empty() {
@@ -556,9 +559,9 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         } else if app.hidden == 0 {
             t!(" 没有会话", " no sessions").into()
         } else if app.scope == Scope::Open {
-            t!(" 暂无未停止的会话 · b 历史", " nothing open · b History").into()
+            t!(" 暂无未停止的会话 · ^W 显示已停 · b 历史", " nothing open · ^W show stopped · b History").into()
         } else {
-            t!(" 近 5 天暂无会话 · b 历史", " nothing in 5 days · b History").into()
+            t!(" 暂无会话 · b 历史", " no sessions · b History").into()
         };
         f.render_widget(Paragraph::new(msg).style(dim()), list_area);
         app.on_screen = Some((app.view_mark(), vec![]));
@@ -1212,6 +1215,9 @@ fn list_bar(app: &App, w: usize) -> Line<'static> {
         }
         None => {
             let mut keys = app.current().map(|s| row_keys(s, s.noted)).unwrap_or_default();
+            if !app.filter.is_empty() && app.current().is_some_and(crate::ui::list::starts) {
+                keys.retain(|(k, _)| *k != "R");
+            }
             // Following: it's already beside
             if let Some(k) = keys.first_mut().filter(|_| app.following.is_some() && !on_agent) {
                 k.1 = t!("留下", "stay");
@@ -1662,5 +1668,51 @@ mod model_tests {
         s.state = State::Dead;
         assert_eq!(label(&s, &model, 60).spans.last().unwrap().style, dim());
         assert_eq!(label(&s, &model, 43).to_string(), "Codex·account");
+    }
+
+    #[test]
+    fn dormant_counts_top_bar_shows_mutually_exclusive_off_normally_and_keeps_f5_f6_semantics() {
+        let live = crate::ui::tests::mk("跑", "work", State::Running, 10);
+        let mut dormant = crate::ui::tests::mk("睡", "work", State::Stopped, 600);
+        dormant.idle_stopped = 500;
+        let s1 = crate::ui::tests::mk("停一", "work", State::Stopped, 900);
+        let s2 = crate::ui::tests::mk("停二", "work", State::Dead, 1200);
+        let mut app = App::new(String::new(), vec![live, dormant, s1, s2]);
+        // Normal Scope::All: ■ and ☾ are mutually exclusive (2 stopped + 1 auto-stopped, never double-counted)
+        let normal = top_bar(&app, 140).to_string();
+        assert!(normal.contains("● 1 运行中") && normal.contains("■ 2 已停止") && normal.contains("☾ 1 自动停止"), "{normal:?}");
+        // Scope::Open hides both stopped cells
+        crate::ui::tests::ctrl(&mut app, 'w');
+        let open_only = top_bar(&app, 140).to_string();
+        assert!(open_only.contains("● 1 运行中") && !open_only.contains("已停止") && !open_only.contains("自动停止"), "{open_only:?}");
+        // F 5 (Pick::Off) keeps combined count 3 including ☾ and does not show a separate ☾ cell
+        crate::ui::tests::ctrl(&mut app, 'w');
+        crate::ui::tests::only(&mut app, '5');
+        let f5 = top_bar(&app, 140).to_string();
+        assert!(f5.contains("■ 3 已停止") && !f5.contains("☾"), "{f5:?}");
+        // F 6 (Pick::Reaped) keeps ☾ 1 and does not show ■
+        crate::ui::tests::only(&mut app, '6');
+        let f6 = top_bar(&app, 140).to_string();
+        assert!(f6.contains("☾ 1 自动停止") && !f6.contains("■"), "{f6:?}");
+    }
+
+    #[test]
+    fn dormant_resume_search_completed_list_bar_hides_r_for_stopped_row() {
+        let mut s = crate::ui::tests::mk("停", "work", State::Stopped, 600);
+        s.deck_id = "id-stop".into();
+        let mut app = App::new(String::new(), vec![s]);
+        // Without filter: list_bar shows R 后台启动
+        let normal = list_bar(&app, 120).to_string();
+        assert!(normal.contains("后台启动"), "{normal:?}");
+        // After completing /search: list_bar omits R on stopped row
+        crate::ui::tests::keys(&mut app, "/停⏎");
+        assert!(!app.filter.is_empty() && !app.filtering);
+        let filtered = list_bar(&app, 120).to_string();
+        assert!(!filtered.contains("后台启动"), "{filtered:?}");
+        // Clearing filter restores R 后台启动
+        crate::ui::tests::press(&mut app, KeyCode::Esc);
+        assert!(app.filter.is_empty());
+        let restored = list_bar(&app, 120).to_string();
+        assert!(restored.contains("后台启动"), "{restored:?}");
     }
 }

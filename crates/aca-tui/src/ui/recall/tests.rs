@@ -130,7 +130,8 @@ fn stopping_and_restarting_moves_one_registration_between_recent_and_history() {
         rows[i].state = state;
         app.set_sessions(rows.clone());
         assert!(app.history.current().is_none());
-        assert!(app.view.iter().all(|&k| app.all[k].deck_id != "id-跑"));
+        assert!(app.view.iter().any(|&k| app.all[k].deck_id == "id-跑"));
+        assert!(!in_scope(Scope::Open, &app.all[i]));
         assert_eq!(count(&app), 1);
     }
     keys(&mut app, "b");
@@ -326,11 +327,13 @@ fn locating_a_stopped_session_opens_only_its_groups_open_rows() {
     let mut rows = sessions();
     rows.push(mk("old", "work", State::Stopped, 10));
     let mut app = App::new(String::new(), rows);
+    crate::ui::tests::to_scope(&mut app, Scope::Open);
     keys(&mut app, "bW");
     assert_eq!(app.group.as_deref(), Some("work"));
-    assert!(app.status.is_none() && app.scope == Scope::Open);
-    assert!(!app.view.is_empty() && app.view.iter().all(|&i| open(&app.all[i])));
+    assert!(app.status.is_none() && app.scope == Scope::All);
+    assert_eq!(app.current().unwrap().title, "old");
     keys(&mut app, "⎋");
+    assert_eq!(app.scope, Scope::Open);
     assert_eq!(app.history.current().unwrap().card.id, "id-old");
 }
 
@@ -415,4 +418,26 @@ fn narrowing_uses_all_matches_even_after_the_main_list_hid_one() {
     h.filter("fix alp");
     assert_eq!(h.hits.len(), 1);
     assert_eq!(h.hits[0].card.id, "alpha");
+}
+
+#[test]
+fn dormant_default_view_locate_jumps_to_stopped_row_and_all_stopped_group() {
+    let mut dormant = mk("dorm", "quiet", State::Stopped, 5 * 86_400);
+    dormant.idle_stopped = 1;
+    let mut rows = sessions();
+    rows.push(dormant);
+    let mut app = App::new(String::new(), rows);
+    crate::ui::tests::to_scope(&mut app, Scope::Open);
+    // Group `quiet` has only a stopped/dormant row; W from History locates it in Scope::All.
+    keys(&mut app, "b");
+    let req = app.history.pending.take().unwrap();
+    app.history_done(req, Ok(history::Data::Cards(vec![entry("id-dorm", "quiet", epoch())])));
+    keys(&mut app, "W");
+    assert_eq!(app.group.as_deref(), Some("quiet"));
+    assert_eq!(app.scope, Scope::All);
+    assert_eq!(app.current().unwrap().title, "dorm");
+    // Esc returns to History and restores the prior Scope::Open.
+    keys(&mut app, "⎋");
+    assert_eq!(app.scope, Scope::Open);
+    assert_eq!(app.history.current().unwrap().card.id, "id-dorm");
 }

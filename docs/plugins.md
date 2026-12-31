@@ -633,7 +633,7 @@ load, and linking says to upgrade aca first). Within one version aca only adds t
   from; a fork has no `parent`) `tmux` (the tmux session name) `pane` (the agent's pane) `attached` (how many terminals
   are attached) `conv` (the conversation id) `ask` (the question while it waits for you) `ran` (seconds this turn has
   run) `active` (the last time something happened) `bg` (background tasks) `locked` `created` `order` `tokens` (text set
-  with `meta set`) `idle_stopped` (when aca stopped it for idling, drawn ☾ in the list; 0 otherwise) `context` (how full
+  with `meta set`) `idle_stopped` (when aca stopped it for idling, drawn ☾ in the list; 0 otherwise) `stopped_at` (when the session stopped, for exited/stopped rows; 0 otherwise) `context` (how full
   its context is, Claude and Codex only, null otherwise: `tokens` its last request sent, `window` (null when not known),
   `percent` of the window, `compacted` (compacted since, no request after: no number yet), `over` (at or over `[router]
   compact_at`: compact it before handing it new work)). `aca show --json`

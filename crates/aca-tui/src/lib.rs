@@ -651,8 +651,8 @@ mod tests {
             ui::App::new(kw.to_string(), sessions()).with_pins(pins).with_marks(reads, spaces).restore(state::View { space, ..Default::default() })
         };
 
-        // Workspace 1 (default Scope::Open): pinned `a`, open `b` and `c` (marked unread), excludes space 2 (`d`),
-        // hides unpinned stopped `e`, skips empty-group placeholder `empty`, and skips group headers for jump hints.
+        // Workspace 1 (default Scope::All): pinned `a`, open `b`, stopped `e`, and open `c` (marked unread),
+        // excludes space 2 (`d`), skips empty-group placeholder `empty`, and skips group headers for jump hints.
         let home = make_app("", spaces::HOME).list_snapshot();
         assert_eq!(home.selected.as_deref(), Some("a"));
         assert_eq!(
@@ -677,6 +677,15 @@ mod tests {
                     backend: "stopped",
                 },
                 nav::ListRow {
+                    id: "e".into(),
+                    title: "StoppedOne".into(),
+                    key: "j".into(),
+                    pin: false,
+                    state: "stopped",
+                    host: "local".into(),
+                    backend: "stopped",
+                },
+                nav::ListRow {
                     id: "c".into(),
                     title: "BetaDesk".into(),
                     key: "s".into(),
@@ -687,6 +696,12 @@ mod tests {
                 },
             ]
         );
+
+        // Open-only scope (`Scope::Open`) hides unpinned stopped `e`.
+        let open_only = make_app("", spaces::HOME)
+            .restore(state::View { scope: view::Scope::Open, space: spaces::HOME, ..Default::default() })
+            .list_snapshot();
+        assert_eq!(open_only.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
 
         // Filtered in workspace 1: single match uses jump_hints(1) == ["s"].
         let filtered = make_app("alpha", spaces::HOME).list_snapshot();

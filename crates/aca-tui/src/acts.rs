@@ -80,7 +80,7 @@ pub const ACTS: &[Act] = &[
     act(1, "y", "yazi", "yazi", S),
     act(2, "/", "搜索", "search", &[]),
     act(2, "w", "最近访问", "recent visits", &[]),
-    act(2, "^W", "切换近 5 天", "toggle last 5 days", &[]),
+    act(2, "^W", "仅未停止 / 全部", "open only / all", &[]),
     act(2, "-", "折叠派出会话", "fold child sessions", &[]),
     act(2, "+", "展开全部", "expand all", &[]),
     act(2, "O", "最近活动 / 手动排序", "recent / manual order", &[]),
