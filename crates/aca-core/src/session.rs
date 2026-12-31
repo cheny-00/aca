@@ -2211,7 +2211,12 @@ pub fn reparent(store: &Store, cfg: &Config, keys: &[String], parent: &str) -> R
         "" | "-" => String::new(),
         p => store.get(p)?.id,
     };
-    let res = store.set_parent(&ids, &parent_id, |up, target| {
+    reparent_ids(store, cfg, &ids, &parent_id)
+}
+
+/// The TUI already has canonical ids. Never reinterpret a deleted id as a prefix or title.
+pub fn reparent_ids(store: &Store, cfg: &Config, ids: &[String], parent_id: &str) -> Res<Vec<crate::store::Reparented>> {
+    let res = store.set_parent(ids, parent_id, |up, target| {
         if let Some((name, _)) = crate::sandbox::cage_of_session(cfg, up) {
             return Err(tr!(
                 "上层会话 {} 在封闭沙箱 {name} 中,通知不会送达,不能作为上层",

@@ -1023,6 +1023,41 @@ mod tests {
     }
 
     #[test]
+    fn parent_batch_failure_keeps_every_parent_and_notify_unchanged() {
+        let mut tmp = TempSessions::new();
+        let (a, _, ta) = tmp.add("A", "g", "");
+        let (b, _, tb) = tmp.add("B", "g", "");
+        let (p, _, _) = tmp.add("P", "g", &b);
+        let jobs = [ta, tb].map(|t| Job::Parent {
+            t,
+            to: p.clone(),
+            notify: Some("done".into()),
+            from_parent: String::new(),
+            from_notify: String::new(),
+        });
+        let out = tmp.run(&Job::Many(jobs.into()));
+        assert_eq!(tmp.parent_of(&a), "");
+        assert_eq!(tmp.parent_of(&b), "");
+        assert_eq!(aca_core::runtime::load(&a).notify, "");
+        assert!(matches!(&out, Outcome::Many(v) if v.len() == 2 && v.iter().all(|o| matches!(o, Outcome::Failed(_)))), "{out:?}");
+    }
+
+    #[test]
+    fn parent_stale_ids_never_resolve_to_another_session_by_title() {
+        let mut tmp = TempSessions::new();
+        let (a, _, ta) = tmp.add("A", "g", "");
+        let (p, _, tp) = tmp.add("P", "g", "");
+        tmp.with_store(|store| store.remove(&p).unwrap());
+        let (other, _, _) = tmp.add(&p, "g", "");
+        for (t, to) in [(ta, p), (tp, a.clone())] {
+            let job = Job::Parent { t, to, notify: None, from_parent: String::new(), from_notify: String::new() };
+            assert!(matches!(tmp.run(&job), Outcome::Failed(_)));
+        }
+        assert_eq!(tmp.parent_of(&a), "");
+        assert_eq!(tmp.parent_of(&other), "");
+    }
+
+    #[test]
     fn parent_undo_multiselect_one_step_and_partial_failure_count() {
         let mut tmp = TempSessions::new();
         let g = format!("u-{}", aca_core::paths::short_id());

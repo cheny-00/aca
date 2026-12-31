@@ -1131,6 +1131,7 @@ impl Store {
                 };
                 targets.push(s);
             }
+            let mut live = 0i64;
             if !parent.is_empty() {
                 let Some(new_parent) = self.raw_get_exact(parent)? else {
                     return Err(tr!("没有会话 {parent}", "no session {parent}"));
@@ -1162,7 +1163,6 @@ impl Store {
                 let target_ids: HashSet<&str> = targets.iter().map(|s| s.id.as_str()).collect();
                 let mut seen_up = HashSet::new();
                 let mut cur = new_parent.clone();
-                let mut live = 0usize;
                 loop {
                     if target_ids.contains(cur.id.as_str()) {
                         return Err(tr!(
@@ -1217,6 +1217,24 @@ impl Store {
                     self.conn.execute("update sessions set parent = ?2 where id = ?1", params![&target.id, parent]).map_err(e)?;
                 }
                 out.push(Reparented { id: target.id, changed, from: target.parent, from_exists });
+            }
+            // Check the final tree inside this transaction: selecting a parent and child makes them siblings.
+            if live > 0 {
+                let too_deep: bool = self
+                    .conn
+                    .query_row(
+                        "with recursive moved(id, depth) as (
+                         select value, ?2 from json_each(?1)
+                         union all
+                         select s.id, m.depth + 1 from sessions s join moved m on s.parent = m.id where m.depth < 32
+                     ) select exists(select 1 from moved where depth >= 32)",
+                        params![serde_json::to_string(&unique).unwrap(), live],
+                        |r| r.get(0),
+                    )
+                    .map_err(e)?;
+                if too_deep {
+                    return Err(t!("改挂后子会话将超过 31 个活祖先", "a descendant would have more than 31 live ancestors").into());
+                }
             }
             Ok(out)
         })
@@ -3708,6 +3726,29 @@ create table if not exists tasks(
         st.remove("n32").unwrap();
         assert!(st.set_parent(&["t2".into()], "n1", |_, _| Ok(())).is_ok());
         assert_eq!(st.get("t2").unwrap().parent, "n1");
+    }
+
+    #[test]
+    fn reparent_subtree_depth_is_checked_after_all_selected_edges_move() {
+        let st = Store::memory();
+        let mut parent = String::new();
+        for i in 0..31 {
+            let id = format!("n{i}");
+            st.insert(&Session { parent, ..s(&id, &id, "g") }).unwrap();
+            parent = id;
+        }
+        st.insert(&s("a", "a", "g")).unwrap();
+        st.insert(&Session { parent: "a".into(), ..s("b", "b", "g") }).unwrap();
+        st.insert(&Session { parent: "b".into(), ..s("c", "c", "g") }).unwrap();
+        // Moving only a would give c a 32nd ancestor. Moving a and b together flattens that edge.
+        assert!(st.set_parent(&["a".into()], "n29", |_, _| Ok(())).is_err());
+        assert_eq!(st.get("a").unwrap().parent, "");
+        st.set_parent(&["a".into(), "b".into()], "n29", |_, _| Ok(())).unwrap();
+        assert_eq!(st.get("b").unwrap().parent, "n29");
+        assert_eq!(st.get("c").unwrap().parent, "b");
+        assert!(st.set_parent(&["a".into(), "b".into()], "n30", |_, _| Ok(())).is_err());
+        assert_eq!(st.get("a").unwrap().parent, "n29");
+        assert_eq!(st.get("b").unwrap().parent, "n29");
     }
 
     #[test]

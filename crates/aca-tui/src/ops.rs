@@ -427,7 +427,7 @@ pub fn run(job: &Job) -> Outcome {
                 Err(e) => Outcome::Failed(tr!("移动分组失败:{e}", "moving group failed: {e}")),
             }
         }
-        Job::Parent { t, to, notify, from_parent, .. } => run_parent(&store, &cfg, t, to, notify.as_deref(), from_parent),
+        Job::Parent { .. } => run_parent_job_in(&store, &cfg, job),
         Job::Stop { t } => match session::stop(&store, &t.id) {
             Ok(()) => Outcome::Done(tr!("已停止「{}」", "stopped “{}”", short(&t.title))),
             Err(e) => Outcome::Failed(tr!("停止失败:{e}", "stop failed: {e}")),
@@ -609,6 +609,9 @@ pub fn run(job: &Job) -> Outcome {
         Job::Plugins(a) => crate::plugins::job(a),
         Job::Task(a) => a.run(&store, &cfg),
         Job::Basket(a) => a.run(&store, &cfg),
+        Job::Many(jobs) if !jobs.is_empty() && jobs.iter().all(|j| matches!(j, Job::Parent { .. })) => {
+            run_parent_job_in(&store, &cfg, job)
+        }
         Job::Many(jobs) => many(jobs),
     }
 }
@@ -992,13 +995,37 @@ pub(crate) fn runs_sequentially(jobs: &[Job]) -> bool {
     })
 }
 
-#[cfg(test)]
 pub(crate) fn run_parent_job_in(store: &Store, cfg: &aca_core::config::Config, job: &Job) -> Outcome {
     match job {
         Job::Parent { t, to, notify, from_parent, .. } => run_parent(store, cfg, t, to, notify.as_deref(), from_parent),
         Job::Many(jobs) => {
+            #[cfg(test)]
             assert!(runs_sequentially(jobs), "Job::Many(Parent) must run sequentially");
-            Outcome::Many(jobs.iter().map(|j| run_parent_job_in(store, cfg, j)).collect())
+            let Some(Job::Parent { to, .. }) = jobs.first() else { return Outcome::Many(vec![]) };
+            // Undo can restore different parents in ancestor order. A single destination is one registry edit.
+            if !jobs.iter().all(|j| matches!(j, Job::Parent { to: dest, .. } if dest == to)) {
+                return Outcome::Many(jobs.iter().map(|j| run_parent_job_in(store, cfg, j)).collect());
+            }
+            let ids: Vec<_> = jobs
+                .iter()
+                .filter_map(|j| match j {
+                    Job::Parent { t, from_parent, .. } if from_parent != to => Some(t.id.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !ids.is_empty()
+                && let Err(e) = session::reparent_ids(store, cfg, &ids, to)
+            {
+                return Outcome::Many(jobs.iter().map(|_| parent_error(to, &e)).collect());
+            }
+            Outcome::Many(
+                jobs.iter()
+                    .map(|j| {
+                        let Job::Parent { t, notify, from_parent, .. } = j else { unreachable!() };
+                        finish_parent(store, t, to, notify.as_deref(), from_parent)
+                    })
+                    .collect(),
+            )
         }
         other => panic!("expected Job::Parent or Job::Many(Parent), got {other:?}"),
     }
@@ -1012,6 +1039,23 @@ pub(crate) fn run_parent(
     notify: Option<&str>,
     from_parent: &str,
 ) -> Outcome {
+    if to != from_parent
+        && let Err(e) = session::reparent_ids(store, cfg, std::slice::from_ref(&t.id), to)
+    {
+        return parent_error(to, &e);
+    }
+    finish_parent(store, t, to, notify, from_parent)
+}
+
+fn parent_error(to: &str, e: &str) -> Outcome {
+    Outcome::Failed(if to.is_empty() {
+        tr!("解绑上层失败:{e}", "detach failed: {e}")
+    } else {
+        tr!("改挂上层失败:{e}", "reparent failed: {e}")
+    })
+}
+
+fn finish_parent(store: &Store, t: &Target, to: &str, notify: Option<&str>, from_parent: &str) -> Outcome {
     if to == from_parent {
         let Some(n) = notify else {
             return Outcome::Done(String::new());
@@ -1025,13 +1069,6 @@ pub(crate) fn run_parent(
             )),
             Err(e) => Outcome::Failed(tr!("修改通知失败:{e}", "updating notify failed: {e}")),
         };
-    }
-    if let Err(e) = session::reparent(store, cfg, std::slice::from_ref(&t.id), to) {
-        return Outcome::Failed(if to.is_empty() {
-            tr!("解绑上层失败:{e}", "detach failed: {e}")
-        } else {
-            tr!("改挂上层失败:{e}", "reparent failed: {e}")
-        });
     }
     let base = if to.is_empty() {
         tr!("已解绑「{}」的上层", "detached “{}”", short(&t.title))
