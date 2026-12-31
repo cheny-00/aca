@@ -212,19 +212,18 @@ impl Backend for Tmux {
         run(&a).map(drop)
     }
 
-    /// tmux sets `TMUX` in everything running inside it, and `TMUX_PANE` in a pane's processes but not a popup's
+    /// tmux sets `TMUX` in everything running inside it, and `TMUX_PANE` in a pane's processes but not a popup's.
+    /// Only counts as inside when `$TMUX` belongs to this target tmux server (`ACA_TMUX_SOCKET`).
     fn here(&self) -> Here {
-        if std::env::var_os("TMUX").is_none() {
-            return Here::Outside;
-        }
-        match std::env::var_os("TMUX_PANE") {
-            Some(p) => Here::Pane(p.to_string_lossy().into_owned()),
-            None => Here::Popup,
-        }
+        let tmux_env = std::env::var("TMUX").ok();
+        let tmux_pane = std::env::var("TMUX_PANE").ok();
+        here_with(tmux_env.as_deref(), tmux_pane.as_deref(), on_this_server)
     }
 
     fn self_pane(&self) -> Option<String> {
-        std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())
+        let tmux_pane = std::env::var("TMUX_PANE").ok();
+        let tmux_env = std::env::var("TMUX").ok();
+        self_pane_with(tmux_env.as_deref(), tmux_pane.as_deref(), on_this_server)
     }
 
     /// `$3:`: a session target with an empty window part means its current window and pane
@@ -273,6 +272,66 @@ impl Backend for Tmux {
     fn hotkey_ok(&self, k: &str) -> Res<()> {
         hotkey_ok(k)
     }
+}
+
+type ServerCacheKey = (String, Option<String>, Option<String>);
+type SameServerCache = std::sync::Mutex<Option<(ServerCacheKey, bool)>>;
+
+fn on_this_server_cached(cache: &SameServerCache, key: ServerCacheKey, probe: impl FnOnce() -> Option<String>) -> bool {
+    if visit::tmux_env_pid(Some(&key.0)).is_none() {
+        return false;
+    }
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, same)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return *same;
+    }
+    // Probe outside the lock, and never cache when the target server isn't running yet so later probes see it once started.
+    let Some(server) = probe() else {
+        return false;
+    };
+    let same = visit::same_server(Some(&key.0), Some(&server));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, same));
+    }
+    same
+}
+
+fn on_this_server(tmux_env: &str) -> bool {
+    if visit::tmux_env_pid(Some(tmux_env)).is_none() {
+        return false;
+    }
+    static CACHE: SameServerCache = std::sync::Mutex::new(None);
+    let key = (
+        tmux_env.to_string(),
+        std::env::var("ACA_TMUX_SOCKET").ok().filter(|s| !s.is_empty()),
+        std::env::var("TMUX_TMPDIR").ok().filter(|s| !s.is_empty()),
+    );
+    on_this_server_cached(&CACHE, key, || try_server().ok())
+}
+
+fn here_with(tmux_env: Option<&str>, tmux_pane: Option<&str>, on_server: impl FnOnce(&str) -> bool) -> Here {
+    let Some(env) = tmux_env.filter(|v| !v.trim().is_empty()) else {
+        return Here::Outside;
+    };
+    if !on_server(env) {
+        return Here::Outside;
+    }
+    match tmux_pane.filter(|p| !p.is_empty()) {
+        Some(p) => Here::Pane(p.to_string()),
+        None => Here::Popup,
+    }
+}
+
+fn self_pane_with(tmux_env: Option<&str>, tmux_pane: Option<&str>, on_server: impl FnOnce(&str) -> bool) -> Option<String> {
+    let pane = tmux_pane.filter(|p| !p.is_empty())?;
+    if let Some(env) = tmux_env.filter(|v| !v.trim().is_empty())
+        && !on_server(env)
+    {
+        return None;
+    }
+    Some(pane.to_string())
 }
 
 /// The command that prints a pane's screen, on the server `socket` names (none or empty = the default one)
@@ -1103,5 +1162,73 @@ mod tests {
         assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t\t0\n").is_err());
         assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t%2\t2\n").is_err());
         assert!(parse_live_clients_strict("broken\n").is_err());
+    }
+
+    #[test]
+    fn here_and_self_pane_isolate_cross_server_tmux_env_and_keep_pane_only_compat() {
+        let same = |env: &str| visit::same_server(Some(env), Some("1234:1700"));
+        let inner = Some("/tmp/tmux-501/aca-pilot,1234,0");
+        let outer = Some("/tmp/tmux-501/default,9999,0");
+
+        assert_eq!(here_with(None, Some("%1"), same), Here::Outside);
+        assert_eq!(here_with(Some(" "), Some("%1"), same), Here::Outside);
+        assert_eq!(here_with(outer, Some("%1"), same), Here::Outside);
+        assert_eq!(here_with(inner, Some("%1"), same), Here::Pane("%1".into()));
+        assert_eq!(here_with(inner, Some(""), same), Here::Popup);
+        assert_eq!(here_with(inner, None, same), Here::Popup);
+
+        assert_eq!(self_pane_with(inner, Some("%1"), same), Some("%1".into()));
+        assert_eq!(self_pane_with(outer, Some("%1"), same), None);
+        assert_eq!(self_pane_with(Some("malformed"), Some("%1"), same), None);
+        assert_eq!(self_pane_with(inner, Some(""), same), None);
+        assert_eq!(self_pane_with(inner, None, same), None);
+        // Hook/statusline tests set TMUX_PANE without TMUX: keep returning the pane when TMUX is unset or blank.
+        assert_eq!(self_pane_with(None, Some("%1"), |_| panic!("should not probe without TMUX")), Some("%1".into()));
+        assert_eq!(self_pane_with(Some(" "), Some("%1"), |_| panic!("should not probe with blank TMUX")), Some("%1".into()));
+    }
+
+    #[test]
+    fn same_server_cache_reprobes_until_target_server_starts_then_caches_per_key() {
+        let cache: SameServerCache = std::sync::Mutex::new(None);
+        let key = ("/tmp/tmux-501/aca-pilot,1234,0".to_string(), Some("aca-pilot".to_string()), None);
+        let mut probes = 0;
+
+        // Target server not running yet: returns false without caching, so subsequent calls probe again.
+        assert!(!on_this_server_cached(&cache, key.clone(), || {
+            probes += 1;
+            None
+        }));
+        assert_eq!(probes, 1);
+
+        // Target server starts with matching PID: probes again, observes true, and caches it.
+        assert!(on_this_server_cached(&cache, key.clone(), || {
+            probes += 1;
+            Some("1234:1700".into())
+        }));
+        assert_eq!(probes, 2);
+
+        // Same key hits cache without probing again.
+        assert!(on_this_server_cached(&cache, key.clone(), || {
+            probes += 1;
+            panic!("should have hit cache")
+        }));
+        assert_eq!(probes, 2);
+
+        // Changing ACA_TMUX_SOCKET or TMUX_TMPDIR invalidates the cache key and probes the new target server.
+        let other_key = ("/tmp/tmux-501/aca-pilot,1234,0".to_string(), Some("other".to_string()), Some("/tmp/custom".to_string()));
+        assert!(!on_this_server_cached(&cache, other_key.clone(), || {
+            probes += 1;
+            Some("9999:1700".into())
+        }));
+        assert_eq!(probes, 3);
+        assert!(!on_this_server_cached(&cache, other_key, || {
+            probes += 1;
+            panic!("should have hit cache for live distinct server")
+        }));
+        assert_eq!(probes, 3);
+
+        // Malformed TMUX never probes.
+        let bad_key = ("not-a-tmux-env".to_string(), Some("aca-pilot".to_string()), None);
+        assert!(!on_this_server_cached(&cache, bad_key, || panic!("should not probe malformed TMUX")));
     }
 }

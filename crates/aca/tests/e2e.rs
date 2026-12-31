@@ -4020,9 +4020,11 @@ fn a_window_you_opened_in_a_sessions_tmux_needs_no_session_id() {
     let tmux = sb.json(&["show", &id, "--json"])["tmux"].as_str().unwrap().to_string();
     let mine = sb.tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", &format!("{tmux}:")]);
     assert!(mine.starts_with('%'), "{mine}");
+    let server_tmux = sb.tmux(&["display-message", "-p", "#{socket_path},#{pid},0"]);
+    assert!(server_tmux.contains(','), "{server_tmux}");
     let typed = |pane: &str, agent: Option<&str>, args: &[&str]| {
         let mut c = sb.cmd();
-        c.args(args).env("TMUX", "/tmp/aca-e2e-fake,1,0").env("TMUX_PANE", pane);
+        c.args(args).env("TMUX", &server_tmux).env("TMUX_PANE", pane);
         if let Some(a) = agent {
             c.env("ACA_SESSION_ID", a);
         }
@@ -4049,6 +4051,9 @@ fn a_window_you_opened_in_a_sessions_tmux_needs_no_session_id() {
     // Not one of aca's tmux sessions: nothing to fill in
     let plain = sb.tmux(&["new-session", "-d", "-s", "plain", "-P", "-F", "#{pane_id}"]);
     assert!(!typed(&plain, None, &["show"]).status.success());
+    // Same pane id under a different tmux server ($TMUX PID mismatch): must not resolve to this server's session
+    let foreign = sb.cmd().args(["show", "--json"]).env("TMUX", "/tmp/aca-e2e-foreign,1,0").env("TMUX_PANE", &mine).output().unwrap();
+    assert!(!foreign.status.success(), "{foreign:?}");
 }
 
 /// Claude's name follows the session (`aca hook-name`): a named one hands it over at start, and says nothing more when it's
@@ -5191,6 +5196,163 @@ fn typed_in_a_terminal_outside_tmux_aca_next_goes_in() {
     sb.tmux(&["detach-client", "-t", &client]);
     assert!(sb.until(|| out(&["capture-pane", "-p"]).contains("exit=0")), "{}", out(&["capture-pane", "-p"]));
     out(&["kill-server"]);
+}
+
+/// Running inside a distinct outer tmux server (with its own $TMUX / $TMUX_PANE intact) against ACA_TMUX_SOCKET:
+/// - outer $TMUX_PANE must never be misidentified as an inner pane (here()/self_pane() cross-server isolation),
+/// - explicit --client keeps strict lookup semantics,
+/// - `aca attach`, `aca next`, and interactive TUI Enter fall back to foreground attach (stripping $TMUX to avoid nesting refusal),
+///   preserve `@aca_been_*` trail and foreground read receipts, and detach cleanly back to the outer tmux,
+/// - once inside the inner tmux server, `aca attach` still switches that client in-place without nested attach.
+#[test]
+fn from_an_outer_tmux_server_aca_attaches_across_sockets_and_keeps_same_server_switching() {
+    let Some(sb) = Sandbox::new("cross-tmux") else { return };
+    let first = sb.aca(&["new", "fake", &sb.proj(), "-t", "甲会话"]);
+    let second = sb.aca(&["new", "fake", &sb.proj(), "-t", "乙会话"]);
+    let (first_pane, second_pane) = (sb.pane(&first), sb.pane(&second));
+    sb.wait_screen(&first_pane, "fake agent up");
+    sb.wait_screen(&second_pane, "fake agent up");
+    let second_sid = sb.tmux(&["display-message", "-p", "-t", &second_pane, "#{session_id}"]);
+    assert!(second_sid.starts_with('$'), "{second_sid}");
+
+    // Mark `second` unread so foreground entry from the outer TUI must confirm its read receipt on detach.
+    sb.hook(&second, &second_pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c2","prompt":"check"}"#);
+    sb.hook(&second, &second_pane, r#"{"hook_event_name":"Stop","session_id":"c2","last_assistant_message":"done"}"#);
+    let state_of = |id: &str| {
+        let rows = sb.json(&["ls", "--json", "--no-screen"]);
+        rows.as_array().unwrap().iter().find(|r| r["id"] == id).map(|r| r["state"].as_str().unwrap().to_string()).unwrap()
+    };
+    assert_eq!(state_of(&second), "unread");
+
+    // Distinct outer tmux server whose own %0 collides with the inner server's %0.
+    let outer = format!("{}-outer", sb.socket);
+    struct KillTmux(String);
+    impl Drop for KillTmux {
+        fn drop(&mut self) {
+            let mut c = Command::new("tmux");
+            let _ = scrub(&mut c).args(["-L", &self.0, "kill-server"]).output();
+        }
+    }
+    let _kill_outer = KillTmux(outer.clone());
+    let out = |args: &[&str]| {
+        let mut c = Command::new("tmux");
+        let o = scrub(&mut c).args(["-L", &outer, "-f", "/dev/null"]).args(args).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    out(&["new-session", "-d", "-s", "outer-idle", "-x", "160", "-y", "40", "sleep 60"]);
+    let outer_tmux = out(&["display-message", "-p", "-t", "outer-idle", "#{socket_path},#{pid},0"]);
+    let outer_pane = out(&["display-message", "-p", "-t", "outer-idle", "#{pane_id}"]);
+    assert!(outer_tmux.contains(',') && outer_pane.starts_with('%'), "{outer_tmux} {outer_pane}");
+
+    // Cross-server negative check: outer $TMUX + colliding %0 must not resolve to inner session `first`.
+    let cross_show = sb.cmd().args(["show", "--json"]).env("TMUX", &outer_tmux).env("TMUX_PANE", &outer_pane).output().unwrap();
+    assert!(!cross_show.status.success(), "{cross_show:?}");
+
+    // Explicit --client keeps strict verification even when $TMUX belongs to a different server.
+    let bad_client = sb
+        .cmd()
+        .args(["attach", &first, "--client", "/dev/no-such-client"])
+        .env("TMUX", &outer_tmux)
+        .env("TMUX_PANE", &outer_pane)
+        .output()
+        .unwrap();
+    assert!(
+        !bad_client.status.success() && String::from_utf8_lossy(&bad_client.stderr).contains("找不到 tmux 客户端"),
+        "{bad_client:?}"
+    );
+
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let aca_bin = env!("CARGO_BIN_EXE_aca");
+    let home_s = sb.home.to_string_lossy().into_owned();
+    let clients = || sb.tmux(&["list-clients", "-F", "#{@aca_id}"]);
+
+    // 1) `aca attach <id>` directly from an outer tmux pane (preserving outer $TMUX & $TMUX_PANE):
+    // must foreground-attach across sockets without "specify --client" or nested-tmux refusal.
+    let attach_cmd = format!(
+        "ACA_HOME={} ACA_TMUX_SOCKET={} ACA_LANG=zh {} attach {}; echo attach_exit=$?; sleep 30",
+        q(&home_s),
+        q(&sb.socket),
+        q(aca_bin),
+        q(&first),
+    );
+    out(&["new-session", "-d", "-s", "outer-attach", "-x", "160", "-y", "40", &attach_cmd]);
+    assert!(
+        sb.until(|| clients() == first),
+        "跨 server attach 失败: inner_clients={} outer_screen=\n{}",
+        clients(),
+        out(&["capture-pane", "-p", "-t", "outer-attach"])
+    );
+    let client_name = sb.tmux(&["list-clients", "-F", "#{client_name}"]);
+    assert!(!client_name.is_empty());
+
+    // While attached to `first` on the inner server, running `aca attach <second>` from inside an inner pane
+    // (where $TMUX matches the inner server PID) still switches that client in-place without creating a second client.
+    let inner_switch = sb
+        .cmd()
+        .args(["attach", &second])
+        .env("TMUX", sb.tmux(&["display-message", "-p", "#{socket_path},#{pid},0"]))
+        .env("TMUX_PANE", &first_pane)
+        .output()
+        .unwrap();
+    assert!(inner_switch.status.success(), "{inner_switch:?}");
+    assert!(sb.until(|| clients() == second), "同 server switch-client 失败: {}", clients());
+    assert_eq!(sb.tmux(&["list-clients", "-F", "#{client_name}"]).lines().count(), 1);
+
+    // Detach the inner client and verify `aca attach` returned cleanly to the outer pane.
+    sb.tmux(&["detach-client", "-t", &client_name]);
+    assert!(
+        sb.until(|| out(&["capture-pane", "-p", "-t", "outer-attach"]).contains("attach_exit=0")),
+        "{}",
+        out(&["capture-pane", "-p", "-t", "outer-attach"])
+    );
+
+    // Re-mark `second` unread before testing interactive TUI foreground entry from the outer tmux server.
+    sb.hook(&second, &second_pane, r#"{"hook_event_name":"UserPromptSubmit","session_id":"c2","prompt":"check2"}"#);
+    sb.hook(&second, &second_pane, r#"{"hook_event_name":"Stop","session_id":"c2","last_assistant_message":"done2"}"#);
+    assert_eq!(state_of(&second), "unread");
+
+    // 2) Interactive `aca ui` launched inside an outer tmux pane (preserving outer $TMUX & $TMUX_PANE):
+    // pressing Enter opens `second` via foreground attach, confirms the read receipt, records `@aca_been_*`, and returns to TUI.
+    let ui_script = sb.home.join("outer-ui.sh");
+    write(
+        &ui_script,
+        &format!(
+            "unset KITTY_WINDOW_ID TERM_PROGRAM SSH_CONNECTION SSH_TTY\n\
+             export HOME={home} ACA_HOME={home} ACA_TMUX_SOCKET={sock} ACA_LANG=zh ACA_IME=0 TERM=xterm-256color\n\
+             exec {aca} ui\n",
+            home = q(&home_s),
+            sock = q(&sb.socket),
+            aca = q(aca_bin),
+        ),
+    );
+    out(&["new-session", "-d", "-s", "outer-ui", "-x", "120", "-y", "30", "/bin/sh", ui_script.to_str().unwrap()]);
+    let ui_screen = || out(&["capture-pane", "-p", "-t", "outer-ui"]);
+    assert!(sb.until(|| ui_screen().contains("快捷键") && ui_screen().contains("乙会话")), "外层 TUI 未打开:\n{}", ui_screen());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    for key in ["/", "乙会话", "Enter", "Enter"] {
+        out(&["send-keys", "-t", "outer-ui", key]);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(
+        sb.until(|| clients() == second),
+        "外层 TUI 回车未能进入内层会话: clients={} screen=\n{}",
+        clients(),
+        ui_screen()
+    );
+    let ui_client = sb.tmux(&["list-clients", "-F", "#{client_name}"]);
+    sb.tmux(&["detach-client", "-t", &ui_client]);
+    assert!(
+        sb.until(|| ui_screen().contains("快捷键")),
+        "detach 后未回到外层 TUI:\n{}",
+        ui_screen()
+    );
+    assert!(!ui_screen().contains("无法进入"), "外层 TUI 不应闪现无法进入:\n{}", ui_screen());
+    assert!(
+        sb.until(|| sb.tmux(&["show-options", "-g"]).lines().any(|l| l.starts_with("@aca_been_") && l.contains(&second_sid))),
+        "未记录 @aca_been_* trail: {}",
+        sb.tmux(&["show-options", "-g"])
+    );
+    assert!(sb.until(|| state_of(&second) != "unread"), "foreground 已读收据未确认: state={}", state_of(&second));
 }
 
 /// The key aca binds for putting a session's reference where you type (`[keys] ref`, the prefix key then b by default, `aca ui --ref`),
