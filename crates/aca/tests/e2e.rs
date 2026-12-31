@@ -18124,7 +18124,7 @@ fn wait_both_exit_zero_and_lock_free(
 
 #[test]
 fn busy_fallback_e2e_type_and_codex_queue_recover_without_stop_hook() {
-    let Some(sb) = Sandbox::new("busy-fallback-recover") else { return };
+    let Some(sb) = Sandbox::new("bf-recover") else { return };
     sb.screen_tools();
 
     // 1. Delivery::Type while busy_running (r.status == "running")
@@ -18204,7 +18204,7 @@ fn busy_fallback_e2e_type_and_codex_queue_recover_without_stop_hook() {
 
 #[test]
 fn busy_fallback_e2e_concurrent_stop_and_retry_chain_deliver_once_without_deadlock() {
-    let Some(sb) = Sandbox::new("busy-fallback-race") else { return };
+    let Some(sb) = Sandbox::new("bf-race") else { return };
     sb.screen_tools();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
@@ -18386,6 +18386,7 @@ fn busy_fallback_e2e_concurrent_stop_and_retry_chain_deliver_once_without_deadlo
         "live fallback chain must hold retry lock and write valid pid"
     );
     let live_retry_pid = live_retry_pid.unwrap();
+    assert!(live_retry_pid > 1);
 
     let live_mail_lock_path = sb.home.join(format!("state/inbox/{live}.lock"));
     let live_mail_lock = std::fs::OpenOptions::new()
@@ -18433,7 +18434,7 @@ fn busy_fallback_e2e_concurrent_stop_and_retry_chain_deliver_once_without_deadlo
 
 #[test]
 fn busy_fallback_e2e_claude_bell_guard_and_compaction_exclusion() {
-    let Some(sb) = Sandbox::new("busy-fallback-guards") else { return };
+    let Some(sb) = Sandbox::new("bf-guards") else { return };
     sb.screen_tools();
 
     // 1. Connected-bell Claude while busy uses the doorbell and must NOT create retry/<w>.lock
@@ -18499,7 +18500,7 @@ fn busy_fallback_e2e_claude_bell_guard_and_compaction_exclusion() {
 
 #[test]
 fn busy_fallback_e2e_inbox_shows_ttl_expired_warning_until_delivered() {
-    let Some(sb) = Sandbox::new("busy-fallback-ttl-warn") else { return };
+    let Some(sb) = Sandbox::new("bf-ttl-warn") else { return };
     sb.screen_tools();
     let id = sb.aca(&["new", "scr", &sb.proj()]);
     let pane = sb.pane(&id);
