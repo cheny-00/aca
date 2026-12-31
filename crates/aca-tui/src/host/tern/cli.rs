@@ -1436,7 +1436,7 @@ fn op(args: &[String]) -> Res<Value> {
         }
     };
     match crate::ops::run(&job) {
-        Outcome::Done(msg) | Outcome::Made { msg, .. } | Outcome::Handed { msg, .. } => Ok(json!({ "msg": msg })),
+        Outcome::Done(msg) | Outcome::Partly(msg) | Outcome::Made { msg, .. } | Outcome::Handed { msg, .. } => Ok(json!({ "msg": msg })),
         Outcome::Historied { msg, moved } => {
             let Some((t, _, token)) = moved.first() else { return Err(t!("会话未移入历史", "session not moved to History").into()) };
             Ok(json!({ "msg": msg, "undo": format!("history:{}:{token}", t.id) }))

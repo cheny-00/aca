@@ -39,6 +39,21 @@ pub(super) fn target_of(s: &Session) -> Target {
 /// The step of a done job that can be undone (moving sessions to History is recorded separately, see `job_done`). locked: whether
 /// the title lock was on before the rename
 fn undo_of(job: &Job, locked: bool, out: &Outcome) -> Option<Undo> {
+    if let Job::Parent { t, notify, from_parent, from_notify, .. } = job {
+        return match out {
+            Outcome::Done(_) => Some(Undo::Parent {
+                t: t.clone(),
+                from_parent: from_parent.clone(),
+                from_notify: notify.is_some().then(|| from_notify.clone()),
+            }),
+            Outcome::Partly(_) => Some(Undo::Parent {
+                t: t.clone(),
+                from_parent: from_parent.clone(),
+                from_notify: None,
+            }),
+            _ => None,
+        };
+    }
     let Outcome::Done(msg) = out else { return None };
     match job {
         // A closed pane / plain tmux session: can't be undone, but still recorded as a step (see undo.rs)
@@ -57,6 +72,30 @@ fn undo_of(job: &Job, locked: bool, out: &Outcome) -> Option<Undo> {
         }
         Job::Group(a) => a.undo().map(Undo::Group),
         _ => None,
+    }
+}
+
+/// Depth of `id` in `parents` (0 = standalone), bounded at 32 steps so pre-existing dirty cycles terminate.
+fn restored_depth(id: &str, parents: &HashMap<String, String>) -> usize {
+    let mut depth = 0usize;
+    let mut cur = id;
+    while depth < 32 {
+        match parents.get(cur).map(String::as_str) {
+            Some(p) if !p.is_empty() => {
+                depth += 1;
+                cur = p;
+            }
+            _ => break,
+        }
+    }
+    depth
+}
+
+fn is_parent_undo(u: &Undo) -> bool {
+    match u {
+        Undo::Parent { .. } => true,
+        Undo::Many(us) => !us.is_empty() && us.iter().all(|x| matches!(x, Undo::Parent { .. })),
+        _ => false,
     }
 }
 
@@ -278,8 +317,8 @@ impl App {
         self.reload_overlays();
         self.reload_settings();
         match out {
-            Outcome::Done(m) | Outcome::Failed(m) if !m.is_empty() => self.flash(&m),
-            Outcome::Done(_) | Outcome::Failed(_) => {}
+            Outcome::Done(m) | Outcome::Partly(m) | Outcome::Failed(m) if !m.is_empty() => self.flash(&m),
+            Outcome::Done(_) | Outcome::Partly(_) | Outcome::Failed(_) => {}
             Outcome::Historied { .. } | Outcome::GroupDeleted { .. } => unreachable!(),
             Outcome::Many(outs) => {
                 if let Job::Many(jobs) = job {
@@ -476,6 +515,24 @@ impl App {
                 self.stay_on_move(&t.name, &from);
                 self.revert(Job::Move { t, from: now, to: from, groups, home: String::new() }, u, Some(m));
             }
+            Undo::Parent { t, from_parent, from_notify } => {
+                let Some((t, _)) = self.still_here(&t) else { return };
+                let facts = (self.parent_facts)();
+                let cur_parent = facts.parent_of(&t.id).to_string();
+                let cur_notify = facts.notify_of(&t.id).to_string();
+                let m = if cur_parent == from_parent {
+                    tr!("已撤销修改通知:「{}」", "undid notify change on “{}”", short(&t.title))
+                } else if from_parent.is_empty() {
+                    tr!("已撤销改挂上层:「{}」已恢复独立", "undid reparent: “{}” is standalone again", short(&t.title))
+                } else {
+                    tr!("已撤销改挂上层:「{}」已恢复原上层", "undid reparent: restored “{}”", short(&t.title))
+                };
+                self.revert(
+                    Job::Parent { t, to: from_parent, notify: from_notify, from_parent: cur_parent, from_notify: cur_notify },
+                    u,
+                    Some(m),
+                );
+            }
             Undo::Rename { t, from, unlock } => {
                 let Some((t, _)) = self.still_here(&t) else { return };
                 let m = tr!("已撤销重命名:恢复为「{}」", "undid the rename: back to “{}”", short(&from));
@@ -517,13 +574,14 @@ impl App {
         }
     }
 
-    /// ^Z undoing a step done together via v multi-select: pins and read marks restored on the spot; stops and group moves undone
-    /// together in the background (ones gone or already back are skipped)
+    /// ^Z undoing a step done together via v multi-select: pins and read marks restored on the spot; stops, group moves and
+    /// reparents undone together in the background (ones gone or already back are skipped)
     fn undo_many(&mut self, us: &[Undo], u: Undo) {
         let keep = self.keep_marks();
         let (mut put, mut jobs, mut failed, mut err) = (0, vec![], vec![], None);
+        let mut parent_undos: Vec<(usize, Target, String, Option<String>)> = vec![];
         // Put back in reverse: pin order as before
-        for x in us.iter().rev().cloned() {
+        for (rev_idx, x) in us.iter().rev().cloned().enumerate() {
             match x {
                 Undo::Pin { key, name, rank, .. } => {
                     let name = self.name_now(&key, name);
@@ -555,10 +613,28 @@ impl App {
                         jobs.push(Job::Move { t, from: now, to: from, groups, home: String::new() });
                     }
                 }
+                Undo::Parent { t, from_parent, from_notify } => {
+                    if let Some((t, _)) = self.here(&t) {
+                        parent_undos.push((us.len() - 1 - rev_idx, t, from_parent, from_notify));
+                    }
+                }
                 _ => {}
             }
         }
         jobs.reverse();
+        if !parent_undos.is_empty() {
+            let facts = (self.parent_facts)();
+            let mut overlaid = facts.parents.clone();
+            for (_, t, from_parent, _) in &parent_undos {
+                overlaid.insert(t.id.clone(), from_parent.clone());
+            }
+            parent_undos.sort_by_key(|(idx, t, _, _)| (restored_depth(&t.id, &overlaid), *idx));
+            for (_, t, from_parent, from_notify) in parent_undos {
+                let cur_parent = facts.parent_of(&t.id).to_string();
+                let cur_notify = facts.notify_of(&t.id).to_string();
+                jobs.push(Job::Parent { t, to: from_parent, notify: from_notify, from_parent: cur_parent, from_notify: cur_notify });
+            }
+        }
         let n = jobs.len();
         let m = match us.first() {
             Some(Undo::Pin { rank: Some(_), .. }) => tr!("已撤销取消置顶 {put} 个", "undid unpinning {put}"),
@@ -566,6 +642,7 @@ impl App {
             Some(Undo::Read { what, .. }) => tr!("已撤销标为{what} {put} 个", "undid marking {put} {what}"),
             Some(Undo::Stop { .. }) => tr!("已撤销停止:{n} 个已重新启动", "undid the stop: {n} started again"),
             Some(Undo::Move { .. }) => tr!("已撤销移动分组:{n} 个回到原分组", "undid the move: {n} back in their groups"),
+            Some(Undo::Parent { .. }) => tr!("已撤销改挂上层:{n} 个已恢复", "undid reparent: restored {n}"),
             _ => String::new(),
         };
         if !jobs.is_empty() {
@@ -621,21 +698,42 @@ impl App {
                 }
                 msg.unwrap_or(m)
             }
-            // Undo failed: put this step back, ^Z can be pressed again
-            Outcome::Failed(m) => {
-                self.undo.push(u);
+            Outcome::Partly(m) => {
+                if let Some(t) = u.target()
+                    && let Some(s) = fresh.iter().find(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile)
+                {
+                    self.selected = Some(s.name.clone());
+                }
                 m
             }
-            // Undone together: put back only if none succeeded; a partial undo is reported as it is
+            // Undo failed: reparent undo drops the step so a deleted/invalid parent never blocks earlier steps;
+            // all other Undo variants are put back on the stack as before.
+            Outcome::Failed(m) => {
+                if is_parent_undo(&u) {
+                    tr!("{m} · 请改用 U 重新设置", "{m} · use U to set it again")
+                } else {
+                    self.undo.push(u);
+                    m
+                }
+            }
+            // Undone together: put back only if none succeeded (except all-Parent batches); partial undo reports as-is
             Outcome::Many(outs) => {
                 let jobs = if let Job::Many(v) = job { v.as_slice() } else { &[] };
-                let ok = outs.iter().filter(|o| matches!(o, Outcome::Done(_))).count();
+                let ok = outs.iter().filter(|o| matches!(o, Outcome::Done(_) | Outcome::Partly(_))).count();
+                let any_partly = outs.iter().any(|o| matches!(o, Outcome::Partly(_)));
                 if ok == 0 {
-                    self.undo.push(u);
-                }
-                match msg {
-                    Some(m) if ok == outs.len() => m,
-                    _ => ops::many_msg(jobs, &outs),
+                    if is_parent_undo(&u) {
+                        let m = ops::many_msg(jobs, &outs);
+                        tr!("{m} · 请改用 U 重新设置", "{m} · use U to set it again")
+                    } else {
+                        self.undo.push(u);
+                        ops::many_msg(jobs, &outs)
+                    }
+                } else {
+                    match msg {
+                        Some(m) if ok == outs.len() && !any_partly => m,
+                        _ => ops::many_msg(jobs, &outs),
+                    }
                 }
             }
             Outcome::Made { msg, .. }
@@ -698,5 +796,453 @@ mod tests {
             let _ = std::fs::remove_file(aca_core::gateway::dir().join("off").join(format!("{id}.{ext}")));
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    thread_local! {
+        static TEST_UNDO_STORE: std::cell::RefCell<Option<aca_core::store::Store>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn test_undo_facts() -> crate::data::ParentFacts {
+        TEST_UNDO_STORE.with(|slot| {
+            slot.borrow().as_ref().map(crate::data::parent_facts_from).unwrap_or_default()
+        })
+    }
+
+    struct TempSessions {
+        ids: Vec<String>,
+        cfg: aca_core::config::Config,
+    }
+
+    impl TempSessions {
+        fn new() -> Self {
+            crate::test_home();
+            TEST_UNDO_STORE.with(|slot| *slot.borrow_mut() = Some(aca_core::store::Store::memory()));
+            Self { ids: vec![], cfg: aca_core::config::Config::default() }
+        }
+
+        fn with_store<R>(&self, f: impl FnOnce(&aca_core::store::Store) -> R) -> R {
+            TEST_UNDO_STORE.with(|slot| f(slot.borrow().as_ref().expect("test store initialized")))
+        }
+
+        fn run(&self, job: &Job) -> Outcome {
+            self.with_store(|store| crate::ops::run_parent_job_in(store, &self.cfg, job))
+        }
+
+        fn parent_of(&self, id: &str) -> String {
+            self.with_store(|store| store.get(id).unwrap().parent)
+        }
+
+        fn add(&mut self, title: &str, group: &str, parent: &str) -> (String, Session, Target) {
+            let id = aca_core::paths::uuid4();
+            self.with_store(|store| {
+                let _ = store.group_create(group, "/tmp");
+                store
+                    .insert(&aca_core::store::Session {
+                        id: id.clone(),
+                        title: title.into(),
+                        tool: "shell".into(),
+                        group: group.into(),
+                        parent: parent.into(),
+                        dir: "/tmp".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            });
+            self.ids.push(id.clone());
+            let mut s = crate::ui::tests::mk(title, group, State::Idle, 10);
+            s.name = id.clone();
+            s.deck_id = id.clone();
+            let t = Target { name: id.clone(), title: title.into(), profile: "default".into(), id: id.clone() };
+            (id, s, t)
+        }
+    }
+
+    impl Drop for TempSessions {
+        fn drop(&mut self) {
+            TEST_UNDO_STORE.with(|slot| *slot.borrow_mut() = None);
+            for id in &self.ids {
+                let run = aca_core::paths::run_file(id);
+                let _ = std::fs::remove_file(&run);
+                let _ = std::fs::remove_file(run.with_extension("lock"));
+            }
+        }
+    }
+
+    #[test]
+    fn parent_undo_reparent_detach_and_notify_only_roundtrip() {
+        let mut tmp = TempSessions::new();
+        let g = format!("u-{}", aca_core::paths::short_id());
+        let (p1, sp1, _) = tmp.add("父一", &g, "");
+        let (a, sa, ta) = tmp.add("甲", &g, "");
+        let rows = vec![sp1, sa];
+        let mut app = App::new(String::new(), rows.clone()).with_parent_facts(test_undo_facts);
+
+        // 1) Reparent (no notify change) -> ^Z restores standalone without touching notify.
+        let job = Job::Parent { t: ta.clone(), to: p1.clone(), notify: None, from_parent: String::new(), from_notify: String::new() };
+        let out = tmp.run(&job);
+        assert!(matches!(out, Outcome::Done(_)), "{out:?}");
+        app.job_done(&job, out, rows.clone());
+        tmp.with_store(|store| aca_core::session::set_notify(store, &a, "failed").unwrap());
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        assert!(matches!(uout, Outcome::Done(_)), "{uout:?}");
+        app.job_done(&ujob, uout, rows.clone());
+        assert_eq!(tmp.parent_of(&a), "");
+        assert_eq!(aca_core::runtime::load(&a).notify, "failed", "parent-only undo must not touch notify");
+
+        // 2) Detach -> ^Z restores previous parent.
+        tmp.with_store(|store| store.set_parent(std::slice::from_ref(&a), &p1, |_, _| Ok(())).unwrap());
+        let job = Job::Parent { t: ta.clone(), to: String::new(), notify: None, from_parent: p1.clone(), from_notify: "failed".into() };
+        let out = tmp.run(&job);
+        assert!(matches!(out, Outcome::Done(_)), "{out:?}");
+        app.job_done(&job, out, rows.clone());
+        assert_eq!(tmp.parent_of(&a), "");
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        assert!(matches!(uout, Outcome::Done(_)), "{uout:?}");
+        app.job_done(&ujob, uout, rows.clone());
+        assert_eq!(tmp.parent_of(&a), p1);
+
+        // 3) Notify-only change -> ^Z restores previous notify without touching parent.
+        let job = Job::Parent {
+            t: ta,
+            to: p1.clone(),
+            notify: Some("done".into()),
+            from_parent: p1.clone(),
+            from_notify: "failed".into(),
+        };
+        let out = tmp.run(&job);
+        assert!(matches!(out, Outcome::Done(_)), "{out:?}");
+        app.job_done(&job, out, rows.clone());
+        assert_eq!(aca_core::runtime::load(&a).notify, "done");
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        assert!(matches!(uout, Outcome::Done(_)), "{uout:?}");
+        app.job_done(&ujob, uout, rows);
+        assert_eq!(tmp.parent_of(&a), p1);
+        assert_eq!(aca_core::runtime::load(&a).notify, "failed");
+    }
+
+    #[test]
+    fn parent_undo_distinguishes_empty_default_from_none_and_restores_legacy_value() {
+        let mut tmp = TempSessions::new();
+        let g = format!("u-{}", aca_core::paths::short_id());
+        let (p1, sp1, _) = tmp.add("父一", &g, "");
+        let (a, sa, ta) = tmp.add("甲", &g, &p1);
+        let rows = vec![sp1, sa];
+        let mut app = App::new(String::new(), rows.clone()).with_parent_facts(test_undo_facts);
+
+        // "" (default) -> "none" -> ^Z restores "" (NOT "none").
+        tmp.with_store(|store| aca_core::session::set_notify(store, &a, "").unwrap());
+        let job = Job::Parent { t: ta.clone(), to: p1.clone(), notify: Some("none".into()), from_parent: p1.clone(), from_notify: String::new() };
+        let out = tmp.run(&job);
+        app.job_done(&job, out, rows.clone());
+        assert_eq!(aca_core::runtime::load(&a).notify, "none");
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        app.job_done(&ujob, uout, rows.clone());
+        assert_eq!(aca_core::runtime::load(&a).notify, "");
+
+        // "none" -> "" (default) -> ^Z restores "none" (NOT "").
+        tmp.with_store(|store| aca_core::session::set_notify(store, &a, "none").unwrap());
+        let job = Job::Parent { t: ta.clone(), to: p1.clone(), notify: Some(String::new()), from_parent: p1.clone(), from_notify: "none".into() };
+        let out = tmp.run(&job);
+        app.job_done(&job, out, rows.clone());
+        assert_eq!(aca_core::runtime::load(&a).notify, "");
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        app.job_done(&ujob, uout, rows.clone());
+        assert_eq!(aca_core::runtime::load(&a).notify, "none");
+
+        // Legacy unvalidated "done,none" -> "done" -> ^Z restores "done,none" verbatim.
+        tmp.with_store(|store| aca_core::session::set_notify(store, &a, "done,none").unwrap());
+        let job = Job::Parent { t: ta, to: p1.clone(), notify: Some("done".into()), from_parent: p1, from_notify: "done,none".into() };
+        let out = tmp.run(&job);
+        app.job_done(&job, out, rows.clone());
+        assert_eq!(aca_core::runtime::load(&a).notify, "done");
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        assert!(matches!(uout, Outcome::Done(_)), "{uout:?}");
+        app.job_done(&ujob, uout, rows);
+        assert_eq!(aca_core::runtime::load(&a).notify, "done,none");
+    }
+
+    #[test]
+    fn parent_undo_deleted_or_historied_parent_fails_without_blocking_earlier_undo_steps() {
+        let mut tmp = TempSessions::new();
+        let g = format!("u-{}", aca_core::paths::short_id());
+        let (p_del, _, _) = tmp.add("删父", &g, "");
+        let (p_hist, _, _) = tmp.add("史父", &g, "");
+        let (a, sa, ta) = tmp.add("甲", &g, &p_del);
+        let rows = vec![sa];
+        let mut app = App::new(String::new(), rows.clone()).with_parent_facts(test_undo_facts);
+
+        // Push an earlier non-parent undo step onto the stack.
+        app.remember(Undo::Rename { t: ta.clone(), from: "原名".into(), unlock: false });
+
+        // Detach from p_del, then delete p_del -> ^Z fails, does NOT push back, hints U, next ^Z undoes Rename!
+        let job = Job::Parent { t: ta.clone(), to: String::new(), notify: None, from_parent: p_del.clone(), from_notify: String::new() };
+        let out = tmp.run(&job);
+        app.job_done(&job, out, rows.clone());
+        tmp.with_store(|store| store.remove(&p_del).unwrap());
+
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        assert!(matches!(uout, Outcome::Failed(_)), "deleted original parent must fail: {uout:?}");
+        app.job_done(&ujob, uout, rows.clone());
+        assert!(app.msg.as_ref().unwrap().0.contains("请改用 U 重新设置"), "{:?}", app.msg);
+        assert_eq!(tmp.parent_of(&a), "", "must never write back dangling deleted parent id");
+        assert_eq!(app.undo.len(), 1, "failed Parent undo must not be pushed back");
+
+        // Now repeat with a historied original parent -> also fails, drops step, leaves earlier Rename accessible.
+        tmp.with_store(|store| store.set_parent(std::slice::from_ref(&a), &p_hist, |_, _| Ok(())).unwrap());
+        let job = Job::Parent { t: ta.clone(), to: String::new(), notify: None, from_parent: p_hist.clone(), from_notify: String::new() };
+        let out = tmp.run(&job);
+        app.job_done(&job, out, rows.clone());
+        tmp.with_store(|store| store.set_history(&p_hist, 123).unwrap());
+
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        assert!(matches!(uout, Outcome::Failed(_)), "historied original parent must fail: {uout:?}");
+        app.job_done(&ujob, uout, rows.clone());
+        assert!(app.msg.as_ref().unwrap().0.contains("请改用 U 重新设置"), "{:?}", app.msg);
+        assert_eq!(tmp.parent_of(&a), "");
+        assert_eq!(app.undo.len(), 1);
+
+        // Next ^Z reaches the earlier Undo::Rename step unblocked!
+        app.undo_last();
+        assert!(matches!(app.take_job(), Some(Job::Rename { to, .. }) if to == "原名"));
+    }
+
+    #[test]
+    fn parent_undo_multiselect_one_step_and_partial_failure_count() {
+        let mut tmp = TempSessions::new();
+        let g = format!("u-{}", aca_core::paths::short_id());
+        let (p_ok, sp_ok, _) = tmp.add("活父", &g, "");
+        let (p_del, _, _) = tmp.add("删父", &g, "");
+        let (a, sa, ta) = tmp.add("甲", &g, &p_ok);
+        let (b, sb, tb) = tmp.add("乙", &g, &p_del);
+        let rows = vec![sp_ok, sa, sb];
+        let mut app = App::new(String::new(), rows.clone()).with_parent_facts(test_undo_facts);
+
+        // Detach [a, b] in one Job::Many -> single Undo::Many step.
+        let batch = Job::Many(vec![
+            Job::Parent { t: ta.clone(), to: String::new(), notify: None, from_parent: p_ok.clone(), from_notify: String::new() },
+            Job::Parent { t: tb.clone(), to: String::new(), notify: None, from_parent: p_del.clone(), from_notify: String::new() },
+        ]);
+        let out = tmp.run(&batch);
+        app.job_done(&batch, out, rows.clone());
+        assert_eq!(app.undo.len(), 1);
+
+        // Delete p_del so only `a` can restore while `b` fails.
+        tmp.with_store(|store| store.remove(&p_del).unwrap());
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        app.job_done(&ujob, uout, rows.clone());
+        assert_eq!(tmp.parent_of(&a), p_ok);
+        assert_eq!(tmp.parent_of(&b), "");
+        let msg = &app.msg.as_ref().unwrap().0;
+        assert!(msg.contains("已改挂 1 个的上层") && msg.contains("1 个失败"), "{msg}");
+        assert!(app.undo.is_empty());
+
+        // When all items in a Parent batch fail (ok == 0), it is NOT pushed back and hints U.
+        app.remember(Undo::Rename { t: ta.clone(), from: "早先".into(), unlock: false });
+        app.remember(Undo::Many(vec![
+            Undo::Parent { t: ta, from_parent: p_del.clone(), from_notify: None },
+            Undo::Parent { t: tb, from_parent: p_del, from_notify: None },
+        ]));
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        app.job_done(&ujob, uout, rows);
+        let msg = &app.msg.as_ref().unwrap().0;
+        assert!(msg.contains("2 个均失败") && msg.contains("请改用 U 重新设置"), "{msg}");
+        assert_eq!(app.undo.len(), 1, "all-failed Parent batch must not be pushed back");
+    }
+
+    #[test]
+    fn parent_undo_cross_group_parent_child_attached_to_depth_31_restores_shallow_to_deep() {
+        let mut tmp = TempSessions::new();
+        let g_chain = format!("uc-{}", aca_core::paths::short_id());
+        let g_b = format!("ub-{}", aca_core::paths::short_id());
+        let g_a = format!("ua-{}", aca_core::paths::short_id());
+
+        // Build a 31-node chain c1 -> c2 -> ... -> c31 (c31 has 31 live ancestors including itself).
+        let mut rows = vec![];
+        let mut prev = String::new();
+        for i in 1..=31 {
+            let (id, s, _) = tmp.add(&format!("c{i}"), &g_chain, &prev);
+            rows.push(s);
+            prev = id;
+        }
+        let c31 = prev;
+
+        // Cross-group parent & child: B in g_b (standalone), A in g_a (under B).
+        let (b, sb, tb) = tmp.add("跨组父B", &g_b, "");
+        let (a, sa, ta) = tmp.add("跨组子A", &g_a, &b);
+        rows.push(sb);
+        rows.push(sa);
+
+        let mut app = App::new(String::new(), rows.clone()).with_parent_facts(test_undo_facts);
+
+        // Multi-select [A, B] (child A first, parent B second!) and attach both under c31.
+        let batch = Job::Many(vec![
+            Job::Parent { t: ta.clone(), to: c31.clone(), notify: None, from_parent: b.clone(), from_notify: String::new() },
+            Job::Parent { t: tb.clone(), to: c31.clone(), notify: None, from_parent: String::new(), from_notify: String::new() },
+        ]);
+        let out = tmp.run(&batch);
+        assert!(matches!(&out, Outcome::Many(v) if v.iter().all(|o| matches!(o, Outcome::Done(_)))), "{out:?}");
+        app.job_done(&batch, out, rows.clone());
+        assert_eq!((tmp.parent_of(&a), tmp.parent_of(&b)), (c31.clone(), c31));
+
+        // Press ^Z: undo_many must sort shallow-to-deep (B depth 0 BEFORE A depth 1) so A -> B is not falsely rejected!
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let Job::Many(ref ujobs) = ujob else { panic!("expected Job::Many, got {ujob:?}") };
+        assert_eq!(ujobs.len(), 2);
+        assert_eq!(ujobs[0].target().map(|t| t.id.as_str()), Some(b.as_str()), "shallow ancestor B must restore before child A");
+        assert_eq!(ujobs[1].target().map(|t| t.id.as_str()), Some(a.as_str()));
+
+        let uout = tmp.run(&ujob);
+        assert!(matches!(&uout, Outcome::Many(v) if v.iter().all(|o| matches!(o, Outcome::Done(_)))), "{uout:?}");
+        app.job_done(&ujob, uout, rows);
+        assert_eq!(tmp.parent_of(&b), "");
+        assert_eq!(tmp.parent_of(&a), b);
+
+        // Dirty-cycle guard: restored_depth terminates at 32 even when external registry contains a cycle.
+        let cycle: HashMap<String, String> = [("x".into(), "y".into()), ("y".into(), "x".into())].into_iter().collect();
+        assert_eq!(restored_depth("x", &cycle), 32);
+    }
+
+    #[test]
+    fn parent_undo_skips_vanished_targets() {
+        let mut tmp = TempSessions::new();
+        let g = format!("u-{}", aca_core::paths::short_id());
+        let (p1, sp1, _) = tmp.add("父一", &g, "");
+        let (_gone_id, _, t_gone) = tmp.add("已删", &g, "");
+        let (live_id, s_live, t_live) = tmp.add("仍在", &g, "");
+        let rows = vec![sp1, s_live]; // `t_gone` is absent from `app.all`.
+        let mut app = App::new(String::new(), rows.clone()).with_parent_facts(test_undo_facts);
+
+        // Single vanished target flashes gone and queues nothing.
+        app.remember(Undo::Parent { t: t_gone.clone(), from_parent: p1.clone(), from_notify: None });
+        app.undo_last();
+        assert!(app.take_job().is_none());
+        assert!(app.msg.as_ref().unwrap().0.contains("已不存在"), "{:?}", app.msg);
+        assert!(app.undo.is_empty());
+
+        // Batch with one vanished target skips it and restores the remaining live target.
+        app.remember(Undo::Many(vec![
+            Undo::Parent { t: t_gone, from_parent: p1.clone(), from_notify: None },
+            Undo::Parent { t: t_live, from_parent: p1.clone(), from_notify: None },
+        ]));
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let Job::Many(ref ujobs) = ujob else { panic!("expected Job::Many, got {ujob:?}") };
+        assert_eq!(ujobs.len(), 1);
+        assert_eq!(ujobs[0].target().map(|t| t.id.as_str()), Some(live_id.as_str()));
+        let uout = tmp.run(&ujob);
+        app.job_done(&ujob, uout, rows);
+        assert_eq!(tmp.parent_of(&live_id), p1);
+    }
+
+    #[test]
+    fn parent_undo_partly_records_parent_only_step_and_failed_records_none() {
+        let mut tmp = TempSessions::new();
+        let g = format!("u-{}", aca_core::paths::short_id());
+        let (p1, sp1, _) = tmp.add("父一", &g, "");
+        let (a, sa, ta) = tmp.add("甲", &g, "");
+        let rows = vec![sp1, sa];
+        let mut app = App::new(String::new(), rows.clone()).with_parent_facts(test_undo_facts);
+
+        // Failed Job::Parent records NO undo step.
+        let fail_job = Job::Parent { t: ta.clone(), to: "missing".into(), notify: Some("done".into()), from_parent: String::new(), from_notify: String::new() };
+        app.job_done(&fail_job, Outcome::Failed("改挂上层失败:no".into()), rows.clone());
+        assert!(app.undo.is_empty(), "Failed job must not record undo");
+
+        // Outcome::Partly records a parent-only Undo::Parent (from_notify: None).
+        let run_path = aca_core::paths::run_file(&a);
+        std::fs::write(&run_path, b"corrupt").unwrap();
+        let partly_job = Job::Parent { t: ta.clone(), to: p1.clone(), notify: Some("done".into()), from_parent: String::new(), from_notify: "none".into() };
+        let out = tmp.run(&partly_job);
+        assert!(matches!(out, Outcome::Partly(_)), "{out:?}");
+        app.job_done(&partly_job, out, rows.clone());
+        assert_eq!(
+            app.undo.last(),
+            Some(&Undo::Parent { t: ta.clone(), from_parent: String::new(), from_notify: None }),
+            "Partly must record parent-only undo with from_notify: None"
+        );
+
+        // Repair run file with a distinct notify; ^Z undoes parent ONLY and leaves notify untouched.
+        let _ = std::fs::remove_file(&run_path);
+        tmp.with_store(|store| aca_core::session::set_notify(store, &a, "exited").unwrap());
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        let uout = tmp.run(&ujob);
+        assert!(matches!(uout, Outcome::Done(_)), "{uout:?}");
+        app.job_done(&ujob, uout, rows.clone());
+        assert_eq!(tmp.parent_of(&a), "");
+        assert_eq!(aca_core::runtime::load(&a).notify, "exited");
+
+        // reverted() treats Outcome::Partly as undone (not pushed back) and flashes its message.
+        app.remember(Undo::Parent { t: ta.clone(), from_parent: p1.clone(), from_notify: Some("done".into()) });
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        app.job_done(&ujob, Outcome::Partly("已将「甲」挂到「父一」下，但通知未改:io".into()), rows.clone());
+        assert!(app.undo.is_empty(), "Partly in reverted must not push undo back");
+        assert_eq!(app.msg.as_ref().unwrap().0, "已将「甲」挂到「父一」下，但通知未改:io");
+        assert_eq!(app.selected.as_deref(), Some(a.as_str()));
+
+        // Batch reverted() with [Done, Partly] counts both in ok and preserves the Partly reason.
+        tmp.with_store(|store| store.set_parent(std::slice::from_ref(&a), &p1, |_, _| Ok(())).unwrap());
+        app.remember(Undo::Many(vec![
+            Undo::Parent { t: ta.clone(), from_parent: String::new(), from_notify: None },
+            Undo::Parent { t: ta, from_parent: String::new(), from_notify: Some("done".into()) },
+        ]));
+        app.undo_last();
+        let ujob = app.take_job().unwrap();
+        app.job_done(
+            &ujob,
+            Outcome::Many(vec![Outcome::Done("ok".into()), Outcome::Partly("已解绑，但通知未改:io".into())]),
+            rows,
+        );
+        assert!(app.undo.is_empty());
+        let msg = &app.msg.as_ref().unwrap().0;
+        assert!(msg.contains("已解绑 2 个的上层") && msg.contains("通知未改:io"), "{msg}");
+    }
+
+    #[test]
+    fn parent_undo_other_undo_variants_still_push_back_on_failure() {
+        let mut s = crate::ui::tests::mk("甲", "g1", State::Idle, 10);
+        s.name = "id-a".into();
+        s.deck_id = "id-a".into();
+        let t = target_of(&s);
+        let mut app = App::new(String::new(), vec![s.clone()]);
+
+        // Single Undo::Move failure still pushes back onto stack without the U hint.
+        app.remember(Undo::Move { t: t.clone(), from: "g0".into(), groups: vec!["g0".into(), "g1".into()] });
+        app.undo_last();
+        let job = app.take_job().unwrap();
+        app.job_done(&job, Outcome::Failed("移动分组失败:io".into()), vec![s.clone()]);
+        assert_eq!(app.undo.len(), 1, "non-Parent Undo failure must push back");
+        assert_eq!(app.msg.as_ref().unwrap().0, "移动分组失败:io");
+
+        // Batch Undo::Many([Undo::Move]) with ok == 0 still pushes back onto stack.
+        app.undo.clear();
+        app.remember(Undo::Many(vec![Undo::Move { t, from: "g0".into(), groups: vec!["g0".into(), "g1".into()] }]));
+        app.undo_last();
+        let job = app.take_job().unwrap();
+        app.job_done(&job, Outcome::Many(vec![Outcome::Failed("移动分组失败:io".into())]), vec![s]);
+        assert_eq!(app.undo.len(), 1, "non-Parent Undo::Many ok==0 must push back");
+        assert_eq!(app.msg.as_ref().unwrap().0, "移动分组失败:io");
     }
 }

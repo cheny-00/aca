@@ -33,6 +33,8 @@ pub enum Job {
     /// same one); the target group is created if missing. home: the directory a group created here works in, made if missing
     /// (empty = none recorded; nothing to do with a group that's already there)
     Move { t: Target, from: String, to: String, groups: Vec<String>, home: String },
+    /// U: reparent or detach a registered session, and/or change its notify rule without restarting.
+    Parent { t: Target, to: String, notify: Option<String>, from_parent: String, from_notify: String },
     /// D: stop the agent (the pane stays with its last screen), the registration stays
     Stop { t: Target },
     /// D on a window / pane opened inside a session: stop only that pane (see park.rs)
@@ -154,6 +156,8 @@ impl TaskAct {
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Done(String),
+    /// Parent changed, but updating the notify rule afterwards failed.
+    Partly(String),
     Failed(String),
     /// A new session was created (fork, handoff): the highlight follows. id is its session id
     Made {
@@ -185,6 +189,7 @@ impl Job {
             Job::Restart { t, .. }
             | Job::Rename { t, .. }
             | Job::Move { t, .. }
+            | Job::Parent { t, .. }
             | Job::Stop { t }
             | Job::Park { t, .. }
             | Job::Respawn { t, .. }
@@ -226,6 +231,11 @@ impl Job {
             Job::Restart { t, .. } => tr!("正在重启「{}」…", "restarting “{}”…", short(&t.title)),
             Job::Rename { to, .. } => tr!("正在重命名为「{}」…", "renaming to “{}”…", short(to)),
             Job::Move { t, to, .. } => tr!("正在将「{}」移到 {to}…", "moving “{}” to {to}…", short(&t.title)),
+            Job::Parent { t, to, from_parent, .. } if to == from_parent => {
+                tr!("正在修改「{}」的通知设置…", "updating notify for “{}”…", short(&t.title))
+            }
+            Job::Parent { t, to, .. } if to.is_empty() => tr!("正在解绑「{}」的上层…", "detaching “{}”…", short(&t.title)),
+            Job::Parent { t, .. } => tr!("正在改挂「{}」的上层…", "reparenting “{}”…", short(&t.title)),
             Job::Stop { t } => tr!("正在停止「{}」…", "stopping “{}”…", short(&t.title)),
             Job::Park { p, .. } => tr!("正在停止「{}」…", "stopping “{}”…", short(&p.label)),
             Job::Respawn { p, .. } => tr!("正在重启「{}」…", "restarting “{}”…", short(&p.label)),
@@ -268,6 +278,15 @@ impl Job {
                     Some(Job::Move { to, .. }) if jobs.iter().all(|j| matches!(j, Job::Move { to: x, .. } if x == to)) => {
                         tr!("正在将 {n} 个移到 {to}…", "moving {n} to {to}…")
                     }
+                    Some(Job::Parent { .. })
+                        if jobs.iter().all(|j| matches!(j, Job::Parent { to, from_parent, .. } if to == from_parent)) =>
+                    {
+                        tr!("正在修改 {n} 个的通知设置…", "updating notify for {n}…")
+                    }
+                    Some(Job::Parent { .. }) if jobs.iter().all(|j| matches!(j, Job::Parent { to, .. } if to.is_empty())) => {
+                        tr!("正在解绑 {n} 个的上层…", "detaching {n}…")
+                    }
+                    Some(Job::Parent { .. }) => tr!("正在改挂 {n} 个的上层…", "reparenting {n}…"),
                     _ => tr!("正在移动 {n} 个…", "moving {n}…"),
                 }
             }
@@ -283,7 +302,11 @@ pub fn named(first: &str, n: usize) -> String {
 
 /// What the bottom bar says when `Job::Many` is done: how many worked, and why the first failed one didn't
 pub fn many_msg(jobs: &[Job], outs: &[Outcome]) -> String {
-    let ok = outs.iter().filter(|o| matches!(o, Outcome::Done(_))).count();
+    let ok = outs.iter().filter(|o| matches!(o, Outcome::Done(_) | Outcome::Partly(_))).count();
+    let partly: Vec<&str> = outs
+        .iter()
+        .filter_map(|o| if let Outcome::Partly(m) = o { Some(m.as_str()) } else { None })
+        .collect();
     let bad: Vec<&str> = outs.iter().filter_map(|o| if let Outcome::Failed(e) = o { Some(e.as_str()) } else { None }).collect();
     let n = bad.len();
     if ok == 0 {
@@ -305,8 +328,22 @@ pub fn many_msg(jobs: &[Job], outs: &[Outcome]) -> String {
         Some(Job::Move { to, .. }) if jobs.iter().all(|j| matches!(j, Job::Move { to: x, .. } if x == to)) => {
             tr!("已将 {ok} 个移到 {to}", "moved {ok} to {to}")
         }
+        Some(Job::Parent { .. }) if jobs.iter().all(|j| matches!(j, Job::Parent { to, from_parent, .. } if to == from_parent)) => {
+            tr!("已修改 {ok} 个的通知设置", "updated notify for {ok}")
+        }
+        Some(Job::Parent { .. }) if jobs.iter().all(|j| matches!(j, Job::Parent { to, .. } if to.is_empty())) => {
+            tr!("已解绑 {ok} 个的上层", "detached {ok}")
+        }
+        Some(Job::Parent { .. }) => tr!("已改挂 {ok} 个的上层", "reparented {ok}"),
         _ => tr!("已移动 {ok} 个", "moved {ok}"),
     };
+    if let Some(p) = partly.first() {
+        msg += &if partly.len() > 1 {
+            tr!(" · {} 个通知未改:{p}", " · {} notify unchanged: {p}", partly.len())
+        } else {
+            format!(" · {p}")
+        };
+    }
     if let Some(e) = bad.first() {
         msg += &tr!(" · {n} 个失败:{e}", " · {n} failed: {e}");
     }
@@ -390,6 +427,7 @@ pub fn run(job: &Job) -> Outcome {
                 Err(e) => Outcome::Failed(tr!("移动分组失败:{e}", "moving group failed: {e}")),
             }
         }
+        Job::Parent { t, to, notify, from_parent, .. } => run_parent(&store, &cfg, t, to, notify.as_deref(), from_parent),
         Job::Stop { t } => match session::stop(&store, &t.id) {
             Ok(()) => Outcome::Done(tr!("已停止「{}」", "stopped “{}”", short(&t.title))),
             Err(e) => Outcome::Failed(tr!("停止失败:{e}", "stop failed: {e}")),
@@ -654,10 +692,8 @@ fn many(jobs: &[Job]) -> Outcome {
         });
         return history_result(HistoryMode::Manual, results);
     }
-    // Plugin switches share the registry and plugins.toml, so write them in order.
-    if jobs.iter().any(|j| {
-        matches!(j, Job::Move { .. } | Job::Plugins(_) | Job::PutBack { .. } | Job::DropHistory { .. } | Job::SessionMcpOff { .. })
-    }) {
+    // Jobs that share the registry or plugins.toml must run sequentially in order.
+    if runs_sequentially(jobs) {
         return Outcome::Many(jobs.iter().map(run).collect());
     }
     Outcome::Many(std::thread::scope(|sc| {
@@ -936,6 +972,170 @@ fn group_lines(rows: &[GroupRow]) -> Vec<String> {
             format!("{}\t{b}{}{off}{pad}  \t{dir}", r.group, r.group)
         })
         .collect()
+}
+
+fn notify_shown(n: &str) -> &str {
+    if n.is_empty() { "default" } else { n }
+}
+
+pub(crate) fn runs_sequentially(jobs: &[Job]) -> bool {
+    jobs.iter().any(|j| {
+        matches!(
+            j,
+            Job::Move { .. }
+                | Job::Parent { .. }
+                | Job::Plugins(_)
+                | Job::PutBack { .. }
+                | Job::DropHistory { .. }
+                | Job::SessionMcpOff { .. }
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn run_parent_job_in(store: &Store, cfg: &aca_core::config::Config, job: &Job) -> Outcome {
+    match job {
+        Job::Parent { t, to, notify, from_parent, .. } => run_parent(store, cfg, t, to, notify.as_deref(), from_parent),
+        Job::Many(jobs) => {
+            assert!(runs_sequentially(jobs), "Job::Many(Parent) must run sequentially");
+            Outcome::Many(jobs.iter().map(|j| run_parent_job_in(store, cfg, j)).collect())
+        }
+        other => panic!("expected Job::Parent or Job::Many(Parent), got {other:?}"),
+    }
+}
+
+pub(crate) fn run_parent(
+    store: &Store,
+    cfg: &aca_core::config::Config,
+    t: &Target,
+    to: &str,
+    notify: Option<&str>,
+    from_parent: &str,
+) -> Outcome {
+    if to == from_parent {
+        let Some(n) = notify else {
+            return Outcome::Done(String::new());
+        };
+        return match session::set_notify(store, &t.id, n) {
+            Ok(_) => Outcome::Done(tr!(
+                "已修改「{}」的通知为 {}",
+                "updated notify of “{}” to {}",
+                short(&t.title),
+                notify_shown(n)
+            )),
+            Err(e) => Outcome::Failed(tr!("修改通知失败:{e}", "updating notify failed: {e}")),
+        };
+    }
+    if let Err(e) = session::reparent(store, cfg, std::slice::from_ref(&t.id), to) {
+        return Outcome::Failed(if to.is_empty() {
+            tr!("解绑上层失败:{e}", "detach failed: {e}")
+        } else {
+            tr!("改挂上层失败:{e}", "reparent failed: {e}")
+        });
+    }
+    let base = if to.is_empty() {
+        tr!("已解绑「{}」的上层", "detached “{}”", short(&t.title))
+    } else {
+        let parent_name = store.get(to).map(|s| s.title).unwrap_or_else(|_| to.to_string());
+        tr!("已将「{}」挂到「{}」下", "reparented “{}” under “{}”", short(&t.title), short(&parent_name))
+    };
+    let Some(n) = notify else {
+        return Outcome::Done(base);
+    };
+    match session::set_notify(store, &t.id, n) {
+        Ok(_) => Outcome::Done(tr!("{base} · 通知:{}", "{base} · notify: {}", notify_shown(n))),
+        Err(e) => Outcome::Partly(tr!("{base}，但通知未改:{e}", "{base}, but notify unchanged: {e}")),
+    }
+}
+
+/// Candidate parent session in `U`'s fzf list (standalone row 0 is prepended by `parent_lines`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParentRow {
+    pub id: String,
+    pub title: String,
+    pub group: String,
+    pub current: bool,
+}
+
+/// Result of picking a new parent in `U`'s fzf list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParentChoice {
+    /// Selected parent id; empty string means detach (standalone).
+    pub to: String,
+    /// True when confirmed with `→` to also edit `notify`.
+    pub edit_notify: bool,
+}
+
+fn sanitize_fzf(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// Format candidates for `U`'s fzf list. Row 0 is always standalone (`-` in column 1);
+/// column 1 is the id, and Tab / newlines / control chars in display fields are replaced with spaces.
+pub fn parent_lines(rows: &[ParentRow], standalone_current: bool) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let standalone = t!("独立（无上层）", "Standalone (no parent)");
+    let clean: Vec<(String, String, String, bool)> =
+        rows.iter().map(|r| (sanitize_fzf(&r.id), sanitize_fzf(&r.title), sanitize_fzf(&r.group), r.current)).collect();
+    let w = clean.iter().map(|(_, title, _, _)| title.width()).max().unwrap_or(0).max(standalone.width());
+    let (b, d, off) = ("\x1b[1m", "\x1b[2m", "\x1b[0m");
+    let cur_tag = t!("当前上层", "current parent");
+    let mut lines = Vec::with_capacity(clean.len() + 1);
+    let pad0 = " ".repeat(w.saturating_sub(standalone.width()));
+    let tag0 = if standalone_current { format!("{d}{cur_tag}{off}") } else { String::new() };
+    lines.push(format!("-\t{b}{standalone}{off}{pad0}  \t{tag0}"));
+    for (id, title, group, current) in clean {
+        let pad = " ".repeat(w.saturating_sub(title.width()));
+        let mut meta = Vec::new();
+        if !group.is_empty() {
+            meta.push(group);
+        }
+        if current {
+            meta.push(cur_tag.to_string());
+        }
+        let right = if meta.is_empty() { String::new() } else { format!("{d}{}{off}", meta.join(" · ")) };
+        lines.push(format!("{id}\t{b}{title}{off}{pad}  \t{right}"));
+    }
+    lines
+}
+
+/// Parse `fzf --expect=right --accept-nth=1` output from `pick_parent`.
+/// Maps `-` back to `""` (detach); empty selection or missing id becomes `None`.
+pub fn parse_parent_pick(out: &str) -> Option<ParentChoice> {
+    let (key, raw) = out.split_once('\n')?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let to = if raw == "-" { String::new() } else { raw.to_string() };
+    Some(ParentChoice { to, edit_notify: key == "right" })
+}
+
+/// `U`: pick a new parent session (or standalone) with fzf. `Enter` reparents only; `→` also prompts for `notify`.
+pub fn pick_parent(
+    rows: &[ParentRow],
+    what: &str,
+    current: &str,
+    standalone_current: bool,
+) -> Result<Option<ParentChoice>, String> {
+    let what = sanitize_fzf(what);
+    let current = sanitize_fzf(current);
+    let head = tr!(
+        "改挂{what}的上层 · 当前:{current} · ⏎ 确定 · → 调整通知",
+        "reparent {what} · current: {current} · ⏎ apply · → edit notify"
+    );
+    let header = format!("--header={head}");
+    let args = [
+        "--ansi",
+        "--delimiter=\t",
+        "--with-nth=2..",
+        "--accept-nth=1",
+        "--expect=right",
+        t!("--prompt=上层 ", "--prompt=parent "),
+        &header,
+    ];
+    let got = fzf_with(&parent_lines(rows, standalone_current), &args, &[])?;
+    Ok(got.as_deref().and_then(parse_parent_pick))
 }
 
 #[cfg(test)]

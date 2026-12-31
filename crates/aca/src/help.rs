@@ -202,7 +202,7 @@ For an ACA-managed agent, use aca new codex . --backend rex -g app.",
   --parent id    作为哪个会话的子会话。不写时:在某个会话里运行这条命令就挂在它下面;写 - 表示不挂:
                  它算你的会话(结果通知你,不回到运行命令的那个会话),也不跟着进那个会话的组,要进哪个组用 -g 写
   --notify 哪些  在哪些事件上通知 parent(唤醒它):从 done failed exited waiting 中选(逗号分隔),all = 全部,
-                 none = 都不通知。不写时按 config.toml 的 [inbox] notify,那里也没写就都不通知(aca help msg)
+                 none = 都不通知,default = 恢复按 config.toml 的 [inbox] notify(默认;那里也没写就都不通知,aca help msg)
   --hold         只登记,不启动(之后用 aca start 启动)
   --say 话       开场的第一句话。Claude、Codex、pi、omp、opencode 和 Antigravity 可用启动参数接收,启动后自行发送。
                  其他工具等到空闲后输入(最多等一分钟)。Antigravity 的消息有多行或以 - 开头时也这样输入。
@@ -239,8 +239,8 @@ Prints the new session's id (the only line on standard output).
                   yours (you are told what it does, not the session that ran the command), and it doesn't follow
                   that session into its group: name one with -g
   --notify WHICH  what it tells its parent about (waking it): pick from done failed exited waiting (comma-separated),
-                  all = everything, none = nothing. Default: [inbox] notify in config.toml, and if that's unset
-                  nothing (aca help msg)
+                  all = everything, none = nothing, default = follow [inbox] notify in config.toml (the default;
+                  if that's unset, nothing; aca help msg)
   --hold          register only, don't start (aca start later)
   --say TEXT      the opening message. Claude, Codex, pi, omp, opencode and Antigravity can take it as a launch argument.
                   Other tools receive it once idle (waits up to a minute). Antigravity also uses this fallback for
@@ -720,11 +720,53 @@ GROUP '' moves it out of any group; . is the group its directory decides (see ac
                 ),
             },
             Cmd {
-                names: &["order"],
-                short: Tr::new("order <id> <位置>", "order <id> <POS>"),
-                brief: Tr::new("在组内的顺序(一个数,小的在前)", "position within its group (a number, smaller first)"),
-                usage: &[Tr::new("order <id> <位置>", "order <id> <POS>")],
-                more: Tr::same(""),
+                // One row with order: the overview has to fit a screen
+                names: &["order", "parent"],
+                short: Tr::same("order | parent <id> …"),
+                brief: Tr::new(
+                    "在组内的顺序 / 查看、改挂或解绑上层及通知",
+                    "position in group / show, reparent or detach and set notify",
+                ),
+                usage: &[
+                    Tr::new("order <id> <位置>", "order <id> <POS>"),
+                    Tr::same("parent <id> [--json]"),
+                    Tr::new("parent <id> --notify <哪些> [--json]", "parent <id> --notify <WHICH> [--json]"),
+                    Tr::new(
+                        "parent <id>… <新上层 | -> [--notify 哪些] [--json]",
+                        "parent <id>… <NEW-PARENT | -> [--notify WHICH] [--json]",
+                    ),
+                    Tr::new("parent <id>… --none [--notify 哪些] [--json]", "parent <id>… --none [--notify WHICH] [--json]"),
+                ],
+                more: Tr::new(
+                    "\
+order 设置会话在组内的排序位置(数字,小的在前)。
+parent 查询与只改通知一次一个会话;改挂和解绑可一次传入多个会话,最后一个词为新上层或 -。
+只有所有者可以修改上层或通知设置;会话内只能查询(不可见的上层按无上层显示)。
+每行输出 id<TAB>上层或 -<TAB>通知或 default(不随界面语言变化)。
+解绑后保留原有通知设置,已经入队的通知仍会送达,受监看任务单的 task.* 通知不受影响。
+
+  -              解绑为独立会话(无上层);不可与 --none 同时使用
+  --none         将给定的全部会话解绑为独立会话
+  --notify 哪些  免重启修改通知事件:从 done failed exited waiting 中选(逗号分隔),all = 全部,
+                 none = 都不通知,default = 恢复按 config.toml 的 [inbox] notify(none 和 default 只能单独使用)
+  --json         输出 JSON 数组 [{\"id\",\"parent\",\"notify\"}](无上层为空串,依全局设置为 \"default\")",
+                    "\
+order sets a session's position within its group (a number, smaller first).
+parent query and notify-only changes take one session at a time; reparenting and detaching accept several
+sessions, with the last word as the new parent or -.
+Only the owner can change parents or notify settings; inside a session only querying is allowed (hidden
+parents are shown as none).
+Each output line is id<TAB>parent or -<TAB>notify or default (language-independent).
+Detaching keeps the existing notify setting; notices already queued are still delivered, and watched ticket
+task.* notices are unaffected.
+
+  -              detach into a standalone session (no parent); cannot be combined with --none
+  --none         detach all given sessions into standalone sessions
+  --notify WHICH change notify events without restarting: pick from done failed exited waiting
+                 (comma-separated), all = everything, none = nothing, default = follow [inbox] notify
+                 in config.toml (none and default must be used alone)
+  --json         print JSON array [{\"id\",\"parent\",\"notify\"}] (no parent is \"\", global default is \"default\")",
+                ),
             },
             Cmd {
                 names: &["group"],

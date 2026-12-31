@@ -21,6 +21,9 @@ aca interrupt 3f2a                        # it went the wrong way: stop the curr
 aca stop 3f2a && aca start 3f2a           # stop, then start in place
 aca fork 3f2a -t "try another approach"   # branch a new session off its conversation
 aca rename 3f2a "login page rework"       # the tmux session is renamed too
+aca parent 3f2a                           # show its current parent and notify rule
+aca parent 3f2a 9c1b --notify done,failed # reparent under 9c1b and change notify without restarting
+aca parent 3f2a --none                    # detach from its parent (keeps notify setting)
 aca cost                                  # usage and cost
 aca help                                  # every command on one screen; aca help <command> for details
 ```
@@ -40,7 +43,15 @@ aca new claude --task 9 --no-watch       # hand it to a new session with watchin
 ```
 
 In a terminal the output is laid out and colored; piped into another program it is plain text. Add
-`--json` to `ls`, `show`, `new` and `adopt` for machine-readable output.
+`--json` to `ls`, `show`, `new`, `adopt` and `parent` for machine-readable output.
+
+`aca parent <id>` can be run from inside a session to inspect its parent (hidden parents appear as none),
+while changing a parent, detaching (`--none` or `-`), or changing `--notify` is owner-only (works on
+registered shell sessions too). `--notify` takes `none` (silent), `default` (follow `[inbox] notify`), or
+a comma-separated event set (`done`, `failed`, `exited`, `waiting`, `all`) and takes effect on the next
+event without restarting. `answer` / `interrupt` delegation follows the new parent, notices already queued
+still deliver after detaching, and watched-ticket `task.*` notices are unaffected. In `aca ui`, press `U`
+(single or multi-select; `→` in the picker also edits notify) and `Ctrl+Z` to undo.
 
 ## Create Rex sessions and blocks
 

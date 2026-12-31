@@ -2200,6 +2200,65 @@ pub fn move_all(store: &Store, keys: &[String], group: &str, tree: bool, by: &st
     Ok(out)
 }
 
+/// Reparents or detaches (`parent` = `""` or `"-"`) a batch of sessions as the owner, checking sandbox rules inside
+/// the registry transaction and emitting `session.reparented` for every session whose parent actually changed.
+pub fn reparent(store: &Store, cfg: &Config, keys: &[String], parent: &str) -> Res<Vec<crate::store::Reparented>> {
+    if !store.is_owner() {
+        return Err(t!("只有所有者可以修改会话的上层关系", "only the owner can change a session's parent").into());
+    }
+    let ids: Vec<String> = keys.iter().map(|k| store.get(k).map(|s| s.id)).collect::<Res<_>>()?;
+    let parent_id = match parent {
+        "" | "-" => String::new(),
+        p => store.get(p)?.id,
+    };
+    let res = store.set_parent(&ids, &parent_id, |up, target| {
+        if let Some((name, _)) = crate::sandbox::cage_of_session(cfg, up) {
+            return Err(tr!(
+                "上层会话 {} 在封闭沙箱 {name} 中,通知不会送达,不能作为上层",
+                "parent session {} is inside closed sandbox {name}; notices cannot be delivered",
+                up.id
+            ));
+        }
+        if let Some((name, _)) = crate::sandbox::cage_of_session(cfg, target).filter(|(_, b)| !b.delegate) {
+            return Err(tr!(
+                "会话 {} 在封闭沙箱 {name} 中,不接受外部派活([sandbox.{name}] 写 delegate = true 打开)",
+                "session {} is inside closed sandbox {name}, which does not take delegated work (delegate = true in [sandbox.{name}] opens it)",
+                target.id
+            ));
+        }
+        Ok(())
+    })?;
+    for item in &res {
+        if item.changed {
+            let from = if item.from.is_empty() {
+                json!("")
+            } else if item.from_exists {
+                json!(item.from)
+            } else {
+                serde_json::Value::Null
+            };
+            event::emit("session.reparented", &item.id, json!({ "parent": parent_id, "from": from, "by": serde_json::Value::Null }));
+        }
+    }
+    Ok(res)
+}
+
+/// Updates a registered session's stored `Run::notify` value immediately without restarting it.
+/// Owner-only; requires the exact canonical session id under the lifecycle lock to avoid racing with removal
+/// or accidentally matching another session whose title equals a deleted id. Returns the previous stored value
+/// without re-validating format (so legacy stored values can be restored verbatim on undo).
+pub fn set_notify(store: &Store, id: &str, notify: &str) -> Res<String> {
+    if !store.is_owner() {
+        return Err(t!("只有所有者可以修改会话的通知设置", "only the owner can change a session's notification settings").into());
+    }
+    let (_guard, s) = lock_registered(store, id)?;
+    if s.id != id {
+        return Err(tr!("没有会话 {id}", "no session {id}"));
+    }
+    let (before, _) = runtime::try_update(&s.id, |r| r.notify = notify.to_string())?;
+    Ok(before.notify)
+}
+
 fn kill_live(kind: backend::Kind, p: &Pane) -> Res<()> {
     let b = backend::of(kind);
     if b.releases_on_kill() {
@@ -3225,5 +3284,345 @@ mod tests {
         let future_pane = Pane { seen: Attention { touched: now + 90_000, last_attached: now - 450, output: now - 2, ..Default::default() }, ..Default::default() };
         assert_eq!(stop_activity(&future_pane, &r, now - 800, now), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reparent_non_owner_rejected_with_same_message_for_existing_and_missing() {
+        let st = Store::memory();
+        let mk = |id: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: "/p".into(),
+            created: 1,
+            ..Default::default()
+        };
+        st.insert(&mk("me111111")).unwrap();
+        st.insert(&mk("tg222222")).unwrap();
+        st.insert(&mk("pa333333")).unwrap();
+        let cfg = Config::default();
+        let non_owner = st.with_actor(crate::acl::Actor::session("me111111", "g"));
+        let e_exist = reparent(&non_owner, &cfg, &["tg222222".into()], "pa333333").unwrap_err();
+        let e_missing = reparent(&non_owner, &cfg, &["missing9".into()], "missing0").unwrap_err();
+        let e_self = reparent(&non_owner, &cfg, &["me111111".into()], "").unwrap_err();
+        assert_eq!(e_exist, e_missing);
+        assert_eq!(e_exist, e_self);
+    }
+
+    #[test]
+    fn reparent_rejects_closed_sandbox_rules() {
+        let cfg = crate::config::parse(
+            r#"
+[sandbox.closed]
+ssh = "box-a"
+[sandbox.open]
+ssh = "box-b"
+delegate = true
+[sandbox.local]
+workspace = "/tmp/local"
+[accounts.claude.c_closed]
+sandbox = "closed"
+[accounts.claude.c_open]
+sandbox = "open"
+[accounts.claude.c_local]
+sandbox = "local"
+"#,
+        );
+        let st = Store::memory();
+        let mk = |id: &str, account: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            account: account.into(),
+            dir: "/p".into(),
+            created: 1,
+            ..Default::default()
+        };
+        st.insert(&mk("host1", "")).unwrap();
+        st.insert(&mk("host2", "")).unwrap();
+        st.insert(&mk("closed_s", "c_closed")).unwrap();
+        st.insert(&mk("open_s", "c_open")).unwrap();
+        st.insert(&mk("local_s", "c_local")).unwrap();
+
+        // Target in closed sandbox without delegate: rejected
+        assert!(reparent(&st, &cfg, &["closed_s".into()], "host1").is_err());
+        // Target in closed sandbox WITH delegate = true: allowed under host parent
+        assert!(reparent(&st, &cfg, &["open_s".into()], "host1").is_ok());
+        // New parent in ANY closed sandbox (with or without delegate): rejected
+        assert!(reparent(&st, &cfg, &["host2".into()], "closed_s").is_err());
+        assert!(reparent(&st, &cfg, &["host2".into()], "open_s").is_err());
+        // Local (non-cage) sandbox allowed as both parent and target
+        assert!(reparent(&st, &cfg, &["local_s".into()], "host1").is_ok());
+        assert!(reparent(&st, &cfg, &["host2".into()], "local_s").is_ok());
+        // Detaching closed sandbox target always works
+        st.set_parent(&["closed_s".into()], "", |_, _| Err("not called".into())).unwrap();
+        assert!(reparent(&st, &cfg, &["open_s".into()], "-").is_ok());
+    }
+
+    #[test]
+    fn reparent_emits_events_omits_deleted_from_and_skips_unchanged() {
+        let name = "session::tests::reparent_emits_events_omits_deleted_from_and_skips_unchanged";
+        if std::env::var_os("ACA_TEST_REPARENT_EV").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-reparent-ev-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_REPARENT_EV", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_INVOKED_BY")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = Store::open().unwrap();
+        let cfg = Config::default();
+        let mk = |id: &str, parent: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: "/p".into(),
+            parent: parent.into(),
+            created: 1,
+            ..Default::default()
+        };
+        st.insert(&mk("p1", "")).unwrap();
+        st.insert(&mk("p2", "")).unwrap();
+        st.insert(&mk("w1", "")).unwrap();
+        st.insert(&mk("w2", "gone9999")).unwrap();
+
+        // 1. Attach w1 to p1 -> event with from=""
+        reparent(&st, &cfg, &["w1".into()], "p1").unwrap();
+        // 2. Unchanged (w1 already under p1) -> no new event
+        let noop = reparent(&st, &cfg, &["w1".into()], "p1").unwrap();
+        assert!(!noop[0].changed);
+        // 3. Move w1 from p1 to p2 -> event with from="p1"
+        reparent(&st, &cfg, &["w1".into()], "p2").unwrap();
+        // 4. Detach w2 whose parent was deleted -> event with parent="", from=null, no leaked id
+        reparent(&st, &cfg, &["w2".into()], "-").unwrap();
+
+        let text = std::fs::read_to_string(paths::events_log()).unwrap();
+        assert!(!text.contains("gone9999"), "deleted parent id leaked: {text}");
+        let evs: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(evs.len(), 3, "{evs:?}");
+        assert_eq!(
+            (evs[0]["event"].as_str(), evs[0]["session"].as_str(), evs[0]["parent"].as_str(), evs[0]["from"].as_str(), evs[0]["by"].is_null()),
+            (Some("session.reparented"), Some("w1"), Some("p1"), Some(""), true)
+        );
+        assert_eq!(
+            (evs[1]["session"].as_str(), evs[1]["parent"].as_str(), evs[1]["from"].as_str(), evs[1]["by"].is_null()),
+            (Some("w1"), Some("p2"), Some("p1"), true)
+        );
+        assert_eq!(
+            (evs[2]["session"].as_str(), evs[2]["parent"].as_str(), evs[2]["from"].is_null(), evs[2]["by"].is_null()),
+            (Some("w2"), Some(""), true, true)
+        );
+    }
+
+    #[test]
+    fn reparent_transfers_answer_delegation_to_new_parent() {
+        let name = "session::tests::reparent_transfers_answer_delegation_to_new_parent";
+        let mode = std::env::var("ACA_TEST_REPARENT_DELEG").ok();
+        if mode.is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-reparent-del-{}", paths::short_id()));
+            let run_step = |step: &str, caller: Option<&str>| {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", name])
+                    .env("ACA_TEST_REPARENT_DELEG", step)
+                    .env("HOME", &dir)
+                    .env("ACA_HOME", &dir)
+                    .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                    .env_remove("ACA_RUN_GEN")
+                    .env_remove("ACA_ROUTER_SHIFT")
+                    .env_remove("ACA_PLUGIN_ID");
+                if let Some(id) = caller {
+                    cmd.env("ACA_SESSION_ID", id).env("ACA_INVOKED_BY", "agent");
+                } else {
+                    cmd.env_remove("ACA_SESSION_ID").env_remove("ACA_INVOKED_BY");
+                }
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "step={step}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            };
+            run_step("setup", None);
+            run_step("old_can", Some("p1"));
+            run_step("new_cannot", Some("p2"));
+            run_step("reparent", None);
+            run_step("old_cannot", Some("p1"));
+            run_step("new_can", Some("p2"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let cfg = Config::default();
+        match mode.as_deref().unwrap() {
+            "setup" => {
+                let st = Store::open().unwrap();
+                let mk = |id: &str, parent: &str| Session {
+                    id: id.into(),
+                    title: id.into(),
+                    group: "g".into(),
+                    tool: "claude".into(),
+                    dir: "/p".into(),
+                    parent: parent.into(),
+                    created: 1,
+                    ..Default::default()
+                };
+                st.insert(&mk("p1", "")).unwrap();
+                st.insert(&mk("p2", "")).unwrap();
+                st.insert(&mk("w1", "p1")).unwrap();
+            }
+            "reparent" => {
+                let st = Store::open().unwrap();
+                reparent(&st, &cfg, &["w1".into()], "p2").unwrap();
+            }
+            "old_can" | "new_can" => {
+                let st = Store::open_scoped().unwrap();
+                let err = crate::answer::interrupt(&st, &cfg, "w1").unwrap_err();
+                // Passed delegation check, stopped only because session is not running.
+                assert!(!err.contains("不是你派出的") && !err.contains("dispatched"), "unexpected auth refusal: {err}");
+            }
+            "old_cannot" | "new_cannot" => {
+                let st = Store::open_scoped().unwrap();
+                let err = crate::answer::interrupt(&st, &cfg, "w1").unwrap_err();
+                assert!(err.contains("不是你派出的") || err.contains("dispatched"), "expected delegation refusal: {err}");
+            }
+            other => unreachable!("unknown step {other}"),
+        }
+    }
+
+    #[test]
+    fn notify_rule_non_owner_rejected_with_same_message_for_existing_and_missing() {
+        let st = Store::memory();
+        let mk = |id: &str| Session {
+            id: id.into(),
+            title: id.into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: "/p".into(),
+            created: 1,
+            ..Default::default()
+        };
+        st.insert(&mk("me111111")).unwrap();
+        st.insert(&mk("tg222222")).unwrap();
+        let non_owner = st.with_actor(crate::acl::Actor::session("me111111", "g"));
+        let e_exist = set_notify(&non_owner, "tg222222", "done").unwrap_err();
+        let e_missing = set_notify(&non_owner, "missing9", "done").unwrap_err();
+        let e_self = set_notify(&non_owner, "me111111", "done").unwrap_err();
+        assert_eq!(e_exist, e_missing);
+        assert_eq!(e_exist, e_self);
+    }
+
+    #[test]
+    fn notify_rule_updates_stopped_session_and_preserves_legacy_roundtrip() {
+        let name = "session::tests::notify_rule_updates_stopped_session_and_preserves_legacy_roundtrip";
+        if std::env::var_os("ACA_TEST_NOTIFY_STOPPED").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-notify-stop-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_NOTIFY_STOPPED", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_INVOKED_BY")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = Store::open().unwrap();
+        let s = Session { id: "st111111".into(), title: "stopped".into(), group: "g".into(), tool: "claude".into(), dir: "/p".into(), created: 1, ..Default::default() };
+        st.insert(&s).unwrap();
+        // Stopped session with no run file yet can be updated
+        let prev = set_notify(&st, "st111111", "done,failed").unwrap();
+        assert_eq!(prev, "");
+        assert_eq!(runtime::load("st111111").notify, "done,failed");
+        // Legacy stored value (e.g. "done,none") can be written back verbatim without format rejection
+        let prev2 = set_notify(&st, "st111111", "done,none").unwrap();
+        assert_eq!(prev2, "done,failed");
+        assert_eq!(runtime::load("st111111").notify, "done,none");
+    }
+
+    #[test]
+    fn notify_rule_survives_failed_start_rollback() {
+        let name = "session::tests::notify_rule_survives_failed_start_rollback";
+        if std::env::var_os("ACA_TEST_NOTIFY_ROLLBACK").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-notify-rb-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_NOTIFY_ROLLBACK", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_INVOKED_BY")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = Store::open().unwrap();
+        let s = Session { id: "rb111111".into(), title: "rb".into(), group: "g".into(), tool: "claude".into(), dir: "/p".into(), created: 1, ..Default::default() };
+        st.insert(&s).unwrap();
+        runtime::try_update(&s.id, |r| r.notify = "none".into()).unwrap();
+        let key = Attempt { id: "att-1".into(), run_gen: 1, token: "tok-1".into() };
+        let rendered = crate::launch::Rendered {
+            launch: agent::Launch { argv: vec!["true".into()], env: vec![], said: false, handoff: None },
+            signature: "sig".into(),
+            receipt: runtime::MountReceipt { version: 1, ..Default::default() },
+            mail: vec![],
+        };
+        prepare_start(&st, &s, None, &key, &rendered, false, backend::Kind::Tmux).unwrap();
+        // Change notify while launch is pending, then roll back the failed launch.
+        let prev = set_notify(&st, &s.id, "done").unwrap();
+        assert_eq!(prev, "none");
+        rollback_start(&key, &s.id, &st).unwrap();
+        assert_eq!(runtime::load(&s.id).notify, "done");
+    }
+
+    #[test]
+    fn notify_rule_deleted_session_creates_no_run_file_and_ignores_same_title() {
+        let name = "session::tests::notify_rule_deleted_session_creates_no_run_file_and_ignores_same_title";
+        if std::env::var_os("ACA_TEST_NOTIFY_DELETED").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-unit-notify-del-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_NOTIFY_DELETED", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env_remove("ACA_SESSION_ID")
+                .env_remove("ACA_INVOKED_BY")
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = Store::open().unwrap();
+        // Another live session whose title happens to equal the deleted session's id
+        let decoy = Session { id: "live2222".into(), title: "dead1111".into(), group: "g".into(), tool: "claude".into(), dir: "/p".into(), created: 1, ..Default::default() };
+        st.insert(&decoy).unwrap();
+        runtime::try_update("live2222", |r| r.notify = "none".into()).unwrap();
+
+        // Deleted id matching decoy's title must be rejected without touching decoy or creating dead1111.json
+        assert!(set_notify(&st, "dead1111", "done").is_err());
+        assert!(!paths::run_file("dead1111").exists());
+        assert_eq!(runtime::load("live2222").notify, "none");
+
+        // Plain missing id creates no run file either
+        assert!(set_notify(&st, "gone9999", "done").is_err());
+        assert!(!paths::run_file("gone9999").exists());
+
+        // Prefix of live session is also rejected (exact canonical id required)
+        assert!(set_notify(&st, "live22", "done").is_err());
+        assert_eq!(runtime::load("live2222").notify, "none");
     }
 }

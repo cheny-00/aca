@@ -224,6 +224,13 @@ On sessions
             The new group goes under the session's group and works in a directory of that name under that group's
             (made if missing; none when that group has no directory); this is written above the list before you press
             Enter, and Tab changes the directory first. A name with a / in it is the whole path from the top (/name = at the top)
+  U         reparent (owner-only, for registered sessions including shell): pick a new main-list parent in fzf, with
+            “Standalone (no parent)” always first to detach; targets and their descendants (across groups too) are
+            excluded. Enter changes only the parent; → also opens the notify prompt (prefilled with the current value,
+            leave empty to keep; accepts none / default / event set, takes effect without restarting). Pick the current
+            parent and press → to change notify only. Keeps group and directory; answer / interrupt rights follow the
+            new parent, queued notices still deliver after detaching, and watched-ticket task.* notices are unaffected.
+            Same as aca parent
   O         switch between manual order (default) and most recently active first within groups. The choice is saved
   ⇧↑ ⇧↓     move a session up / down in manual order. On a group, move the whole group in either mode (on a rail group row, K / J also move it up / down)
   d         move a registered session to History. Only y confirms. The registration and conversation are kept.
@@ -246,7 +253,8 @@ On sessions
             Restart and account changes interrupt a running turn. c then / finds a recipient. Enter appends the reference
             to its draft without sending. c b copies a reference, c c the last reply, c i the ID.
   ^Z        undo the last step (up to 10, cleared on exit). d moves to History (what was open starts again) / D stop
-            (starts again) / m move / r rename / M attach-detach MCP / p pin / u seen-unread /
+            (starts again) / m move / U reparent & notify (if the previous parent is gone or invalid, prompts to use U
+            instead of blocking earlier steps) / r rename / M attach-detach MCP / p pin / u seen-unread /
             Q send to workspace / e draft / r on a group / a batch done with v (all in one step); R restart, s reply,
             f fork, A adopt aren't undone
   M         On a group, manage its skill and MCP bindings. P manages plugins. On a session, inspect launch mounts,
@@ -269,14 +277,14 @@ On sessions
             too, which then stretches). Not in a range, Esc unselects all.
             Selected rows turn green with a green mark in front, and the bottom bar says how many and what you can
             press: d move to History / D stop / R restart (asks first, listing which ones and how many are running and would
-            be interrupted; restart doesn't ask when none is running) · m move · u read / unread · p pin / unpin ·
+            be interrupted; restart doesn't ask when none is running) · m move · U reparent (→ also edits notify) · u read / unread · p pin / unpin ·
             Q+key send to a workspace. The selection clears afterwards. ^Z undoes
             the whole batch in one step. Only registered sessions (not windows, subagents,
             or ordinary tmux sessions); filtered-out ones stay selected. With just one selected
             it's the same as pressing the key on it
 
-  Windows opened inside a session / split panes: d closes only that pane, D stops only that pane; R / r / m don't apply.
-  Ordinary tmux sessions (unregistered): you can open, look, D / d; renaming, restarting, forking, moving need A first.
+  Windows opened inside a session / split panes: d closes only that pane, D stops only that pane; R / r / m / U don't apply.
+  Ordinary tmux sessions (unregistered): you can open, look, D / d; renaming, restarting, forking, moving, reparenting need A first.
 
 Drafts (the next thing to say to this session)
   e         write: in the upper half of the preview (in a popup when the preview is off); saved as you type, Enter

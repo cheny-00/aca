@@ -213,6 +213,7 @@ impl App {
             KeyCode::Char('D') => self.ask_many(Batch::Stop),
             KeyCode::Char('R') => self.ask_many(Batch::Restart),
             KeyCode::Char('m') => self.ask_move_many(),
+            KeyCode::Char('U') => self.ask_parent_many(),
             KeyCode::Char('p') => self.pin_many(),
             KeyCode::Char('u') => self.read_many(),
             KeyCode::Char('Q') => self.pending = Some(Pending::Send),
@@ -391,6 +392,21 @@ impl App {
         }
         let (t, from) = all.remove(0);
         self.pick_group = Some(self.group_pick(t, from, here, all));
+    }
+
+    /// U after multi-select: pick a new parent session (or standalone) in fzf for all selected sessions
+    fn ask_parent_many(&mut self) {
+        if let Some(b) = self.doing() {
+            return self.flash(&tr!("请稍候:{b}", "still busy: {b}"));
+        }
+        if self.only_one() {
+            return self.ask_parent();
+        }
+        let targets: Vec<Target> = self.chosen_rows().into_iter().map(target_of).collect();
+        if targets.is_empty() {
+            return self.flash(t!("尚未选中会话", "nothing selected"));
+        }
+        self.pick_parent = Some(self.parent_pick(targets));
     }
 
     /// p after multi-select: pin all if any is unpinned, unpin all if all are pinned

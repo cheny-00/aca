@@ -140,6 +140,7 @@ fn loaded(kw: &str, readonly: bool) -> anyhow::Result<ui::App> {
         .with_marks(reads, spaces)
         // The scratch group's sessions come first here as in the interface. Only found, never made: printing writes nothing
         .with_group_hints(data::group_hints)
+        .with_parent_facts(data::parent_facts)
         .with_scratch(config::scratch_dir, |_| Err(String::new()));
     // Plain output and filtered lists share the workspace and ordering, without restoring the cursor or scope.
     if !readonly || !kw.is_empty() {

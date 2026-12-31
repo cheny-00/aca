@@ -22,6 +22,7 @@
 | `aca msg <id> <话>` | 把话放进它的收件箱,在它方便时送达(见[下文](#等合适的时机再送达的消息)) |
 | `aca ls [-g 分组]` | 列出会话。用 `-g` 只列直接在这个分组的会话。文字行附未完成的单号和 router 标记。加 `--json` 得到筛选后的数组 |
 | `aca show <id>` | 某个会话的全部信息 |
+| `aca parent <id>… [<新上层 \| - \| --none>] [--notify <事件\|all\|none\|default>] [--json]` | 查询（`aca parent <id>`）或修改（只限所有者，含 shell）会话的上层与通知规则，免重启生效 |
 | `aca rm <id>…` | 删除会话，保留 Git 工作树、文件和分支。删除前一次确定所有目标。名称有歧义、重复指定或找不到目标时，命令以非零状态退出，其他有效目标仍会删除 |
 
 例如，两个会话都叫 `review` 时，`aca rm <第一个会话的 ID> review` 只删除第一个会话，并报告标题有歧义。第二个会话仍在。清理保留的目录前，先用 `git worktree list` 核对路径，并检查被 Git 忽略的文件。
@@ -92,6 +93,9 @@ aca wait "$id" && aca output "$id"
   退出码 1。`aca group router <分组> <id>` 指定(必须是这个分组里的会话),`''` 取消。
 - `aca events -f`:会话发生的一切(一轮开始、结束、出错,提出问题、被回答……)以 JSON 行实时输出。
   有哪些事件、各有什么字段,见[事件](plugins.zh-CN.md#事件)。
+- `aca parent … --json`:始终返回 JSON 数组 `[{"id","parent","notify"}]`（无上层时 `parent` 为空字符串，
+  跟随 `[inbox] notify` 时 `notify` 为 `"default"`）。纯文本输出不随语言变化，每行 `id<TAB>上层或 -<TAB>通知或 default`。
+  单会话查询（`aca parent <id>`）可在会话内使用，无权查看的上层会遮蔽为空；所有写入（改挂、解绑、`--notify`）只限所有者。
 
 ## 等合适的时机再送达的消息
 
@@ -158,6 +162,19 @@ notify = ["done", "failed"]    # 还有 "exited"、"waiting";"all" 表示全部
 是谁、发生了什么、它最后一句话,以及查看全文的 `aca output <id>`。盯单通知另按单上的设置。
 父会话已经用 `aca wait` 等过的子会话,它的消息会标为已送达,不会再唤醒一次。
 
+也可以在事后免重启改挂上层、解绑或调整 `--notify`（只限所有者，已登记的 shell 会话也适用；在 `aca ui` 中对应 `U` 与 `Ctrl+Z`）：
+
+```sh
+aca parent worker1 new-parent --notify done,failed   # 改挂上层并设置通知事件
+aca parent worker1 --notify default                  # 恢复跟随 [inbox] notify（一次一个会话）
+aca parent worker1 worker2 --none                    # 解除上层绑定（保留各自原通知设置）
+```
+
+`--notify` 有三种语义：`none`（都不通知上层）、`default`（跟随 `[inbox] notify`），或逗号分隔的事件集
+（`done`、`failed`、`exited`、`waiting`、`all`）；`none` 与 `default` 只能单独使用。`answer` 与 `interrupt`
+代答与中断权限随新上层立即转移（旧上层不再有权限）。解绑后，先前已入队到旧上层收件箱的通知仍会送达，
+受盯单的 `task.*` 通知不受影响。
+
 ## 本机版本任务
 
 参与会话使用同一分组和组目录。来源 router 用完整会话 ID 在待办单上运行
@@ -191,4 +208,4 @@ notify = ["done", "failed"]    # 还有 "exited"、"waiting";"all" 表示全部
 - [常用命令](commands.zh-CN.md):每条命令的说明
 - [配置](configuration.zh-CN.md):`[inbox]` 以及 `config.toml` 的其他内容
 - [插件](plugins.zh-CN.md#第一方插件):`aca.core`、`aca.delegate` 和其他自带插件
-- `aca help`,再看 `aca help <命令>`:`new`、`send`、`wait`、`answer`、`interrupt`、`msg`、`inbox`
+- `aca help`,再看 `aca help <命令>`:`new`、`parent`、`send`、`wait`、`answer`、`interrupt`、`msg`、`inbox`
