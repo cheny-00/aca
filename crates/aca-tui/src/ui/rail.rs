@@ -253,6 +253,11 @@ impl App {
             _ if ctrl => return false,
             // ⇧↑ ⇧↓ move the group
             KeyCode::Up | KeyCode::Down if shift => return !on_group,
+            KeyCode::Char(c @ ('J' | 'K' | 'j' | 'k')) if c.is_ascii_uppercase() || shift => {
+                if matches!(k.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) && on_group && self.insert_to.is_none() {
+                    self.reorder(if matches!(c, 'J' | 'j') { 1 } else { -1 });
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => self.rail_step(-1),
             KeyCode::Down | KeyCode::Char('j') => self.rail_step(1),
             KeyCode::PageUp => self.rail_step(-5),
@@ -1385,5 +1390,388 @@ mod tests {
         let rex = app.rex_group_letters();
         assert_eq!((rex.get("fun"), rex.get("work"), rex.get("lab"), rex.get("fast")), (Some(&'F'), Some(&'W'), Some(&'L'), None));
         assert_eq!(app.space, crate::spaces::HOME);
+    }
+
+    fn rail_groups(app: &App) -> Vec<String> {
+        app.rail_rows()
+            .into_iter()
+            .filter_map(|r| match r.kind {
+                RailKind::Group(g) => Some(g),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn send_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.on_key(KeyEvent::new(code, modifiers));
+    }
+
+    fn take_reorder(app: &mut App) -> Option<Job> {
+        let job = app.take_job()?;
+        let fresh = app.all.clone();
+        app.job_done(&job, Outcome::Done(String::new()), fresh);
+        Some(job)
+    }
+
+    #[test]
+    fn rail_shift_jk_reorders_groups_across_key_event_forms_and_keeps_jk_cursor() {
+        let v = grouped(
+            &["alpha", "beta", "gamma"],
+            vec![("one", "alpha", State::Idle, 10), ("two", "beta", State::Idle, 10), ("three", "gamma", State::Idle, 10)],
+        );
+        let mut app = App::new(String::new(), v);
+        reader_rows(&mut app, 150, 40);
+        keys(&mut app, "hj");
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+        assert_eq!(rail_groups(&app), ["alpha", "beta", "gamma"]);
+
+        // Uppercase J with NONE moves the group down and keeps the cursor on it
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: true }));
+        assert_eq!(rail_groups(&app), ["beta", "alpha", "gamma"]);
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+
+        // Uppercase J with SHIFT moves further down
+        shift(&mut app, KeyCode::Char('J'));
+        assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "gamma".into(), after: true }));
+        assert_eq!(rail_groups(&app), ["beta", "gamma", "alpha"]);
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+
+        // CSI-u lowercase k with SHIFT moves the group up
+        shift(&mut app, KeyCode::Char('k'));
+        assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "gamma".into(), after: false }));
+        assert_eq!(rail_groups(&app), ["beta", "alpha", "gamma"]);
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+
+        // Uppercase K with SHIFT moves back to the top
+        shift(&mut app, KeyCode::Char('K'));
+        assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: false }));
+        assert_eq!(rail_groups(&app), ["alpha", "beta", "gamma"]);
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+
+        // CSI-u lowercase j with SHIFT moves down
+        shift(&mut app, KeyCode::Char('j'));
+        assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: true }));
+        assert_eq!(rail_groups(&app), ["beta", "alpha", "gamma"]);
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+
+        // Uppercase K with NONE moves back up
+        press(&mut app, KeyCode::Char('K'));
+        assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: false }));
+        assert_eq!(rail_groups(&app), ["alpha", "beta", "gamma"]);
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+
+        // Plain j / k still move the rail cursor without reordering
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(rail_on(&app).as_deref(), Some("beta"));
+        assert!(take_reorder(&mut app).is_none());
+        assert_eq!(rail_groups(&app), ["alpha", "beta", "gamma"]);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+        assert!(take_reorder(&mut app).is_none());
+        assert_eq!(rail_groups(&app), ["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn rail_shift_jk_matches_shift_arrows_on_subgroups_edges_empty_plain_and_narrow_overlay() {
+        let mk_tree = |w: u16, h: u16| {
+            let mut v = grouped(
+                &["alpha", "alpha/one", "alpha/two", "beta"],
+                vec![
+                    ("s1", "alpha", State::Idle, 10),
+                    ("s2", "alpha/one", State::Idle, 10),
+                    ("s3", "alpha/two", State::Idle, 10),
+                    ("s4", "beta", State::Idle, 10),
+                    ("s5", "-", State::Idle, 10),
+                ],
+            );
+            v.push(crate::data::blank_row("empty", 4));
+            let mut app = App::new(String::new(), v);
+            reader_rows(&mut app, w, h);
+            app
+        };
+        let snap = |app: &mut App| (take_reorder(app), rail_groups(app), rail_on(app), app.msg.take().map(|m| m.0));
+
+        let mut by_jk = mk_tree(150, 40);
+        let mut by_arrow = mk_tree(150, 40);
+        keys(&mut by_jk, "hj");
+        keys(&mut by_arrow, "hj");
+
+        // Top boundary K / Shift+Up: no-op
+        press(&mut by_jk, KeyCode::Char('K'));
+        shift(&mut by_arrow, KeyCode::Up);
+        let s_jk = snap(&mut by_jk);
+        assert_eq!(s_jk, snap(&mut by_arrow));
+        assert!(s_jk.0.is_none());
+
+        // Move subgroup alpha/one down past alpha/two, then hit parent boundary
+        keys(&mut by_jk, "j");
+        keys(&mut by_arrow, "j");
+        assert_eq!(rail_on(&by_jk).as_deref(), Some("alpha/one"));
+        press(&mut by_jk, KeyCode::Char('J'));
+        shift(&mut by_arrow, KeyCode::Down);
+        let s_jk = snap(&mut by_jk);
+        assert_eq!(s_jk, snap(&mut by_arrow));
+        assert_eq!(s_jk.0, Some(Job::GroupOrder { group: "alpha/one".into(), by: "alpha/two".into(), after: true }));
+        assert_eq!(s_jk.1, ["alpha", "alpha/two", "alpha/one", "beta", "empty", "-"]);
+
+        // Subgroup cannot cross out of parent alpha into beta
+        press(&mut by_jk, KeyCode::Char('J'));
+        shift(&mut by_arrow, KeyCode::Down);
+        let s_jk = snap(&mut by_jk);
+        assert_eq!(s_jk, snap(&mut by_arrow));
+        assert!(s_jk.0.is_none());
+        assert_eq!(s_jk.1, ["alpha", "alpha/two", "alpha/one", "beta", "empty", "-"]);
+
+        // Empty group moves up past beta identically to Shift+Up
+        by_jk.rail_go(&RailKind::Group("empty".into()));
+        by_arrow.rail_go(&RailKind::Group("empty".into()));
+        press(&mut by_jk, KeyCode::Char('K'));
+        shift(&mut by_arrow, KeyCode::Up);
+        let s_jk = snap(&mut by_jk);
+        assert_eq!(s_jk, snap(&mut by_arrow));
+        assert_eq!(s_jk.0, Some(Job::GroupOrder { group: "empty".into(), by: "beta".into(), after: false }));
+
+        // Bottom boundary J / Shift+Down on empty (only "-" follows, which is not a peer): no-op
+        press(&mut by_jk, KeyCode::Char('J'));
+        shift(&mut by_arrow, KeyCode::Down);
+        let s_jk = snap(&mut by_jk);
+        assert_eq!(s_jk, snap(&mut by_arrow));
+        assert!(s_jk.0.is_none());
+
+        // Plain tmux sessions row "-" refuses move with the same flash message
+        by_jk.rail_go(&RailKind::Group("-".into()));
+        by_arrow.rail_go(&RailKind::Group("-".into()));
+        press(&mut by_jk, KeyCode::Char('K'));
+        shift(&mut by_arrow, KeyCode::Up);
+        let s_jk = snap(&mut by_jk);
+        assert_eq!(s_jk, snap(&mut by_arrow));
+        assert!(s_jk.0.is_none() && s_jk.3.is_some());
+
+        // Narrow screen 80x24 with h overlay rail: J / K moves group identically to Shift+Down / Shift+Up
+        let mut narrow_jk = mk_tree(80, 24);
+        let mut narrow_arrow = mk_tree(80, 24);
+        keys(&mut narrow_jk, "hj");
+        keys(&mut narrow_arrow, "hj");
+        assert!(narrow_jk.on_rail() && !rail_shown(narrow_jk.screen));
+        assert_eq!(rail_on(&narrow_jk).as_deref(), Some("alpha"));
+        press(&mut narrow_jk, KeyCode::Char('J'));
+        shift(&mut narrow_arrow, KeyCode::Down);
+        let s_jk = snap(&mut narrow_jk);
+        assert_eq!(s_jk, snap(&mut narrow_arrow));
+        assert_eq!(s_jk.0, Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: true }));
+        assert_eq!(s_jk.1, ["beta", "alpha", "alpha/one", "alpha/two", "empty", "-"]);
+        assert!(narrow_jk.on_rail());
+        press(&mut narrow_jk, KeyCode::Char('K'));
+        shift(&mut narrow_arrow, KeyCode::Up);
+        let s_jk = snap(&mut narrow_jk);
+        assert_eq!(s_jk, snap(&mut narrow_arrow));
+        assert_eq!(s_jk.0, Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: false }));
+        assert_eq!(s_jk.1, ["alpha", "alpha/one", "alpha/two", "beta", "empty", "-"]);
+    }
+
+    #[test]
+    fn rail_shift_jk_ignores_non_group_rows_space_menu_and_single_group_workspace() {
+        let v = grouped(&["alpha", "beta"], vec![("one", "alpha", State::Idle, 10), ("two", "beta", State::Idle, 10)]);
+        let mut app = App::new(String::new(), v);
+        reader_rows(&mut app, 150, 40);
+
+        // Rail All row: all Shift+J/K variants are no-ops
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(rail_on(&app).as_deref(), Some("全部"));
+        for (code, mods) in [
+            (KeyCode::Char('J'), KeyModifiers::NONE),
+            (KeyCode::Char('J'), KeyModifiers::SHIFT),
+            (KeyCode::Char('j'), KeyModifiers::SHIFT),
+            (KeyCode::Char('K'), KeyModifiers::NONE),
+            (KeyCode::Char('K'), KeyModifiers::SHIFT),
+            (KeyCode::Char('k'), KeyModifiers::SHIFT),
+        ] {
+            send_key(&mut app, code, mods);
+            assert!(app.take_job().is_none());
+            assert_eq!(rail_on(&app).as_deref(), Some("全部"));
+            assert_eq!(rail_groups(&app), ["alpha", "beta"]);
+        }
+
+        // Rail History row: all Shift+J/K variants are no-ops
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(rail_on(&app).as_deref(), Some("历史"));
+        for (code, mods) in [
+            (KeyCode::Char('J'), KeyModifiers::NONE),
+            (KeyCode::Char('K'), KeyModifiers::NONE),
+            (KeyCode::Char('j'), KeyModifiers::SHIFT),
+            (KeyCode::Char('k'), KeyModifiers::SHIFT),
+        ] {
+            send_key(&mut app, code, mods);
+            assert!(app.take_job().is_none() && app.history.page.is_none());
+            assert_eq!(rail_on(&app).as_deref(), Some("历史"));
+            assert_eq!(rail_groups(&app), ["alpha", "beta"]);
+        }
+
+        // Workspace menu S open from a rail group row: J / K never reorder groups
+        keys(&mut app, "gj");
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.space_menu.is_some());
+        for (code, mods) in [
+            (KeyCode::Char('J'), KeyModifiers::NONE),
+            (KeyCode::Char('J'), KeyModifiers::SHIFT),
+            (KeyCode::Char('K'), KeyModifiers::NONE),
+            (KeyCode::Char('K'), KeyModifiers::SHIFT),
+        ] {
+            send_key(&mut app, code, mods);
+            assert!(app.space_menu.is_some() && app.take_job().is_none());
+            assert_eq!(rail_groups(&app), ["alpha", "beta"]);
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.space_menu.is_none());
+
+        // Single-group workspace: J / K on the lone group is a no-op
+        let mut solo = App::new(String::new(), grouped(&["solo"], vec![("one", "solo", State::Idle, 10)]));
+        reader_rows(&mut solo, 150, 40);
+        keys(&mut solo, "hj");
+        assert_eq!(rail_on(&solo).as_deref(), Some("solo"));
+        for (code, mods) in [
+            (KeyCode::Char('J'), KeyModifiers::NONE),
+            (KeyCode::Char('K'), KeyModifiers::NONE),
+            (KeyCode::Char('j'), KeyModifiers::SHIFT),
+            (KeyCode::Char('k'), KeyModifiers::SHIFT),
+        ] {
+            send_key(&mut solo, code, mods);
+            assert!(solo.take_job().is_none());
+            assert_eq!(rail_on(&solo).as_deref(), Some("solo"));
+            assert_eq!(rail_groups(&solo), ["solo"]);
+        }
+    }
+
+    #[test]
+    fn rail_shift_jk_blocks_extra_modifiers_and_insert_to_readonly_guard() {
+        let v = grouped(
+            &["alpha", "beta", "gamma"],
+            vec![("one", "alpha", State::Idle, 10), ("two", "beta", State::Idle, 10), ("three", "gamma", State::Idle, 10)],
+        );
+        let mut app = App::new(String::new(), v);
+        reader_rows(&mut app, 150, 40);
+        keys(&mut app, "hjj");
+        assert_eq!(rail_on(&app).as_deref(), Some("beta"));
+
+        // Ctrl / Alt / Super combinations (including Alt+Shift+j/k and Super+Shift+j/k) must neither reorder nor fall through to rail_step
+        let blocked = [
+            (KeyCode::Char('J'), KeyModifiers::CONTROL),
+            (KeyCode::Char('K'), KeyModifiers::CONTROL),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+            (KeyCode::Char('k'), KeyModifiers::CONTROL),
+            (KeyCode::Char('J'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            (KeyCode::Char('K'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            (KeyCode::Char('J'), KeyModifiers::ALT),
+            (KeyCode::Char('K'), KeyModifiers::ALT),
+            (KeyCode::Char('J'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            (KeyCode::Char('K'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            (KeyCode::Char('j'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            (KeyCode::Char('k'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            (KeyCode::Char('J'), KeyModifiers::SUPER),
+            (KeyCode::Char('K'), KeyModifiers::SUPER),
+            (KeyCode::Char('J'), KeyModifiers::SUPER | KeyModifiers::SHIFT),
+            (KeyCode::Char('K'), KeyModifiers::SUPER | KeyModifiers::SHIFT),
+            (KeyCode::Char('j'), KeyModifiers::SUPER | KeyModifiers::SHIFT),
+            (KeyCode::Char('k'), KeyModifiers::SUPER | KeyModifiers::SHIFT),
+        ];
+        for (code, mods) in blocked {
+            send_key(&mut app, code, mods);
+            assert!(app.take_job().is_none(), "unexpected job for {code:?} {mods:?}");
+            assert_eq!(rail_groups(&app), ["alpha", "beta", "gamma"], "reordered on {code:?} {mods:?}");
+            assert_eq!(rail_on(&app).as_deref(), Some("beta"), "cursor moved on {code:?} {mods:?}");
+        }
+
+        // Reference picker mode (insert_to): strictly read-only on rail group rows
+        app.insert_to = Some("$target:".into());
+        for (code, mods) in [
+            (KeyCode::Char('J'), KeyModifiers::NONE),
+            (KeyCode::Char('J'), KeyModifiers::SHIFT),
+            (KeyCode::Char('j'), KeyModifiers::SHIFT),
+            (KeyCode::Char('K'), KeyModifiers::NONE),
+            (KeyCode::Char('K'), KeyModifiers::SHIFT),
+            (KeyCode::Char('k'), KeyModifiers::SHIFT),
+        ] {
+            send_key(&mut app, code, mods);
+            assert!(app.take_job().is_none(), "unexpected job in insert_to for {code:?} {mods:?}");
+            assert_eq!(rail_groups(&app), ["alpha", "beta", "gamma"]);
+            assert_eq!(rail_on(&app).as_deref(), Some("beta"));
+        }
+        // Plain j / k still navigate the rail while insert_to is active
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+        assert!(app.take_job().is_none());
+    }
+
+    #[test]
+    fn rail_shift_jk_keeps_main_list_jump_section_and_respects_space_and_backtick_modes() {
+        let v = grouped(
+            &["alpha", "jupiter", "omega"],
+            vec![
+                ("s1", "alpha", State::Idle, 10),
+                ("s2", "alpha", State::Idle, 10),
+                ("s3", "jupiter", State::Idle, 10),
+                ("s4", "omega", State::Idle, 10),
+            ],
+        );
+        let mut app = App::new(String::new(), v);
+        reader_rows(&mut app, 150, 40);
+
+        // Main list session row: J / K still jump sections and never emit GroupOrder
+        assert_eq!((app.on_rail(), at(&app)), (false, "s1".to_string()));
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!(at(&app), "s3");
+        assert!(app.take_job().is_none());
+        assert_eq!(rail_groups(&app), ["alpha", "jupiter", "omega"]);
+        press(&mut app, KeyCode::Char('K'));
+        assert_eq!(at(&app), "s1");
+        assert!(app.take_job().is_none());
+
+        // Main list group header row: J / K still jump sections and never emit GroupOrder
+        jump_to_group(&mut app, "alpha");
+        assert_eq!(app.head.as_deref(), Some("alpha"));
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!((app.head.as_deref(), at(&app)), (None, "s3".to_string()));
+        assert!(app.take_job().is_none());
+        assert_eq!(rail_groups(&app), ["alpha", "jupiter", "omega"]);
+        jump_to_group(&mut app, "omega");
+        press(&mut app, KeyCode::Char('K'));
+        assert_eq!((app.head.as_deref(), at(&app)), (None, "s3".to_string()));
+        assert!(app.take_job().is_none());
+        assert_eq!(rail_groups(&app), ["alpha", "jupiter", "omega"]);
+
+        // Space jump mode from rail when a group has letter 'J' ("jupiter"): jumps into jupiter without reordering
+        keys(&mut app, "hj");
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.jump.is_some());
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!((app.group.as_deref(), app.on_rail(), app.jump.is_none()), (Some("jupiter"), false, true));
+        assert!(app.take_job().is_none());
+        assert_eq!(rail_groups(&app), ["alpha", "jupiter", "omega"]);
+
+        // Backtick group-pick mode from rail when a group has letter 'J' ("jupiter"): picks jupiter without reordering
+        keys(&mut app, "hk");
+        assert_eq!(rail_on(&app).as_deref(), Some("alpha"));
+        press(&mut app, KeyCode::Char('`'));
+        assert!(app.letters.is_some());
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!((rail_on(&app).as_deref(), app.letters.is_none()), (Some("jupiter"), true));
+        assert!(app.take_job().is_none());
+        assert_eq!(rail_groups(&app), ["alpha", "jupiter", "omega"]);
+
+        // Space jump mode from rail when NO group has letter 'J': dismisses jump mode without reordering
+        let no_j = grouped(&["alpha", "beta"], vec![("one", "alpha", State::Idle, 10), ("two", "beta", State::Idle, 10)]);
+        let mut app2 = App::new(String::new(), no_j);
+        reader_rows(&mut app2, 150, 40);
+        keys(&mut app2, "hj");
+        assert_eq!(rail_on(&app2).as_deref(), Some("alpha"));
+        press(&mut app2, KeyCode::Char(' '));
+        assert!(app2.jump.is_some());
+        press(&mut app2, KeyCode::Char('J'));
+        assert!(app2.jump.is_none() && app2.take_job().is_none());
+        assert_eq!(rail_on(&app2).as_deref(), Some("alpha"));
+        assert_eq!(rail_groups(&app2), ["alpha", "beta"]);
     }
 }

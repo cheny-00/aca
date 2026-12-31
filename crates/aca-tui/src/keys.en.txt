@@ -5,7 +5,7 @@ ordinary tmux session the key still goes to the program inside, so come back wit
 The key that opened a page or popup closes it again (as Esc does).
 
 Moving around
-  ↑↓ j k    select · g / G top, bottom · J / K next, previous group · digits jump directly (1 then 2 = number 12) · tap to select, tap again to open
+  ↑↓ j k    select · g / G top, bottom · J / K next, previous group (on a rail group row: move group down / up) · digits jump directly (1 then 2 = number 12) · tap to select, tap again to open
   Wheel     over the list switches sessions; over the preview scrolls back through the output (z reads further back)
   h l ← →   h folds a group or parent session, then moves to its parent or the rail. Under 130 columns h reveals the rail.
             l expands a group or parent session, then enters the group or its first child. Branches with four or more
@@ -17,7 +17,7 @@ Moving around
             cursor on it: ↑↓ j k go to the next place (the list shows it at once, beside it the group's directory and
             pinned notes), g / G first, last; Enter / l / → go in: the cursor is back in the list, on the row it was
             on when that place was left; on History, Enter opens it. On a group's row N, r, d, e, t, Q, ⇧↑ ⇧↓ work
-            as on its heading, Tab turns the middle to the group's other page, and o, s open and reply to its
+            as on its heading (K / J also move the group up / down), Tab turns the middle to the group's other page, and o, s open and reply to its
             router (see “A group's router” below); on the All row those two open and reply to the desk; keys that
             act on a session do nothing there. Click a row to go there, click again to go in.
             Esc inside a group goes onto the rail too.
@@ -225,7 +225,7 @@ On sessions
             (made if missing; none when that group has no directory); this is written above the list before you press
             Enter, and Tab changes the directory first. A name with a / in it is the whole path from the top (/name = at the top)
   O         switch between manual order (default) and most recently active first within groups. The choice is saved
-  ⇧↑ ⇧↓     move a session up / down in manual order. On a group, move the whole group in either mode
+  ⇧↑ ⇧↓     move a session up / down in manual order. On a group, move the whole group in either mode (on a rail group row, K / J also move it up / down)
   d         move a registered session to History. Only y confirms. The registration and conversation are kept.
             ^Z undoes the move. b opens History. Windows inside close with it (the confirmation says how many).
             Ordinary tmux sessions / panes

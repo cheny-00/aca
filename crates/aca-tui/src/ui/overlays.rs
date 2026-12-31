@@ -429,6 +429,10 @@ impl App {
         if asks {
             sheet.rename("s", t!("回答", "answer"));
         }
+        if self.on_rail() && self.on_group_row() && self.insert_to.is_none() {
+            sheet.rename("K", t!("上移分组", "move group up"));
+            sheet.rename("J", t!("下移分组", "move group down"));
+        }
         self.sheet = Some(sheet);
     }
 
@@ -1299,5 +1303,120 @@ mod tests {
             app.plugin_done(refresh, true, list.into());
             assert!(app.overlays.is_empty());
         });
+    }
+
+    #[test]
+    fn rail_shift_jk_updates_help_sheet_labels_and_executes_from_sheet() {
+        let take_reorder = |app: &mut App| {
+            let job = app.take_job()?;
+            let fresh = app.all.clone();
+            app.job_done(&job, Outcome::Done(String::new()), fresh);
+            Some(job)
+        };
+        let mut s1 = mk("one", "alpha", State::Idle, 10);
+        s1.slot = (0, 0, 0);
+        let mut s2 = mk("two", "beta", State::Idle, 10);
+        s2.slot = (1, 1, 0);
+        let mut app = App::new(String::new(), vec![s1, s2]);
+        reader_rows(&mut app, 150, 40);
+
+        // Rail group row: ? shows move group labels in both Zh and En, and J / K / Enter execute reorder
+        keys(&mut app, "hj");
+        assert!(app.on_rail() && app.group.as_deref() == Some("alpha"));
+        i18n::with(Lang::Zh, || {
+            press(&mut app, KeyCode::Char('?'));
+            let rows = reader_rows(&mut app, 150, 40);
+            shows(&rows, &["上移分组", "下移分组"]);
+            assert!(!rows.iter().any(|r| r.contains("上一组") || r.contains("下一组")), "{rows:#?}");
+            // Pressing J inside ? closes the sheet and moves alpha down past beta
+            press(&mut app, KeyCode::Char('J'));
+            assert!(app.sheet.is_none());
+            assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: true }));
+            // Pressing K inside ? closes the sheet and moves alpha back up past beta
+            press(&mut app, KeyCode::Char('?'));
+            press(&mut app, KeyCode::Char('K'));
+            assert!(app.sheet.is_none());
+            assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: false }));
+            // Navigating to J row and pressing Enter moves alpha down; navigating to K row and pressing Enter moves it back up
+            press(&mut app, KeyCode::Char('?'));
+            press(&mut app, KeyCode::Char('j'));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.sheet.is_none());
+            assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: true }));
+            press(&mut app, KeyCode::Char('?'));
+            keys(&mut app, "jj");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.sheet.is_none());
+            assert_eq!(take_reorder(&mut app), Some(Job::GroupOrder { group: "alpha".into(), by: "beta".into(), after: false }));
+        });
+        i18n::with(Lang::En, || {
+            press(&mut app, KeyCode::Char('?'));
+            let rows = reader_rows(&mut app, 150, 40);
+            shows(&rows, &["move group up", "move group down"]);
+            assert!(!rows.iter().any(|r| r.contains("previous group") || r.contains("next group")), "{rows:#?}");
+            press(&mut app, KeyCode::Esc);
+        });
+
+        // Rail group row in insert_to mode: ? is ignored via key whitelist, and direct open_main_sheet keeps jump-group labels
+        app.insert_to = Some("$target:".into());
+        i18n::with(Lang::Zh, || {
+            press(&mut app, KeyCode::Char('?'));
+            assert!(app.sheet.is_none());
+            app.open_main_sheet();
+            let rows = reader_rows(&mut app, 150, 40);
+            shows(&rows, &["下一组", "上一组"]);
+            assert!(!rows.iter().any(|r| r.contains("上移分组") || r.contains("下移分组")), "{rows:#?}");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.sheet.is_none());
+        });
+        app.insert_to = None;
+
+        // Rail All row: keeps jump-group labels in Zh and En
+        press(&mut app, KeyCode::Char('g'));
+        assert!(app.on_all_row());
+        for (lang, keep, avoid) in [
+            (Lang::Zh, ["下一组", "上一组"], ["上移分组", "下移分组"]),
+            (Lang::En, ["next group", "previous group"], ["move group up", "move group down"]),
+        ] {
+            i18n::with(lang, || {
+                press(&mut app, KeyCode::Char('?'));
+                let rows = reader_rows(&mut app, 150, 40);
+                shows(&rows, &keep);
+                assert!(!rows.iter().any(|r| r.contains(avoid[0]) || r.contains(avoid[1])), "{rows:#?}");
+                press(&mut app, KeyCode::Esc);
+            });
+        }
+
+        // Main list session row: keeps jump-group labels in Zh and En
+        press(&mut app, KeyCode::Char('l'));
+        assert!(!app.on_rail() && app.head.is_none());
+        for (lang, keep, avoid) in [
+            (Lang::Zh, ["下一组", "上一组"], ["上移分组", "下移分组"]),
+            (Lang::En, ["next group", "previous group"], ["move group up", "move group down"]),
+        ] {
+            i18n::with(lang, || {
+                press(&mut app, KeyCode::Char('?'));
+                let rows = reader_rows(&mut app, 150, 40);
+                shows(&rows, &keep);
+                assert!(!rows.iter().any(|r| r.contains(avoid[0]) || r.contains(avoid[1])), "{rows:#?}");
+                press(&mut app, KeyCode::Esc);
+            });
+        }
+
+        // Main list group heading row: keeps jump-group labels in Zh and En
+        crate::ui::tests::jump_to_group(&mut app, "alpha");
+        assert!(!app.on_rail() && app.head.as_deref() == Some("alpha"));
+        for (lang, keep, avoid) in [
+            (Lang::Zh, ["下一组", "上一组"], ["上移分组", "下移分组"]),
+            (Lang::En, ["next group", "previous group"], ["move group up", "move group down"]),
+        ] {
+            i18n::with(lang, || {
+                press(&mut app, KeyCode::Char('?'));
+                let rows = reader_rows(&mut app, 150, 40);
+                shows(&rows, &keep);
+                assert!(!rows.iter().any(|r| r.contains(avoid[0]) || r.contains(avoid[1])), "{rows:#?}");
+                press(&mut app, KeyCode::Esc);
+            });
+        }
     }
 }
