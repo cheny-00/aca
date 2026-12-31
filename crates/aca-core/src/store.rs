@@ -51,6 +51,8 @@ pub struct PairBinding {
     pub max_rounds: u32,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(skip)]
+    pub binding_id: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +288,7 @@ create table if not exists pair_bindings(
   max_rounds integer not null check(max_rounds >= 1),
   created_at integer not null,
   updated_at integer not null,
+  binding_id text not null default '',
   check(session_a <> session_b)
 );
 ";
@@ -298,6 +301,10 @@ create table if not exists group_visibility(
   visibility text not null check(visibility in ('share', 'private'))
 );
 ";
+
+fn is_duplicate_col_err(err: &rusqlite::Error) -> bool {
+    err.to_string().to_ascii_lowercase().contains("duplicate column name")
+}
 
 fn is_readonly_msg(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
@@ -1424,6 +1431,29 @@ impl Store {
         tx.commit().map_err(e)
     }
 
+    fn pair_bindings_has_binding_id(&self) -> Res<bool> {
+        let has: i64 = self
+            .conn
+            .query_row(
+                "select exists(select 1 from pragma_table_info('pair_bindings') where name = 'binding_id')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
+        Ok(has != 0)
+    }
+
+    fn ensure_pair_binding_id_col(&self) -> Res<()> {
+        if self.pair_bindings_has_binding_id()? {
+            return Ok(());
+        }
+        match self.conn.execute("alter table pair_bindings add column binding_id text not null default ''", []) {
+            Ok(_) => Ok(()),
+            Err(err) if is_duplicate_col_err(&err) => Ok(()),
+            Err(err) => Err(e(err)),
+        }
+    }
+
     pub fn bind_pair(&self, a: &str, b: &str, max_rounds: u32) -> Res<PairBinding> {
         if a.is_empty() || b.is_empty() || a == b {
             return Err(t!("配对需要两个不同的会话", "pairing requires two distinct sessions").into());
@@ -1441,6 +1471,7 @@ impl Store {
         let now = crate::paths::now();
         self.edit(|| {
             self.conn.execute_batch(PAIR_BINDINGS_SQL).map_err(e)?;
+            self.ensure_pair_binding_id_col()?;
             let existing_lo = self.pair_for(&lo)?;
             let existing_hi = self.pair_for(&hi)?;
             if let Some(ref cur) = existing_lo
@@ -1454,23 +1485,49 @@ impl Store {
                 return Err(tr!("会话 {hi} 已与其他会话配对", "session {hi} is already paired with another session"));
             }
             if let Some(mut cur) = existing_lo {
-                self.conn
-                    .execute(
-                        "update pair_bindings set max_rounds = ?3, updated_at = ?4 where session_a = ?1 and session_b = ?2",
-                        params![lo, hi, i64::from(max_rounds), now as i64],
-                    )
-                    .map_err(e)?;
+                if cur.binding_id.is_empty() {
+                    let binding_id: String = self
+                        .conn
+                        .query_row(
+                            "update pair_bindings
+                                set max_rounds = ?3, updated_at = ?4, binding_id = lower(hex(randomblob(16)))
+                              where session_a = ?1 and session_b = ?2
+                             returning binding_id",
+                            params![lo, hi, i64::from(max_rounds), now as i64],
+                            |r| r.get(0),
+                        )
+                        .map_err(e)?;
+                    cur.binding_id = binding_id;
+                } else {
+                    self.conn
+                        .execute(
+                            "update pair_bindings set max_rounds = ?3, updated_at = ?4 where session_a = ?1 and session_b = ?2",
+                            params![lo, hi, i64::from(max_rounds), now as i64],
+                        )
+                        .map_err(e)?;
+                }
                 cur.max_rounds = max_rounds;
                 cur.updated_at = now;
                 Ok(cur)
             } else {
-                self.conn
-                    .execute(
-                        "insert into pair_bindings(session_a, session_b, max_rounds, created_at, updated_at) values(?1, ?2, ?3, ?4, ?4)",
+                let binding_id: String = self
+                    .conn
+                    .query_row(
+                        "insert into pair_bindings(session_a, session_b, max_rounds, created_at, updated_at, binding_id)
+                         values(?1, ?2, ?3, ?4, ?4, lower(hex(randomblob(16))))
+                         returning binding_id",
                         params![lo, hi, i64::from(max_rounds), now as i64],
+                        |r| r.get(0),
                     )
                     .map_err(e)?;
-                Ok(PairBinding { session_a: lo, session_b: hi, max_rounds, created_at: now, updated_at: now })
+                Ok(PairBinding {
+                    session_a: lo,
+                    session_b: hi,
+                    max_rounds,
+                    created_at: now,
+                    updated_at: now,
+                    binding_id,
+                })
             }
         })
     }
@@ -1492,20 +1549,22 @@ impl Store {
         if !self.conn.table_exists(None, "pair_bindings").map_err(e)? {
             return Ok(None);
         }
+        let sql = if self.pair_bindings_has_binding_id()? {
+            "select session_a, session_b, max_rounds, created_at, updated_at, coalesce(binding_id, '') from pair_bindings where session_a = ?1 or session_b = ?1"
+        } else {
+            "select session_a, session_b, max_rounds, created_at, updated_at, '' from pair_bindings where session_a = ?1 or session_b = ?1"
+        };
         self.conn
-            .query_row(
-                "select session_a, session_b, max_rounds, created_at, updated_at from pair_bindings where session_a = ?1 or session_b = ?1",
-                [session],
-                |r| {
-                    Ok(PairBinding {
-                        session_a: r.get(0)?,
-                        session_b: r.get(1)?,
-                        max_rounds: r.get::<_, i64>(2)?.max(1) as u32,
-                        created_at: r.get::<_, i64>(3)?.max(0) as u64,
-                        updated_at: r.get::<_, i64>(4)?.max(0) as u64,
-                    })
-                },
-            )
+            .query_row(sql, [session], |r| {
+                Ok(PairBinding {
+                    session_a: r.get(0)?,
+                    session_b: r.get(1)?,
+                    max_rounds: r.get::<_, i64>(2)?.max(1) as u32,
+                    created_at: r.get::<_, i64>(3)?.max(0) as u64,
+                    updated_at: r.get::<_, i64>(4)?.max(0) as u64,
+                    binding_id: r.get(5)?,
+                })
+            })
             .optional()
             .map_err(e)
     }
@@ -1514,10 +1573,12 @@ impl Store {
         if !self.conn.table_exists(None, "pair_bindings").map_err(e)? {
             return Ok(vec![]);
         }
-        let mut stmt = self
-            .conn
-            .prepare("select session_a, session_b, max_rounds, created_at, updated_at from pair_bindings order by created_at, session_a")
-            .map_err(e)?;
+        let sql = if self.pair_bindings_has_binding_id()? {
+            "select session_a, session_b, max_rounds, created_at, updated_at, coalesce(binding_id, '') from pair_bindings order by created_at, session_a"
+        } else {
+            "select session_a, session_b, max_rounds, created_at, updated_at, '' from pair_bindings order by created_at, session_a"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(e)?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(PairBinding {
@@ -1526,6 +1587,7 @@ impl Store {
                     max_rounds: r.get::<_, i64>(2)?.max(1) as u32,
                     created_at: r.get::<_, i64>(3)?.max(0) as u64,
                     updated_at: r.get::<_, i64>(4)?.max(0) as u64,
+                    binding_id: r.get(5)?,
                 })
             })
             .map_err(e)?;
@@ -4136,6 +4198,127 @@ create table if not exists tasks(
         assert!(!orig.column_exists(None, "sessions", "history_at").unwrap());
         assert!(!orig.column_exists(None, "groups", "mounts").unwrap());
         drop(orig);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_acl_legacy_pair_bindings_reads_empty_on_readonly_and_backfills_on_rebind() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("aca-peer-acl-leg-{}", paths::short_id()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db_path = data.join("aca.db");
+
+        {
+            let st = Store::open_at(&db_path).unwrap();
+            st.insert(&s("leg_a", "a", "g_leg")).unwrap();
+            st.insert(&s("leg_b", "b", "g_leg")).unwrap();
+            // Create a legacy v8 `pair_bindings` table WITHOUT `binding_id`.
+            st.conn
+                .execute_batch(
+                    "create table pair_bindings(
+                       session_a text not null unique,
+                       session_b text not null unique,
+                       max_rounds integer not null check(max_rounds >= 1),
+                       created_at integer not null,
+                       updated_at integer not null,
+                       check(session_a <> session_b)
+                     );
+                     insert into pair_bindings(session_a, session_b, max_rounds, created_at, updated_at)
+                     values('leg_a', 'leg_b', 3, 1700000000, 1700000000);",
+                )
+                .unwrap();
+            let _: (i64, i64, i64) =
+                st.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        }
+
+        // Open as read-only snapshot (`PRAGMA query_only = ON`) without mutating schema.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        {
+            let ro = Store::open_at(&db_path).unwrap();
+            assert!(ro.is_readonly());
+            let pair = ro.pair_for("leg_a").unwrap().expect("legacy pair readable");
+            assert_eq!((pair.session_a.as_str(), pair.session_b.as_str(), pair.max_rounds), ("leg_a", "leg_b", 3));
+            assert_eq!(pair.binding_id, "", "missing binding_id column must read as empty string on read-only db");
+            let listed = ro.list_pairs().unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].binding_id, "");
+        }
+
+        // Restore write perms, re-bind same pair -> adds `binding_id` TEXT column and backfills 32-hex value.
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let rw = Store::open_at(&db_path).unwrap();
+        let backfilled = rw.bind_pair("leg_a", "leg_b", 5).unwrap();
+        assert_eq!(backfilled.binding_id.len(), 32, "expected 32-hex binding_id: {:?}", backfilled.binding_id);
+        assert!(backfilled.binding_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        // SQLite column type must be `text`, never raw `blob`.
+        let col_type: String = rw
+            .conn
+            .query_row("select typeof(binding_id) from pair_bindings where session_a = 'leg_a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(col_type, "text");
+        // Re-binding the same pair with non-empty binding_id preserves the existing generation.
+        let kept = rw.bind_pair("leg_a", "leg_b", 7).unwrap();
+        assert_eq!(kept.binding_id, backfilled.binding_id);
+        assert_eq!(kept.max_rounds, 7);
+        // JSON serialization omits `binding_id` so bind/list JSON stays byte-for-byte compatible.
+        let json = serde_json::to_value(&kept).unwrap();
+        assert!(json.get("binding_id").is_none(), "PairBinding JSON must omit binding_id: {json}");
+        assert_eq!(rw.conn.query_row("pragma user_version", [], |r| r.get::<_, i64>(0)).unwrap(), VERSION);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_acl_concurrent_add_column_on_pair_bindings_succeeds() {
+        use std::sync::{Arc, Barrier};
+
+        let root = std::env::temp_dir().join(format!("aca-peer-acl-conc-{}", paths::short_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("aca.db");
+        {
+            let st = Store::open_at(&db_path).unwrap();
+            for id in ["cc_a1", "cc_b1", "cc_a2", "cc_b2", "cc_a3", "cc_b3", "cc_a4", "cc_b4"] {
+                st.insert(&s(id, id, "g_cc")).unwrap();
+            }
+            st.conn
+                .execute_batch(
+                    "create table pair_bindings(
+                       session_a text not null unique,
+                       session_b text not null unique,
+                       max_rounds integer not null check(max_rounds >= 1),
+                       created_at integer not null,
+                       updated_at integer not null,
+                       check(session_a <> session_b)
+                     );",
+                )
+                .unwrap();
+        }
+
+        let pairs = [("cc_a1", "cc_b1"), ("cc_a2", "cc_b2"), ("cc_a3", "cc_b3"), ("cc_a4", "cc_b4")];
+        let barrier = Arc::new(Barrier::new(pairs.len()));
+        let mut handles = Vec::new();
+        for (a, b) in pairs {
+            let p = db_path.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let st = Store::open_at(&p).unwrap();
+                bar.wait();
+                st.bind_pair(a, b, 3)
+            }));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for h in handles {
+            let binding = h.join().unwrap().expect("concurrent bind_pair must not fail on add column");
+            assert_eq!(binding.binding_id.len(), 32);
+            assert!(ids.insert(binding.binding_id));
+        }
+        assert_eq!(ids.len(), pairs.len());
 
         let _ = std::fs::remove_dir_all(&root);
     }

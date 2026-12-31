@@ -458,7 +458,7 @@ One JSON object per line. Common fields: `ts` (milliseconds), `event`, `session`
 | `agent.status` | `state` (idle / working / done / blocked / error / empty = it cleared its status) `kind` (with blocked: permission / question / auth / empty) `msg` (its own one line) | the agent reported its own state (OSC 7501; only agents that speak it, behind aca's relay); sent when it changes |
 | `agent.exited` | `reason` | the agent process exited |
 | `conversation.changed` | `conv` `from` | the conversation id changed (/clear) |
-| `message.sent` | `id` (of this message) `from` `kind` (msg / notice) `what` (worker event or ticket update, described below; otherwise null) `wake` `text` `at` (when a scheduled one is due, in seconds; null otherwise) `via` (`claude` = sent with Claude's own SendMessage; any other name = the channel outside aca the user's words came in through, as given to `aca msg --via`; null otherwise) | a message was put in this session's inbox (`aca msg`, or a notice sent automatically by a worker it dispatched). What another Claude session sent it with SendMessage is put in when its turn ends, read from its conversation record, and is delivered at once (`how` = native). A scheduled one (`aca msg --in`) sends this when it's put in; the delivered one waits until it's due |
+| `message.sent` | `id` (of this message) `from` `kind` (msg / notice / peer) `what` (worker event or ticket update, described below; otherwise null) `wake` `text` `at` (when a scheduled one is due, in seconds; null otherwise) `via` (`claude` = sent with Claude's own SendMessage; any other name = the channel outside aca the user's words came in through, as given to `aca msg --via`; null otherwise) | a message was put in this session's inbox (`aca msg`, a notice sent automatically by a worker it dispatched, or an automatic `aca.peer` doorbell with `kind = "peer"`). What another Claude session sent it with SendMessage is put in when its turn ends, read from its conversation record, and is delivered at once (`how` = native). A scheduled one (`aca msg --in`) sends this when it's put in; the delivered one waits until it's due |
 | `message.delivered` | `id` `how` (bell / queue / type / wait / native / handoff). Native means Claude delivered it; handoff means a Claude router acknowledged it in the opening message | that message reached it |
 | `message.throttled` | `from` `count` `secs` | one session sent messages too often; later ones are stored without waking it |
 | `ask.answered` | `by` (who answered for it; `you` = from outside, `s` in the list included) `answer` `ask` `kind` (choice / permission; a confirmation shown at startup is `gate`) | `aca answer`, or `s` on its row in the list, answered a confirmation for it |
@@ -836,6 +836,35 @@ aca plugin peer reset <session>
   `--settings` for agy, and temporary `-c` `writable_roots` for Codex). `aca` never modifies `~/.claude*`,
   `~/.codex*`, `~/.gemini*`, or project config files. `aca plugin remove` and `unlink` sweep
   `<ACA_HOME>/cache/peer-agy/` safely.
+- **Automatic post-commit doorbell and Codex turn-ending contract.** Every committed `submit` or `reply` (via
+  CLI or MCP) automatically wakes the paired counterpart with one fixed, single-line pure-ASCII doorbell:
+
+  ```text
+  [aca.peer] origin_kind=peer_agent request_id=<32-lowercase-hex> round=<n> state=<SUBMITTED|REPLIED> action=peer_read
+  ```
+
+  Claude and agy receive this exact literal; Codex's queued wire format appends one ASCII space and the
+  receipt suffix (`[aca queue <uuid> <msg-id>]`) on the same line with no embedded newlines. Doorbells are
+  delivered one per batch (never merged with ordinary messages or router handoffs), bypass the 20-message
+  sender throttle, deduplicate by `(request_id, state)`, and emit `message.sent` with `kind = "peer"`.
+  Because a sandboxed Codex session defers delivery via a host kick file flushed at turn end, **Codex must
+  end its turn immediately after `submit` or `reply` so the host `Stop` hook flushes the doorbell — never
+  poll in the same turn waiting for the counterpart's reply.**
+- **Named ACL exception across `private` groups and closed-cage boundary.** Active peer pairs may wake each
+  other across `private` groups (`share <-> private` in both directions and between two different `private`
+  groups) strictly for valid peer doorbells whose binding generation matches the live pair. Ordinary `aca msg`
+  and notices remain bound by standard group ACL rules. Only `aca plugin peer reset` revokes the exception;
+  running `aca plugin peer bind` again after `reset` mints a new binding generation so prior-generation
+  tickets and queued doorbells remain rejected, whereas re-running `bind` on the active pair keeps its
+  existing generation and does not revoke it. Closed sandboxes with `delegate = false` are never bypassed.
+- **Sibling degradation, session diagnostics, and upgrade re-bind.** `aca-peer` locates the sibling `aca`
+  binary beside itself (never reading `ACA_BIN`) and waits up to 5 seconds for enqueue. If the sibling `aca`
+  is missing, exits non-zero, or times out, the committed `submit`/`reply` still exits `0` with its unchanged
+  JSON response; `aca-peer` prints one diagnostic line to `stderr` and records a diagnostic entry
+  (`channel = "peer"`, `phase = "wake"`) on the calling session (`aca inbox <caller> --diag --json`). Pairs
+  bound before upgrading have an empty binding generation and will not auto-wake; re-run
+  `aca plugin peer bind <session-a> <session-b>` once to backfill the generation (takes effect from the next
+  ticket onward).
 
 ## plugins.toml: which plugins you want
 

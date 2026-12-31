@@ -16,7 +16,13 @@ fn usage() {
          \x20 aca-peer reply <request_id> <artifact_ref> <digest> [--json]\n\
          \x20 aca-peer mcp\n\
          \x20 aca-peer --version\n\
-         \x20 aca-peer --help"
+         \x20 aca-peer --help\n\
+         \n\
+         {}",
+        aca_core::t!(
+            "提交后请结束本轮,对端回复会自动送达。",
+            "End your turn after submit/reply; the peer's reply will be delivered automatically."
+        )
     );
 }
 

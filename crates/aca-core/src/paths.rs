@@ -95,11 +95,22 @@ pub fn peer_agy_cache_dir() -> PathBuf {
 #[cfg(test)]
 std::thread_local! {
     static TEST_PEER_BIN: std::cell::RefCell<Option<Option<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    static TEST_ACA_BIN: std::cell::RefCell<Option<Option<PathBuf>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn with_peer_bin_for_test<T>(override_path: Option<PathBuf>, f: impl FnOnce() -> T) -> T {
     TEST_PEER_BIN.with(|slot| {
+        let prev = slot.replace(Some(override_path));
+        let out = f();
+        slot.replace(prev);
+        out
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_aca_bin_for_test<T>(override_path: Option<PathBuf>, f: impl FnOnce() -> T) -> T {
+    TEST_ACA_BIN.with(|slot| {
         let prev = slot.replace(Some(override_path));
         let out = f();
         slot.replace(prev);
@@ -114,6 +125,15 @@ pub(crate) fn peer_bin_path() -> Option<PathBuf> {
         return ov;
     }
     self_path().and_then(|p| p.parent().map(|d| d.join("aca-peer")))
+}
+
+/// Locates the sibling `aca` executable next to `aca-peer` (never reads `ACA_BIN`).
+pub(crate) fn aca_bin_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_ACA_BIN.with(|slot| slot.borrow().clone()) {
+        return ov;
+    }
+    self_path().and_then(|p| p.parent().map(|d| d.join("aca")))
 }
 
 /// True iff the sibling `aca-peer` binary exists as an executable regular file.

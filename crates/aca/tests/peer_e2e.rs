@@ -112,8 +112,29 @@ fn write_exec(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), path.file_name().unwrap_or_default().to_string_lossy()));
+    {
+        let mut f = fs::File::create(&tmp).unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
+fn copy_exec_safe(src: &Path, dst: &Path) {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let tmp = dst.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let bytes = fs::read(src).unwrap();
+        let mut f = fs::File::create(&tmp).unwrap();
+        f.write_all(&bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&tmp, dst).unwrap();
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> String {
@@ -230,6 +251,7 @@ impl PeerSandbox {
             .env("ACA_HOME", &self.home)
             .env("ACA_TMUX_SOCKET", &self.socket)
             .env("TMUX_TMPDIR", &self.tmux_tmp)
+            .env("LANG", "C.UTF-8")
             .env("PATH", "/usr/local/bin:/usr/bin:/bin");
         c
     }
@@ -1159,4 +1181,1370 @@ fn peer_e2e_f10_fulltext_and_idle_drain_integration() {
     // Keep unused worker clean.
     let _ = w_gen;
     let _ = sb.aca_run(&["rm", &worker, &child]);
+}
+
+fn install_idle_claude_script(sb: &PeerSandbox) {
+    let script = sb.root.join("idle-claude.sh");
+    write_exec(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             cap=\"{}/$ACA_SESSION_ID\"\n\
+             mkdir -p \"$cap\"\n\
+             printf '%s\\n' \"$@\" > \"$cap/argv\"\n\
+             env | sort > \"$cap/env\"\n\
+             stty -echo 2>/dev/null || true\n\
+             printf '● ready\\n\\n────────────────\\n❯ \\n────────────────\\n'\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> \"$cap/received\"\n\
+               printf '\\033[H\\033[2J● ready\\n\\n────────────────\\n❯ \\n────────────────\\n'\n\
+             done\n",
+            sb.root.join("captures").display()
+        ),
+    );
+    let cfg_path = sb.home.join("config/config.toml");
+    let cfg = fs::read_to_string(&cfg_path).unwrap();
+    let old_cmd = format!("cmd = [\"/bin/sh\", \"{}\"]", sb.root.join("fake-agent.sh").display());
+    let new_cmd = format!("cmd = [\"/bin/sh\", \"{}\"]", script.display());
+    assert!(cfg.contains(&old_cmd), "expected fake-agent cmd in config.toml");
+    let updated = cfg.replacen(&old_cmd, &new_cmd, 1);
+    fs::write(&cfg_path, updated).unwrap();
+}
+
+fn wait_received_line(sb: &PeerSandbox, sid: &str, timeout: Duration) -> String {
+    let path = sb.cap_dir(sid).join("received");
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "timed out waiting for peer bell line in {} (inbox={:?}, diag={:?})",
+        path.display(),
+        fs::read_to_string(sb.home.join("state/inbox").join(format!("{sid}.jsonl"))),
+        fs::read_to_string(sb.home.join("state/inbox").join(format!("{sid}.diag.jsonl")))
+    );
+}
+
+fn wait_pane_contains(sb: &PeerSandbox, sid: &str, needle: &str, timeout: Duration) {
+    let pane = sb.env_val(sid, "TMUX_PANE");
+    let deadline = Instant::now() + timeout;
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        let mut c = Command::new("tmux");
+        let out = scrub(&mut c)
+            .env("TMUX_TMPDIR", &sb.tmux_tmp)
+            .env("LANG", "C.UTF-8")
+            .args(["-u", "-L", &sb.socket, "capture-pane", "-p", "-t", &pane])
+            .output()
+            .unwrap();
+        last = String::from_utf8_lossy(&out.stdout).to_string();
+        if out.status.success() && last.contains(needle) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for pane {sid} ({pane}) to render '{needle}', last screen:\n{last}");
+}
+
+fn feed_claude_hook(sb: &PeerSandbox, sid: &str, run_gen: &str, payload: &Value) {
+    let pane = sb.env_val(sid, "TMUX_PANE");
+    let mut hook = sb
+        .cmd_for(&sb.aca_bin)
+        .env("ACA_SESSION_ID", sid)
+        .env("ACA_RUN_GEN", run_gen)
+        .env("TMUX_PANE", &pane)
+        .args(["hook", "claude"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    assert!(hook.wait().unwrap().success());
+}
+
+fn diag_events_for_session(sb: &PeerSandbox, sid: &str) -> Vec<Value> {
+    let raw = sb.aca(&["inbox", sid, "--diag", "--json"]);
+    let rows: Vec<Value> = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid diag json: {e}\n{raw}"));
+    rows.into_iter()
+        .filter(|r| r["message_id"] == "__session__")
+        .flat_map(|r| r["events"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+#[test]
+fn peer_wake_basic_idle_roundtrip_a_to_b_to_a_zero_aca_send() {
+    let Some(sb) = PeerSandbox::new("wake-basic-rt") else { return };
+    install_idle_claude_script(&sb);
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "exec-a");
+    let sid_b = sb.new_session("claude", "rev-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    let gen_b = sb.env_val(&sid_b, "ACA_RUN_GEN");
+    let tok_b = sb.env_val(&sid_b, "ACA_INSTANCE_TOKEN");
+
+    // Put both sessions into idle state with visible prompt box; never call `aca send`/`aca msg`.
+    feed_claude_hook(&sb, &sid_a, &gen_a, &json!({"hook_event_name":"SessionStart","session_id":"conv-a"}));
+    feed_claude_hook(&sb, &sid_b, &gen_b, &json!({"hook_event_name":"SessionStart","session_id":"conv-b"}));
+    wait_pane_contains(&sb, &sid_a, "❯", Duration::from_secs(5));
+    wait_pane_contains(&sb, &sid_b, "❯", Duration::from_secs(5));
+
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let req_body = "proposal artifact\n";
+    let rep_body = "verdict pass\n";
+    fs::write(sb.proj.join("req.md"), req_body).unwrap();
+    fs::write(sb.proj.join("rep.md"), rep_body).unwrap();
+    let req_dig = sha256_hex(req_body.as_bytes());
+    let rep_dig = sha256_hex(rep_body.as_bytes());
+
+    // A submits -> B automatically receives exact canonical SUBMITTED doorbell via tmux paste.
+    let (rc_sub, sub) = sb.peer_cli_json(&sid_a, &gen_a, &tok_a, &["submit", "req.md", &req_dig, "--json"]);
+    assert_eq!(rc_sub, 0);
+    assert_eq!(sub["ok"], true);
+    assert_eq!(sub["state"], "SUBMITTED");
+    let rid = sub["request_id"].as_str().unwrap().to_string();
+
+    let got_b = wait_received_line(&sb, &sid_b, Duration::from_secs(8));
+    let expected_b =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid} round=1 state=SUBMITTED action=peer_read");
+    assert_eq!(got_b, expected_b);
+
+    // B reads, acks, and replies -> A automatically receives exact canonical REPLIED doorbell.
+    let (rc_rd, rd) = sb.peer_cli_json(&sid_b, &gen_b, &tok_b, &["read", &rid, "--json"]);
+    assert_eq!(rc_rd, 0);
+    assert_eq!(rd["content"], req_body);
+    let (rc_ak, ak) = sb.peer_cli_json(&sid_b, &gen_b, &tok_b, &["ack", &rid, &req_dig, "--json"]);
+    assert_eq!(rc_ak, 0);
+    assert_eq!(ak["state"], "ACKED");
+    let (rc_rep, rep) = sb.peer_cli_json(&sid_b, &gen_b, &tok_b, &["reply", &rid, "rep.md", &rep_dig, "--json"]);
+    assert_eq!(rc_rep, 0);
+    assert_eq!(rep["ok"], true);
+    assert_eq!(rep["state"], "REPLIED");
+
+    let got_a = wait_received_line(&sb, &sid_a, Duration::from_secs(8));
+    let expected_a =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid} round=1 state=REPLIED action=peer_read");
+    assert_eq!(got_a, expected_a);
+}
+
+#[test]
+fn peer_wake_basic_missing_bin_and_hung_sibling_preserve_g2_and_record_diag() {
+    let Some(sb) = PeerSandbox::new("wake-basic-deg") else { return };
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "deg-a");
+    let sid_b = sb.new_session("claude", "deg-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    let gen_b = sb.env_val(&sid_b, "ACA_RUN_GEN");
+    let tok_b = sb.env_val(&sid_b, "ACA_INSTANCE_TOKEN");
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let req1 = "deg req 1\n";
+    let rep1 = "deg rep 1\n";
+    let req2 = "deg req 2\n";
+    fs::write(sb.proj.join("d1.md"), req1).unwrap();
+    fs::write(sb.proj.join("r1.md"), rep1).unwrap();
+    fs::write(sb.proj.join("d2.md"), req2).unwrap();
+    let dig1 = sha256_hex(req1.as_bytes());
+    let dig_r1 = sha256_hex(rep1.as_bytes());
+    let dig2 = sha256_hex(req2.as_bytes());
+
+    // 1) Missing sibling `aca` binary (even with ACA_BIN pointing to real `aca` -> must NOT read ACA_BIN).
+    let solo_dir = sb.root.join("solo-bin");
+    let solo_peer = solo_dir.join("aca-peer");
+    copy_exec_safe(&sb.peer_bin, &solo_peer);
+
+    let events_before = fs::read_to_string(sb.home.join("state/events.jsonl")).unwrap_or_default().lines().count();
+    let out_miss = sb
+        .cmd_for(&solo_peer)
+        .env("ACA_BIN", &sb.aca_bin)
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .env("ACA_INSTANCE_TOKEN", &tok_a)
+        .args(["submit", "d1.md", &dig1, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_miss.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out_miss.stderr));
+    let v_miss: Value = serde_json::from_slice(&out_miss.stdout).unwrap();
+    assert_g2_fields(&v_miss);
+    assert_eq!(v_miss["ok"], true);
+    assert_eq!(v_miss["state"], "SUBMITTED");
+    assert!(String::from_utf8_lossy(&out_miss.stderr).contains("wake_missing_bin"));
+    let rid1 = v_miss["request_id"].as_str().unwrap().to_string();
+
+    let diags_miss = diag_events_for_session(&sb, &sid_a);
+    assert!(
+        diags_miss.iter().any(|e| {
+            e["channel"] == "peer"
+                && e["phase"] == "wake"
+                && e["outcome"] == "failed"
+                && e["effect"] == "none"
+                && e["error_class"] == "wake_missing_bin"
+        }),
+        "expected wake_missing_bin diag, got: {diags_miss:?}"
+    );
+    // Diagnostic write must not emit any plugin events.
+    let events_after = fs::read_to_string(sb.home.join("state/events.jsonl")).unwrap_or_default().lines().count();
+    assert_eq!(events_before, events_after, "wake failure diag must not emit events");
+
+    // 2) Failed submit/reply paths must NEVER spawn the sibling binary.
+    let spy_dir = sb.root.join("spy-bin");
+    let spy_peer = spy_dir.join("aca-peer");
+    let spy_flag = sb.root.join("spy-spawned.flag");
+    copy_exec_safe(&sb.peer_bin, &spy_peer);
+    write_exec(&spy_dir.join("aca"), &format!("#!/bin/sh\necho spawned > \"{}\"\n", spy_flag.display()));
+
+    let fail_sub = sb
+        .cmd_for(&spy_peer)
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .env("ACA_INSTANCE_TOKEN", &tok_a)
+        .args(["submit", "d2.md", &"0".repeat(64), "--json"])
+        .output()
+        .unwrap();
+    assert_ne!(fail_sub.status.code(), Some(0));
+    let fail_rep = sb
+        .cmd_for(&spy_peer)
+        .env("ACA_SESSION_ID", &sid_b)
+        .env("ACA_RUN_GEN", &gen_b)
+        .env("ACA_INSTANCE_TOKEN", &tok_b)
+        .args(["reply", &rid1, "r1.md", &dig_r1, "--json"])
+        .output()
+        .unwrap();
+    assert_ne!(fail_rep.status.code(), Some(0));
+    assert!(!spy_flag.exists(), "failed submit/reply must never spawn sibling aca");
+
+    // Finish round 1 cleanly via solo_peer (ack + reply) so round 2 can submit.
+    let _ = sb.peer_cli_json(&sid_b, &gen_b, &tok_b, &["ack", &rid1, &dig1, "--json"]);
+    let _ = sb
+        .cmd_for(&solo_peer)
+        .env("ACA_SESSION_ID", &sid_b)
+        .env("ACA_RUN_GEN", &gen_b)
+        .env("ACA_INSTANCE_TOKEN", &tok_b)
+        .args(["reply", &rid1, "r1.md", &dig_r1, "--json"])
+        .output()
+        .unwrap();
+
+    // 3) Hung sibling `aca` binary: respects 5s timeout bound, preserves env except 5 stripped keys,
+    //    returns rc=0 + full G2 JSON, and records `wake_timeout` with `effect="unknown"`.
+    let hang_dir = sb.root.join("hang-bin");
+    let hang_peer = hang_dir.join("aca-peer");
+    let hang_env = sb.root.join("hang-env.txt");
+    let hang_argv = sb.root.join("hang-argv.txt");
+    copy_exec_safe(&sb.peer_bin, &hang_peer);
+    write_exec(
+        &hang_dir.join("aca"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nenv | sort > \"{}\"\nexec sleep 12\n",
+            hang_argv.display(),
+            hang_env.display()
+        ),
+    );
+
+    let t0 = Instant::now();
+    let out_hang = sb
+        .cmd_for(&hang_peer)
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .env("ACA_INSTANCE_TOKEN", &tok_a)
+        .env("ACA_ATTEMPT_ID", "att-strip")
+        .env("ACA_ROUTER_SHIFT", "shift-strip")
+        .env("SANDBOX_RUNTIME", "keep-me")
+        .args(["submit", "d2.md", &dig2, "--json"])
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(out_hang.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out_hang.stderr));
+    assert!(
+        elapsed >= Duration::from_millis(4500) && elapsed < Duration::from_secs(9),
+        "expected bounded ~5s timeout, got {elapsed:?}"
+    );
+    let v_hang: Value = serde_json::from_slice(&out_hang.stdout).unwrap();
+    assert_g2_fields(&v_hang);
+    assert_eq!(v_hang["ok"], true);
+    assert_eq!(v_hang["state"], "SUBMITTED");
+    assert!(String::from_utf8_lossy(&out_hang.stderr).contains("wake_timeout"));
+
+    // Verify child argv and inherited/stripped environment.
+    let argv_txt = fs::read_to_string(&hang_argv).unwrap();
+    let argv_lines: Vec<&str> = argv_txt.lines().collect();
+    assert_eq!(argv_lines, vec!["inbox", "peer-wake", v_hang["request_id"].as_str().unwrap()]);
+    let env_txt = fs::read_to_string(&hang_env).unwrap();
+    for stripped in ["ACA_SESSION_ID=", "ACA_INSTANCE_TOKEN=", "ACA_ATTEMPT_ID=", "ACA_RUN_GEN=", "ACA_ROUTER_SHIFT="] {
+        assert!(!env_txt.contains(stripped), "env key must be stripped: {stripped}\n{env_txt}");
+    }
+    for kept in ["ACA_HOME=", "HOME=", "PATH=", "SANDBOX_RUNTIME=keep-me"] {
+        assert!(env_txt.contains(kept), "env key must be preserved: {kept}\n{env_txt}");
+    }
+
+    let diags_hang = diag_events_for_session(&sb, &sid_a);
+    assert!(
+        diags_hang.iter().any(|e| {
+            e["channel"] == "peer"
+                && e["phase"] == "wake"
+                && e["outcome"] == "failed"
+                && e["effect"] == "unknown"
+                && e["error_class"] == "wake_timeout"
+        }),
+        "expected wake_timeout diag, got: {diags_hang:?}"
+    );
+}
+
+#[test]
+fn peer_wake_basic_mcp_stdout_stays_valid_jsonrpc_on_wake_success_and_failure() {
+    let Some(sb) = PeerSandbox::new("wake-basic-mcp") else { return };
+    install_idle_claude_script(&sb);
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "mcp-a");
+    let sid_b = sb.new_session("claude", "mcp-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    let gen_b = sb.env_val(&sid_b, "ACA_RUN_GEN");
+    let tok_b = sb.env_val(&sid_b, "ACA_INSTANCE_TOKEN");
+
+    feed_claude_hook(&sb, &sid_a, &gen_a, &json!({"hook_event_name":"SessionStart","session_id":"mc-a"}));
+    feed_claude_hook(&sb, &sid_b, &gen_b, &json!({"hook_event_name":"SessionStart","session_id":"mc-b"}));
+    wait_pane_contains(&sb, &sid_a, "❯", Duration::from_secs(5));
+    wait_pane_contains(&sb, &sid_b, "❯", Duration::from_secs(5));
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let req_body = "mcp proposal\n";
+    let rep_body = "mcp verdict\n";
+    let req2_body = "mcp degraded\n";
+    fs::write(sb.proj.join("m1.md"), req_body).unwrap();
+    fs::write(sb.proj.join("r1.md"), rep_body).unwrap();
+    fs::write(sb.proj.join("m2.md"), req2_body).unwrap();
+    let dig1 = sha256_hex(req_body.as_bytes());
+    let dig_r1 = sha256_hex(rep_body.as_bytes());
+    let dig2 = sha256_hex(req2_body.as_bytes());
+
+    let run_mcp_raw = |bin: &Path, sid: &str, run_gen: &str, tok: &str, reqs: &[Value]| -> (Vec<Value>, String) {
+        let mut child = sb
+            .cmd_for(bin)
+            .arg("mcp")
+            .env("ACA_SESSION_ID", sid)
+            .env("ACA_RUN_GEN", run_gen)
+            .env("ACA_INSTANCE_TOKEN", tok)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            for req in reqs {
+                writeln!(stdin, "{req}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "mcp failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout_text = String::from_utf8(out.stdout).unwrap();
+        let parsed: Vec<Value> = stdout_text
+            .lines()
+            .map(|line| {
+                let v: Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("non-JSON-RPC stdout line: {e}\nline={line:?}"));
+                assert_eq!(v["jsonrpc"], "2.0");
+                v
+            })
+            .collect();
+        (parsed, String::from_utf8_lossy(&out.stderr).to_string())
+    };
+
+    // 1) MCP submit -> auto-wakes B, every stdout line is valid JSON-RPC 2.0.
+    let (res_a, _) = run_mcp_raw(
+        &sb.peer_bin,
+        &sid_a,
+        &gen_a,
+        &tok_a,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"peer_submit","arguments":{"artifact_ref":"m1.md","digest":dig1}}}),
+        ],
+    );
+    assert_eq!(res_a.len(), 2);
+    let sub_payload: Value = serde_json::from_str(res_a[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_g2_fields(&sub_payload);
+    assert_eq!(sub_payload["state"], "SUBMITTED");
+    let rid = sub_payload["request_id"].as_str().unwrap().to_string();
+
+    let got_b = wait_received_line(&sb, &sid_b, Duration::from_secs(8));
+    assert_eq!(
+        got_b,
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid} round=1 state=SUBMITTED action=peer_read")
+    );
+
+    // 2) MCP ack + reply -> auto-wakes A, every stdout line is valid JSON-RPC 2.0.
+    let (res_b, _) = run_mcp_raw(
+        &sb.peer_bin,
+        &sid_b,
+        &gen_b,
+        &tok_b,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"peer_ack","arguments":{"request_id":rid,"digest":dig1}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"peer_reply","arguments":{"request_id":rid,"artifact_ref":"r1.md","digest":dig_r1}}}),
+        ],
+    );
+    assert_eq!(res_b.len(), 2);
+    let rep_payload: Value = serde_json::from_str(res_b[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_g2_fields(&rep_payload);
+    assert_eq!(rep_payload["state"], "REPLIED");
+
+    let got_a = wait_received_line(&sb, &sid_a, Duration::from_secs(8));
+    assert_eq!(
+        got_a,
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid} round=1 state=REPLIED action=peer_read")
+    );
+
+    // 3) MCP with missing sibling `aca` still produces clean JSON-RPC stdout and records diag.
+    let solo_dir = sb.root.join("solo-mcp-bin");
+    let solo_peer = solo_dir.join("aca-peer");
+    copy_exec_safe(&sb.peer_bin, &solo_peer);
+
+    let (res_deg, stderr_deg) = run_mcp_raw(
+        &solo_peer,
+        &sid_a,
+        &gen_a,
+        &tok_a,
+        &[json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"peer_submit","arguments":{"artifact_ref":"m2.md","digest":dig2}}})],
+    );
+    assert_eq!(res_deg.len(), 1);
+    let deg_payload: Value = serde_json::from_str(res_deg[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_g2_fields(&deg_payload);
+    assert_eq!(deg_payload["ok"], true);
+    assert!(stderr_deg.contains("wake_missing_bin"));
+    let diags = diag_events_for_session(&sb, &sid_a);
+    assert!(diags.iter().any(|e| e["error_class"] == "wake_missing_bin"));
+}
+
+#[test]
+fn peer_wake_basic_help_mentions_auto_delivery_and_hides_internal_subcommand() {
+    let Some(sb) = PeerSandbox::new("wake-basic-help") else { return };
+
+    let en = sb.cmd_for(&sb.peer_bin).env("ACA_LANG", "en").arg("--help").output().unwrap();
+    assert!(en.status.success());
+    let en_out = String::from_utf8_lossy(&en.stdout);
+    assert!(
+        en_out.contains("End your turn") && en_out.contains("automatically"),
+        "expected auto-delivery hint in English --help, got:\n{en_out}"
+    );
+
+    let zh = sb.cmd_for(&sb.peer_bin).env("ACA_LANG", "zh").arg("--help").output().unwrap();
+    assert!(zh.status.success());
+    let zh_out = String::from_utf8_lossy(&zh.stdout);
+    assert!(
+        zh_out.contains("结束本轮") && zh_out.contains("自动送达"),
+        "expected auto-delivery hint in Chinese --help, got:\n{zh_out}"
+    );
+
+    // Internal `peer-wake` subcommand must never appear in `aca --help` or `aca inbox --help`.
+    for args in [&["--help"][..], &["inbox", "--help"][..]] {
+        let out = sb.aca_run(args);
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains("peer-wake"), "peer-wake must stay hidden from help: {text}");
+    }
+}
+
+#[test]
+fn peer_wake_basic_cli_survives_broken_stderr_pipe_with_missing_bin() {
+    let Some(sb) = PeerSandbox::new("wake-basic-epipe-cli") else { return };
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "epipe-cli-a");
+    let sid_b = sb.new_session("claude", "epipe-cli-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let body = "cli broken stderr payload\n";
+    fs::write(sb.proj.join("epipe-cli.md"), body).unwrap();
+    let dig = sha256_hex(body.as_bytes());
+
+    let solo_dir = sb.root.join("solo-epipe-cli");
+    let solo_peer = solo_dir.join("aca-peer");
+    copy_exec_safe(&sb.peer_bin, &solo_peer);
+
+    // Close the read end of stderr BEFORE exec so any write to stderr triggers EPIPE immediately.
+    let (stderr_rx, stderr_tx) = std::io::pipe().unwrap();
+    drop(stderr_rx);
+
+    let out = sb
+        .cmd_for(&solo_peer)
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .env("ACA_INSTANCE_TOKEN", &tok_a)
+        .args(["submit", "epipe-cli.md", &dig, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_tx))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "CLI submit must not panic on broken stderr pipe; status={:?}, stdout={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).expect("stdout must contain full G2 JSON");
+    assert_g2_fields(&val);
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["state"], "SUBMITTED");
+
+    let diags = diag_events_for_session(&sb, &sid_a);
+    assert!(
+        diags.iter().any(|e| {
+            e["channel"] == "peer"
+                && e["phase"] == "wake"
+                && e["outcome"] == "failed"
+                && e["effect"] == "none"
+                && e["error_class"] == "wake_missing_bin"
+        }),
+        "expected wake_missing_bin diag even with broken stderr, got: {diags:?}"
+    );
+}
+
+#[test]
+fn peer_wake_basic_mcp_survives_broken_stderr_pipe_with_missing_bin() {
+    let Some(sb) = PeerSandbox::new("wake-basic-epipe-mcp") else { return };
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "epipe-mcp-a");
+    let sid_b = sb.new_session("claude", "epipe-mcp-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let body = "mcp broken stderr payload\n";
+    fs::write(sb.proj.join("epipe-mcp.md"), body).unwrap();
+    let dig = sha256_hex(body.as_bytes());
+
+    let solo_dir = sb.root.join("solo-epipe-mcp");
+    let solo_peer = solo_dir.join("aca-peer");
+    copy_exec_safe(&sb.peer_bin, &solo_peer);
+
+    // Close the read end of stderr BEFORE spawning MCP server so wake failure hits EPIPE.
+    let (stderr_rx, stderr_tx) = std::io::pipe().unwrap();
+    drop(stderr_rx);
+
+    let mut child = sb
+        .cmd_for(&solo_peer)
+        .arg("mcp")
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .env("ACA_INSTANCE_TOKEN", &tok_a)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_tx))
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "MCP server terminated unexpectedly after broken stderr pipe");
+        let v: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("non-JSON-RPC line from MCP server: {e}\nline={line:?}"));
+        assert_eq!(v["jsonrpc"], "2.0");
+        v
+    };
+
+    let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    assert!(init["result"].is_object());
+
+    // Submit with missing sibling `aca` and broken stderr -> must succeed with full G2 ten fields.
+    let sub_resp = rpc(json!({
+        "jsonrpc":"2.0",
+        "id":2,
+        "method":"tools/call",
+        "params":{"name":"peer_submit","arguments":{"artifact_ref":"epipe-mcp.md","digest":dig}}
+    }));
+    let sub_payload: Value =
+        serde_json::from_str(sub_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_g2_fields(&sub_payload);
+    assert_eq!(sub_payload["ok"], true);
+    assert_eq!(sub_payload["state"], "SUBMITTED");
+    let rid = sub_payload["request_id"].as_str().unwrap().to_string();
+
+    // MCP server must remain alive and serve subsequent requests cleanly on the same connection.
+    let list_resp = rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}));
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 4);
+
+    let read_resp = rpc(json!({
+        "jsonrpc":"2.0",
+        "id":4,
+        "method":"tools/call",
+        "params":{"name":"peer_read","arguments":{"request_id":rid}}
+    }));
+    let read_payload: Value =
+        serde_json::from_str(read_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_g2_fields(&read_payload);
+    assert_eq!(read_payload["ok"], true);
+    assert_eq!(read_payload["content"], body);
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "MCP server must exit 0 cleanly, got {status:?}");
+
+    let diags = diag_events_for_session(&sb, &sid_a);
+    assert!(
+        diags.iter().any(|e| {
+            e["channel"] == "peer"
+                && e["phase"] == "wake"
+                && e["outcome"] == "failed"
+                && e["effect"] == "none"
+                && e["error_class"] == "wake_missing_bin"
+        }),
+        "expected wake_missing_bin diag from MCP server, got: {diags:?}"
+    );
+}
+
+fn replace_tool_cmd(sb: &PeerSandbox, tool_name: &str, script_path: &Path) {
+    let cfg_path = sb.home.join("config/config.toml");
+    let cfg = fs::read_to_string(&cfg_path).unwrap();
+    let header = format!("[tools.{tool_name}]\n");
+    let start = cfg.find(&header).unwrap_or_else(|| panic!("missing {header} in config.toml"));
+    let old_cmd = format!("cmd = [\"/bin/sh\", \"{}\"]", sb.root.join("fake-agent.sh").display());
+    let new_cmd = format!("cmd = [\"/bin/sh\", \"{}\"]", script_path.display());
+    let rest = &cfg[start..];
+    let rel = rest.find(&old_cmd).unwrap_or_else(|| panic!("missing cmd line for {tool_name}"));
+    let abs = start + rel;
+    let mut updated = String::with_capacity(cfg.len() + new_cmd.len());
+    updated.push_str(&cfg[..abs]);
+    updated.push_str(&new_cmd);
+    updated.push_str(&cfg[abs + old_cmd.len()..]);
+    fs::write(&cfg_path, updated).unwrap();
+}
+
+fn install_recording_agents(sb: &PeerSandbox) {
+    let captures = sb.root.join("captures");
+    let modes = sb.root.join("modes");
+    let queued = sb.root.join("codex-queued");
+    fs::create_dir_all(&modes).unwrap();
+    fs::create_dir_all(&queued).unwrap();
+
+    // Claude fake agent: supports switching `draft` / `clear` screen via mode file and records pasted lines.
+    let cc_script = sb.root.join("rec-claude.sh");
+    write_exec(
+        &cc_script,
+        &format!(
+            "#!/bin/sh\n\
+             cap=\"{cap}/$ACA_SESSION_ID\"\n\
+             mkdir -p \"$cap\"\n\
+             printf '%s\\n' \"$@\" > \"$cap/argv\"\n\
+             env | sort > \"$cap/env\"\n\
+             stty raw -echo 2>/dev/null || true\n\
+             printf '● ready\\r\\n\\r\\n────────────────\\r\\n❯ \\r\\n────────────────\\r\\n'\n\
+             ppid=$$\n\
+             (\n\
+               mf=\"{modes}/$ACA_SESSION_ID\"\n\
+               while [ -d \"{root}\" ] && kill -0 \"$ppid\" 2>/dev/null; do\n\
+                 if [ -f \"$mf\" ]; then\n\
+                   m=$(cat \"$mf\")\n\
+                   rm -f \"$mf\"\n\
+                   if [ \"$m\" = draft ]; then\n\
+                     printf '\\033[2J\\033[H● ready\\r\\n\\r\\n────────────────\\r\\n❯ UNSENT-DRAFT\\r\\n────────────────\\r\\n'\n\
+                   else\n\
+                     printf '\\033[2J\\033[H● ready\\r\\n\\r\\n────────────────\\r\\n❯ \\r\\n────────────────\\r\\n'\n\
+                   fi\n\
+                 fi\n\
+                 sleep 0.02\n\
+               done\n\
+             ) &\n\
+             exec /bin/cat > \"$cap/received\"\n",
+            cap = captures.display(),
+            modes = modes.display(),
+            root = sb.root.display()
+        ),
+    );
+
+    // agy fake agent: supports `draft` / `clear` composer screen and records pasted lines.
+    let agy_script = sb.root.join("rec-agy.sh");
+    write_exec(
+        &agy_script,
+        &format!(
+            "#!/bin/sh\n\
+             cap=\"{cap}/$ACA_SESSION_ID\"\n\
+             mkdir -p \"$cap\"\n\
+             printf '%s\\n' \"$@\" > \"$cap/argv\"\n\
+             env | sort > \"$cap/env\"\n\
+             stty raw -echo 2>/dev/null || true\n\
+             printf 'ready\\r\\n> \\r\\n? for shortcuts\\r\\n'\n\
+             ppid=$$\n\
+             (\n\
+               mf=\"{modes}/$ACA_SESSION_ID\"\n\
+               while [ -d \"{root}\" ] && kill -0 \"$ppid\" 2>/dev/null; do\n\
+                 if [ -f \"$mf\" ]; then\n\
+                   m=$(cat \"$mf\")\n\
+                   rm -f \"$mf\"\n\
+                   if [ \"$m\" = draft ]; then\n\
+                     printf '\\033[2J\\033[Hready\\r\\n> UNSENT-DRAFT\\r\\n? for shortcuts\\r\\n'\n\
+                   else\n\
+                     printf '\\033[2J\\033[Hready\\r\\n> \\r\\n? for shortcuts\\r\\n'\n\
+                   fi\n\
+                 fi\n\
+                 sleep 0.02\n\
+               done\n\
+             ) &\n\
+             exec /bin/cat > \"$cap/received\"\n",
+            cap = captures.display(),
+            modes = modes.display(),
+            root = sb.root.display()
+        ),
+    );
+
+    // Codex fake agent: handles `codex [-c ...] queue --thread <thr> --message <msg>` by storing exact raw message bytes.
+    let cx_script = sb.root.join("rec-codex.sh");
+    write_exec(
+        &cx_script,
+        &format!(
+            "#!/bin/sh\n\
+             is_queue=0\n\
+             thr=''\n\
+             msg=''\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 queue) is_queue=1; shift ;;\n\
+                 --thread) thr=\"$2\"; shift 2 ;;\n\
+                 --message) msg=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             if [ \"$is_queue\" = 1 ]; then\n\
+               printf '%s' \"$msg\" > \"{queued}/$thr.msg.tmp\"\n\
+               mv \"{queued}/$thr.msg.tmp\" \"{queued}/$thr.msg\"\n\
+               exit 0\n\
+             fi\n\
+             cap=\"{cap}/$ACA_SESSION_ID\"\n\
+             mkdir -p \"$cap\"\n\
+             printf '%s\\n' \"$@\" > \"$cap/argv\"\n\
+             env | sort > \"$cap/env\"\n\
+             stty raw -echo 2>/dev/null || true\n\
+             printf '› \\r\\n'\n\
+             exec /bin/cat >/dev/null\n",
+            cap = captures.display(),
+            queued = queued.display()
+        ),
+    );
+
+    replace_tool_cmd(sb, "claude", &cc_script);
+    replace_tool_cmd(sb, "agy", &agy_script);
+    replace_tool_cmd(sb, "codex", &cx_script);
+}
+
+fn capture_pane_text(sb: &PeerSandbox, sid: &str) -> String {
+    let pane = sb.env_val(sid, "TMUX_PANE");
+    let mut c = Command::new("tmux");
+    let out = scrub(&mut c)
+        .env("TMUX_TMPDIR", &sb.tmux_tmp)
+        .env("LANG", "C.UTF-8")
+        .args(["-u", "-L", &sb.socket, "capture-pane", "-p", "-t", &pane])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn set_agent_mode(sb: &PeerSandbox, sid: &str, mode: &str) {
+    let path = sb.root.join("modes").join(sid);
+    fs::write(&path, mode).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let screen = capture_pane_text(sb, sid);
+        let ok = if mode == "draft" {
+            screen.contains("UNSENT-DRAFT")
+        } else {
+            !screen.contains("UNSENT-DRAFT")
+        };
+        if ok {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("timed out waiting for session {sid} mode={mode}; screen:\n{}", capture_pane_text(sb, sid));
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    pred()
+}
+
+fn feed_hook_as(sb: &PeerSandbox, tool: &str, sid: &str, run_gen: &str, payload: &Value) {
+    let pane = sb.env_val(sid, "TMUX_PANE");
+    let mut hook = sb
+        .cmd_for(&sb.aca_bin)
+        .env("ACA_SESSION_ID", sid)
+        .env("ACA_RUN_GEN", run_gen)
+        .env("TMUX_PANE", &pane)
+        .args(["hook", tool])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    assert!(hook.wait().unwrap().success());
+}
+
+fn run_session_cmd_with_stdin(sb: &PeerSandbox, sid: &str, run_gen: &str, args: &[&str], stdin_body: &str) -> Output {
+    let pane = sb.env_val(sid, "TMUX_PANE");
+    let mut child = sb
+        .cmd_for(&sb.aca_bin)
+        .env("ACA_SESSION_ID", sid)
+        .env("ACA_RUN_GEN", run_gen)
+        .env("TMUX_PANE", &pane)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin_body.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn normalize_received(raw: &str) -> String {
+    raw.replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn peer_wake_retry_agy_draft_clear_backoff() {
+    let Some(sb) = PeerSandbox::new("wake-retry-agy") else { return };
+    install_recording_agents(&sb);
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "exec-a");
+    let sid_b = sb.new_session("agy", "rev-agy");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+
+    wait_pane_contains(&sb, &sid_a, "❯", Duration::from_secs(5));
+    wait_pane_contains(&sb, &sid_b, "? for shortcuts", Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || sb.cap_dir(&sid_b).join("received").exists()));
+
+    // Put agy into draft state so initial delivery is held behind the single-lock backoff chain.
+    set_agent_mode(&sb, &sid_b, "draft");
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let req_body = "agy retry proposal\n";
+    fs::write(sb.proj.join("agy-req.md"), req_body).unwrap();
+    let req_dig = sha256_hex(req_body.as_bytes());
+    let (rc, sub) = sb.peer_cli_json(&sid_a, &gen_a, &tok_a, &["submit", "agy-req.md", &req_dig, "--json"]);
+    assert_eq!(rc, 0);
+    let rid = sub["request_id"].as_str().unwrap().to_string();
+
+    // Wait until the single-lock retry chain is actively holding `retry/<sid_b>.lock` and 0 bytes pasted.
+    let retry_lock = sb.home.join("state/inbox/retry").join(format!("{sid_b}.lock"));
+    assert!(
+        wait_until(Duration::from_secs(5), || retry_lock.exists()),
+        "expected single-lock retry chain for agy draft hold"
+    );
+    assert_eq!(normalize_received(&fs::read_to_string(sb.cap_dir(&sid_b).join("received")).unwrap_or_default()), "");
+
+    // Clear the draft -> backoff retry chain must automatically deliver the exact canonical doorbell.
+    set_agent_mode(&sb, &sid_b, "clear");
+    let expected =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid} round=1 state=SUBMITTED action=peer_read");
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let raw = fs::read_to_string(sb.cap_dir(&sid_b).join("received")).unwrap_or_default();
+            normalize_received(&raw) == expected
+        }),
+        "agy did not receive doorbell after draft cleared; received={:?}, diag={:?}",
+        fs::read_to_string(sb.cap_dir(&sid_b).join("received")),
+        fs::read_to_string(sb.home.join("state/inbox").join(format!("{sid_b}.diag.jsonl")))
+    );
+}
+
+#[test]
+fn peer_wake_retry_claude_bell_fallback_to_paste() {
+    let Some(sb) = PeerSandbox::new("wake-retry-bell") else { return };
+    install_recording_agents(&sb);
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    let sid_a = sb.new_session("claude", "bell-a");
+    let sid_b = sb.new_session("claude", "bell-b");
+    let gen_a = sb.env_val(&sid_a, "ACA_RUN_GEN");
+    let tok_a = sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN");
+    let gen_b = sb.env_val(&sid_b, "ACA_RUN_GEN");
+
+    wait_pane_contains(&sb, &sid_a, "❯", Duration::from_secs(5));
+    wait_pane_contains(&sb, &sid_b, "❯", Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || sb.cap_dir(&sid_b).join("received").exists()));
+
+    // Register Claude doorbell watch (`r.bell = true`) on B, but never fetch `.bell` (unanswered doorbell).
+    let start_json = format!(r#"{{"hook_event_name":"SessionStart","session_id":"conv-{sid_b}","source":"startup"}}"#);
+    let watch_out = run_session_cmd_with_stdin(&sb, &sid_b, &gen_b, &["inbox", "watch"], &start_json);
+    assert!(watch_out.status.success(), "watch failed: {}", String::from_utf8_lossy(&watch_out.stderr));
+    let bell_path = sb.home.join("state/inbox").join(format!("{sid_b}.bell"));
+    let bell_before = fs::read(&bell_path).unwrap();
+
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+    let req_body = "claude bell fallback proposal\n";
+    fs::write(sb.proj.join("bell-req.md"), req_body).unwrap();
+    let req_dig = sha256_hex(req_body.as_bytes());
+    let (rc, sub) = sb.peer_cli_json(&sid_a, &gen_a, &tok_a, &["submit", "bell-req.md", &req_dig, "--json"]);
+    assert_eq!(rc, 0);
+    let rid = sub["request_id"].as_str().unwrap().to_string();
+
+    // Bell rings promptly first while pane stays empty.
+    assert!(
+        wait_until(Duration::from_secs(5), || fs::read(&bell_path).ok().as_deref() != Some(bell_before.as_slice())),
+        "expected .bell file to be rung first"
+    );
+    assert_eq!(normalize_received(&fs::read_to_string(sb.cap_dir(&sid_b).join("received")).unwrap_or_default()), "");
+
+    // After BELL_CHECK_SECS (10s) with nobody fetching `.bell`, aca falls back to pasting the canonical doorbell.
+    let expected =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid} round=1 state=SUBMITTED action=peer_read");
+    assert!(
+        wait_until(Duration::from_secs(18), || {
+            let raw = fs::read_to_string(sb.cap_dir(&sid_b).join("received")).unwrap_or_default();
+            normalize_received(&raw) == expected
+        }),
+        "Claude did not fall back to paste after 10s unanswered bell; received={:?}, diag={:?}",
+        fs::read_to_string(sb.cap_dir(&sid_b).join("received")),
+        fs::read_to_string(sb.home.join("state/inbox").join(format!("{sid_b}.diag.jsonl")))
+    );
+    let diag_txt = fs::read_to_string(sb.home.join("state/inbox").join(format!("{sid_b}.diag.jsonl"))).unwrap_or_default();
+    assert!(diag_txt.contains("bell_unanswered"), "expected bell_unanswered diag, got:\n{diag_txt}");
+}
+
+#[test]
+fn peer_wake_sandbox_ro_eperm_kick_and_claude_bell() {
+    let Some(sb) = PeerSandbox::new("wake-sandbox-ro") else { return };
+    install_recording_agents(&sb);
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    // Three pairs: (codex -> claude bell), (codex -> codex queue), (codex -> agy type).
+    let s_cc = sb.new_session("codex", "sb-from-cc");
+    let t_cc = sb.new_session("claude", "sb-to-cc");
+    let s_cx = sb.new_session("codex", "sb-from-cx");
+    let t_cx = sb.new_session("codex", "sb-to-cx");
+    let s_ag = sb.new_session("codex", "sb-from-agy");
+    let t_ag = sb.new_session("agy", "sb-to-agy");
+
+    let (g_scc, k_scc) = (sb.env_val(&s_cc, "ACA_RUN_GEN"), sb.env_val(&s_cc, "ACA_INSTANCE_TOKEN"));
+    let (g_scx, k_scx) = (sb.env_val(&s_cx, "ACA_RUN_GEN"), sb.env_val(&s_cx, "ACA_INSTANCE_TOKEN"));
+    let (g_sag, k_sag) = (sb.env_val(&s_ag, "ACA_RUN_GEN"), sb.env_val(&s_ag, "ACA_INSTANCE_TOKEN"));
+    let g_tcc = sb.env_val(&t_cc, "ACA_RUN_GEN");
+    let g_tcx = sb.env_val(&t_cx, "ACA_RUN_GEN");
+
+    wait_pane_contains(&sb, &t_cc, "❯", Duration::from_secs(5));
+    wait_pane_contains(&sb, &t_ag, "? for shortcuts", Duration::from_secs(5));
+    wait_pane_contains(&sb, &t_cx, "›", Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || sb.cap_dir(&t_ag).join("received").exists()));
+
+    // Register SessionStart hooks for codex senders/target and Claude doorbell watcher for t_cc.
+    feed_hook_as(&sb, "codex", &s_cc, &g_scc, &json!({"hook_event_name":"SessionStart","session_id":"thr-scc","source":"startup"}));
+    feed_hook_as(&sb, "codex", &s_cx, &g_scx, &json!({"hook_event_name":"SessionStart","session_id":"thr-scx","source":"startup"}));
+    feed_hook_as(&sb, "codex", &s_ag, &g_sag, &json!({"hook_event_name":"SessionStart","session_id":"thr-sag","source":"startup"}));
+    feed_hook_as(&sb, "codex", &t_cx, &g_tcx, &json!({"hook_event_name":"SessionStart","session_id":"thr-tcx","source":"startup"}));
+    let cc_start = format!(r#"{{"hook_event_name":"SessionStart","session_id":"conv-{t_cc}","source":"startup"}}"#);
+    assert!(run_session_cmd_with_stdin(&sb, &t_cc, &g_tcc, &["inbox", "watch"], &cc_start).status.success());
+    let bell_path = sb.home.join("state/inbox").join(format!("{t_cc}.bell"));
+    let bell_before = fs::read(&bell_path).unwrap();
+
+    sb.aca(&["plugin", "peer", "bind", &s_cc, &t_cc]);
+    sb.aca(&["plugin", "peer", "bind", &s_cx, &t_cx]);
+    sb.aca(&["plugin", "peer", "bind", &s_ag, &t_ag]);
+
+    let body = "sandbox wakeup payload\n";
+    fs::write(sb.proj.join("sb-cc.md"), body).unwrap();
+    fs::write(sb.proj.join("sb-cx.md"), body).unwrap();
+    fs::write(sb.proj.join("sb-ag.md"), body).unwrap();
+    let dig = sha256_hex(body.as_bytes());
+
+    // Fake EPERM tmux wrapper guarantees genuine blind-backend state (plain bwrap still reaches host tmux).
+    let eperm_dir = sb.root.join("eperm-tmux");
+    write_exec(
+        &eperm_dir.join("tmux"),
+        "#!/bin/sh\necho 'error connecting to /tmp/tmux/sock (Operation not permitted)' >&2\nexit 1\n",
+    );
+    let eperm_path = format!("{}:/usr/local/bin:/usr/bin:/bin", eperm_dir.display());
+    let peer_dir = sb.home.join("state/peer");
+    let inbox_dir = sb.home.join("state/inbox");
+    let bw_tmp = sb.root.join("bw-tmp");
+    fs::create_dir_all(&peer_dir).unwrap();
+    fs::create_dir_all(&inbox_dir).unwrap();
+    fs::create_dir_all(&bw_tmp).unwrap();
+
+    let run_blind_submit = |sid: &str, run_gen: &str, tok: &str, file: &str| -> Value {
+        #[cfg(target_os = "linux")]
+        {
+            let mut c = Command::new("bwrap");
+            scrub(&mut c)
+                .env("HOME", &sb.user_home)
+                .env("ACA_HOME", &sb.home)
+                .env("TMPDIR", &bw_tmp)
+                .env("ACA_TMUX_SOCKET", &sb.socket)
+                .env("TMUX_TMPDIR", &sb.tmux_tmp)
+                .env("PATH", &eperm_path)
+                .env("LANG", "C.UTF-8")
+                .env("SANDBOX_RUNTIME", "1")
+                .env("ACA_SESSION_ID", sid)
+                .env("ACA_RUN_GEN", run_gen)
+                .env("ACA_INSTANCE_TOKEN", tok)
+                .args([
+                    "--ro-bind", "/", "/",
+                    "--bind", peer_dir.to_str().unwrap(), peer_dir.to_str().unwrap(),
+                    "--bind", inbox_dir.to_str().unwrap(), inbox_dir.to_str().unwrap(),
+                    "--bind", sb.proj.to_str().unwrap(), sb.proj.to_str().unwrap(),
+                    "--bind", bw_tmp.to_str().unwrap(), bw_tmp.to_str().unwrap(),
+                    "--dev", "/dev",
+                    "--proc", "/proc",
+                    "--unshare-pid",
+                    "--die-with-parent",
+                    "--",
+                    sb.peer_bin.to_str().unwrap(),
+                    "submit",
+                    file,
+                    &dig,
+                    "--json",
+                ]);
+            let out = c.output().expect("bwrap must be runnable on Linux");
+            assert!(
+                out.status.success(),
+                "bwrap blind submit failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_g2_fields(&v);
+            v
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let data_dir = sb.home.join("data");
+            let db_path = data_dir.join("aca.db");
+            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444));
+            let _ = fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o555));
+            let out = sb
+                .cmd_for(&sb.peer_bin)
+                .env("PATH", &eperm_path)
+                .env("SANDBOX_RUNTIME", "1")
+                .env("ACA_SESSION_ID", sid)
+                .env("ACA_RUN_GEN", run_gen)
+                .env("ACA_INSTANCE_TOKEN", tok)
+                .args(["submit", file, &dig, "--json"])
+                .output()
+                .unwrap();
+            let _ = fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644));
+            assert!(out.status.success(), "ro blind submit failed: {}", String::from_utf8_lossy(&out.stderr));
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_g2_fields(&v);
+            v
+        }
+    };
+
+    // (a) Claude target in blind read-only sandbox rings `.bell` immediately without needing host Stop hook.
+    let sub_cc = run_blind_submit(&s_cc, &g_scc, &k_scc, "sb-cc.md");
+    let rid_cc = sub_cc["request_id"].as_str().unwrap().to_string();
+    assert_ne!(fs::read(&bell_path).unwrap(), bell_before, "Claude target must have .bell rung immediately under blind sandbox");
+    let take_out = run_session_cmd_with_stdin(&sb, &t_cc, &g_tcc, &["inbox", "take"], "{}");
+    assert_eq!(take_out.status.code(), Some(2));
+    let expected_cc =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid_cc} round=1 state=SUBMITTED action=peer_read");
+    assert_eq!(String::from_utf8_lossy(&take_out.stderr).trim(), expected_cc);
+
+    // (b) Codex target in blind read-only sandbox drops kick file -> host Stop hook flushes into Codex queue.
+    let sub_cx = run_blind_submit(&s_cx, &g_scx, &k_scx, "sb-cx.md");
+    let rid_cx = sub_cx["request_id"].as_str().unwrap().to_string();
+    let kick_cx = sb.home.join("state/inbox/kick").join(format!("{t_cx}.json"));
+    assert!(kick_cx.is_file(), "expected kick file for Codex target at {}", kick_cx.display());
+    let queued_file = sb.root.join("codex-queued/thr-tcx.msg");
+    assert!(!queued_file.exists(), "Codex queue must not have run inside EPERM blind sandbox");
+
+    // (c) agy target in blind read-only sandbox drops kick file -> host Stop hook flushes into agy pane.
+    let sub_ag = run_blind_submit(&s_ag, &g_sag, &k_sag, "sb-ag.md");
+    let rid_ag = sub_ag["request_id"].as_str().unwrap().to_string();
+    let kick_ag = sb.home.join("state/inbox/kick").join(format!("{t_ag}.json"));
+    assert!(kick_ag.is_file(), "expected kick file for agy target at {}", kick_ag.display());
+    assert_eq!(normalize_received(&fs::read_to_string(sb.cap_dir(&t_ag).join("received")).unwrap_or_default()), "");
+
+    // Host Stop hook from Codex sender flushes pending kicks and delivers both Codex and agy bells.
+    feed_hook_as(&sb, "codex", &s_cx, &g_scx, &json!({"hook_event_name":"Stop","session_id":"thr-scx","last_assistant_message":"done"}));
+
+    assert!(
+        wait_until(Duration::from_secs(8), || queued_file.is_file()),
+        "host Stop hook did not flush Codex peer doorbell; diag={:?}",
+        fs::read_to_string(sb.home.join("state/inbox").join(format!("{t_cx}.diag.jsonl")))
+    );
+    let raw_cx_wire = fs::read_to_string(&queued_file).unwrap();
+    assert!(raw_cx_wire.is_ascii() && !raw_cx_wire.contains('\n') && !raw_cx_wire.contains('\r'), "Codex wire must be single-line ASCII: {raw_cx_wire:?}");
+    let expected_cx =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid_cx} round=1 state=SUBMITTED action=peer_read");
+    let tail = raw_cx_wire
+        .strip_prefix(&format!("{expected_cx} [aca queue "))
+        .unwrap_or_else(|| panic!("Codex wire did not match canonical literal + space + queue receipt: {raw_cx_wire:?}"));
+    assert!(tail.ends_with(']'), "unexpected Codex queue receipt tail: {raw_cx_wire:?}");
+
+    // Confirm Codex receipt matching marks the peer bell `got`.
+    feed_hook_as(&sb, "codex", &t_cx, &g_tcx, &json!({"hook_event_name":"UserPromptSubmit","session_id":"thr-tcx","prompt":raw_cx_wire}));
+    let cx_inbox: Value = serde_json::from_str(&sb.aca(&["inbox", &t_cx, "--json"])).unwrap();
+    assert!(
+        cx_inbox.as_array().unwrap().iter().any(|m| m["kind"] == "peer" && m["stage"] == "got"),
+        "expected Codex peer bell to be marked got via receipt match: {cx_inbox}"
+    );
+
+    let expected_ag =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid_ag} round=1 state=SUBMITTED action=peer_read");
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let raw = fs::read_to_string(sb.cap_dir(&t_ag).join("received")).unwrap_or_default();
+            normalize_received(&raw) == expected_ag
+        }),
+        "host Stop hook did not deliver agy peer doorbell; received={:?}, diag={:?}",
+        fs::read_to_string(sb.cap_dir(&t_ag).join("received")),
+        fs::read_to_string(sb.home.join("state/inbox").join(format!("{t_ag}.diag.jsonl")))
+    );
+}
+
+#[test]
+fn peer_wake_acl_cross_group_reset_cage_and_late_unbind() {
+    let Some(sb) = PeerSandbox::new("wake-acl") else { return };
+    install_recording_agents(&sb);
+    // Append closed cage sandbox (`delegate = false`) definition before launching sessions.
+    let cfg_path = sb.home.join("config/config.toml");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[sandbox.box1]\nssh = \"user@box1\"\ndelegate = false\n\n[accounts.claude]\ncaged = { sandbox = \"box1\" }\n");
+    fs::write(&cfg_path, cfg).unwrap();
+
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    // (a) share <-> private bidirectional peer wake succeeds while ordinary `aca msg` share -> private stays blocked.
+    let sid_sh = sb.aca(&["new", "claude", &sb.proj.to_string_lossy(), "-g", "g-share", "-t", "sh-peer"]);
+    let sid_pr = sb.aca(&["new", "claude", &sb.proj.to_string_lossy(), "-g", "g-priv", "-t", "pr-peer"]);
+    sb.aca(&["group", "visibility", "g-priv", "private"]);
+    let (gen_sh, tok_sh) = (sb.env_val(&sid_sh, "ACA_RUN_GEN"), sb.env_val(&sid_sh, "ACA_INSTANCE_TOKEN"));
+    let (gen_pr, tok_pr) = (sb.env_val(&sid_pr, "ACA_RUN_GEN"), sb.env_val(&sid_pr, "ACA_INSTANCE_TOKEN"));
+    wait_pane_contains(&sb, &sid_sh, "❯", Duration::from_secs(5));
+    wait_pane_contains(&sb, &sid_pr, "❯", Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || sb.cap_dir(&sid_sh).join("received").exists() && sb.cap_dir(&sid_pr).join("received").exists()));
+    sb.aca(&["plugin", "peer", "bind", &sid_sh, &sid_pr]);
+
+    // Ordinary cross-group `aca msg` from share -> private remains denied.
+    let blocked_msg = sb
+        .cmd_for(&sb.aca_bin)
+        .env("ACA_SESSION_ID", &sid_sh)
+        .env("ACA_RUN_GEN", &gen_sh)
+        .args(["msg", &sid_pr, "blocked ordinary mail"])
+        .output()
+        .unwrap();
+    assert!(!blocked_msg.status.success(), "ordinary share -> private msg must remain blocked");
+
+    let req_body = "cross group req\n";
+    let rep_body = "cross group rep\n";
+    fs::write(sb.proj.join("cg-req.md"), req_body).unwrap();
+    fs::write(sb.proj.join("cg-rep.md"), rep_body).unwrap();
+    let req_dig = sha256_hex(req_body.as_bytes());
+    let rep_dig = sha256_hex(rep_body.as_bytes());
+
+    let (rc1, sub1) = sb.peer_cli_json(&sid_sh, &gen_sh, &tok_sh, &["submit", "cg-req.md", &req_dig, "--json"]);
+    assert_eq!(rc1, 0);
+    let rid1 = sub1["request_id"].as_str().unwrap().to_string();
+    let exp_sub = format!("[aca.peer] origin_kind=peer_agent request_id={rid1} round=1 state=SUBMITTED action=peer_read");
+    assert!(wait_until(Duration::from_secs(8), || {
+        normalize_received(&fs::read_to_string(sb.cap_dir(&sid_pr).join("received")).unwrap_or_default()) == exp_sub
+    }));
+
+    let (rc_ak, _) = sb.peer_cli_json(&sid_pr, &gen_pr, &tok_pr, &["ack", &rid1, &req_dig, "--json"]);
+    assert_eq!(rc_ak, 0);
+    let (rc_rp, _) = sb.peer_cli_json(&sid_pr, &gen_pr, &tok_pr, &["reply", &rid1, "cg-rep.md", &rep_dig, "--json"]);
+    assert_eq!(rc_rp, 0);
+    let exp_rep = format!("[aca.peer] origin_kind=peer_agent request_id={rid1} round=1 state=REPLIED action=peer_read");
+    assert!(wait_until(Duration::from_secs(8), || {
+        normalize_received(&fs::read_to_string(sb.cap_dir(&sid_sh).join("received")).unwrap_or_default()) == exp_rep
+    }));
+
+    // (b) After `reset`, new submit fails NOT_PAIRED and replaying old REPLIED ticket after rebind gets exit 12.
+    sb.aca(&["plugin", "peer", "reset", &sid_sh]);
+    let (rc_unp, v_unp) = sb.peer_cli_json(&sid_sh, &gen_sh, &tok_sh, &["submit", "cg-req.md", &req_dig, "--json"]);
+    assert_ne!(rc_unp, 0);
+    assert_eq!(v_unp["error_code"], "NOT_PAIRED");
+    sb.aca(&["plugin", "peer", "bind", &sid_sh, &sid_pr]);
+    let stale_wake = sb.aca_run(&["inbox", "peer-wake", &rid1]);
+    assert_eq!(stale_wake.status.code(), Some(12));
+
+    // (c) Closed cage (`delegate = false`) is never bypassed: submit returns rc=0 G2 JSON, target inbox stays empty,
+    //     and caller diag records `wake_cage_closed`.
+    let sid_ca = sb.new_session("claude", "cage-from");
+    let sid_cb = sb.new_session("claude", "cage-to");
+    let (gen_ca, tok_ca) = (sb.env_val(&sid_ca, "ACA_RUN_GEN"), sb.env_val(&sid_ca, "ACA_INSTANCE_TOKEN"));
+    {
+        let conn = Connection::open(sb.home.join("data/aca.db")).unwrap();
+        conn.execute("update sessions set account = 'caged' where id = ?1", [&sid_cb]).unwrap();
+    }
+    sb.aca(&["plugin", "peer", "bind", &sid_ca, &sid_cb]);
+    let (rc_cg, v_cg) = sb.peer_cli_json(&sid_ca, &gen_ca, &tok_ca, &["submit", "cg-req.md", &req_dig, "--json"]);
+    assert_eq!(rc_cg, 0);
+    assert_eq!(v_cg["ok"], true);
+    assert!(!sb.home.join("state/inbox").join(format!("{sid_cb}.jsonl")).exists(), "closed cage target must receive zero inbox writes");
+    let cage_diags = diag_events_for_session(&sb, &sid_ca);
+    assert!(
+        cage_diags.iter().any(|e| e["channel"] == "peer" && e["phase"] == "wake" && e["error_class"] == "wake_cage_closed"),
+        "expected wake_cage_closed diag, got: {cage_diags:?}"
+    );
+
+    // (d) Live pane unbind after enqueue (while draft holds initial paste) -> clearing draft yields zero paste.
+    let sid_ua = sb.aca(&["new", "claude", &sb.proj.to_string_lossy(), "-g", "g-share", "-t", "late-a"]);
+    let sid_ub = sb.aca(&["new", "claude", &sb.proj.to_string_lossy(), "-g", "g-priv", "-t", "late-b"]);
+    let (gen_ua, tok_ua) = (sb.env_val(&sid_ua, "ACA_RUN_GEN"), sb.env_val(&sid_ua, "ACA_INSTANCE_TOKEN"));
+    wait_pane_contains(&sb, &sid_ub, "❯", Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || sb.cap_dir(&sid_ub).join("received").exists()));
+    set_agent_mode(&sb, &sid_ub, "draft");
+    sb.aca(&["plugin", "peer", "bind", &sid_ua, &sid_ub]);
+    let (rc_lu, _) = sb.peer_cli_json(&sid_ua, &gen_ua, &tok_ua, &["submit", "cg-req.md", &req_dig, "--json"]);
+    assert_eq!(rc_lu, 0);
+    assert!(wait_until(Duration::from_secs(5), || sb.home.join("state/inbox").join(format!("{sid_ub}.jsonl")).exists()));
+    assert_eq!(normalize_received(&fs::read_to_string(sb.cap_dir(&sid_ub).join("received")).unwrap_or_default()), "");
+
+    sb.aca(&["plugin", "peer", "reset", &sid_ua]);
+    set_agent_mode(&sb, &sid_ub, "clear");
+    let _ = sb.aca_run(&["inbox", "deliver", &sid_ub]);
+    assert_eq!(
+        normalize_received(&fs::read_to_string(sb.cap_dir(&sid_ub).join("received")).unwrap_or_default()),
+        "",
+        "unbound stale peer bell must never be pasted onto live pane"
+    );
+}
+
+#[test]
+fn peer_wake_failures_brake_bypass_and_plugin_aca_bin() {
+    let Some(sb) = PeerSandbox::new("wake-other") else { return };
+    install_recording_agents(&sb);
+    sb.aca(&["plugin", "install", "aca.peer"]);
+
+    // Link a minimal event plugin subscribed to `message.sent` to verify `ACA_BIN` basename == `aca`.
+    let plug_dir = sb.root.join("sent-probe-plugin");
+    let plug_log = sb.root.join("sent-probe.log");
+    fs::create_dir_all(&plug_dir).unwrap();
+    fs::write(
+        plug_dir.join("aca-plugin.toml"),
+        "id = \"test.sentprobe\"\nname = \"SentProbe\"\nversion = \"0.1.0\"\napi = 1\ndescription = \"probe\"\n\n[[events]]\non = \"message.sent\"\ncommand = [\"sh\", \"hook.sh\"]\n",
+    )
+    .unwrap();
+    write_exec(
+        &plug_dir.join("hook.sh"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\t%s\\n' \"$(basename \"$ACA_BIN\")\" \"$ACA_PLUGIN_EVENT_JSON\" >> \"{}\"\n",
+            plug_log.display()
+        ),
+    );
+    sb.aca(&["plugin", "link", &plug_dir.to_string_lossy()]);
+
+    let sid_a = sb.new_session("claude", "oth-a");
+    let sid_b = sb.new_session("claude", "oth-b");
+    let (gen_a, tok_a) = (sb.env_val(&sid_a, "ACA_RUN_GEN"), sb.env_val(&sid_a, "ACA_INSTANCE_TOKEN"));
+    let (gen_b, tok_b) = (sb.env_val(&sid_b, "ACA_RUN_GEN"), sb.env_val(&sid_b, "ACA_INSTANCE_TOKEN"));
+    wait_pane_contains(&sb, &sid_a, "❯", Duration::from_secs(5));
+    wait_pane_contains(&sb, &sid_b, "❯", Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(5), || sb.cap_dir(&sid_b).join("received").exists()));
+    sb.aca(&["plugin", "peer", "bind", &sid_a, &sid_b]);
+
+    let req_body = "other checks req\n";
+    let rep_body = "other checks rep\n";
+    fs::write(sb.proj.join("oth-req.md"), req_body).unwrap();
+    fs::write(sb.proj.join("oth-rep.md"), rep_body).unwrap();
+    let req_dig = sha256_hex(req_body.as_bytes());
+    let rep_dig = sha256_hex(rep_body.as_bytes());
+
+    // (a) Failed submit (bad digest) writes zero inbox messages.
+    let (rc_bad, v_bad) = sb.peer_cli_json(&sid_a, &gen_a, &tok_a, &["submit", "oth-req.md", &"0".repeat(64), "--json"]);
+    assert_ne!(rc_bad, 0);
+    assert_eq!(v_bad["error_code"], "DIGEST_MISMATCH");
+    assert!(!sb.home.join("state/inbox").join(format!("{sid_b}.jsonl")).exists());
+
+    // (b) Fill 20 ordinary messages (exhausting the 20-msg/10-min sender brake: 21st ordinary msg has wake=false),
+    //     drain them via `inbox take`, then submit a peer ticket and verify the doorbell still wakes immediately.
+    let start_b = format!(r#"{{"hook_event_name":"SessionStart","session_id":"conv-{sid_b}","source":"startup"}}"#);
+    assert!(run_session_cmd_with_stdin(&sb, &sid_b, &gen_b, &["inbox", "watch"], &start_b).status.success());
+    let bell_path = sb.home.join("state/inbox").join(format!("{sid_b}.bell"));
+
+    for i in 1..=20 {
+        let out = sb
+            .cmd_for(&sb.aca_bin)
+            .env("ACA_SESSION_ID", &sid_a)
+            .env("ACA_RUN_GEN", &gen_a)
+            .args(["msg", &sid_b, &format!("ordinary-{i}")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ordinary msg {i} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let out_21 = sb
+        .cmd_for(&sb.aca_bin)
+        .env("ACA_SESSION_ID", &sid_a)
+        .env("ACA_RUN_GEN", &gen_a)
+        .args(["msg", &sid_b, "ordinary-21-throttled"])
+        .output()
+        .unwrap();
+    assert!(out_21.status.success());
+    let b_before: Value = serde_json::from_str(&sb.aca(&["inbox", &sid_b, "--json"])).unwrap();
+    assert!(
+        b_before.as_array().unwrap().iter().any(|m| m["text"] == "ordinary-21-throttled" && m["wake"] == false),
+        "21st ordinary message should be throttled: {b_before}"
+    );
+    let take_ord = run_session_cmd_with_stdin(&sb, &sid_b, &gen_b, &["inbox", "take"], "{}");
+    assert_eq!(take_ord.status.code(), Some(2));
+    let bell_before = fs::read(&bell_path).unwrap();
+
+    // Now submit a peer ticket past the 20-message brake: doorbell must still have wake=true and ring `.bell`.
+    let (rc_ok, sub_ok) = sb.peer_cli_json(&sid_a, &gen_a, &tok_a, &["submit", "oth-req.md", &req_dig, "--json"]);
+    assert_eq!(rc_ok, 0);
+    let rid = sub_ok["request_id"].as_str().unwrap().to_string();
+    let expected =
+        format!("[aca.peer] origin_kind=peer_agent request_id={rid} round=1 state=SUBMITTED action=peer_read");
+    assert!(
+        wait_until(Duration::from_secs(8), || fs::read(&bell_path).ok().as_deref() != Some(bell_before.as_slice())),
+        "peer doorbell was blocked by 20-msg brake; inbox={:?}",
+        sb.aca(&["inbox", &sid_b, "--json"])
+    );
+    let take_bell = run_session_cmd_with_stdin(&sb, &sid_b, &gen_b, &["inbox", "take"], "{}");
+    assert_eq!(take_bell.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&take_bell.stderr).trim(), expected);
+
+    // Failed reply without ack writes zero inbox messages to A.
+    let (rc_noack, v_noack) = sb.peer_cli_json(&sid_b, &gen_b, &tok_b, &["reply", &rid, "oth-rep.md", &rep_dig, "--json"]);
+    assert_ne!(rc_noack, 0);
+    assert_eq!(v_noack["error_code"], "ACK_REQUIRED");
+    assert!(!sb.home.join("state/inbox").join(format!("{sid_a}.jsonl")).exists());
+
+    // (c) Verify the `message.sent` plugin received `ACA_BIN` basename == `aca` for the `kind = "peer"` event.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fs::read_to_string(&plug_log).unwrap_or_default().lines().any(|line| {
+                let mut parts = line.splitn(2, '\t');
+                let bin = parts.next().unwrap_or("");
+                let ev_json = parts.next().unwrap_or("");
+                bin == "aca" && ev_json.contains("\"kind\":\"peer\"")
+            })
+        }),
+        "expected message.sent plugin hook with ACA_BIN basename 'aca' and kind='peer', got:\n{}",
+        fs::read_to_string(&plug_log).unwrap_or_default()
+    );
 }
