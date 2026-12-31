@@ -166,10 +166,22 @@ impl Task {
     }
 }
 
+struct TempSnapshotDir(std::path::PathBuf);
+
+impl Drop for TempSnapshotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct Store {
     conn: Connection,
     viewer: Actor,
     disk: bool,
+    readonly: bool,
+    // Keep declared AFTER `conn` so SQLite closes its `.db`/`-wal`/`-shm` handles
+    // before `TempSnapshotDir::drop` deletes the private snapshot directory.
+    _snapshot_dir: Option<TempSnapshotDir>,
 }
 
 const SCHEMA_V6: &str = "
@@ -268,6 +280,134 @@ create table if not exists group_visibility(
 );
 ";
 
+fn is_readonly_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("readonly")
+        || lower.contains("read-only")
+        || lower.contains("unable to open database file")
+        || lower.contains("permission denied")
+}
+
+fn is_readonly_io_err(err: &std::io::Error) -> bool {
+    let kind_match = matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    );
+    #[cfg(unix)]
+    let raw_match = matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES | libc::EPERM));
+    #[cfg(not(unix))]
+    let raw_match = false;
+    kind_match || raw_match
+}
+
+fn is_readonly_sqlite_err(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(f, msg) => {
+            matches!(
+                f.code,
+                rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::PermissionDenied
+            ) || msg.as_deref().is_some_and(is_readonly_msg)
+        }
+        _ => is_readonly_msg(&err.to_string()),
+    }
+}
+
+fn is_regular_nofollow(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev_ino_ctime: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev_ino_ctime: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+fn ensure_regular_or_absent(path: &std::path::Path, is_wal: bool) -> Res<Option<FileStamp>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(FileStamp::from_meta(&meta))),
+        Ok(_) if is_wal => Err(tr!("登记表 WAL 不是常规文件:{}", "registry WAL is not a regular file: {}", path.display())),
+        Ok(_) => Err(tr!("登记表不是常规文件:{}", "registry is not a regular file: {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if is_wal => Err(tr!("无法检查登记表 WAL {}:{err}", "can't inspect registry WAL {}: {err}", path.display())),
+        Err(err) => Err(tr!("无法检查登记表 {}:{err}", "can't inspect registry {}: {err}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+fn copy_regular_nofollow(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(src)?;
+    if !reader.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "source is not a regular file"));
+    }
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn copy_regular_nofollow(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    if !is_regular_nofollow(src) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "source is not a regular file"));
+    }
+    let mut reader = std::fs::OpenOptions::new().read(true).open(src)?;
+    if !reader.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "source is not a regular file"));
+    }
+    let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+fn create_private_snapshot_dir() -> std::io::Result<TempSnapshotDir> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let dir = base.join(format!("aca-ro-{pid}-{}", paths::short_id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(TempSnapshotDir(dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "couldn't allocate unique snapshot dir"))
+}
+
+fn wal_sidecar_path(db: &std::path::Path) -> std::path::PathBuf {
+    let mut s = db.as_os_str().to_os_string();
+    s.push("-wal");
+    std::path::PathBuf::from(s)
+}
+
 fn e(err: rusqlite::Error) -> String {
     tr!("登记表:{err}", "registry: {err}")
 }
@@ -344,9 +484,105 @@ impl Store {
     }
 
     fn open_at(path: &std::path::Path) -> Res<Store> {
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", path.display()))?;
-        let mut store = Store::at(Connection::open(path).map_err(e)?)?;
+        let _ = ensure_regular_or_absent(path, false)?;
+        let _ = ensure_regular_or_absent(&wal_sidecar_path(path), true)?;
+        if let Some(parent) = path.parent()
+            && !parent.is_dir()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            if is_readonly_io_err(&err) && is_regular_nofollow(path) {
+                return Self::open_readonly_snapshot(path);
+            }
+            return Err(tr!("无法创建 {}:{err}", "can't create {}: {err}", path.display()));
+        }
+        match Connection::open(path) {
+            Ok(conn) => {
+                // SQLite silently downgrades `SQLITE_OPEN_READ_WRITE` to `O_RDONLY` on EROFS/EACCES.
+                // Route directly to the private WAL-replaying snapshot so callers always observe
+                // uncheckpointed WAL pages and `store.is_readonly() == true`.
+                if conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false) {
+                    drop(conn);
+                    return Self::open_readonly_snapshot(path);
+                }
+                match Store::at(conn) {
+                    Ok(mut store) => {
+                        store.disk = true;
+                        Ok(store)
+                    }
+                    Err(err) if is_readonly_msg(&err) && is_regular_nofollow(path) => Self::open_readonly_snapshot(path),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) if is_readonly_sqlite_err(&err) && is_regular_nofollow(path) => Self::open_readonly_snapshot(path),
+            Err(err) => Err(e(err)),
+        }
+    }
+
+    fn open_readonly_snapshot(src_db: &std::path::Path) -> Res<Store> {
+        Self::open_readonly_snapshot_with_hook(src_db, |_| {})
+    }
+
+    /// Copies a read-only on-disk SQLite database (plus its `-wal` sidecar if present) into a private
+    /// `0700` temp directory without following symlinks, verifying pre/post `symlink_metadata` stamps on
+    /// both `.db` and `-wal` so a concurrent host checkpoint or WAL removal triggers a clean recopy
+    /// (failing closed if retries still observe changes), opens it via [`Store::at`], locks it with
+    /// `PRAGMA query_only = ON`, and marks [`Store::is_readonly`].
+    fn open_readonly_snapshot_with_hook(src_db: &std::path::Path, mut after_db_copy: impl FnMut(usize)) -> Res<Store> {
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 3;
+        if ensure_regular_or_absent(src_db, false)?.is_none() {
+            return Err(tr!("只读登记表不存在:{}", "read-only registry does not exist: {}", src_db.display()));
+        }
+        let snap_dir = create_private_snapshot_dir()
+            .map_err(|err| tr!("无法创建只读快照目录:{err}", "can't create read-only snapshot dir: {err}"))?;
+        let snap_db = snap_dir.0.join("aca.db");
+        let snap_wal = snap_dir.0.join("aca.db-wal");
+        let src_wal = wal_sidecar_path(src_db);
+        let mut consistent = false;
+        for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let _ = std::fs::remove_file(&snap_db);
+            let _ = std::fs::remove_file(&snap_wal);
+            let Some(pre_db) = ensure_regular_or_absent(src_db, false)? else {
+                return Err(tr!("只读登记表不存在:{}", "read-only registry does not exist: {}", src_db.display()));
+            };
+            let pre_wal = ensure_regular_or_absent(&src_wal, true)?;
+            copy_regular_nofollow(src_db, &snap_db)
+                .map_err(|err| tr!("无法复制只读数据库快照:{err}", "can't copy read-only database snapshot: {err}"))?;
+            after_db_copy(attempt);
+            let mid_wal = ensure_regular_or_absent(&src_wal, true)?;
+            if pre_wal.is_some() != mid_wal.is_some() {
+                continue;
+            }
+            if mid_wal.is_some() {
+                match copy_regular_nofollow(&src_wal, &snap_wal) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(tr!("无法复制只读 WAL 快照:{err}", "can't copy read-only WAL snapshot: {err}"));
+                    }
+                }
+            }
+            let Some(post_db) = ensure_regular_or_absent(src_db, false)? else {
+                return Err(tr!("只读登记表不存在:{}", "read-only registry does not exist: {}", src_db.display()));
+            };
+            let post_wal = ensure_regular_or_absent(&src_wal, true)?;
+            if post_db == pre_db && post_wal == pre_wal {
+                consistent = true;
+                break;
+            }
+        }
+        if !consistent {
+            return Err(tr!(
+                "只读数据库快照在复制期间发生变动,无法取得一致视图:{}",
+                "read-only database snapshot changed during copy; couldn't capture a consistent view: {}",
+                src_db.display()
+            ));
+        }
+        let conn = Connection::open(&snap_db).map_err(e)?;
+        let mut store = Store::at(conn)?;
+        store.conn.execute_batch("PRAGMA query_only = ON;").map_err(e)?;
         store.disk = true;
+        store.readonly = true;
+        store._snapshot_dir = Some(snap_dir);
         Ok(store)
     }
 
@@ -395,6 +631,10 @@ impl Store {
 
     pub fn is_disk(&self) -> bool {
         self.disk
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
     }
 
     /// Re-resolves the caller's live group membership by its exact session id.
@@ -823,7 +1063,7 @@ impl Store {
         Ok(())
     }
 
-    // Independent committed copy: a well-formed older JSON file is not a valid receipt.
+    // The SQLite commit is the only delivery boundary. Mailbox files cannot advance it.
     pub(crate) fn receipt_head(&self, id: &str) -> Res<Option<String>> {
         if !self.conn.table_exists(None, "inbox_heads").map_err(e)? {
             return Ok(None);
@@ -831,12 +1071,31 @@ impl Store {
         self.conn.query_row("select ledger from inbox_heads where session=?1", [id], |row| row.get(0)).optional().map_err(e)
     }
 
-    pub(crate) fn save_receipt_head(&self, id: &str, body: &str) -> Res<()> {
-        self.conn.execute_batch("create table if not exists inbox_heads(session text primary key, ledger text not null)").map_err(e)?;
-        self.conn
-            .execute("insert into inbox_heads values(?1,?2) on conflict(session) do update set ledger=excluded.ledger", [id, body])
+    pub(crate) fn save_receipt_head(&self, id: &str, expected: Option<&str>, body: &str) -> Res<()> {
+        self.save_receipt_head_checked(id, expected, body, |_| Ok(()))
+    }
+
+    pub(crate) fn save_receipt_head_checked<F>(&self, id: &str, expected: Option<&str>, body: &str, check: F) -> Res<()>
+    where
+        F: FnOnce(&Store) -> Res<()>,
+    {
+        let commit_head = || {
+            check(self)?;
+            let changed = if let Some(previous) = expected {
+                self.conn.execute("update inbox_heads set ledger=?2 where session=?1 and ledger=?3", [id, body, previous])
+            } else {
+                self.conn
+                    .execute_batch("create table if not exists inbox_heads(session text primary key, ledger text not null)")
+                    .map_err(e)?;
+                self.conn.execute("insert into inbox_heads(session,ledger) values(?1,?2)", [id, body])
+            }
             .map_err(e)?;
-        Ok(())
+            if changed != 1 || self.receipt_head(id)?.as_deref() != Some(body) {
+                return Err("receipt commit conflict".into());
+            }
+            Ok(())
+        };
+        if self.conn.is_autocommit() { self.edit(commit_head) } else { commit_head() }
     }
 
     pub(crate) fn forget_receipts(&self, id: &str) -> Res<()> {
@@ -879,7 +1138,7 @@ impl Store {
                 Err(err) => return Err(e(err)),
             }
         }
-        let store = Store { conn, viewer: Actor::Owner, disk: false };
+        let store = Store { conn, viewer: Actor::Owner, disk: false, readonly: false, _snapshot_dir: None };
         let mut moved = vec![];
         if v < 2 {
             // Forks used to be recorded in parent, indistinguishable from delegated workers; the recognizable ones are those whose runtime
@@ -3514,5 +3773,238 @@ create table if not exists tasks(
         assert!(st_b.refresh_viewer().is_err());
         assert!(st_b.can_see_session_live("a1").is_err());
         assert!(!st_b.is_owner());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_wal_snapshot_replays_uncheckpointed_writes_blocks_mutations_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("aca-ro-wal-test-{}", paths::short_id()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db_path = data.join("aca.db");
+
+        // Keep host WAL connection open WITHOUT checkpointing so new rows live only in `aca.db-wal`.
+        let host = Store::open_at(&db_path).unwrap();
+        assert!(!host.is_readonly());
+        host.group_create("ro-grp", "").unwrap();
+        host.insert(&s("s1111111", "before-wal", "ro-grp")).unwrap();
+        // Force a checkpoint first, then insert fresh rows + visibility that stay exclusively in `-wal`.
+        let _: (i64, i64, i64) =
+            host.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+        host.conn.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        host.insert(&s("s2222222", "only-in-wal", "ro-grp")).unwrap();
+        host.group_set_visibility("ro-grp", Visibility::Private).unwrap();
+        let wal_path = wal_sidecar_path(&db_path);
+        assert!(wal_path.is_file() && std::fs::metadata(&wal_path).unwrap().len() > 0, "expected non-empty WAL sidecar");
+
+        // Simulate read-only data/ mount: chmod 0444 on db + wal + shm, 0555 on data/.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let shm_path = std::path::PathBuf::from(format!("{}-shm", db_path.display()));
+        if shm_path.exists() {
+            std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let snap_path;
+        {
+            let ro = Store::open_at(&db_path).expect("read-only WAL snapshot open should succeed");
+            assert!(ro.is_readonly(), "snapshot store must report is_readonly() == true");
+            snap_path = ro._snapshot_dir.as_ref().expect("snapshot dir guard present").0.clone();
+            assert!(snap_path.is_dir());
+            assert_eq!(std::fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777, 0o700);
+            // Must observe uncheckpointed WAL writes (both session & private visibility).
+            assert_eq!(ro.get("s2222222").unwrap().title, "only-in-wal");
+            assert_eq!(ro.group_visibility("ro-grp").unwrap(), Visibility::Private);
+            // Must refuse any mutation via `PRAGMA query_only = ON`.
+            assert!(ro.insert(&s("s3333333", "must-fail", "ro-grp")).is_err());
+        }
+        // Snapshot temp directory must be removed automatically on Drop.
+        assert!(!snap_path.exists(), "snapshot temp dir leaked after Drop: {}", snap_path.display());
+
+        // Restore perms and verify symlink, FIFO, and directory at db or `-wal` are rejected via `Store::open_at`
+        // (both for writable and read-only databases) without following or blocking.
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if shm_path.exists() {
+            std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let pre_ckpt_db_bytes = std::fs::read(&db_path).unwrap();
+        let pre_ckpt_wal_bytes = std::fs::read(&wal_path).unwrap();
+        drop(host);
+        let post_ckpt_db_bytes = std::fs::read(&db_path).unwrap();
+
+        let make_fifo = |p: &std::path::Path| {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let cpath = CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        };
+
+        let sym_dir = root.join("sym");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        let sym_db = sym_dir.join("aca.db");
+        std::os::unix::fs::symlink(&db_path, &sym_db).unwrap();
+        assert!(Store::open_at(&sym_db).is_err(), "writable symlink db must be rejected by open_at");
+        let dangling_db = sym_dir.join("dangling.db");
+        std::os::unix::fs::symlink(sym_dir.join("nonexistent-target.db"), &dangling_db).unwrap();
+        assert!(Store::open_at(&dangling_db).is_err(), "dangling symlink db must be rejected by open_at");
+
+        let fifo_db = sym_dir.join("fifo.db");
+        make_fifo(&fifo_db);
+        let t_fifo = std::time::Instant::now();
+        assert!(Store::open_at(&fifo_db).is_err(), "FIFO db must be rejected by open_at");
+        assert!(t_fifo.elapsed() < std::time::Duration::from_millis(200), "FIFO db check must not block");
+
+        let dir_db = sym_dir.join("dir.db");
+        std::fs::create_dir_all(&dir_db).unwrap();
+        assert!(Store::open_at(&dir_db).is_err(), "directory db must be rejected by open_at");
+
+        let bad_wal_dir = root.join("bad-wal");
+        std::fs::create_dir_all(&bad_wal_dir).unwrap();
+        let copy_db = bad_wal_dir.join("aca.db");
+        std::fs::copy(&db_path, &copy_db).unwrap();
+        let copy_wal = wal_sidecar_path(&copy_db);
+        let dummy = root.join("dummy-wal");
+        std::fs::write(&dummy, b"not-a-wal").unwrap();
+
+        std::os::unix::fs::symlink(&dummy, &copy_wal).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "writable db with symlink -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "read-only db with symlink -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&copy_wal).unwrap();
+
+        make_fifo(&copy_wal);
+        let t_wal_fifo = std::time::Instant::now();
+        assert!(Store::open_at(&copy_db).is_err(), "writable db with FIFO -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "read-only db with FIFO -wal must be rejected by open_at");
+        assert!(t_wal_fifo.elapsed() < std::time::Duration::from_millis(200), "FIFO -wal check must not block");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&copy_wal).unwrap();
+
+        std::fs::create_dir_all(&copy_wal).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "writable db with directory -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(Store::open_at(&copy_db).is_err(), "read-only db with directory -wal must be rejected by open_at");
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir(&copy_wal).unwrap();
+
+        // Verify concurrent checkpoint / WAL removal mid-copy triggers recopy of the main db
+        // rather than accepting the stale pre-checkpoint copy, and fails closed if churn persists.
+        let race_dir = root.join("ckpt-race");
+        std::fs::create_dir_all(&race_dir).unwrap();
+        let race_db = race_dir.join("aca.db");
+        let race_wal = wal_sidecar_path(&race_db);
+
+        std::fs::write(&race_db, &pre_ckpt_db_bytes).unwrap();
+        std::fs::write(&race_wal, &pre_ckpt_wal_bytes).unwrap();
+        let mut attempts_seen = 0usize;
+        let recovered = Store::open_readonly_snapshot_with_hook(&race_db, |attempt| {
+            attempts_seen += 1;
+            if attempt == 0 {
+                // Simulate host finishing checkpoint + removing `-wal` right after `snap_db` copied the stale pre-checkpoint file.
+                std::fs::write(&race_db, &post_ckpt_db_bytes).unwrap();
+                std::fs::remove_file(&race_wal).unwrap();
+            }
+        })
+        .expect("mid-copy WAL checkpoint/removal must retry and succeed on clean recopy");
+        assert_eq!(attempts_seen, 2, "must discard stale first copy and retry once");
+        assert!(recovered.is_readonly());
+        assert_eq!(recovered.get("s2222222").unwrap().title, "only-in-wal");
+        assert_eq!(recovered.group_visibility("ro-grp").unwrap(), Visibility::Private);
+        drop(recovered);
+
+        // Also verify mid-copy main-db metadata mutation (even while `-wal` remains absent) triggers retry,
+        // and continuous churn across all retry attempts fails closed.
+        let mut meta_attempts = 0usize;
+        std::fs::write(&race_db, &pre_ckpt_db_bytes).unwrap();
+        let recovered_meta = Store::open_readonly_snapshot_with_hook(&race_db, |attempt| {
+            meta_attempts += 1;
+            if attempt == 0 {
+                // Advance past the kernel's coarse timestamp tick so in-place same-size page writes update mtime/ctime.
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::fs::write(&race_db, &post_ckpt_db_bytes).unwrap();
+            }
+        })
+        .expect("mid-copy main-db metadata change must retry and succeed");
+        assert_eq!(meta_attempts, 2);
+        assert_eq!(recovered_meta.get("s2222222").unwrap().title, "only-in-wal");
+        drop(recovered_meta);
+
+        let mut churn_attempts = 0usize;
+        let churn_res = Store::open_readonly_snapshot_with_hook(&race_db, |attempt| {
+            churn_attempts += 1;
+            if attempt % 2 == 0 {
+                std::fs::write(&race_wal, &pre_ckpt_wal_bytes).unwrap();
+            } else {
+                let _ = std::fs::remove_file(&race_wal);
+            }
+        });
+        assert!(churn_res.is_err(), "exhausted snapshot retries under continuous churn must fail closed");
+        assert_eq!(churn_attempts, 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_snapshot_of_an_older_registry_migrates_only_the_private_copy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("aca-ro-migrate-test-{}", paths::short_id()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db_path = data.join("aca.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&historical(6)).unwrap();
+        conn.execute_batch(
+            "alter table groups add column rex_session text not null default '';
+             insert into groups(path, rex_session) values('team', 'keep');
+             insert into sessions(id, title, group_path, tool, dir, created_at)
+               values('old11111', 'legacy-row', 'team', 'claude', '/work', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let before_bytes = std::fs::read(&db_path).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let snap_path;
+        {
+            let ro = Store::open_at(&db_path).expect("older read-only registry should migrate in private snapshot");
+            assert!(ro.is_readonly());
+            snap_path = ro._snapshot_dir.as_ref().expect("snapshot dir guard present").0.clone();
+            assert_eq!(ro.conn.query_row("pragma user_version", [], |row| row.get::<_, i64>(0)).unwrap(), VERSION);
+            let loaded = ro.get("old11111").unwrap();
+            assert_eq!((loaded.title.as_str(), loaded.group.as_str(), loaded.history), ("legacy-row", "team", 0));
+            assert_eq!(ro.group_mounts("team").unwrap(), GroupMounts::default());
+            assert!(!ro.is_v1_forbidden("old11111").unwrap());
+            assert!(ro.conn.table_exists(None, "group_restores").unwrap());
+            assert!(ro.forbid_v1("old11111").is_err());
+            assert!(ro.set_history("old11111", 9).is_err());
+        }
+        assert!(!snap_path.exists());
+
+        // Original on-disk file and directory must remain byte-for-byte untouched at version 6.
+        let entries: Vec<_> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(entries, [std::ffi::OsString::from("aca.db")]);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before_bytes);
+
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let orig = Connection::open(&db_path).unwrap();
+        assert_eq!(orig.query_row("pragma user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 6);
+        assert!(!orig.column_exists(None, "sessions", "history_at").unwrap());
+        assert!(!orig.column_exists(None, "groups", "mounts").unwrap());
+        drop(orig);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

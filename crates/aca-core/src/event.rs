@@ -137,8 +137,34 @@ const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// one write, so running out means a holder is stuck (stopped with ^Z, a disk that hangs). A rotation that runs out is
 /// skipped (the next event looks again); an append that runs out writes anyway, as before there was a lock: losing the
 /// event would be worse than the rare reader that misses it
+#[cfg(unix)]
+fn open_regular_append_nonblocking(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    Ok(f)
+}
+
+#[cfg(not(unix))]
+fn open_regular_append_nonblocking(path: &Path) -> std::io::Result<File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    Ok(f)
+}
+
 fn append(path: &Path, line: &str) {
-    let over = || std::fs::metadata(path).is_ok_and(|m| m.len() > ROTATE);
+    let over = || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > ROTATE);
     if over()
         && let Ok(_alone) = lock(path, false)
         && over()
@@ -146,17 +172,17 @@ fn append(path: &Path, line: &str) {
         let _ = std::fs::rename(path, path.with_extension("jsonl.1"));
     }
     let _shared = lock(path, true);
-    // One write per line, opened for append: several processes writing at once don't interleave
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    // One write per line, opened non-blocking for append on regular files only (never blocks on FIFO/dir/symlink)
+    if let Ok(mut f) = open_regular_append_nonblocking(path) {
         let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 }
 
 /// Takes `events.lock`, shared or alone, held until the file returned is dropped. Ok(None) = the lock file can't be opened
-/// (a directory that can't be written): go on without it, as before there was one. Err = someone held it for all of
+/// (e.g. directory, FIFO, symlink, or unwritable): go on without it, as before there was one. Err = someone held it for all of
 /// [`LOCK_WAIT`]
 fn lock(path: &Path, shared: bool) -> Result<Option<File>, ()> {
-    let Ok(f) = OpenOptions::new().create(true).append(true).open(path.with_extension("lock")) else { return Ok(None) };
+    let Ok(f) = open_regular_append_nonblocking(&path.with_extension("lock")) else { return Ok(None) };
     let t = Instant::now();
     loop {
         match if shared { f.try_lock_shared() } else { f.try_lock() } {

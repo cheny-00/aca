@@ -18,7 +18,10 @@ pub use keys::{PREFIX_KEY, hotkey_ok};
 pub use open::session_id_var;
 pub use visit::switch_origin;
 
-use super::{Backend, Client, Going, Here, Hotkey, Key, New, Open, Opened, Paste, PasteError, SessionInfo, Shot, Spawn, Target, Unmark, Viewer};
+use super::{
+    Backend, Client, Going, GuardedPasteError, Here, Hotkey, Key, New, Open, Opened, Paste, PasteError, SessionInfo,
+    Shot, Spawn, Target, Unmark, Viewer,
+};
 use super::{Attention, Pane, agent_pane};
 use crate::paths::{self, Res};
 use crate::tr;
@@ -186,24 +189,54 @@ impl Backend for Tmux {
     /// Bracketed paste, so multiple lines aren't taken as sending. If the pane is in copy-mode, leave it first: text pasted
     /// then would be typed key by key to tmux
     fn paste(&self, pane: &str, what: Paste) -> Result<(), PasteError> {
+        self.paste_with_guard(pane, what, &mut || Ok(())).map_err(|e| match e {
+            GuardedPasteError::InMode => PasteError::InMode,
+            GuardedPasteError::Aborted(s) | GuardedPasteError::Failed(s) => PasteError::Failed(s),
+        })
+    }
+
+    /// Runs mode exit and buffer staging FIRST (still 0 B written to the pane), invokes `before_emit` right before
+    /// `paste-buffer`, scrubs the staged buffer if `before_emit` aborts, and otherwise emits `paste-buffer` immediately.
+    fn paste_with_guard(
+        &self,
+        pane: &str,
+        what: Paste,
+        before_emit: &mut dyn FnMut() -> Res<()>,
+    ) -> Result<(), GuardedPasteError> {
         let in_mode = || run(&["display-message", "-p", "-t", pane, "#{pane_in_mode}"]).is_ok_and(|o| o.trim() == "1");
         if in_mode() {
             let _ = run(&["copy-mode", "-q", "-t", pane]);
             if in_mode() {
-                return Err(PasteError::InMode);
+                return Err(GuardedPasteError::InMode);
             }
+        }
+        // tmux 3.6b exits 0 on `load-buffer -` with 0 bytes without creating the named buffer, which would make
+        // the following `paste-buffer -b <buf>` fail with "no buffer". Skip buffer staging/paste on empty text
+        // while still honoring `before_emit`.
+        if let Paste::Text(text) = what
+            && text.is_empty()
+        {
+            before_emit().map_err(GuardedPasteError::Aborted)?;
+            return Ok(());
         }
         let buf = match what {
             Paste::Text(_) => format!("aca-{}", std::process::id()),
             Paste::File(_) => format!("aca-handoff-{pane}"),
         };
         match what {
-            Paste::Text(text) => run(&["set-buffer", "-b", &buf, "--", text]),
+            // Stream text via stdin (`load-buffer -`) so large payloads (>16 KB) never hit tmux's command-length limit.
+            Paste::Text(text) => run_stdin(&["load-buffer", "-b", &buf, "-"], text.as_bytes()),
             // Handoffs can exceed the tmux command size limit. The buffer takes the same literal bytes from a file.
             Paste::File(file) => run(&["load-buffer", "-b", &buf, "--", &file.to_string_lossy()]),
         }
-        .map_err(PasteError::Failed)?;
-        run(&["paste-buffer", "-p", "-d", "-b", &buf, "-t", pane]).map(drop).map_err(PasteError::Failed)
+        .map_err(GuardedPasteError::Failed)?;
+        if let Err(e) = before_emit() {
+            let _ = run(&["delete-buffer", "-b", &buf]);
+            return Err(GuardedPasteError::Aborted(e));
+        }
+        run(&["paste-buffer", "-p", "-d", "-b", &buf, "-t", pane])
+            .map(drop)
+            .map_err(GuardedPasteError::Failed)
     }
 
     fn keys(&self, pane: &str, keys: &[Key]) -> Res<()> {
@@ -529,6 +562,58 @@ pub fn run<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Res<String> {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
         Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+    }
+}
+
+/// Runs one tmux command with `input` piped into its stdin: stdout on success, tmux's stderr on failure.
+fn run_stdin<S: AsRef<std::ffi::OsStr>>(args: &[S], input: &[u8]) -> Res<String> {
+    let mut c = cmd();
+    c.args(args);
+    run_cmd_stdin(c, input)
+}
+
+/// Spawns `c` with piped stdin/stdout/stderr, concurrently streaming `input` into stdin while reaping the child
+/// via `wait_with_output()` so >64 KB payloads never deadlock on pipe buffers and early exit (`BrokenPipe`) still
+/// surfaces the child's exit status and stderr without leaving zombies.
+fn run_cmd_stdin(mut c: Command, input: &[u8]) -> Res<String> {
+    use std::io::Write;
+    let mut child = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| tr!("无法启动 tmux:{e}", "can't run tmux: {e}"))?;
+    let stdin = child.stdin.take();
+    let (write_err, output) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let Some(mut pipe) = stdin {
+                match pipe.write_all(input) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(e),
+                }
+                drop(pipe);
+            }
+            Ok(())
+        });
+        let out = child.wait_with_output();
+        let w = writer.join().unwrap_or(Ok(()));
+        (w, out)
+    });
+    let o = output.map_err(|e| tr!("无法等待 tmux:{e}", "can't wait on tmux: {e}"))?;
+    if o.status.success() {
+        write_err.map_err(|e| tr!("无法写入 tmux 标准输入:{e}", "can't write to tmux stdin: {e}"))?;
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        if err.is_empty() {
+            Err(match write_err {
+                Err(e) => tr!("无法写入 tmux 标准输入:{e}", "can't write to tmux stdin: {e}"),
+                Ok(()) => tr!("tmux 退出失败", "tmux exited with error"),
+            })
+        } else {
+            Err(err)
+        }
     }
 }
 
@@ -1103,5 +1188,105 @@ mod tests {
         assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t\t0\n").is_err());
         assert!(parse_live_clients_strict("4242\t/dev/ttys003\t$1\t%2\t2\n").is_err());
         assert!(parse_live_clients_strict("broken\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_stdin_streams_over_64kb_without_deadlock_and_surfaces_early_exit_stderr() {
+        let big = "A".repeat(128 * 1024);
+        let mut cat = Command::new("/bin/cat");
+        cat.env_clear();
+        let echoed = run_cmd_stdin(cat, big.as_bytes()).unwrap();
+        assert_eq!(echoed.len(), big.len());
+        assert_eq!(echoed, big);
+
+        // Early non-zero exit while writing >64 KB triggers BrokenPipe on the writer thread;
+        // `run_cmd_stdin` must reap the child and return the child's stderr rather than hanging or masking it.
+        let mut fail = Command::new("/bin/sh");
+        fail.args(["-c", "echo 'simulated buffer limit exceeded' >&2; exit 1"]);
+        let err = run_cmd_stdin(fail, big.as_bytes()).unwrap_err();
+        assert!(err.contains("simulated buffer limit exceeded"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_with_guard_handles_empty_text_without_no_buffer_and_streams_large_payload() {
+        let name = "backend::tmux::tests::paste_with_guard_handles_empty_text_without_no_buffer_and_streams_large_payload";
+        if std::env::var_os("ACA_UNIT_TMUX_PASTE_GUARD").is_none() {
+            if Command::new(bin()).arg("-V").output().is_err() {
+                return;
+            }
+            let sock = format!("aca-unit-pg-{}", paths::short_id());
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("ACA_UNIT_TMUX_PASTE_GUARD", "1")
+                .env("ACA_TMUX_SOCKET", &sock)
+                .output()
+                .unwrap();
+            let _ = Command::new(bin()).args(["-L", &sock, "kill-server"]).output();
+            assert!(
+                out.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("aca-unit-pg-dir-{}", paths::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let typed = dir.join("typed.txt");
+        let pane = run(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "/bin/sh",
+            "-c",
+            &format!("stty raw -echo; exec /bin/cat > '{}'", typed.display()),
+        ])
+        .unwrap()
+        .trim()
+        .to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !typed.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // 0-byte text: must invoke `before_emit` and succeed without triggering tmux `no buffer` error.
+        let mut called = false;
+        Tmux.paste_with_guard(&pane, Paste::Text(""), &mut || {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(called, "before_emit must still run on 0-byte Paste::Text");
+        let abort_err = Tmux
+            .paste_with_guard(&pane, Paste::Text(""), &mut || Err("acl_aborted".into()))
+            .unwrap_err();
+        assert_eq!(abort_err, GuardedPasteError::Aborted("acl_aborted".into()));
+
+        // Large payload (>64 KB) streamed through `load-buffer -`: arrives intact with zero truncation.
+        let payload = format!("START-{}-END", "Z".repeat(65 * 1024));
+        let mut promoted = false;
+        Tmux.paste_with_guard(&pane, Paste::Text(&payload), &mut || {
+            promoted = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(promoted);
+        let wait_end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < wait_end {
+            if std::fs::read(&typed).is_ok_and(|b| b.len() >= payload.len()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let got = std::fs::read_to_string(&typed).unwrap_or_default();
+        assert!(got.contains("START-") && got.contains("-END") && got.len() >= payload.len(), "got {} bytes", got.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,14 @@ fn turn_ended(v: &Value) -> bool {
     matches!(v["hook_event_name"].as_str(), Some("Stop" | "Interrupt"))
 }
 
+/// Hook events that conclude a typed turn (or session) and clear `Run::type_inflight`.
+fn clears_type_inflight(v: &Value) -> bool {
+    matches!(
+        v["hook_event_name"].as_str(),
+        Some("Stop" | "StopFailure" | "Interrupt" | "PostCompact" | "SessionEnd")
+    )
+}
+
 /// Records the title the agent made up (`pick` says which one it is now); if the name isn't locked, renames the tmux
 /// session to match. Returns the updated run and the events to send
 pub(crate) fn retitle(id: &str, pick: impl FnOnce(&Run) -> Option<String>) -> (Run, Events) {
@@ -208,6 +216,9 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
         if !r.is_migrated() && attached && batch.iter().any(|(v, evs)| turn_ended(v) && !evs.is_empty()) {
             r.seen = now;
         }
+        if batch.iter().any(|(v, _)| clears_type_inflight(v)) {
+            r.type_inflight = None;
+        }
         if let Some(p) = &peer {
             r.peer.clone_from(p);
         }
@@ -219,6 +230,26 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
         let _ = commit(&id, source_gen, true, |r| {
             if r.queue_first_thread.is_empty() && r.queue_launch == after.queue_launch && r.queue_binding == after.queue_binding {
                 r.queue_first_thread.clone_from(&after.conv);
+            }
+        });
+    }
+    if agent.delivery() == Delivery::Type
+        && before.conv.is_empty()
+        && before.convs.is_empty()
+        && !after.conv.is_empty()
+        && after.convs.len() == 1
+        && after.type_first_conv.is_none()
+        && let Some(live_pane) = backend::find(&id).filter(|p| !p.dead && (pane.is_empty() || p.pane == pane))
+        && Store::open()
+            .and_then(|st| st.raw_get_exact(&id))
+            .ok()
+            .flatten()
+            .is_none_or(|s| s.conv.is_empty() || s.conv == after.conv)
+    {
+        let first_conv = after.conv.clone();
+        let _ = commit(&id, source_gen, true, |r| {
+            if r.type_first_conv.is_none() && r.conv == first_conv && r.convs.len() == 1 {
+                r.type_first_conv = Some((live_pane.pane.clone(), live_pane.pid, first_conv.clone()));
             }
         });
     }
@@ -281,6 +312,8 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
             finish_agy_question(&id, source_gen, token, None);
         }
     }
+    // Host-side hooks run outside Codex's bwrap sandbox: idempotently flush any sandbox-originated pending kicks.
+    inbox::flush_pending_kicks();
     titled.agy.as_ref().map(|s| s.pane_title(&titled))
 }
 
@@ -429,6 +462,9 @@ fn feed_if_gen(
     let Ok(Some((_, after, turn))) = commit(id, source_gen, false, |r| {
         let v = pick(r)?;
         let events = agent.on_hook(r, &v, v["at"].as_u64().unwrap_or_else(paths::now));
+        if clears_type_inflight(&v) {
+            r.type_inflight = None;
+        }
         if let Some(ps) = r.ps.as_mut().filter(|p| p.state.is_empty() && p.codex_turn.is_some()) {
             ps.codex_turn = Some(if r.status == "done" { CodexTurn::Done } else { CodexTurn::Ready });
         }

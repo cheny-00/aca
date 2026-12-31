@@ -94,13 +94,13 @@ pub struct SessionMountRecord {
 
 // Keep the before and staged values together. A hook can take ownership of any one field during spawn.
 macro_rules! start_fields {
-    ($($field:ident: $ty:ty),+ $(,)?) => {
+    ($($(#[$meta:meta])* $field:ident: $ty:ty),+ $(,)?) => {
         #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
         pub struct PreStartSnapshot {
             pub had_store_conv: bool,
             pub store_conv: String,
             pub staged_conv: String,
-            $(pub $field: ($ty, $ty),)+
+            $($(#[$meta])* pub $field: ($ty, $ty),)+
         }
 
         impl PreStartSnapshot {
@@ -124,6 +124,12 @@ macro_rules! start_fields {
 
 start_fields! {
     queue_binding: Option<(String, String, u32)>, queue_launch: String, queue_first_thread: String,
+    #[serde(default)]
+    type_inflight: Option<TypeInflight>,
+    #[serde(default)]
+    type_first_conv: Option<(String, u32, String)>,
+    #[serde(default)]
+    type_pane: Option<(String, u32)>,
     run_gen: u64, mounts: String, conv: String, convs: Vec<String>, transcript: String, status: String,
     user_words: Option<UserWords>, turn_via: String, bell_via: Option<String>, bell: bool,
     router_input: Option<(u64, Option<UserWords>)>, opening_mail: Option<Vec<String>>, tools_listed: bool, shift: String,
@@ -367,6 +373,17 @@ pub struct UserWords {
     pub sent_to: Vec<String>,
 }
 
+/// In-flight Enter guard for typed delivery: prevents a second `aca msg` from pasting into the same pane
+/// before the agent TUI redraws or emits its first `UserPromptSubmit` hook after `Key::Enter`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TypeInflight {
+    pub pane: String,
+    pub pid: u32,
+    pub ts_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub conv: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Run {
@@ -385,6 +402,16 @@ pub struct Run {
     /// Fresh for each local Queue launch. Only its first verified thread may inherit unbound mail.
     pub queue_launch: String,
     pub queue_first_thread: String,
+    /// In-flight typed Enter guard `(pane, pid, ts_ms)`: cleared on turn end or restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_inflight: Option<TypeInflight>,
+    /// First conversation observed for a previously blank Type pane `(pane, pid, first_conv)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_first_conv: Option<(String, u32, String)>,
+    /// Last launched live pane `(pane, pid)` for a Type session, used as read-only fallback when a
+    /// sandboxed sender cannot query tmux while binding mail for a blank pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_pane: Option<(String, u32)>,
     pub transcript: String,
     pub cwd: String,
     /// The question it asks when it needs you
@@ -889,6 +916,75 @@ fn update_at(path: &std::path::Path, f: impl FnOnce(&mut Run)) -> (Run, Run) {
     .unwrap_or_default()
 }
 
+#[cfg(unix)]
+fn open_regular_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    Ok(f)
+}
+
+#[cfg(not(unix))]
+fn open_regular_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "target is not a regular file"));
+    }
+    Ok(f)
+}
+
+/// Exclusive holder of `run/<id>.lock`, allowing storage callers to pre-acquire the runtime lock
+/// before committing external state and later write back atomically without re-acquiring the lock.
+pub(crate) struct LockedRun {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+impl LockedRun {
+    pub(crate) fn load(&self) -> Run {
+        load_from(&self.path)
+    }
+
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Run)) -> paths::Res<(Run, Run)> {
+        let before = try_load_from(&self.path)?;
+        let mut after = before.clone();
+        f(&mut after);
+        if after != before {
+            let json = serde_json::to_string(&after).map_err(|e| {
+                crate::tr!("无法序列化运行状态 {}:{e}", "can't serialize runtime state {}: {e}", self.path.display())
+            })?;
+            paths::write_atomic(&self.path, &json)
+                .map_err(|e| crate::tr!("无法写入运行状态 {}:{e}", "can't write runtime state {}: {e}", self.path.display()))?;
+        }
+        Ok((before, after))
+    }
+}
+
+/// Pre-acquires `run/<id>.lock` exclusively with non-blocking regular-file verification (`O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`).
+pub(crate) fn lock_run(id: &str) -> paths::Res<LockedRun> {
+    check_id(id)?;
+    let path = paths::run_file(id);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            crate::tr!("无法创建运行状态目录 {}:{e}", "can't create runtime state directory {}: {e}", parent.display())
+        })?;
+    }
+    let lock_path = path.with_extension("lock");
+    let lock = open_regular_lock(&lock_path)
+        .map_err(|e| crate::tr!("无法打开运行状态锁 {}:{e}", "can't open runtime state lock {}: {e}", lock_path.display()))?;
+    lock.lock()
+        .map_err(|e| crate::tr!("无法锁定运行状态 {}:{e}", "can't lock runtime state {}: {e}", lock_path.display()))?;
+    Ok(LockedRun { path, _lock: lock })
+}
+
 fn try_update_at<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::Res<T>) -> paths::Res<(Run, Run, T)> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -896,10 +992,7 @@ fn try_update_at<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::R
     }
     // Lock a separate file that stays put: the state file itself is replaced by a new one every time
     let lock_path = path.with_extension("lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&lock_path)
+    let lock = open_regular_lock(&lock_path)
         .map_err(|e| crate::tr!("无法打开运行状态锁 {}:{e}", "can't open runtime state lock {}: {e}", lock_path.display()))?;
     lock.lock().map_err(|e| crate::tr!("无法锁定运行状态 {}:{e}", "can't lock runtime state {}: {e}", lock_path.display()))?;
     let before = try_load_from(path)?;

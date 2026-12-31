@@ -25,7 +25,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Agent, How, Live, tail};
+use super::{Agent, How, Live, QueueMode, QueuePreflight, tail};
 use crate::config::Tool;
 use crate::key::Key;
 use crate::paths::Res;
@@ -63,6 +63,381 @@ fn hook_flag(event: &str, matcher: Option<&str>, aca: &str) -> String {
 
 const TERN_VARS: [&str; 5] = ["TERN_PANE", "TERN_PANE_SOCKET", "TERN_WINDOW_KEY", "TERN_WINDOW_SOCKET", "TERN_DAEMON_SOCKET"];
 
+fn selected_profile(args: &[String], table: &toml::Table) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "--profile" || a == "-p" {
+            if let Some(v) = iter.next().filter(|v| !v.is_empty()) {
+                return Some(v.clone());
+            }
+        } else if let Some(v) = a.strip_prefix("--profile=").or_else(|| a.strip_prefix("-p=")).filter(|v| !v.is_empty()) {
+            return Some(v.to_string());
+        }
+    }
+    table.get("profile").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(String::from)
+}
+
+fn config_writable_roots(home: &Path, args: &[String]) -> Vec<String> {
+    let t: toml::Table = std::fs::read_to_string(home.join("config.toml")).ok().and_then(|s| s.parse().ok()).unwrap_or_default();
+    let extract = |tbl: &toml::Table| -> Option<Vec<String>> {
+        let arr = tbl.get("sandbox_workspace_write")?.get("writable_roots")?.as_array()?;
+        Some(arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).collect())
+    };
+    if let Some(profile) = selected_profile(args, &t)
+        && let Some(section) = t.get("profiles").and_then(|p| p.get(&profile)).and_then(|v| v.as_table())
+        && let Some(roots) = extract(section)
+    {
+        return roots;
+    }
+    extract(&t).unwrap_or_default()
+}
+
+fn lexical_abs_path(raw: &Path) -> PathBuf {
+    use std::path::Component;
+    if raw.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    let expanded = raw.to_str().map(crate::paths::expand).map_or_else(|| raw.to_path_buf(), PathBuf::from);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().map_or(expanded.clone(), |cwd| cwd.join(expanded))
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    cleaned
+}
+
+fn resolve_path_for_policy(raw: &Path) -> PathBuf {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    if raw.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    let expanded = raw.to_str().map(crate::paths::expand).map_or_else(|| raw.to_path_buf(), PathBuf::from);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().map_or(expanded.clone(), |cwd| cwd.join(expanded))
+    };
+
+    let push_components = |path: &Path, queue: &mut VecDeque<OsString>, front: bool| {
+        let mut items = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => items.push(OsString::from("..")),
+                Component::Normal(name) => items.push(name.to_os_string()),
+            }
+        }
+        if front {
+            for item in items.into_iter().rev() {
+                queue.push_front(item);
+            }
+        } else {
+            queue.extend(items);
+        }
+    };
+
+    // Left-to-right POSIX component walk: resolves intermediate symlinked parent directories BEFORE
+    // applying `..` segments or relative symlink targets (both for live and dangling symlinks).
+    let mut resolved = PathBuf::from("/");
+    let mut queue = VecDeque::new();
+    push_components(&abs, &mut queue, false);
+    let mut hops_left = 40usize;
+
+    while let Some(comp) = queue.pop_front() {
+        if comp == ".." {
+            let _ = resolved.pop();
+            if resolved.as_os_str().is_empty() {
+                resolved.push("/");
+            }
+            continue;
+        }
+        let candidate = resolved.join(&comp);
+        let is_link = std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link {
+            if hops_left == 0 {
+                return PathBuf::new();
+            }
+            hops_left -= 1;
+            let Ok(target) = std::fs::read_link(&candidate) else {
+                return PathBuf::new();
+            };
+            if target.is_absolute() {
+                resolved = PathBuf::from("/");
+            }
+            push_components(&target, &mut queue, true);
+        } else {
+            resolved = candidate;
+        }
+    }
+    resolved
+}
+
+fn is_shared_temp_root(cand: &Path) -> bool {
+    let tmp_env = std::env::temp_dir();
+    for raw in [Path::new("/tmp"), Path::new("/var/tmp"), tmp_env.as_path()] {
+        if cand == lexical_abs_path(raw) || cand == resolve_path_for_policy(raw) {
+            return true;
+        }
+    }
+    false
+}
+
+struct SensitiveRoots {
+    inbox_resolved: PathBuf,
+    inbox_paths: Vec<PathBuf>,
+    state_dirs: Vec<PathBuf>,
+    forbidden_trees: Vec<PathBuf>,
+    explicit_roots: Vec<PathBuf>,
+}
+
+impl SensitiveRoots {
+    fn push_unique(vec: &mut Vec<PathBuf>, p: PathBuf) {
+        if !p.as_os_str().is_empty() && !vec.contains(&p) {
+            vec.push(p);
+        }
+    }
+
+    fn add_explicit_root(&mut self, raw: &Path) {
+        for p in [lexical_abs_path(raw), resolve_path_for_policy(raw)] {
+            Self::push_unique(&mut self.explicit_roots, p);
+        }
+    }
+
+    fn add_forbidden_tree(&mut self, raw: &Path) {
+        for p in [lexical_abs_path(raw), resolve_path_for_policy(raw)] {
+            Self::push_unique(&mut self.forbidden_trees, p.clone());
+            Self::push_unique(&mut self.explicit_roots, p);
+        }
+    }
+
+    fn register_state_dir(&mut self, raw_state: &Path) {
+        let lit_state = lexical_abs_path(raw_state);
+        let res_state = resolve_path_for_policy(raw_state);
+        for st in [&lit_state, &res_state] {
+            if st.as_os_str().is_empty() {
+                continue;
+            }
+            Self::push_unique(&mut self.state_dirs, st.clone());
+            Self::push_unique(&mut self.explicit_roots, st.clone());
+            // Record both literal joined paths and resolved symlink targets for known non-inbox state subpaths.
+            for sub in [
+                "hooks",
+                "run",
+                "mounts",
+                "gateway",
+                "ui",
+                "opening",
+                "plugin-logs",
+                "events.jsonl",
+                "events.lock",
+                "moves.jsonl",
+                "gc.lock",
+                "gc.stamp",
+            ] {
+                self.add_forbidden_tree(&st.join(sub));
+            }
+            // Also scan any existing non-inbox entries under `state/` so custom or symlinked entries
+            // resolve both their literal path and external target into `forbidden_trees`.
+            if let Ok(entries) = std::fs::read_dir(st) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_str() == Some("inbox") {
+                        continue;
+                    }
+                    let ep = entry.path();
+                    let ep_lit = lexical_abs_path(&ep);
+                    let ep_res = resolve_path_for_policy(&ep);
+                    if self.inbox_paths.contains(&ep_lit) || self.inbox_paths.contains(&ep_res) {
+                        continue;
+                    }
+                    self.add_forbidden_tree(&ep);
+                }
+            }
+        }
+        // Derive sibling ACA / XDG directories only from the literal `state` location, never from
+        // an arbitrary external symlink target's parent directory.
+        if lit_state.file_name().and_then(|n| n.to_str()) == Some("state")
+            && let Some(aca_root) = lit_state.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            for root_var in [lexical_abs_path(aca_root), resolve_path_for_policy(aca_root)] {
+                Self::push_unique(&mut self.explicit_roots, root_var.clone());
+                for sub in ["data", "cache", "config"] {
+                    self.add_forbidden_tree(&root_var.join(sub));
+                }
+            }
+        } else if lit_state.file_name().and_then(|n| n.to_str()) == Some("aca")
+            && let Some(xdg_state) = lit_state.parent()
+            && xdg_state.file_name().and_then(|n| n.to_str()) == Some("state")
+            && let Some(dot_local) = xdg_state.parent()
+        {
+            for local_var in [lexical_abs_path(dot_local), resolve_path_for_policy(dot_local)] {
+                self.add_forbidden_tree(&local_var.join("share").join("aca"));
+                if let Some(user_home) = local_var.parent() {
+                    for rel in [".config/aca", ".cache/aca"] {
+                        self.add_forbidden_tree(&user_home.join(rel));
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect(codex_home: &Path, inbox_dir: &Path, include_process_paths: bool) -> Self {
+        let inbox_literal = lexical_abs_path(inbox_dir);
+        let inbox_resolved = resolve_path_for_policy(inbox_dir);
+        let mut inbox_paths = Vec::new();
+        for p in [inbox_literal.clone(), inbox_resolved.clone()] {
+            Self::push_unique(&mut inbox_paths, p);
+        }
+        let mut out = Self {
+            inbox_resolved,
+            inbox_paths,
+            state_dirs: Vec::new(),
+            forbidden_trees: Vec::new(),
+            explicit_roots: Vec::new(),
+        };
+
+        out.add_forbidden_tree(codex_home);
+
+        // Only register the parent of the literal `inbox_dir` (the actual ACA `state` directory),
+        // never the external parent of a symlinked `inbox` target.
+        if let Some(state) = inbox_literal.parent().filter(|p| !p.as_os_str().is_empty()) {
+            out.register_state_dir(state);
+        }
+
+        if include_process_paths {
+            out.register_state_dir(&crate::paths::state_dir());
+            for p in [
+                crate::paths::data_dir(),
+                crate::paths::config_dir(),
+                crate::paths::home().join(".cache").join("aca"),
+            ] {
+                out.add_forbidden_tree(&p);
+            }
+            if let Some(aca_env) = std::env::var_os("ACA_HOME").filter(|v| !v.is_empty()) {
+                let raw_aca = Path::new(&aca_env);
+                out.add_explicit_root(raw_aca);
+                out.register_state_dir(&raw_aca.join("state"));
+                for sub in ["data", "cache", "config"] {
+                    out.add_forbidden_tree(&raw_aca.join(sub));
+                }
+            }
+        }
+
+        out
+    }
+
+    fn is_forbidden(&self, raw_candidate: &Path) -> bool {
+        let cand_lit = lexical_abs_path(raw_candidate);
+        let cand_res = resolve_path_for_policy(raw_candidate);
+        if cand_lit.as_os_str().is_empty() || cand_res.as_os_str().is_empty() {
+            return true;
+        }
+        let cands = [&cand_lit, &cand_res];
+        let hits_real_sensitive = self
+            .forbidden_trees
+            .iter()
+            .any(|sens| cands.iter().any(|c| c.starts_with(sens) || sens.starts_with(c)));
+        // Allow the legitimate inbox directory (and its subdirectories) upfront even when `state/inbox`
+        // is a symlink to an external directory named `run` or `hooks`, as long as it does not overlap
+        // `CODEX_HOME` or any real sensitive tree.
+        if !self.inbox_resolved.as_os_str().is_empty()
+            && cand_res.starts_with(&self.inbox_resolved)
+            && !hits_real_sensitive
+        {
+            return false;
+        }
+        if self.forbidden_trees.iter().any(|sens| cands.iter().any(|c| c.starts_with(sens))) {
+            return true;
+        }
+        if self.state_dirs.iter().any(|st| cands.iter().any(|c| c.starts_with(st))) {
+            return true;
+        }
+        if self.explicit_roots.contains(&cand_lit) || self.explicit_roots.contains(&cand_res) {
+            return true;
+        }
+        // Reject ancestor directories encompassing sensitive subtrees (`ACA_HOME`, `$HOME`, external symlink parents, etc.),
+        // while allowing standard shared temp roots (`/tmp`, `std::env::temp_dir()`) when a temporary
+        // `ACA_HOME` / `CODEX_HOME` lives inside a subdirectory of `/tmp`.
+        let encompasses_sensitive = self.state_dirs.iter().any(|st| cands.iter().any(|c| st.starts_with(c)))
+            || self.forbidden_trees.iter().any(|sens| cands.iter().any(|c| sens.starts_with(c)));
+        encompasses_sensitive && !(is_shared_temp_root(&cand_lit) && is_shared_temp_root(&cand_res))
+    }
+}
+
+fn merged_writable_roots(tool: &Tool, extra_args: &[String]) -> Vec<String> {
+    let home = tool
+        .codex_home
+        .clone()
+        .or_else(|| std::env::var("CODEX_HOME").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| crate::paths::home().join(".codex"));
+    let tmux_tmpdir = std::env::var("TMUX_TMPDIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
+    merged_writable_roots_inner(&home, extra_args, crate::paths::inbox_dir(), tmux_tmpdir, true)
+}
+
+#[cfg(test)]
+fn merged_writable_roots_with(
+    home: &Path,
+    extra_args: &[String],
+    inbox_dir: PathBuf,
+    tmux_tmpdir: Option<PathBuf>,
+) -> Vec<String> {
+    merged_writable_roots_inner(home, extra_args, inbox_dir, tmux_tmpdir, false)
+}
+
+fn merged_writable_roots_inner(
+    home: &Path,
+    extra_args: &[String],
+    inbox_dir: PathBuf,
+    tmux_tmpdir: Option<PathBuf>,
+    include_process_paths: bool,
+) -> Vec<String> {
+    let policy = SensitiveRoots::collect(home, &inbox_dir, include_process_paths);
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for existing in config_writable_roots(home, extra_args) {
+        let expanded = crate::paths::expand(&existing);
+        if policy.is_forbidden(Path::new(&expanded)) {
+            continue;
+        }
+        let key = resolve_path_for_policy(Path::new(&expanded)).to_string_lossy().into_owned();
+        if !key.is_empty() && seen.insert(key) {
+            roots.push(existing);
+        }
+    }
+    let mut push_existing_dir = |p: PathBuf| {
+        if !p.is_dir() || policy.is_forbidden(&p) {
+            return;
+        }
+        let resolved = resolve_path_for_policy(&p);
+        let s = resolved.to_string_lossy().into_owned();
+        if s.is_empty() {
+            return;
+        }
+        if seen.insert(s.clone()) {
+            roots.push(s);
+        }
+    };
+    // Least-privilege writable roots: ONLY `<ACA_HOME>/state/inbox` and existing non-sensitive `TMUX_TMPDIR`.
+    // Never grant write access to `data/`, whole `state/` (hooks/run), `cache/`, `config/`, `ACA_HOME`, or `CODEX_HOME`.
+    push_existing_dir(inbox_dir);
+    if let Some(dir) = tmux_tmpdir {
+        push_existing_dir(dir);
+    }
+    roots
+}
+
 fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
     let base = super::base(tool, "codex");
     let mode = match how {
@@ -85,13 +460,14 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
                 env.push((k.into(), v.clone()));
             }
         }
-        for k in ["ACA_HOME", "ACA_TMUX_SOCKET"] {
+        for k in ["ACA_HOME", "ACA_TMUX_SOCKET", "TMUX_TMPDIR"] {
             if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
                 env.push((k.to_string(), v));
             }
         }
         env
     };
+    let writable_roots = if tool.bare { vec![] } else { merged_writable_roots(tool, &extra_args) };
     let hook_cmd = if tool.bare { String::new() } else { hook_command(aca) };
     let context_cmd = if tool.bare { String::new() } else { format!("{} hook-context", super::sh_quote(aca)) };
     let start_hooks: Vec<&str> = (!context_cmd.is_empty()).then_some(context_cmd.as_str()).into_iter().collect();
@@ -106,6 +482,7 @@ fn plan(tool: &Tool, s: &Session, how: &How, aca: &str) -> Vec<String> {
         env: &env,
         mcp: &tool.bindings.mcp,
         plugins: &tool.bindings.codex_plugins,
+        writable_roots: &writable_roots,
         extra_args: &extra_args,
     })
 }
@@ -120,7 +497,10 @@ fn ours(v: &str) -> bool {
         || v.starts_with("mcp_servers.aca")
         || (v.starts_with("mcp_servers.") && v.contains("ACA_INSTANCE_TOKEN") && v.contains(r#"["mcp", "exec","#))
         || v.starts_with("shell_environment_policy.set.ACA_")
-        || v.strip_prefix("shell_environment_policy.set.").and_then(|s| s.split_once('=')).is_some_and(|(k, _)| TERN_VARS.contains(&k))
+        || v.starts_with("sandbox_workspace_write.writable_roots=")
+        || v.strip_prefix("shell_environment_policy.set.")
+            .and_then(|s| s.split_once('='))
+            .is_some_and(|(k, _)| k == "TMUX_TMPDIR" || TERN_VARS.contains(&k))
 }
 
 /// Not carried over when adopting: a leading subcommand saying which conversation to resume (`resume <id>` / `fork <id>`),
@@ -437,6 +817,19 @@ impl Agent for Codex {
         super::Delivery::Queue
     }
 
+    /// Inspect `CODEX_HOME` read-only before reserving or spawning `codex queue`:
+    /// - Hold if a daemon startup/shutdown lock is held or the control socket cannot be probed within a bounded timeout.
+    /// - Use `SharedDaemon` when `app-server-control/app-server-control.sock` accepts a connection.
+    /// - Use `Standalone` when no control socket is listening (missing or stale `ECONNREFUSED`).
+    fn queue_preflight(&self, home: Option<&Path>) -> QueuePreflight {
+        queue_preflight_with_timeout(home, PROBE_TIMEOUT)
+    }
+
+    /// Zero-wait non-blocking preflight for re-checking under the mailbox lock right before reservation.
+    fn queue_preflight_nonblocking(&self, home: Option<&Path>) -> QueuePreflight {
+        queue_preflight_with_timeout(home, std::time::Duration::ZERO)
+    }
+
     /// Pass a `-c`: then `codex queue` writes the queue within its own process and leaves, rather than starting a long-lived
     /// background service for this account. When that service is already running it refuses (to avoid both writing
     /// separately), so the only way is to drop `-c` and hand it to that service
@@ -529,6 +922,225 @@ impl Agent for Codex {
         }
         Seen::Quiet
     }
+}
+
+const DAEMON_LOCKS: &[&str] = &["app-server-control/app-server-startup.lock", "app-server-daemon/daemon.lock"];
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const PROBE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
+
+fn queue_preflight_with_timeout(home: Option<&Path>, timeout: std::time::Duration) -> QueuePreflight {
+    let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
+        return QueuePreflight::Hold("daemon_probe_error");
+    };
+    if let Some(hold) = daemon_transition_check(home) {
+        return hold;
+    }
+    let sock = home.join("app-server-control/app-server-control.sock");
+    let mode = match std::fs::metadata(&sock) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => QueueMode::Standalone,
+        Err(_) => return QueuePreflight::Hold("daemon_probe_error"),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    return QueuePreflight::Hold("daemon_probe_error");
+                }
+            }
+            // Codex 0.177.4 symlinks app-server-control.sock to a short path under /tmp/codex-daemon-<uid>/
+            // to stay under the 108-byte Unix socket sun_path limit; resolve the symlink before connecting.
+            let target = std::fs::canonicalize(&sock).unwrap_or_else(|_| sock.clone());
+            match probe_control_socket_with_timeout(&target, timeout) {
+                SocketProbe::Listening => QueueMode::SharedDaemon,
+                SocketProbe::Stale => QueueMode::Standalone,
+                SocketProbe::Vanished => return QueuePreflight::Hold("daemon_transition"),
+                SocketProbe::Timeout => return QueuePreflight::Hold("daemon_probe_timeout"),
+                SocketProbe::Error => return QueuePreflight::Hold("daemon_probe_error"),
+            }
+        }
+    };
+    if let Some(hold) = daemon_transition_check(home) {
+        return hold;
+    }
+    QueuePreflight::Ready(mode)
+}
+
+#[cfg(unix)]
+fn open_lock_file_nonblocking(path: &Path) -> Result<Option<std::fs::File>, ()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => {
+            let Ok(meta) = f.metadata() else { return Err(()) };
+            if !meta.file_type().is_file() {
+                return Err(());
+            }
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_lock_file_nonblocking(path: &Path) -> Result<Option<std::fs::File>, ()> {
+    match std::fs::File::open(path) {
+        Ok(f) => {
+            let Ok(meta) = f.metadata() else { return Err(()) };
+            if !meta.file_type().is_file() {
+                return Err(());
+            }
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn daemon_transition_check(home: &Path) -> Option<QueuePreflight> {
+    for rel in DAEMON_LOCKS {
+        let path = home.join(rel);
+        let file = match open_lock_file_nonblocking(&path) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            Err(()) => return Some(QueuePreflight::Hold("daemon_probe_error")),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Some(QueuePreflight::Hold("daemon_transition")),
+            Err(std::fs::TryLockError::Error(_)) => return Some(QueuePreflight::Hold("daemon_probe_error")),
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketProbe {
+    Listening,
+    Stale,
+    Vanished,
+    Timeout,
+    Error,
+}
+
+#[cfg(unix)]
+fn probe_control_socket_with_timeout(sock: &Path, timeout: std::time::Duration) -> SocketProbe {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Instant;
+
+    struct OwnedFd(libc::c_int);
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    let bytes = sock.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return SocketProbe::Error;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    let deadline = Instant::now() + timeout;
+    let mut eintr_left = 4u8;
+    loop {
+        #[cfg(target_os = "linux")]
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+        #[cfg(not(target_os = "linux"))]
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if raw_fd < 0 {
+            return SocketProbe::Error;
+        }
+        let fd = OwnedFd(raw_fd);
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            let _ = libc::fcntl(fd.0, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(fd.0, libc::F_GETFL, 0);
+            if flags < 0 || libc::fcntl(fd.0, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return SocketProbe::Error;
+            }
+        }
+        let rc = unsafe { libc::connect(fd.0, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+        if rc == 0 {
+            return SocketProbe::Listening;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        match err {
+            libc::ECONNREFUSED => return SocketProbe::Stale,
+            libc::ENOENT => return SocketProbe::Vanished,
+            libc::EINTR => {
+                if eintr_left == 0 {
+                    return SocketProbe::Error;
+                }
+                eintr_left -= 1;
+                continue;
+            }
+            libc::EINPROGRESS => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return SocketProbe::Timeout;
+                };
+                if rem.is_zero() {
+                    return SocketProbe::Timeout;
+                }
+                let mut pfd = libc::pollfd { fd: fd.0, events: libc::POLLOUT, revents: 0 };
+                let wait_ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if prc == 0 {
+                    return SocketProbe::Timeout;
+                }
+                if prc < 0 {
+                    let pe = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if pe == libc::EINTR && eintr_left > 0 {
+                        eintr_left -= 1;
+                        continue;
+                    }
+                    return SocketProbe::Error;
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let grc = unsafe {
+                    libc::getsockopt(fd.0, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut so_err).cast(), &mut so_len)
+                };
+                if grc < 0 {
+                    return SocketProbe::Error;
+                }
+                return match so_err {
+                    0 => SocketProbe::Listening,
+                    libc::ECONNREFUSED => SocketProbe::Stale,
+                    libc::ENOENT => SocketProbe::Vanished,
+                    e if e == libc::EAGAIN || e == libc::EWOULDBLOCK || e == libc::ETIMEDOUT => SocketProbe::Timeout,
+                    _ => SocketProbe::Error,
+                };
+            }
+            e if e == libc::EAGAIN || e == libc::EWOULDBLOCK => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return SocketProbe::Timeout;
+                };
+                if rem.is_zero() {
+                    return SocketProbe::Timeout;
+                }
+                std::thread::sleep(rem.min(PROBE_BACKOFF));
+            }
+            _ => return SocketProbe::Error,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_control_socket_with_timeout(_sock: &Path, _timeout: std::time::Duration) -> SocketProbe {
+    SocketProbe::Error
 }
 
 /// The `-c` value for one MCP server on the Codex side: `mcp_servers.<name>={ command = …, args = […], env = {…} }`.
@@ -966,6 +1578,801 @@ mod tests {
         assert_eq!(live_in(&d, 1), None);
         std::fs::write(d.join("config.toml"), format!("sqlite_home = \"{}\"\n", moved.display())).unwrap();
         assert_eq!(live_in(&d, 1).map(|l| l.2).as_deref(), Some("别的"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn writable_roots_merges_profile_and_existing_dirs_and_ours_strips_them() {
+        let d = std::env::temp_dir().join(format!("aca-cx-wroots-{}", crate::paths::short_id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let codex_home = d.join("codex-home");
+        let aca_home = d.join("aca-home");
+        let data_dir = aca_home.join("data");
+        let state_dir = aca_home.join("state");
+        let inbox_dir = state_dir.join("inbox");
+        let cache_dir = aca_home.join("cache");
+        let tmux_dir = d.join("tmux-tmp");
+        let missing_tmux = d.join("missing-tmux");
+        let existing_custom = d.join("custom-profile-root");
+        for p in [&codex_home, &data_dir, &inbox_dir, &cache_dir, &tmux_dir, &existing_custom] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "profile = \"work\"\n\
+                 [sandbox_workspace_write]\n\
+                 writable_roots = [\"/top/only\"]\n\
+                 [profiles.work.sandbox_workspace_write]\n\
+                 writable_roots = [\"{}\", \"{}\"]\n\
+                 [profiles.other.sandbox_workspace_write]\n\
+                 writable_roots = [\"/other/root\"]\n",
+                existing_custom.display(),
+                inbox_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        // Default profile from config.toml ("work") is honored, duplicates with `inbox_dir` collapsed,
+        // existing `TMUX_TMPDIR` appended, and sensitive dirs (`data`, `state`, `cache`, `codex_home`) excluded.
+        let roots = merged_writable_roots_with(&codex_home, &[], inbox_dir.clone(), Some(tmux_dir.clone()));
+        assert!(roots.iter().any(|r| r == &existing_custom.to_string_lossy()), "{roots:?}");
+        assert_eq!(
+            roots.iter().filter(|r| crate::paths::real(r) == crate::paths::real(&inbox_dir.to_string_lossy())).count(),
+            1,
+            "duplicate inbox_dir must be deduplicated: {roots:?}"
+        );
+        assert!(
+            roots.iter().any(|r| crate::paths::real(r) == crate::paths::real(&tmux_dir.to_string_lossy())),
+            "existing TMUX_TMPDIR must be included: {roots:?}"
+        );
+        for forbidden in [&data_dir, &state_dir, &cache_dir, &codex_home] {
+            assert!(
+                !roots.iter().any(|r| crate::paths::real(r) == crate::paths::real(&forbidden.to_string_lossy())),
+                "sensitive dir {} must NOT be injected into writable_roots: {roots:?}",
+                forbidden.display()
+            );
+        }
+        assert!(!roots.iter().any(|r| r == "/top/only"), "profile writable_roots takes precedence over top-level: {roots:?}");
+
+        // Explicit --profile overrides config.toml's default profile, and missing TMUX_TMPDIR is skipped.
+        let other_roots = merged_writable_roots_with(
+            &codex_home,
+            &["--profile".into(), "other".into()],
+            inbox_dir.clone(),
+            Some(missing_tmux),
+        );
+        assert!(other_roots.iter().any(|r| r == "/other/root"), "{other_roots:?}");
+        assert!(
+            other_roots.iter().any(|r| crate::paths::real(r) == crate::paths::real(&inbox_dir.to_string_lossy())),
+            "{other_roots:?}"
+        );
+        assert!(!other_roots.iter().any(|r| r.contains("missing-tmux")), "{other_roots:?}");
+
+        // (A) Uncreated sensitive directories/subpaths on disk must STILL be stripped from profile `writable_roots`
+        // BEFORE any `create_dir_all` creates them, while uncreated non-sensitive profile roots remain intact.
+        let hooks_dir = state_dir.join("hooks");
+        let hooks_nested = hooks_dir.join("nested");
+        let run_dir = state_dir.join("run");
+        let config_dir = aca_home.join("config");
+        let uncreated_data_sub = data_dir.join("uncreated-sub");
+        let uncreated_cache_sub = cache_dir.join("uncreated-sub");
+        let uncreated_config_sub = config_dir.join("uncreated-sub");
+        let uncreated_codex_sub = codex_home.join("uncreated-sessions");
+        let uncreated_safe_custom = d.join("safe-uncreated-custom").to_string_lossy().into_owned();
+        // Use a dedicated external safe root outside `d` (since `d` itself encompasses `aca_home` and `codex_home`).
+        let safe_external_uncreated = "/nonexistent/aca-safe-custom-root".to_string();
+        for missing in [
+            &hooks_dir,
+            &hooks_nested,
+            &run_dir,
+            &config_dir,
+            &uncreated_data_sub,
+            &uncreated_cache_sub,
+            &uncreated_config_sub,
+            &uncreated_codex_sub,
+        ] {
+            assert!(!missing.exists(), "{} must not exist yet", missing.display());
+        }
+        let uncreated_entries = [
+            existing_custom.display().to_string(),
+            safe_external_uncreated.clone(),
+            uncreated_safe_custom,
+            hooks_dir.display().to_string(),
+            hooks_nested.display().to_string(),
+            run_dir.display().to_string(),
+            config_dir.display().to_string(),
+            uncreated_data_sub.display().to_string(),
+            uncreated_cache_sub.display().to_string(),
+            uncreated_config_sub.display().to_string(),
+            uncreated_codex_sub.display().to_string(),
+        ];
+        let uncreated_toml: Vec<String> = uncreated_entries.iter().map(|s| format!("{s:?}")).collect();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[profiles.uncreated.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                uncreated_toml.join(", ")
+            ),
+        )
+        .unwrap();
+        let pre_create_filtered = merged_writable_roots_with(
+            &codex_home,
+            &["--profile".into(), "uncreated".into()],
+            inbox_dir.clone(),
+            None,
+        );
+        for missing in [&hooks_dir, &run_dir, &config_dir, &uncreated_data_sub, &uncreated_cache_sub] {
+            assert!(!missing.exists(), "filtering must not create {}", missing.display());
+        }
+        let pre_create_canon: Vec<String> = pre_create_filtered.iter().map(|r| crate::paths::real(r)).collect();
+        assert_eq!(
+            pre_create_canon,
+            vec![
+                crate::paths::real(&existing_custom.to_string_lossy()),
+                crate::paths::real(&safe_external_uncreated),
+                crate::paths::real(&d.join("safe-uncreated-custom").to_string_lossy()),
+                crate::paths::real(&inbox_dir.to_string_lossy()),
+            ],
+            "uncreated sensitive subpaths must be stripped before directory creation, got: {pre_create_filtered:?}"
+        );
+
+        // (B) Existing sensitive directories (and external symlinks pointing into them) must be rejected
+        // from BOTH profile `writable_roots` and `TMUX_TMPDIR`.
+        let codex_sessions = codex_home.join("sessions");
+        for p in [&hooks_dir, &run_dir, &config_dir, &codex_sessions] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        #[cfg(unix)]
+        let sym_to_data = {
+            let link = d.join("sneaky-data-link");
+            std::os::unix::fs::symlink(&data_dir, &link).unwrap();
+            link
+        };
+        let mut hostile_profile_entries = vec![
+            existing_custom.display().to_string(),
+            codex_home.display().to_string(),
+            codex_sessions.display().to_string(),
+            aca_home.display().to_string(),
+            state_dir.display().to_string(),
+            hooks_dir.display().to_string(),
+            run_dir.display().to_string(),
+            data_dir.display().to_string(),
+            cache_dir.display().to_string(),
+            config_dir.display().to_string(),
+            d.display().to_string(),
+        ];
+        #[cfg(unix)]
+        hostile_profile_entries.push(sym_to_data.display().to_string());
+        let hostile_toml_list: Vec<String> = hostile_profile_entries.iter().map(|s| format!("{s:?}")).collect();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[profiles.hostile.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                hostile_toml_list.join(", ")
+            ),
+        )
+        .unwrap();
+
+        let mut hostile_tmux_candidates = vec![
+            codex_home.clone(),
+            codex_sessions.clone(),
+            aca_home.clone(),
+            state_dir.clone(),
+            hooks_dir.clone(),
+            run_dir.clone(),
+            data_dir.clone(),
+            cache_dir.clone(),
+            config_dir.clone(),
+            d.clone(),
+        ];
+        #[cfg(unix)]
+        hostile_tmux_candidates.push(sym_to_data.clone());
+
+        for bad_tmux in &hostile_tmux_candidates {
+            let filtered = merged_writable_roots_with(
+                &codex_home,
+                &["--profile".into(), "hostile".into()],
+                inbox_dir.clone(),
+                Some(bad_tmux.clone()),
+            );
+            let canonical_filtered: Vec<String> = filtered.iter().map(|r| crate::paths::real(r)).collect();
+            assert_eq!(
+                canonical_filtered,
+                vec![
+                    crate::paths::real(&existing_custom.to_string_lossy()),
+                    crate::paths::real(&inbox_dir.to_string_lossy()),
+                ],
+                "sensitive profile roots and TMUX_TMPDIR={} must be stripped, got: {filtered:?}",
+                bad_tmux.display()
+            );
+        }
+
+        // Standard shared temp roots (`/tmp` and `std::env::temp_dir()`) must NOT be falsely rejected
+        // when temporary `ACA_HOME` / `CODEX_HOME` directories live underneath them.
+        for shared_tmp in [PathBuf::from("/tmp"), std::env::temp_dir()] {
+            if shared_tmp.is_dir() {
+                let with_shared_tmp = merged_writable_roots_with(
+                    &codex_home,
+                    &["--profile".into(), "hostile".into()],
+                    inbox_dir.clone(),
+                    Some(shared_tmp.clone()),
+                );
+                let canon_shared: Vec<String> = with_shared_tmp.iter().map(|r| crate::paths::real(r)).collect();
+                assert_eq!(
+                    canon_shared,
+                    vec![
+                        crate::paths::real(&existing_custom.to_string_lossy()),
+                        crate::paths::real(&inbox_dir.to_string_lossy()),
+                        crate::paths::real(&shared_tmp.to_string_lossy()),
+                    ],
+                    "shared temp root {} must remain allowed alongside safe roots: {with_shared_tmp:?}",
+                    shared_tmp.display()
+                );
+            }
+        }
+
+        // (C) Reverse symlink topology: when sensitive directories themselves (`ACA_HOME/cache`, `ACA_HOME/data`,
+        // `ACA_HOME/config`, `state/hooks`, `state/run`, or another non-inbox `state/` entry) are symlinks pointing
+        // to external real directories (or uncreated targets), passing either the symlink path, the external directory,
+        // or a subdirectory under either in profile `writable_roots` or `TMUX_TMPDIR` must be rejected.
+        #[cfg(unix)]
+        {
+            let sym_aca = d.join("symlinked-aca-home");
+            let sym_state = sym_aca.join("state");
+            let sym_inbox = sym_state.join("inbox");
+            std::fs::create_dir_all(&sym_inbox).unwrap();
+
+            let ext_base = d.join("external-backing");
+            let ext_cache = ext_base.join("real-cache");
+            let ext_data = ext_base.join("real-data");
+            let ext_config = ext_base.join("real-config");
+            let ext_hooks = ext_base.join("real-hooks");
+            let ext_run = ext_base.join("real-run");
+            let ext_custom_state = ext_base.join("real-custom-state");
+            let ext_uncreated_mounts = ext_base.join("uncreated-mounts");
+            for ext in [&ext_cache, &ext_data, &ext_config, &ext_hooks, &ext_run, &ext_custom_state] {
+                std::fs::create_dir_all(ext.join("sub")).unwrap();
+            }
+            assert!(!ext_uncreated_mounts.exists());
+
+            let link_cache = sym_aca.join("cache");
+            let link_data = sym_aca.join("data");
+            let link_config = sym_aca.join("config");
+            let link_hooks = sym_state.join("hooks");
+            let link_run = sym_state.join("run");
+            let link_custom_state = sym_state.join("extra-sensitive");
+            let link_dangling_mounts = sym_state.join("mounts");
+            std::os::unix::fs::symlink(&ext_cache, &link_cache).unwrap();
+            std::os::unix::fs::symlink(&ext_data, &link_data).unwrap();
+            std::os::unix::fs::symlink(&ext_config, &link_config).unwrap();
+            std::os::unix::fs::symlink(&ext_hooks, &link_hooks).unwrap();
+            std::os::unix::fs::symlink(&ext_run, &link_run).unwrap();
+            std::os::unix::fs::symlink(&ext_custom_state, &link_custom_state).unwrap();
+            std::os::unix::fs::symlink(&ext_uncreated_mounts, &link_dangling_mounts).unwrap();
+
+            let mut reverse_forbidden_existing = Vec::new();
+            for p in [
+                &link_cache,
+                &link_data,
+                &link_config,
+                &link_hooks,
+                &link_run,
+                &link_custom_state,
+                &ext_cache,
+                &ext_data,
+                &ext_config,
+                &ext_hooks,
+                &ext_run,
+                &ext_custom_state,
+            ] {
+                reverse_forbidden_existing.push(p.clone());
+                reverse_forbidden_existing.push(p.join("sub"));
+            }
+            // Also reject `ext_base` itself because it encompasses the resolved external targets.
+            reverse_forbidden_existing.push(ext_base.clone());
+
+            let mut rev_profile = vec![existing_custom.display().to_string()];
+            rev_profile.extend(reverse_forbidden_existing.iter().map(|p| p.display().to_string()));
+            rev_profile.push(link_dangling_mounts.display().to_string());
+            rev_profile.push(ext_uncreated_mounts.display().to_string());
+            rev_profile.push(ext_uncreated_mounts.join("sub").display().to_string());
+            let rev_toml: Vec<String> = rev_profile.iter().map(|s| format!("{s:?}")).collect();
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.rev_symlink.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                    rev_toml.join(", ")
+                ),
+            )
+            .unwrap();
+
+            for bad_tmux in &reverse_forbidden_existing {
+                let filtered = merged_writable_roots_with(
+                    &codex_home,
+                    &["--profile".into(), "rev_symlink".into()],
+                    sym_inbox.clone(),
+                    Some(bad_tmux.clone()),
+                );
+                let canonical_filtered: Vec<String> = filtered.iter().map(|r| crate::paths::real(r)).collect();
+                assert_eq!(
+                    canonical_filtered,
+                    vec![
+                        crate::paths::real(&existing_custom.to_string_lossy()),
+                        crate::paths::real(&sym_inbox.to_string_lossy()),
+                    ],
+                    "symlinked sensitive root / external target {} must be rejected, got: {filtered:?}",
+                    bad_tmux.display()
+                );
+            }
+
+            // Also verify XDG layout (`~/.local/state/aca/inbox`) when XDG `share/aca`, `.config/aca`,
+            // `.cache/aca`, and `state/aca/hooks` are symlinks pointing to external backing directories.
+            let xdg_home = d.join("xdg-user-home");
+            let xdg_state_aca = xdg_home.join(".local/state/aca");
+            let xdg_inbox = xdg_state_aca.join("inbox");
+            std::fs::create_dir_all(&xdg_inbox).unwrap();
+            std::fs::create_dir_all(xdg_home.join(".local/share")).unwrap();
+            std::fs::create_dir_all(xdg_home.join(".config")).unwrap();
+            std::fs::create_dir_all(xdg_home.join(".cache")).unwrap();
+
+            let xdg_ext = d.join("xdg-external");
+            let xdg_real_share = xdg_ext.join("share-target");
+            let xdg_real_cfg = xdg_ext.join("cfg-target");
+            let xdg_real_cache = xdg_ext.join("cache-target");
+            let xdg_real_hooks = xdg_ext.join("hooks-target");
+            for p in [&xdg_real_share, &xdg_real_cfg, &xdg_real_cache, &xdg_real_hooks] {
+                std::fs::create_dir_all(p.join("sub")).unwrap();
+            }
+            let xdg_link_share = xdg_home.join(".local/share/aca");
+            let xdg_link_cfg = xdg_home.join(".config/aca");
+            let xdg_link_cache = xdg_home.join(".cache/aca");
+            let xdg_link_hooks = xdg_state_aca.join("hooks");
+            std::os::unix::fs::symlink(&xdg_real_share, &xdg_link_share).unwrap();
+            std::os::unix::fs::symlink(&xdg_real_cfg, &xdg_link_cfg).unwrap();
+            std::os::unix::fs::symlink(&xdg_real_cache, &xdg_link_cache).unwrap();
+            std::os::unix::fs::symlink(&xdg_real_hooks, &xdg_link_hooks).unwrap();
+
+            let xdg_candidates = [
+                xdg_link_share.clone(),
+                xdg_link_cfg.clone(),
+                xdg_link_cache.clone(),
+                xdg_link_hooks.clone(),
+                xdg_real_share.clone(),
+                xdg_real_cfg.clone(),
+                xdg_real_cache.clone(),
+                xdg_real_hooks.clone(),
+                xdg_real_cache.join("sub"),
+                xdg_real_hooks.join("sub"),
+            ];
+            let mut xdg_profile = vec![existing_custom.display().to_string()];
+            xdg_profile.extend(xdg_candidates.iter().map(|p| p.display().to_string()));
+            let xdg_toml: Vec<String> = xdg_profile.iter().map(|s| format!("{s:?}")).collect();
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.xdg_symlink.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                    xdg_toml.join(", ")
+                ),
+            )
+            .unwrap();
+            for bad_tmux in &xdg_candidates {
+                let filtered = merged_writable_roots_with(
+                    &codex_home,
+                    &["--profile".into(), "xdg_symlink".into()],
+                    xdg_inbox.clone(),
+                    Some(bad_tmux.clone()),
+                );
+                let canonical_filtered: Vec<String> = filtered.iter().map(|r| crate::paths::real(r)).collect();
+                assert_eq!(
+                    canonical_filtered,
+                    vec![
+                        crate::paths::real(&existing_custom.to_string_lossy()),
+                        crate::paths::real(&xdg_inbox.to_string_lossy()),
+                    ],
+                    "XDG symlinked sensitive root / external target {} must be rejected, got: {filtered:?}",
+                    bad_tmux.display()
+                );
+            }
+
+            // (D) Symlinked parent directory containing live and dangling relative `../...` symlinks:
+            // `alias_holder/sym_parent -> real_tree/nested`, with `rel_live -> ../live_secret` and
+            // `rel_dangling -> ../dangling_secret`. Must resolve `sym_parent` BEFORE applying `..`
+            // (landing in `real_tree/*`, never `alias_holder/*`).
+            let rel_ext = std::env::temp_dir().join(format!("aca-cx-relsym-{}", crate::paths::short_id()));
+            let _ = std::fs::remove_dir_all(&rel_ext);
+            let real_tree = rel_ext.join("real-tree");
+            let real_nested = real_tree.join("nested");
+            let real_live_secret = real_tree.join("live-secret");
+            let real_dangling_secret = real_tree.join("dangling-secret");
+            std::fs::create_dir_all(&real_nested).unwrap();
+            std::fs::create_dir_all(real_live_secret.join("sub")).unwrap();
+            assert!(!real_dangling_secret.exists());
+
+            let alias_holder = rel_ext.join("alias-holder");
+            let decoy_live = alias_holder.join("live-secret");
+            let decoy_dangling = alias_holder.join("dangling-secret");
+            std::fs::create_dir_all(&decoy_live).unwrap();
+            std::fs::create_dir_all(&decoy_dangling).unwrap();
+            let sym_parent = alias_holder.join("sym-parent");
+            std::os::unix::fs::symlink(&real_nested, &sym_parent).unwrap();
+
+            std::os::unix::fs::symlink(Path::new("../live-secret"), real_nested.join("rel-live")).unwrap();
+            std::os::unix::fs::symlink(Path::new("../dangling-secret"), real_nested.join("rel-dangling")).unwrap();
+
+            let via_sym_live = sym_parent.join("rel-live");
+            let via_sym_dangling = sym_parent.join("rel-dangling");
+            assert_eq!(resolve_path_for_policy(&via_sym_live), resolve_path_for_policy(&real_live_secret));
+            assert_eq!(resolve_path_for_policy(&via_sym_dangling), resolve_path_for_policy(&real_dangling_secret));
+            assert_ne!(resolve_path_for_policy(&via_sym_dangling), resolve_path_for_policy(&decoy_dangling));
+
+            let rel_aca = d.join("rel-parent-aca");
+            let rel_state = rel_aca.join("state");
+            let rel_inbox = rel_state.join("inbox");
+            std::fs::create_dir_all(&rel_inbox).unwrap();
+            // Point `cache` through `sym_parent/rel-live` (live `../`) and `state/hooks` through
+            // `sym_parent/rel-dangling` (dangling `../`).
+            std::os::unix::fs::symlink(&via_sym_live, rel_aca.join("cache")).unwrap();
+            std::os::unix::fs::symlink(&via_sym_dangling, rel_state.join("hooks")).unwrap();
+
+            let rel_profile_entries = [
+                existing_custom.display().to_string(),
+                decoy_live.display().to_string(),
+                rel_aca.join("cache").display().to_string(),
+                via_sym_live.display().to_string(),
+                real_live_secret.display().to_string(),
+                real_live_secret.join("sub").display().to_string(),
+                sym_parent.join("..").join("live-secret").display().to_string(),
+                rel_state.join("hooks").display().to_string(),
+                via_sym_dangling.display().to_string(),
+                real_dangling_secret.display().to_string(),
+                real_dangling_secret.join("sub").display().to_string(),
+                sym_parent.join("..").join("dangling-secret").display().to_string(),
+            ];
+            let rel_toml: Vec<String> = rel_profile_entries.iter().map(|s| format!("{s:?}")).collect();
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.rel_parent.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                    rel_toml.join(", ")
+                ),
+            )
+            .unwrap();
+
+            for bad_tmux in [&rel_aca.join("cache"), &via_sym_live, &real_live_secret, &real_live_secret.join("sub")] {
+                let filtered = merged_writable_roots_with(
+                    &codex_home,
+                    &["--profile".into(), "rel_parent".into()],
+                    rel_inbox.clone(),
+                    Some(bad_tmux.clone()),
+                );
+                let canon: Vec<String> = filtered.iter().map(|r| crate::paths::real(r)).collect();
+                assert_eq!(
+                    canon,
+                    vec![
+                        crate::paths::real(&existing_custom.to_string_lossy()),
+                        crate::paths::real(&decoy_live.to_string_lossy()),
+                        crate::paths::real(&rel_inbox.to_string_lossy()),
+                    ],
+                    "relative `../` symlink under symlinked parent must reject real target {}, got: {filtered:?}",
+                    bad_tmux.display()
+                );
+            }
+            let _ = std::fs::remove_dir_all(&rel_ext);
+
+            // (E) Legitimate `state/inbox` symlinked to an external standalone directory named `run`
+            // (e.g. `state/inbox -> ext_inbox_holder/run`): the resolved inbox and its subdirectories must
+            // remain allowed, while the real `state/run` and `state/hooks` remain strictly rejected.
+            let ext_inbox_holder = std::env::temp_dir().join(format!("aca-cx-ext-inbox-{}", crate::paths::short_id()));
+            let _ = std::fs::remove_dir_all(&ext_inbox_holder);
+            let ext_inbox_named_run = ext_inbox_holder.join("run");
+            let ext_inbox_sub = ext_inbox_named_run.join("sub");
+            std::fs::create_dir_all(&ext_inbox_sub).unwrap();
+
+            let ib_aca = d.join("inbox-link-aca");
+            let ib_state = ib_aca.join("state");
+            let real_ib_run = ib_state.join("run");
+            let real_ib_hooks = ib_state.join("hooks");
+            std::fs::create_dir_all(&real_ib_run).unwrap();
+            std::fs::create_dir_all(&real_ib_hooks).unwrap();
+            let sym_inbox_to_ext_run = ib_state.join("inbox");
+            std::os::unix::fs::symlink(&ext_inbox_named_run, &sym_inbox_to_ext_run).unwrap();
+
+            let ib_profile_entries = [
+                existing_custom.display().to_string(),
+                ext_inbox_sub.display().to_string(),
+                real_ib_run.display().to_string(),
+                real_ib_hooks.display().to_string(),
+                ib_aca.display().to_string(),
+            ];
+            let ib_toml: Vec<String> = ib_profile_entries.iter().map(|s| format!("{s:?}")).collect();
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.ext_inbox_run.sandbox_workspace_write]\nwritable_roots = [{}]\n",
+                    ib_toml.join(", ")
+                ),
+            )
+            .unwrap();
+
+            let filtered_ib = merged_writable_roots_with(
+                &codex_home,
+                &["--profile".into(), "ext_inbox_run".into()],
+                sym_inbox_to_ext_run.clone(),
+                Some(real_ib_run.clone()),
+            );
+            let canon_ib: Vec<String> = filtered_ib.iter().map(|r| crate::paths::real(r)).collect();
+            assert_eq!(
+                canon_ib,
+                vec![
+                    crate::paths::real(&existing_custom.to_string_lossy()),
+                    crate::paths::real(&ext_inbox_sub.to_string_lossy()),
+                    crate::paths::real(&ext_inbox_named_run.to_string_lossy()),
+                ],
+                "legitimate symlinked inbox named `run` must be kept while real state/run is rejected: {filtered_ib:?}"
+            );
+
+            // Explicit profile entries naming `state/inbox` or its external `.../run` target directly must also pass and deduplicate.
+            std::fs::write(
+                codex_home.join("config.toml"),
+                format!(
+                    "[profiles.ext_inbox_explicit.sandbox_workspace_write]\nwritable_roots = [{:?}, {:?}, {:?}]\n",
+                    sym_inbox_to_ext_run.display().to_string(),
+                    ext_inbox_named_run.display().to_string(),
+                    real_ib_run.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let filtered_explicit_ib = merged_writable_roots_with(
+                &codex_home,
+                &["--profile".into(), "ext_inbox_explicit".into()],
+                sym_inbox_to_ext_run.clone(),
+                Some(real_ib_hooks.clone()),
+            );
+            let canon_explicit_ib: Vec<String> = filtered_explicit_ib.iter().map(|r| crate::paths::real(r)).collect();
+            assert_eq!(
+                canon_explicit_ib,
+                vec![crate::paths::real(&ext_inbox_named_run.to_string_lossy())],
+                "explicit symlinked inbox entries must survive and deduplicate while real state/run & state/hooks are rejected: {filtered_explicit_ib:?}"
+            );
+            let _ = std::fs::remove_dir_all(&ext_inbox_holder);
+        }
+
+        // `ours` / `not_carried` recognize ACA_BACKEND, TMUX_TMPDIR, and writable_roots so adopt/restart won't duplicate them.
+        assert!(ours("shell_environment_policy.set.ACA_BACKEND=\"tmux\""));
+        assert!(ours("shell_environment_policy.set.TMUX_TMPDIR=\"/tmp/tmux-custom\""));
+        assert!(ours("sandbox_workspace_write.writable_roots=[\"/a\", \"/b\"]"));
+        let carried = super::super::carry(
+            &[
+                "codex".into(),
+                "-c".into(),
+                "shell_environment_policy.set.TMUX_TMPDIR=\"/tmp/t\"".into(),
+                "-c".into(),
+                "shell_environment_policy.set.ACA_BACKEND=\"tmux\"".into(),
+                "-c".into(),
+                "sandbox_workspace_write.writable_roots=[\"/a\"]".into(),
+                "--search".into(),
+            ],
+            |rest| not_carried(rest, rest.len() + 1 == 8),
+        );
+        assert_eq!(carried, Some(vec!["--search".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn queue_preflight_distinguishes_standalone_shared_daemon_stale_and_transitions() {
+        use std::os::unix::net::UnixListener;
+
+        let d = std::env::temp_dir().join(format!("aca-cx-pf-{}", crate::paths::short_id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // Non-existent home: standalone, and preflight must never create any directory or file.
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+        assert!(!d.exists());
+        assert_eq!(Codex.queue_preflight(None), QueuePreflight::Hold("daemon_probe_error"));
+        assert_eq!(Codex.queue_preflight(Some(Path::new(""))), QueuePreflight::Hold("daemon_probe_error"));
+
+        let ctrl = d.join("app-server-control");
+        let daemon = d.join("app-server-daemon");
+        std::fs::create_dir_all(&ctrl).unwrap();
+        std::fs::create_dir_all(&daemon).unwrap();
+        let sock = ctrl.join("app-server-control.sock");
+
+        // Live listener (use short /tmp target via symlink when TMPDIR makes sock path approach SUN_LEN).
+        let direct_bind = sock.as_os_str().len() < 96;
+        let short_sock = PathBuf::from(format!("/tmp/acx-pf-{}.sock", crate::paths::short_id()));
+        let listener = if direct_bind {
+            UnixListener::bind(&sock).unwrap()
+        } else {
+            let l = UnixListener::bind(&short_sock).unwrap();
+            std::os::unix::fs::symlink(&short_sock, &sock).unwrap();
+            l
+        };
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        assert_eq!(Codex.queue_args("th-1", "hi", true), vec!["queue", "--thread", "th-1", "--message", "hi"]);
+        assert_eq!(Codex.queue_args("th-1", "hi", false), vec!["-c", "notify=[]", "queue", "--thread", "th-1", "--message", "hi"]);
+
+        // Transition lock held while listener exists -> Hold("daemon_transition").
+        let startup_lock =
+            std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(ctrl.join("app-server-startup.lock")).unwrap();
+        startup_lock.lock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_transition"));
+        startup_lock.unlock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+
+        let daemon_lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(daemon.join("daemon.lock")).unwrap();
+        daemon_lock.lock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_transition"));
+        daemon_lock.unlock().unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+
+        // Stale socket file left behind after listener closes -> Standalone.
+        drop(listener);
+        assert!(sock.exists());
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+        let _ = std::fs::remove_file(&short_sock);
+
+        // Non-socket regular file at socket path -> Hold("daemon_probe_error").
+        std::fs::remove_file(&sock).unwrap();
+        std::fs::write(&sock, "not a socket").unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+
+        // Symlinked control socket (matches real codex-cli 0.177.4 daemon layout) -> SharedDaemon while live,
+        // Standalone when target is stale or symlink is dangling.
+        std::fs::remove_file(&sock).unwrap();
+        let target_sock = PathBuf::from(format!("/tmp/acx-t-{}.sock", crate::paths::short_id()));
+        let sym_listener = UnixListener::bind(&target_sock).unwrap();
+        std::os::unix::fs::symlink(&target_sock, &sock).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        drop(sym_listener);
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+        std::fs::remove_file(&target_sock).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_preflight_bounds_full_backlog_socket_and_recovers_after_drain() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let d = std::env::temp_dir().join(format!("aca-cx-bl-{}", crate::paths::short_id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let ctrl = d.join("app-server-control");
+        std::fs::create_dir_all(&ctrl).unwrap();
+        let sock_link = ctrl.join("app-server-control.sock");
+        let short_sock = PathBuf::from(format!("/tmp/acx-bl-{}.sock", crate::paths::short_id()));
+        let _ = std::fs::remove_file(&short_sock);
+
+        #[cfg(target_os = "linux")]
+        let srv_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        #[cfg(not(target_os = "linux"))]
+        let srv_fd = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            if fd >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            fd
+        };
+        assert!(srv_fd >= 0);
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = short_sock.as_os_str().as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            addr.sun_path[i] = b as libc::c_char;
+        }
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+        assert_eq!(unsafe { libc::bind(srv_fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) }, 0);
+        assert_eq!(unsafe { libc::listen(srv_fd, 1) }, 0);
+        let listener = unsafe { UnixListener::from_raw_fd(srv_fd) };
+        std::os::unix::fs::symlink(&short_sock, &sock_link).unwrap();
+
+        let t0 = Instant::now();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        assert!(t0.elapsed() < Duration::from_millis(150));
+
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        let mut held_clients: Vec<libc::c_int> = Vec::new();
+        for _ in 0..64 {
+            #[cfg(target_os = "linux")]
+            let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+            #[cfg(not(target_os = "linux"))]
+            let cfd = unsafe {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                if fd >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                fd
+            };
+            assert!(cfd >= 0);
+            let rc = unsafe { libc::connect(cfd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+            if rc == 0 {
+                held_clients.push(cfd);
+            } else {
+                unsafe { libc::close(cfd) };
+                break;
+            }
+        }
+        assert!(!held_clients.is_empty(), "expected at least one pending connection to fill backlog");
+
+        #[cfg(target_os = "macos")]
+        let expected_full = QueuePreflight::Ready(QueueMode::Standalone);
+        #[cfg(not(target_os = "macos"))]
+        let expected_full = QueuePreflight::Hold("daemon_probe_timeout");
+
+        for _ in 0..2 {
+            let start = Instant::now();
+            assert_eq!(Codex.queue_preflight(Some(&d)), expected_full);
+            assert!(start.elapsed() < Duration::from_millis(500), "preflight took {:?}", start.elapsed());
+        }
+
+        let nb_start = Instant::now();
+        assert_eq!(Codex.queue_preflight_nonblocking(Some(&d)), expected_full);
+        assert!(nb_start.elapsed() < Duration::from_millis(50), "nonblocking took {:?}", nb_start.elapsed());
+
+        while let Ok((conn, _)) = listener.accept() {
+            drop(conn);
+        }
+        for cfd in held_clients {
+            unsafe { libc::close(cfd) };
+        }
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+        while let Ok((conn, _)) = listener.accept() {
+            drop(conn);
+        }
+        assert_eq!(Codex.queue_preflight_nonblocking(Some(&d)), QueuePreflight::Ready(QueueMode::SharedDaemon));
+
+        drop(listener);
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Ready(QueueMode::Standalone));
+
+        let _ = std::fs::remove_file(&short_sock);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_transition_check_rejects_fifo_directory_and_symlink_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+
+        let d = std::env::temp_dir().join(format!("aca-cx-lock-kind-{}", crate::paths::short_id()));
+        let daemon_dir = d.join("app-server-daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let lock_path = daemon_dir.join("daemon.lock");
+
+        // 1. Directory at daemon.lock -> must NOT be misclassified as unlocked lock file.
+        std::fs::create_dir_all(&lock_path).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+        std::fs::remove_dir(&lock_path).unwrap();
+
+        // 2. FIFO (named pipe) with no writer at daemon.lock -> O_NONBLOCK prevents hanging, fstat rejects non-file.
+        let cpath = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let start = Instant::now();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+        assert!(start.elapsed() < Duration::from_millis(100), "FIFO check blocked for {:?}", start.elapsed());
+        std::fs::remove_file(&lock_path).unwrap();
+
+        // 3. Live symlink at daemon.lock -> O_NOFOLLOW rejects immediately.
+        let target = d.join("real-target.lock");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+        std::fs::remove_file(&lock_path).unwrap();
+
+        // 4. Dangling symlink at daemon.lock -> O_NOFOLLOW rejects immediately.
+        std::os::unix::fs::symlink(d.join("nonexistent-target.lock"), &lock_path).unwrap();
+        assert_eq!(Codex.queue_preflight(Some(&d)), QueuePreflight::Hold("daemon_probe_error"));
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

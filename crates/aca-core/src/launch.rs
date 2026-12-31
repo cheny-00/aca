@@ -159,6 +159,15 @@ pub(crate) fn render(cfg: &Config, s: &Session, how: &How, say: Option<&str>, ba
     if codex_home.is_some() {
         tool.env.extend(attempt.identity(backend));
     }
+    if agent.name() == "codex" && !tool.bare {
+        // Ensure ONLY `state/inbox` exists before merging into Codex's bwrap `writable_roots`
+        // (bwrap fails with ENOENT if a writable root does not exist on disk). Keep `data/`,
+        // `state/hooks/`, `state/run/`, `cache/`, and `CODEX_HOME` strictly out of writable_roots.
+        let inbox = paths::inbox_dir();
+        std::fs::create_dir_all(&inbox)
+            .map_err(|e| tr!("无法创建收件箱目录 {}:{e}", "can't create inbox directory {}: {e}", inbox.display()))?;
+        tool.codex_home = codex_home.clone();
+    }
     let aca = self_exe();
     let mut cmd = agent.argv(&tool, s, how, &aca)?;
     cmd[0] = which(&cmd[0]).ok_or_else(|| tr!("PATH 中找不到 {}", "{} isn't on PATH", cmd[0]))?;
@@ -296,8 +305,8 @@ fn session_command(backend: &str, env: &[(String, String)], argv: Vec<String>) -
 }
 
 /// What a session's agent (its hooks, its MCP servers) gets from the aca that starts it, when set: where aca keeps its things,
-/// which tmux server, which backend
-const PASSED: [&str; 2] = ["ACA_HOME", "ACA_TMUX_SOCKET"];
+/// which tmux server, and tmux socket dir
+const PASSED: [&str; 3] = ["ACA_HOME", "ACA_TMUX_SOCKET", "TMUX_TMPDIR"];
 
 /// The agents known to report their own state (OSC 7501): Claude Code (2.1.322 on, after the terminal answers its query),
 /// Codex (0.167 on, without asking) and omp (19.5.0, without asking). Only these get the relay by default; for the others it
@@ -585,8 +594,8 @@ mod tests {
             l.argv[n - 1],
             format!("cd '{}' && exec env 'TZ=Asia/Shanghai' 'claude' '--session-id' 'c-1' '--model' 'opus'", app.display())
         );
-        // The opening message is typed in once it's up; only aca's own variables stay here
-        assert!(!l.said && l.env.iter().all(|(k, _)| k.starts_with("ACA_")));
+        // The opening message is typed in once it's up; only aca's own / tmux-passed variables stay here
+        assert!(!l.said && l.env.iter().all(|(k, _)| k.starts_with("ACA_") || k == "TMUX_TMPDIR"));
         assert!(l.argv.windows(2).any(|w| w == ["-u", "CLAUDECODE"]));
         // Only in the directories mounted into it
         let out = launch(&cfg, &Session { dir: root.to_string_lossy().into_owned(), ..s.clone() }, &How::Fresh, None).unwrap_err();
@@ -729,5 +738,224 @@ mod tests {
             s(&["/usr/bin/env", "/bin/codex", "login", "--device-auth"])
         );
         assert_eq!(quiet_login("codex", &s(&["login", "status"]), far, &mut vec![], cx.clone()), cx);
+    }
+
+    #[test]
+    fn codex_fallback_env_takes_launch_identity_over_the_process_environment() {
+        use std::process::Command;
+
+        const TEST_NAME: &str = "launch::tests::codex_fallback_env_takes_launch_identity_over_the_process_environment";
+        assert!(!mount::MCP_ENV.contains(&"TMUX_TMPDIR"));
+        assert_eq!(mount::MCP_ENV.len(), 8);
+
+        let Some(child_mode) = std::env::var_os("ACA_TEST_CODEX_FALLBACK_MODE") else {
+            for mode in ["with_tmux", "empty_tmux"] {
+                let root = std::env::temp_dir().join(format!("aca-cx-fb-env-{mode}-{}", paths::short_id()));
+                std::fs::create_dir_all(&root).unwrap();
+                let tmux_dir = root.join("tmux-sockets");
+                std::fs::create_dir_all(&tmux_dir).unwrap();
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", TEST_NAME, "--test-threads=1"])
+                    .env_clear()
+                    .env("TMPDIR", std::env::temp_dir())
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &root)
+                    .env("ACA_HOME", &root)
+                    .env("CODEX_HOME", root.join("codex-home"))
+                    .env("ACA_TEST_CODEX_FALLBACK_MODE", mode)
+                    .env("ACA_TMUX_SOCKET", "sock-from-caller")
+                    // Deliberately poison caller process identity variables; launch identity must win.
+                    .env("ACA_SESSION_ID", "caller-stale-session")
+                    .env("ACA_TOOL", "claude")
+                    .env("ACA_BACKEND", "rex")
+                    .env("ACA_RUN_GEN", "999")
+                    .env("ACA_INSTANCE_TOKEN", "caller-stale-instance-token-0000");
+                if mode == "with_tmux" {
+                    cmd.env("TMUX_TMPDIR", &tmux_dir);
+                } else {
+                    cmd.env("TMUX_TMPDIR", "");
+                }
+                let out = cmd.output().unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+                assert!(
+                    out.status.success(),
+                    "child ({mode}) failed:\nstdout={}\nstderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        let mode = child_mode.to_string_lossy();
+        let home = paths::home().canonicalize().unwrap();
+        let codex_home = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        let custom_root = home.join("custom-writable");
+        let app_dir = home.join("app");
+        let ws_dir = home.join("cage-ws");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&custom_root).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "[sandbox_workspace_write]\nwritable_roots = [{:?}, {:?}, {:?}]\n",
+                custom_root.display().to_string(),
+                codex_home.display().to_string(),
+                paths::data_dir().display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let plugin_dir = home.join("sample-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("aca-plugin.toml"),
+            "id='sample.mcp'\nname='Sample'\nversion='1'\n[agent.mcp]\ncommand=['true']\n",
+        )
+        .unwrap();
+        crate::plugin::link(plugin_dir.to_str().unwrap()).unwrap();
+
+        let cfg = config::parse(&format!(
+            "[tools.codex]\ncmd = [\"/bin/true\"]\n\
+             [sandbox.cage]\nssh = \"cage-host\"\ndirs = [{:?}]\nworkspace = {:?}\n\
+             [accounts.codex]\ncaged = {{ sandbox = \"cage\" }}\n",
+            app_dir.canonicalize().unwrap().display().to_string(),
+            ws_dir.display().to_string()
+        ));
+
+        let env_val = |pairs: &[(String, String)], key: &str| -> Option<String> {
+            pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+
+        // (1) Bare / cage mode: zero `-c` flag injection in argv, while outer Launch.env carries fresh launch identity + non-empty PASSED.
+        let bare_sess = Session {
+            id: "bare1122".into(),
+            tool: "codex".into(),
+            account: "caged".into(),
+            dir: app_dir.canonicalize().unwrap().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let bare_launch = launch_on(&cfg, &bare_sess, &How::Fresh, None, "tmux").unwrap();
+        assert!(
+            !bare_launch.argv.iter().any(|a| {
+                a.starts_with("shell_environment_policy.set.")
+                    || a.starts_with("mcp_servers.")
+                    || a.contains("@aca.enabled=true")
+                    || a.starts_with("sandbox_workspace_write.writable_roots=")
+                    || a.starts_with("hooks.")
+            }),
+            "bare launch must inject zero -c overrides: {:?}",
+            bare_launch.argv
+        );
+        assert_eq!(env_val(&bare_launch.env, "ACA_SESSION_ID").as_deref(), Some("bare1122"));
+        assert_eq!(env_val(&bare_launch.env, "ACA_BACKEND").as_deref(), Some("tmux"));
+        assert_eq!(env_val(&bare_launch.env, "ACA_RUN_GEN").as_deref(), Some("1"));
+        let bare_token = env_val(&bare_launch.env, "ACA_INSTANCE_TOKEN").unwrap();
+        assert_eq!(bare_token.len(), 32);
+        assert_ne!(bare_token, "caller-stale-instance-token-0000");
+
+        // Also verify direct bare `Agent::argv` produces zero `-c` flags.
+        let (codex_agent, mut bare_tool) = of(&cfg, &Session { id: "bare3344".into(), tool: "codex".into(), ..Default::default() }).unwrap();
+        bare_tool.bare = true;
+        let raw_bare_argv = codex_agent
+            .argv(&bare_tool, &Session { id: "bare3344".into(), tool: "codex".into(), ..Default::default() }, &How::Fresh, "/bin/aca")
+            .unwrap();
+        assert_eq!(raw_bare_argv, ["/bin/true"]);
+
+        // (2) Failure to create `state/inbox` must abort non-bare Codex launch with an explicit error,
+        // while bare Codex launch stays unaffected.
+        let sess = Session { id: "c0de5566".into(), tool: "codex".into(), ..Default::default() };
+        let inbox_path = paths::inbox_dir();
+        if inbox_path.is_dir() {
+            std::fs::remove_dir_all(&inbox_path).unwrap();
+        }
+        std::fs::create_dir_all(inbox_path.parent().unwrap()).unwrap();
+        std::fs::write(&inbox_path, "not-a-directory").unwrap();
+        let inbox_err = launch_on(&cfg, &sess, &How::Fresh, None, "tmux").unwrap_err();
+        assert!(
+            inbox_err.contains("inbox") || inbox_err.contains("收件箱"),
+            "expected explicit inbox creation error, got: {inbox_err}"
+        );
+        assert!(launch_on(&cfg, &bare_sess, &How::Fresh, None, "tmux").is_ok());
+        std::fs::remove_file(&inbox_path).unwrap();
+
+        // (3) Normal plugin-copy mode first, then block `.codex/plugins/cache/aca` to exercise fallback `-c mcp_servers.*`.
+        let normal = launch_on(&cfg, &sess, &How::Fresh, None, "tmux").unwrap();
+        let normal_token = env_val(&normal.env, "ACA_INSTANCE_TOKEN").unwrap();
+        assert_eq!(normal_token.len(), 32);
+        assert_ne!(normal_token, "caller-stale-instance-token-0000");
+        assert!(!normal.argv.iter().any(|a| a.contains(&normal_token)), "normal argv must never contain instance token");
+        let mcp_json = std::fs::read_to_string(paths::data_dir().join("codex-plugins/mcp-aca-sample-mcp/local/.mcp.json")).unwrap();
+        assert!(!mcp_json.contains("TMUX_TMPDIR") && !mcp_json.contains(&normal_token));
+
+        let cache_link = codex_home.join("plugins/cache/aca");
+        std::fs::remove_file(&cache_link).unwrap();
+        std::fs::create_dir_all(&cache_link).unwrap();
+
+        let fb = launch_on(&cfg, &sess, &How::Fresh, None, "tmux").unwrap();
+        assert!(paths::inbox_dir().is_dir(), "state/inbox must be created before building writable_roots");
+        let fb_token = env_val(&fb.env, "ACA_INSTANCE_TOKEN").unwrap();
+        assert_eq!(fb_token.len(), 32);
+        assert_ne!(fb_token, "caller-stale-instance-token-0000");
+        assert_eq!(env_val(&fb.env, "ACA_BACKEND").as_deref(), Some("tmux"));
+        assert_eq!(env_val(&fb.env, "ACA_RUN_GEN").as_deref(), Some("1"));
+
+        // `shell_environment_policy.set.*` must exclude `ACA_INSTANCE_TOKEN` and take launch identity over poisoned caller env.
+        let shell_set = |key: &str| -> Option<String> {
+            let prefix = format!("shell_environment_policy.set.{key}=");
+            let raw = fb.argv.iter().find_map(|a| a.strip_prefix(&prefix))?;
+            let parsed: toml::Table = toml::from_str(&format!("v={raw}")).unwrap();
+            Some(parsed["v"].as_str().unwrap().to_string())
+        };
+        assert_eq!(shell_set("ACA_INSTANCE_TOKEN"), None, "shell_environment_policy.set must exclude ACA_INSTANCE_TOKEN");
+        assert_eq!(shell_set("ACA_SESSION_ID").as_deref(), Some("c0de5566"));
+        assert_eq!(shell_set("ACA_TOOL").as_deref(), Some("codex"));
+        assert_eq!(shell_set("ACA_BACKEND").as_deref(), Some("tmux"));
+        assert_eq!(shell_set("ACA_RUN_GEN").as_deref(), Some("1"));
+        assert_eq!(shell_set("ACA_TMUX_SOCKET").as_deref(), Some("sock-from-caller"));
+        assert!(shell_set("ACA_HOME").is_some());
+
+        // Fallback `-c mcp_servers.<name>.env` must carry all three launch identity keys + non-empty TMUX_TMPDIR.
+        let mcp_raw = fb.argv.iter().find_map(|a| a.strip_prefix("mcp_servers.aca-sample-mcp=")).expect("fallback mcp flag present");
+        let parsed_mcp: toml::Table = toml::from_str(&format!("server={mcp_raw}")).unwrap();
+        let mcp_env = parsed_mcp["server"]["env"].as_table().unwrap();
+        assert_eq!(mcp_env.get("ACA_SESSION_ID").and_then(|v| v.as_str()), Some("c0de5566"));
+        assert_eq!(mcp_env.get("ACA_BACKEND").and_then(|v| v.as_str()), Some("tmux"));
+        assert_eq!(mcp_env.get("ACA_RUN_GEN").and_then(|v| v.as_str()), Some("1"));
+        assert_eq!(mcp_env.get("ACA_INSTANCE_TOKEN").and_then(|v| v.as_str()), Some(fb_token.as_str()));
+        assert_eq!(mcp_env.get("ACA_TMUX_SOCKET").and_then(|v| v.as_str()), Some("sock-from-caller"));
+
+        // `writable_roots` preserves configured roots, adds `state/inbox` (+ `TMUX_TMPDIR` when non-empty), and excludes sensitive dirs.
+        let roots_raw = fb
+            .argv
+            .iter()
+            .find_map(|a| a.strip_prefix("sandbox_workspace_write.writable_roots="))
+            .expect("writable_roots override present");
+        let parsed_roots: toml::Table = toml::from_str(&format!("roots={roots_raw}")).unwrap();
+        let roots: Vec<String> =
+            parsed_roots["roots"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert!(roots.iter().any(|r| paths::real(r) == paths::real(&custom_root.to_string_lossy())));
+        assert!(roots.iter().any(|r| paths::real(r) == paths::real(&paths::inbox_dir().to_string_lossy())));
+        for forbidden in [paths::data_dir(), paths::state_dir(), codex_home.clone(), home.join("cache")] {
+            assert!(!roots.iter().any(|r| paths::real(r) == paths::real(&forbidden.to_string_lossy())));
+        }
+
+        if mode == "with_tmux" {
+            let expected_tmux = paths::home().join("tmux-sockets");
+            assert_eq!(env_val(&bare_launch.env, "TMUX_TMPDIR").as_deref(), Some(expected_tmux.to_string_lossy().as_ref()));
+            assert_eq!(env_val(&fb.env, "TMUX_TMPDIR").as_deref(), Some(expected_tmux.to_string_lossy().as_ref()));
+            assert_eq!(shell_set("TMUX_TMPDIR").as_deref(), Some(expected_tmux.to_string_lossy().as_ref()));
+            assert_eq!(
+                mcp_env.get("TMUX_TMPDIR").and_then(|v| v.as_str()),
+                Some(expected_tmux.to_string_lossy().as_ref())
+            );
+            assert!(roots.iter().any(|r| paths::real(r) == paths::real(&expected_tmux.to_string_lossy())));
+        } else {
+            assert_eq!(env_val(&bare_launch.env, "TMUX_TMPDIR"), None);
+            assert_eq!(env_val(&fb.env, "TMUX_TMPDIR"), None);
+            assert_eq!(shell_set("TMUX_TMPDIR"), None);
+            assert!(mcp_env.get("TMUX_TMPDIR").is_none());
+        }
     }
 }
