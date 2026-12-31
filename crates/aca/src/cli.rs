@@ -1930,16 +1930,25 @@ fn inbox_cmd(store: &Store, mut a: Args, json_out: bool) -> Res<i32> {
             _ => t!("说", "said").into(),
         };
         let ago = print::age(now.saturating_sub(m.ts));
-        let st = match st {
-            inbox::Stage::Scheduled => format!("{} {}", st.said(), aca_core::schedule::clock(m.at, now)),
-            _ => st.said().to_string(),
-        };
+        let why = inbox::undelivered_why(store, &s, m, *st)?;
+        let st = stage_label(m, *st, now, why);
         println!(
             "{}",
             tr!("[{}] {}  {}前  {who} · {what}:{}", "[{}] {}  {} ago  {who} · {what}: {}", st, m.id, ago, one_line(&m.text, 120))
         );
     }
     Ok(0)
+}
+
+fn stage_label(m: &inbox::Msg, stage: inbox::Stage, now: u64, why: Option<&str>) -> String {
+    let base = match stage {
+        inbox::Stage::Scheduled => format!("{} {}", stage.said(), aca_core::schedule::clock(m.at, now)),
+        _ => stage.said().to_string(),
+    };
+    match why {
+        Some(why) => tr!("{base}({why})", "{base} ({why})"),
+        None => base,
+    }
 }
 
 /// Only publish selection metadata. Commands, environments and plugin settings can contain credentials.
@@ -3561,5 +3570,73 @@ mod tests {
         assert!(event_visible(&a_plain, &pol_plain, &ids_plain, &pub_line));
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_session));
         assert!(!event_visible(&a_plain, &pol_plain, &ids_plain, &deleted_from));
+    }
+
+    #[test]
+    fn gone_source_cli_stage_label_not_delivered_with_reason_zh_and_en() {
+        let m = inbox::Msg::default();
+        i18n::with(Lang::Zh, || {
+            assert_eq!(stage_label(&m, inbox::Stage::Pending, 1000, Some("来源已移除,不会送达")), "未送达(来源已移除,不会送达)");
+        });
+        i18n::with(Lang::En, || {
+            assert_eq!(
+                stage_label(&m, inbox::Stage::Pending, 1000, Some("source removed, won't be delivered")),
+                "not delivered (source removed, won't be delivered)"
+            );
+        });
+    }
+
+    #[test]
+    fn gone_source_cli_stage_label_scheduled_with_reason_zh_and_en() {
+        let now = 1_700_000_000;
+        let at = now + 300;
+        let m = inbox::Msg { at, ..Default::default() };
+        let clock = aca_core::schedule::clock(at, now);
+        i18n::with(Lang::Zh, || {
+            assert_eq!(
+                stage_label(&m, inbox::Stage::Scheduled, now, Some("当前分组可见性不允许送达")),
+                format!("定时 {clock}(当前分组可见性不允许送达)")
+            );
+        });
+        i18n::with(Lang::En, || {
+            assert_eq!(
+                stage_label(&m, inbox::Stage::Scheduled, now, Some("current group visibility blocks delivery")),
+                format!("scheduled {clock} (current group visibility blocks delivery)")
+            );
+        });
+    }
+
+    #[test]
+    fn gone_source_cli_stage_label_without_reason_matches_existing() {
+        let now = 1_700_000_000;
+        let at = now + 300;
+        let m = inbox::Msg { at, ..Default::default() };
+        let clock = aca_core::schedule::clock(at, now);
+        i18n::with(Lang::Zh, || {
+            assert_eq!(stage_label(&m, inbox::Stage::Pending, now, None), "未送达");
+            assert_eq!(stage_label(&m, inbox::Stage::Scheduled, now, None), format!("定时 {clock}"));
+            assert_eq!(stage_label(&m, inbox::Stage::Got, now, None), "已送达");
+            assert_eq!(stage_label(&m, inbox::Stage::Queued, now, None), "排队中");
+            assert_eq!(stage_label(&m, inbox::Stage::Unconfirmed, now, None), "未确认");
+        });
+        i18n::with(Lang::En, || {
+            assert_eq!(stage_label(&m, inbox::Stage::Pending, now, None), "not delivered");
+            assert_eq!(stage_label(&m, inbox::Stage::Scheduled, now, None), format!("scheduled {clock}"));
+            assert_eq!(stage_label(&m, inbox::Stage::Got, now, None), "delivered");
+            assert_eq!(stage_label(&m, inbox::Stage::Queued, now, None), "queued");
+            assert_eq!(stage_label(&m, inbox::Stage::Unconfirmed, now, None), "unconfirmed");
+        });
+    }
+
+    #[test]
+    fn gone_source_cli_help_documents_removed_source_reasons() {
+        i18n::with(Lang::Zh, || {
+            let page = crate::help::of("inbox").unwrap();
+            assert!(page.contains("[未送达]") && page.contains("来源已移除"), "{page}");
+        });
+        i18n::with(Lang::En, || {
+            let page = crate::help::of("inbox").unwrap();
+            assert!(page.contains("[not delivered]") && page.contains("removed source"), "{page}");
+        });
     }
 }
