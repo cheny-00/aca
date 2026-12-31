@@ -44,7 +44,7 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `$` | Usage and cost |
 | `P` | Plugins page |
 | `?` | This page's keys, each with what it does; on the list your plugins' commands come first. Press one to do it, `/` filters |
-| `Ctrl+S` | Settings for theme, language, accounts and logins. Press `c` to toggle all installed external channels. Fill missing settings on the plugins page (`P` from the list) |
+| `,` / `Ctrl+S` | Two-column visual settings page for theme, language, directories, backend, idle, router, keys, login, context, accounts and tools (`h`/`l`/`Tab` switch panes, `-` resets defaults, `e` jumps to section; `c` toggles installed external channels; fill missing plugin settings via `P` from the list). If `[keys] ref = "C-s"` intercepts `Ctrl+S` (including `Enter` on the `^S` row in `?`), `,` on the list still opens settings |
 | `Ctrl+L` | Restart the interface in place, for example on a newly installed aca |
 | `q` `q` | Quit aca. The sessions keep running. In the tmux popup `Esc` closes it too |
 

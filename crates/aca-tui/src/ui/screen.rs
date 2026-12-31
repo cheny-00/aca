@@ -1055,7 +1055,16 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         draw_themes(f, m);
     } else if let Some(st) = &app.settings {
         let note = app.msg.as_ref().filter(|(_, t)| t.elapsed() < app.msg_ttl).map(|(m, _)| m.as_str());
-        draw_settings(f, st, note);
+        modal_fill(f, 120, st.fill_rows(), theme::pal().accent, |w, h| {
+            let mut said: Vec<Line> = note
+                .map_or(vec![], |n| wrap_width(n, w).into_iter().take(2).map(|l| Line::styled(l, theme::warn())).collect());
+            if said.is_empty() {
+                said.push(Line::raw(""));
+            }
+            let mut lines = st.lines_in(w, h.saturating_sub(said.len()));
+            lines.extend(said);
+            lines
+        });
     } else if let Some(Confirm::Answer { t, question, shown, offer }) = &app.confirm {
         // Beside the preview, not over it: the preview is that pane's real screen (the command it wants to run)
         let list = (side == Some(Side::Right) || side == Some(Side::Below)).then_some(list_area);
@@ -1247,7 +1256,15 @@ fn list_bar(app: &App, w: usize) -> Line<'static> {
     if !on_agent {
         right.push(("n", t!("新建", "new"), 8));
     }
-    right.extend([("/", t!("搜索", "search"), 9), ("?", t!("快捷键", "keys"), 0)]);
+    let bar_w = |v: &[MenuItem]| v.iter().map(|(k, d, _)| cap_width(k, d)).sum::<usize>() + v.len().saturating_sub(1) * CAP_GAP;
+    let comma = (",", t!("设置", "settings"), 9);
+    let mut with_comma = right.clone();
+    with_comma.extend([("/", t!("搜索", "search"), 9), comma, ("?", t!("快捷键", "keys"), 0)]);
+    let mut without_comma = right;
+    without_comma.push(("/", t!("搜索", "search"), 9));
+    without_comma.push(("?", t!("快捷键", "keys"), 0));
+    let fits_wide = |r: &[MenuItem]| bar_w(&left) + (CAP_GAP + 1) + bar_w(r) <= w;
+    let right = if fits_wide(&with_comma) || !fits_wide(&without_comma) { with_comma } else { without_comma };
     split_bar(&left, &right, w)
 }
 

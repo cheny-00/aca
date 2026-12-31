@@ -329,6 +329,9 @@ impl App {
             KeyCode::Char('Z') => self.open_trace(),
             KeyCode::Char('t') => self.open_term(),
             KeyCode::Char('s') if ctrl => self.open_settings(),
+            KeyCode::Char(',') if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) => {
+                self.open_settings()
+            }
             KeyCode::Char('s') => self.ask_reply(),
             // The router of the row's group: a group's own on its row, the one of a session's group on its row; on the rail's
             // row for all groups the desk

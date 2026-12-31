@@ -418,7 +418,7 @@ Panels and settings
               callback in time), ended (✓ / ✕ exit code, delivered to the session or not), below that the session and
               the last lines of the result; ⏎ copies the command to view the log, x (asking first) removes it (the remote task
               won't stop, it's just no longer awaited), r fetches from the server now
-  ^S        settings (everything rarely used; press the key at the start of a row, or ↑↓ ⏎): t theme (↑↓ previews the
+  , / ^S    settings (two-column visual settings page; h / l / ← / → / Tab switch panes, ↑↓ ⏎ edit, - reset default, e jump to section): t theme (↑↓ previews the
             whole screen, ⏎ uses it) · u language zh / en (switches on the spot) · i auto English input (back on the list the input method switches to English, desktop only)
             on / off ·
             a the accounts page (landing on the highlighted session's account; a large popup, two
@@ -451,7 +451,7 @@ Panels and settings
             c channels on / off for all installed external channels. Back in the list, press P to fill missing settings ·
             ⚠ what's written wrong (if anything).
             Channel switches are kept in plugins.toml, the other settings in ~/.config/aca/config.toml, taking effect at once;
-            terminals with ACA_THEME / ACA_LANG / ACA_IME / ACA_HOOKS_URL / ACA_HOOKS_TOKEN set follow the environment variables
+            terminals with ACA_THEME / ACA_LANG / ACA_IME / ACA_BACKEND set follow the environment variables ([backend] kind needs ^L to restart; if [keys] ref = "C-s", , still opens settings)
   L         layout: desktop (wider than 100 columns) preview on the right → preview below → list only; phone split →
             mostly preview → list only; each side remembers its own
   ^R / ^L   refresh now / restart the interface: switch to the newly installed program (same terminal, no need to quit

@@ -80,6 +80,8 @@
 //! title = "pane"               # the title comes from the pane title; unset = only what the hook reports
 //! ```
 
+pub mod edit;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -766,7 +768,11 @@ fn read_config(path: &std::path::Path) -> paths::Res<Option<Config>> {
 /// If config.toml is broken, where. [`load`] stays quiet (hooks mustn't fail because of it); the CLI uses this to mention it
 pub fn problem() -> Option<String> {
     let text = std::fs::read_to_string(paths::config_dir().join("config.toml")).ok()?;
-    toml::from_str::<Config>(&text).err().map(|e| e.to_string())
+    problem_in(&text)
+}
+
+pub fn problem_in(text: &str) -> Option<String> {
+    toml::from_str::<Config>(text).err().map(|e| e.to_string())
 }
 
 /// If `[login]` is wrong, what's wrong: that section alone counts as unset (see [`lenient`]), the rest is used as usual
@@ -808,6 +814,290 @@ pub(crate) fn parse_ro(text: &str) -> paths::Res<Config> {
         valid_agents(&m.agents) && (m.stdio() || m.url.as_ref().is_some_and(|url| !url.trim().is_empty()))
     });
     Ok(cfg)
+}
+
+/// Validates a `[keys]` tmux hotkey name without invoking tmux or coupling callers to a backend kind.
+pub fn validate_hotkey(k: &str) -> paths::Res<()> {
+    crate::backend::of(crate::backend::Kind::Tmux).hotkey_ok(k)
+}
+
+/// Resolves a `[router] tool` value (optionally `tool:account`) to its effective kind
+/// from `[tools.*]` and built-in tool names without depending on `crate::agent`.
+pub fn router_tool_supported(cfg: &Config, raw: &str) -> bool {
+    let tool = raw.split_once(':').map_or(raw, |(t, _)| t).trim();
+    if tool.is_empty() {
+        return false;
+    }
+    let kind = match cfg.tools.get(tool) {
+        Some(t) if !t.kind.is_empty() => t.kind.as_str(),
+        _ if matches!(tool, "claude" | "codex" | "pi" | "omp" | "opencode" | "agy" | "shell") => tool,
+        _ => "",
+    };
+    matches!(kind, "claude" | "codex" | "agy")
+}
+
+/// Resolves whether `[router] tool` names a supported router kind directly from the parsed
+/// TOML table when `parse_ro` fails due to an unrelated section. Returns `None` if `[tools]`
+/// itself is malformed for that entry so we never emit a false positive.
+fn router_tool_supported_in_table(t: &toml::Table, raw: &str) -> Option<bool> {
+    let tool = raw.split_once(':').map_or(raw, |(name, _)| name).trim();
+    if tool.is_empty() {
+        return Some(false);
+    }
+    let builtin = matches!(tool, "claude" | "codex" | "pi" | "omp" | "opencode" | "agy" | "shell");
+    let kind: &str = match t.get("tools") {
+        None => {
+            if builtin { tool } else { "" }
+        }
+        Some(tools_val) => {
+            let tools_tbl = tools_val.as_table()?;
+            match tools_tbl.get(tool) {
+                None => {
+                    if builtin { tool } else { "" }
+                }
+                Some(entry_val) => {
+                    let entry_tbl = entry_val.as_table()?;
+                    match entry_tbl.get("kind") {
+                        None => {
+                            if builtin { tool } else { "" }
+                        }
+                        Some(kind_val) => {
+                            let s = kind_val.as_str()?;
+                            if !s.is_empty() {
+                                s
+                            } else if builtin {
+                                tool
+                            } else {
+                                ""
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    Some(matches!(kind, "claude" | "codex" | "agy"))
+}
+
+fn is_string_array(v: &toml::Value) -> bool {
+    v.as_array().is_some_and(|arr| arr.iter().all(toml::Value::is_str))
+}
+
+/// Section-level diagnostics shared by the TUI settings page (`problems_in`) and
+/// [`validate_all`]. Deliberately skips whole-file TOML syntax errors and `[theme]` so the
+/// TUI does not duplicate `theme::problems()` or `sync_failed`.
+pub fn validate_sections(text: &str) -> Vec<String> {
+    let Ok(t) = text.parse::<toml::Table>() else { return vec![] };
+    let mut bad = Vec::new();
+    let parsed_cfg = parse_ro(text).ok();
+
+    if let Some(ui) = t.get("ui") {
+        match ui.as_table() {
+            None => bad.push(crate::t!("config.toml [ui] 必须是表", "config.toml [ui]: expected a table").into()),
+            Some(ui) => {
+                if let Some(lang) = ui.get("lang")
+                    && !lang.as_str().is_some_and(|s| !s.trim().is_empty() && crate::i18n::parse(s).is_some())
+                {
+                    bad.push(crate::t!("config.toml [ui] lang:只支持 zh 或 en", "config.toml [ui] lang: only zh or en").into());
+                }
+                if ui.get("menu").is_some_and(|v| !is_string_array(v)) {
+                    bad.push(crate::t!("config.toml [ui] menu:应为字符串数组", "config.toml [ui] menu: expected an array of strings").into());
+                }
+                if ui.get("hide").is_some_and(|v| !is_string_array(v)) {
+                    bad.push(crate::t!("config.toml [ui] hide:应为字符串数组", "config.toml [ui] hide: expected an array of strings").into());
+                }
+            }
+        }
+    }
+
+    if let Some(ime) = t.get("ime") {
+        match ime.as_table() {
+            None => bad.push(crate::t!("config.toml [ime] 必须是表", "config.toml [ime]: expected a table").into()),
+            Some(ime) if ime.get("auto").is_some_and(|v| !v.is_bool()) => {
+                bad.push(crate::t!("config.toml [ime] auto:只能是 true 或 false", "config.toml [ime] auto: only true / false").into());
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(ng) = t.get("new_group") {
+        match ng.as_table() {
+            None => bad.push(crate::t!("config.toml [new_group] 必须是表", "config.toml [new_group]: expected a table").into()),
+            Some(ng) if ng.get("default_path").is_some_and(|v| !v.is_str()) => {
+                bad.push(
+                    crate::t!("config.toml [new_group] default_path:应写成 \"目录\"", "config.toml [new_group] default_path: write it as \"<dir>\"")
+                        .into(),
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(sc) = t.get("scratch") {
+        match sc.as_table() {
+            None => bad.push(crate::t!("config.toml [scratch] 必须是表", "config.toml [scratch]: expected a table").into()),
+            Some(sc) if sc.get("dir").is_some_and(|v| !v.is_str()) => {
+                bad.push(crate::t!("config.toml [scratch] dir:应写成 \"目录\"", "config.toml [scratch] dir: write it as \"<dir>\"").into());
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(be) = t.get("backend") {
+        match be.as_table() {
+            None => bad.push(crate::t!("config.toml [backend] 必须是表", "config.toml [backend]: expected a table").into()),
+            Some(be) => {
+                if let Some(kind) = be.get("kind") {
+                    if !kind.is_str() {
+                        bad.push(
+                            crate::t!(
+                                "config.toml [backend] kind:应为字符串(auto / tmux / rex / tern)",
+                                "config.toml [backend] kind: expected a string (auto / tmux / rex / tern)"
+                            )
+                            .into(),
+                        );
+                    } else if let Err(unknown) = crate::backend::chosen_with(None, Some(text), None) {
+                        bad.push(tr!(
+                            "config.toml [backend] kind:没有后端「{unknown}」(可选 auto / tmux / rex / tern)",
+                            "config.toml [backend] kind: unknown backend \"{unknown}\" (auto / tmux / rex / tern)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(e) = login_problem_in(text) {
+        bad.push(tr!("config.toml [login] 已忽略:{e}", "config.toml [login] is ignored: {e}"));
+    }
+
+    let router_err = router_problem_in(text);
+    let router_reported_compact = router_err.as_deref().is_some_and(|e| e.contains("compact_at"));
+    if let Some(e) = router_err {
+        bad.push(e);
+    }
+    if let Some(router_val) = t.get("router")
+        && let Ok(r) = router_val.clone().try_into::<Router>()
+        && let Some(raw_tool) = r.tool()
+    {
+        let supported = match parsed_cfg.as_ref() {
+            Some(cfg) => Some(router_tool_supported(cfg, raw_tool)),
+            None => router_tool_supported_in_table(&t, raw_tool),
+        };
+        if supported == Some(false) {
+            bad.push(tr!(
+                "config.toml [router] tool:「{raw_tool}」不是支持的 router 工具(仅支持 claude / codex / agy)",
+                "config.toml [router] tool: \"{raw_tool}\" is not a supported router tool (claude / codex / agy only)"
+            ));
+        }
+    }
+
+    if let Some(e) = idle_problem_in(text) {
+        bad.push(tr!("config.toml [idle] 已忽略,不会自动停止:{e}", "config.toml [idle] is ignored, nothing is auto-stopped: {e}"));
+    }
+
+    if let Some(e) = context_problem_in(text)
+        && (!router_reported_compact || !e.contains("compact_at"))
+    {
+        bad.push(e);
+    }
+
+    if let Some(ctx) = t.get("context")
+        && let Err(e) = ctx.clone().try_into::<Context>()
+    {
+        bad.push(tr!("config.toml [context] 已忽略:{}", "config.toml [context] is ignored: {}", e.message().trim()));
+    }
+
+    if let Some(kv) = t.get("keys")
+        && let Ok(keys) = kv.clone().try_into::<Keys>()
+    {
+        // Type errors in `[keys]` already fail `toml::from_str::<Config>` (`problem_in` / `parse_ro`),
+        // so only value and same-key conflict checks belong here to avoid duplicate diagnostics.
+        let tmux = crate::backend::of(crate::backend::Kind::Tmux);
+        let check = |name: &str, raw: Option<&str>, default: &str, bad: &mut Vec<String>| -> Option<String> {
+            let k = raw.unwrap_or(default).trim();
+            if k.is_empty() {
+                return None;
+            }
+            match tmux.hotkey_ok(k) {
+                Ok(()) => Some(k.to_string()),
+                Err(e) => {
+                    bad.push(tr!("config.toml [keys] {name}:{e}", "config.toml [keys] {name}: {e}"));
+                    None
+                }
+            }
+        };
+        let next_k = check("next", keys.next.as_deref(), NEXT_KEY, &mut bad);
+        let ref_k = check("ref", keys.refer.as_deref(), REF_KEY, &mut bad);
+        if let (Some(n), Some(r)) = (next_k, ref_k)
+            && n == r
+        {
+            bad.push(tr!(
+                "config.toml [keys] ref:{r} 与 next 相同,「插入引用」未绑定",
+                "config.toml [keys] ref: {r} is the same as next; “insert a reference” isn't bound"
+            ));
+        }
+    }
+
+    if let Some(inbox) = t.get("inbox")
+        && let Ok(inbox) = inbox.clone().try_into::<Inbox>()
+    {
+        // Type errors in `[inbox]` already fail `toml::from_str::<Config>` (`problem_in` / `parse_ro`);
+        // validate event names strictly without trimming to match `inbox::wanted` exact comparison.
+        for ev in &inbox.notify {
+            if !matches!(ev.as_str(), "done" | "failed" | "exited" | "waiting" | "all") {
+                bad.push(tr!(
+                    "config.toml [inbox] notify:未知事件「{ev}」(可选 done / failed / exited / waiting / all)",
+                    "config.toml [inbox] notify: unknown event \"{ev}\" (done / failed / exited / waiting / all)"
+                ));
+            }
+        }
+    }
+
+    if let Some(cfg) = parsed_cfg {
+        bad.extend(cfg.diagnostics);
+    }
+
+    bad
+}
+
+/// Full standalone validation across all 18 `config.toml` sections: whole-file TOML syntax,
+/// `parse_ro` structural check, `[theme]` key validation, and [`validate_sections`].
+pub fn validate_all(text: &str) -> Vec<String> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let table = match text.parse::<toml::Table>() {
+        Ok(t) => t,
+        Err(e) => {
+            return vec![tr!(
+                "config.toml 格式有误:{}",
+                "config.toml is malformed: {}",
+                e.message().trim()
+            )];
+        }
+    };
+    let mut bad = Vec::new();
+    if let Err(e) = parse_ro(text) {
+        bad.push(e);
+    }
+    if let Some(theme) = table.get("theme") {
+        match theme.as_table() {
+            None => bad.push(crate::t!("config.toml [theme]:只支持 name = \"主题名\"", "config.toml [theme]: only name = \"<theme>\"").into()),
+            Some(th) => {
+                for (k, v) in th {
+                    if !matches!((k.as_str(), v), ("name", toml::Value::String(_))) {
+                        bad.push(tr!(
+                            "config.toml [theme] {k}:只支持 name = \"主题名\"",
+                            "config.toml [theme] {k}: only name = \"<theme>\""
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    bad.extend(validate_sections(text));
+    bad
 }
 
 impl Config {
@@ -1100,5 +1390,451 @@ mod tests {
         assert_eq!(parsed.tmux.as_deref(), Some(""));
         assert_eq!(parsed.extra, "Always brief");
         assert_eq!(parse("context = 123\n").context, Context::default());
+    }
+
+    #[test]
+    fn lossless_toml_set_value_preserves_indent_and_trailing_comment() {
+        let cfg = "# header\n[new_group]\n  default_path = \"~/code\"  # keep # hash\n[other]\ndefault_path = \"~/stay\"\n";
+        let out = edit::set_value(cfg, &["new_group"], "default_path", &toml::Value::String("~/work".into())).unwrap();
+        assert_eq!(
+            out,
+            "# header\n[new_group]\n  default_path = \"~/work\"  # keep # hash\n[other]\ndefault_path = \"~/stay\"\n"
+        );
+        // `#` inside a quoted string is not treated as a trailing comment.
+        let quoted = "[tools.claude]\nargs = [\"#flag\"]\n";
+        let out = edit::set_value(quoted, &["tools", "claude"], "args", &toml::Value::Array(vec!["--fast".into()])).unwrap();
+        assert_eq!(out, "[tools.claude]\nargs = [\"--fast\"]\n");
+    }
+
+    #[test]
+    fn lossless_toml_set_value_quoted_dotted_table_header() {
+        let cfg = "[tools.\"a.b\"]\nkind = \"claude\" # tool\n";
+        let out = edit::set_value(cfg, &["tools", "a.b"], "kind", &toml::Value::String("codex".into())).unwrap();
+        assert_eq!(out, "[tools.\"a.b\"]\nkind = \"codex\" # tool\n");
+        let parsed: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(parsed["tools"]["a.b"]["kind"].as_str(), Some("codex"));
+        assert!(parsed["tools"].as_table().unwrap().get("a").is_none());
+    }
+
+    #[test]
+    fn lossless_toml_set_value_skips_multiline_string_fake_key() {
+        let cfg = "[context]\nextra = \"\"\"\nenabled = true\n\"\"\"\nenabled = false # real\n";
+        let out = edit::set_value(cfg, &["context"], "enabled", &toml::Value::Boolean(true)).unwrap();
+        assert_eq!(out, "[context]\nextra = \"\"\"\nenabled = true\n\"\"\"\nenabled = true # real\n");
+        let parsed = parse(&out).context;
+        assert!(parsed.enabled);
+        assert_eq!(parsed.extra, "enabled = true\n");
+    }
+
+    #[test]
+    fn lossless_toml_set_value_handles_comment_triple_quote_and_bracket_in_multiline() {
+        let cfg = "[context]\n# \"\"\" not a multiline opener\nextra = \"\"\"\n[aca environment: tern]\n\"\"\"\nenabled = false\n";
+        let out = edit::set_value(cfg, &["context"], "enabled", &toml::Value::Boolean(true)).unwrap();
+        assert_eq!(
+            out,
+            "[context]\n# \"\"\" not a multiline opener\nextra = \"\"\"\n[aca environment: tern]\n\"\"\"\nenabled = true\n"
+        );
+        // Single-line literal with trailing `# """` comment stays editable and keeps comment.
+        let single = "[context]\nextra = \"hi\" # \"\"\"\n";
+        let out = edit::set_value(single, &["context"], "extra", &toml::Value::String("bye".into())).unwrap();
+        assert_eq!(out, "[context]\nextra = \"bye\" # \"\"\"\n");
+    }
+
+    #[test]
+    fn lossless_toml_set_value_refuses_multiline_value_fail_closed() {
+        let ml_str = "[context]\nextra = \"\"\"hello\n# \"\"\"\n";
+        assert!(matches!(
+            edit::set_value(ml_str, &["context"], "extra", &toml::Value::String("single".into())),
+            Err(edit::EditError::Unsupported(_))
+        ));
+        let ml_lit = "[context]\nextra = '''\nline1\n'''\n";
+        assert!(matches!(
+            edit::set_value(ml_lit, &["context"], "extra", &toml::Value::String("single".into())),
+            Err(edit::EditError::Unsupported(_))
+        ));
+        let ml_arr = "[ui]\nmenu = [\n  \"claude\",\n]\n";
+        assert!(matches!(
+            edit::set_value(ml_arr, &["ui"], "menu", &toml::Value::Array(vec!["codex".into()])),
+            Err(edit::EditError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn lossless_toml_set_value_refuses_dotted_key_and_inline_table_field() {
+        assert!(matches!(
+            edit::set_value("ime.auto = true\n", &["ime"], "auto", &toml::Value::Boolean(false)),
+            Err(edit::EditError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit::set_value("ime = { auto = true }\n", &["ime"], "auto", &toml::Value::Boolean(false)),
+            Err(edit::EditError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit::set_value("[a]\nb.c = 1\n", &["a"], "b", &toml::Value::Integer(2)),
+            Err(edit::EditError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn lossless_toml_set_value_refuses_malformed_input() {
+        assert!(matches!(
+            edit::set_value("[ime\nbroken", &["ime"], "auto", &toml::Value::Boolean(false)),
+            Err(edit::EditError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn lossless_toml_unset_value_removes_key_and_is_idempotent() {
+        let cfg = "[idle] # keep header comment\nstop_after = \"3h\" # bye\nhistory_after = \"5d\"\n";
+        let out = edit::unset_value(cfg, &["idle"], "stop_after").unwrap();
+        assert_eq!(out, "[idle] # keep header comment\nhistory_after = \"5d\"\n");
+        // Removing the last key leaves the commented header intact and passes round-trip.
+        let out2 = edit::unset_value(&out, &["idle"], "history_after").unwrap();
+        assert_eq!(out2, "[idle] # keep header comment\n");
+        // Unsetting a missing key is a no-op.
+        assert_eq!(edit::unset_value(&out2, &["idle"], "history_after").unwrap(), out2);
+        assert_eq!(edit::unset_value("", &["idle"], "stop_after").unwrap(), "");
+    }
+
+    #[test]
+    fn lossless_toml_unset_value_refuses_multiline_dotted_and_inline() {
+        assert!(matches!(
+            edit::unset_value("[context]\nextra = \"\"\"\nline\n\"\"\"\n", &["context"], "extra"),
+            Err(edit::EditError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit::unset_value("ime.auto = false\n", &["ime"], "auto"),
+            Err(edit::EditError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit::unset_value("ime = { auto = false }\n", &["ime"], "auto"),
+            Err(edit::EditError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn lossless_toml_section_line_ignores_multiline_fake_header_and_matches_quoted() {
+        let cfg = "[context]\nextra = \"\"\"\n[ui]\n\"\"\"\nraw = '''\n[ui]\n'''\n[ ui ] # real\nlang = \"en\"\n[tools.\"a.b\"]\nkind = \"claude\"\n";
+        assert_eq!(edit::section_line(cfg, &["ui"]), Some(8));
+        assert_eq!(edit::section_line(cfg, &["tools", "a.b"]), Some(10));
+        assert_eq!(edit::section_line(cfg, &["missing"]), None);
+    }
+
+    #[test]
+    fn lossless_toml_open_at_line_implicit_parent_skips_multiline_and_comments() {
+        let cfg = "[context]\nextra = \"\"\"\n[tools.fake]\ntools.fake = 1\n\"\"\"\n# [tools.comment]\n[tools.codex]\nhook_trust = \"bypass\"\n";
+        assert_eq!(edit::section_line(cfg, &["tools"]), None);
+        assert_eq!(edit::open_at_line(cfg, &["tools"]), Some(7));
+        let single_quoted = "[context]\nraw = '''\n[tools.\"fake.sub\"]\n'''\n[tools.\"real.sub\"]\nkind = \"claude\"\n";
+        assert_eq!(edit::open_at_line(single_quoted, &["tools"]), Some(5));
+        let dotted_top = "extra = \"\"\"\nui.lang = \"en\"\n\"\"\"\nui.lang = \"zh\"\n";
+        assert_eq!(edit::open_at_line(dotted_top, &["ui"]), Some(4));
+        let dotted_nested = "[context]\nextra = \"\"\"\nui.lang = \"en\"\n\"\"\"\nui.lang = \"zh\"\n";
+        assert_eq!(edit::open_at_line(dotted_nested, &["ui"]), None);
+        assert_eq!(edit::open_at_line(dotted_nested, &["context", "ui"]), Some(5));
+    }
+
+    #[test]
+    fn lossless_toml_parse_section_path_handles_bare_quoted_and_rejects_bad() {
+        assert_eq!(edit::parse_section_path("ui"), Some(vec!["ui".into()]));
+        assert_eq!(edit::parse_section_path(" tools . \"a.b\" "), Some(vec!["tools".into(), "a.b".into()]));
+        assert_eq!(edit::parse_section_path("tools.'a.b'"), Some(vec!["tools".into(), "a.b".into()]));
+        assert_eq!(edit::parse_section_path(""), None);
+        assert_eq!(edit::parse_section_path("tools..x"), None);
+        assert_eq!(edit::parse_section_path(".tools"), None);
+        assert_eq!(edit::parse_section_path("tools."), None);
+        assert_eq!(edit::parse_section_path("tools.\"unterminated"), None);
+    }
+
+    #[test]
+    fn lossless_toml_read_strict_and_write_config_preserve_permissions_and_reject_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aca-edit-{}", paths::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        // Missing file reads as empty and creates with 0600.
+        assert_eq!(edit::read_strict(&file).unwrap(), "");
+        edit::write_config(&file, "[ui]\nlang = \"en\"\n").unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // Existing file keeps its permissions on rewrite.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(edit::edit_file(&file, |t| edit::set_value(t, &["ui"], "lang", &toml::Value::String("zh".into()))).unwrap());
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(edit::read_strict(&file).unwrap(), "[ui]\nlang = \"zh\"\n");
+        // Non-NotFound read error (directory) fails closed without touching the directory.
+        let as_dir = dir.join("not-a-file");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(matches!(edit::read_strict(&as_dir), Err(edit::EditError::Io(_))));
+        assert!(matches!(
+            edit::edit_file(&as_dir, |t| edit::set_value(t, &["ui"], "lang", &toml::Value::String("zh".into()))),
+            Err(edit::EditError::Io(_))
+        ));
+        assert!(as_dir.is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lossless_toml_symlinks_preserve_valid_target_and_reject_dangling() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("aca-edit-sym-{}", paths::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Valid symlink: symlink stays intact, target content updates, target permissions stay preserved.
+        let actual = dir.join("actual.toml");
+        std::fs::write(&actual, "[ime]\nauto = true\n").unwrap();
+        std::fs::set_permissions(&actual, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("config.toml");
+        symlink(&actual, &link).unwrap();
+        assert!(edit::edit_file(&link, |t| edit::set_value(t, &["ime"], "auto", &toml::Value::Boolean(false))).unwrap());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), actual);
+        assert_eq!(std::fs::read_to_string(&actual).unwrap(), "[ime]\nauto = false\n");
+        assert_eq!(std::fs::metadata(&actual).unwrap().permissions().mode() & 0o777, 0o640);
+        // Dangling symlink: read_strict / write_config / edit_file all fail closed, link stays intact.
+        let missing = dir.join("missing.toml");
+        let dangling = dir.join("dangling.toml");
+        symlink(&missing, &dangling).unwrap();
+        assert!(matches!(edit::read_strict(&dangling), Err(edit::EditError::Io(_))));
+        assert!(matches!(edit::write_config(&dangling, "[ime]\nauto = false\n"), Err(edit::EditError::Io(_))));
+        assert!(matches!(
+            edit::edit_file(&dangling, |t| edit::set_value(t, &["ime"], "auto", &toml::Value::Boolean(false))),
+            Err(edit::EditError::Io(_))
+        ));
+        assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+        assert!(!missing.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lossless_toml_duplicate_headers_and_keys_fail_closed_as_unsupported() {
+        let dup_key = "[ime]\nauto=true\nauto=false\n";
+        let dup_hdr = "[ime]\n[ime]\nauto=true\n";
+        let dup_inline = "ime={auto=true,auto=false}\n";
+        let dup_bom = "\u{feff}# comment\n[ime]\nauto=true\nauto=false\n";
+        for input in [dup_key, dup_hdr, dup_inline, dup_bom] {
+            let err_set = edit::set_value(input, &["ime"], "auto", &toml::Value::Boolean(false)).unwrap_err();
+            assert!(matches!(err_set, edit::EditError::Unsupported(_)) && err_set.to_string().contains(" e "), "{input:?} -> {err_set:?}");
+            let err_unset = edit::unset_value(input, &["ime"], "auto").unwrap_err();
+            assert!(matches!(err_unset, edit::EditError::Unsupported(_)) && err_unset.to_string().contains(" e "), "{input:?} -> {err_unset:?}");
+        }
+        // Valid UTF-8 BOM file is located at line 1 and edited/unset while preserving the BOM.
+        let valid_bom = "\u{feff}[ime]\nauto=true\n";
+        assert!(validate_all(valid_bom).is_empty());
+        assert_eq!(edit::section_line(valid_bom, &["ime"]), Some(1));
+        assert_eq!(edit::set_value(valid_bom, &["ime"], "auto", &toml::Value::Boolean(false)).unwrap(), "\u{feff}[ime]\nauto = false\n");
+        assert_eq!(edit::unset_value(valid_bom, &["ime"], "auto").unwrap(), "\u{feff}[ime]\n");
+        // Valid repeated sub-tables under distinct `[[array]]` elements must NOT block edits to unrelated sections.
+        let arr_sub = "[[login.browsers]]\ncmd=['a']\n[login.browsers.meta]\nx=1\n[[login.browsers]]\ncmd=['b']\n[login.browsers.meta]\nx=2\n[ime]\nauto=true\n";
+        assert!(validate_all(arr_sub).is_empty());
+        assert_eq!(edit::section_line(arr_sub, &["ime"]), Some(9));
+        let arr_set = edit::set_value(arr_sub, &["ime"], "auto", &toml::Value::Boolean(false)).unwrap();
+        assert_eq!(arr_set, arr_sub.replace("auto=true", "auto = false"));
+        let arr_unset = edit::unset_value(arr_sub, &["ime"], "auto").unwrap();
+        assert_eq!(arr_unset, arr_sub.replace("auto=true\n", ""));
+        // Genuine syntax errors remain Malformed.
+        assert!(matches!(
+            edit::set_value("[ime\nbroken", &["ime"], "auto", &toml::Value::Boolean(false)),
+            Err(edit::EditError::Malformed(_))
+        ));
+        assert!(matches!(edit::unset_value("[ime]\nauto = \n", &["ime"], "auto"), Err(edit::EditError::Malformed(_))));
+        // On disk, duplicate definitions leave the file untouched.
+        let dir = std::env::temp_dir().join(format!("aca-edit-dup-{}", paths::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, dup_key).unwrap();
+        assert!(matches!(
+            edit::edit_file(&file, |t| edit::set_value(t, &["ime"], "auto", &toml::Value::Boolean(false))),
+            Err(edit::EditError::Unsupported(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), dup_key);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lossless_toml_escaped_quoted_headers_and_crlf_untouched_bytes() {
+        // TOML 1.1 `\xHH` escaped quoted headers decode identically to the TOML parser.
+        let escaped_sub = "# hi\n[\"\\x74ools\".\"a.b\"]\nkind = \"claude\"\n";
+        assert_eq!(edit::open_at_line(escaped_sub, &["tools"]), Some(2));
+        assert_eq!(edit::section_line(escaped_sub, &["tools", "a.b"]), Some(2));
+        let escaped_ui = "# hi\n[\"\\x75i\"]\nlang = \"en\"\n";
+        assert_eq!(edit::section_line(escaped_ui, &["ui"]), Some(2));
+        // Multiline strings with escaped headers are still skipped.
+        let in_ml = "[context]\nextra = \"\"\"\n[\"\\x74ools\".\"a.b\"]\n\"\"\"\n[\"\\x74ools\".\"c.d\"]\nkind = \"codex\"\n";
+        assert_eq!(edit::open_at_line(in_ml, &["tools"]), Some(5));
+        // CRLF and missing trailing newline in untouched bytes are preserved verbatim.
+        let crlf = "[tools.claude]\r\nargs = [\"a\"] # keep\r\n[other]\r\nflag=true";
+        let set_out = edit::set_value(crlf, &["tools", "claude"], "args", &toml::Value::Array(vec!["b".into()])).unwrap();
+        assert_eq!(set_out, "[tools.claude]\r\nargs = [\"b\"] # keep\r\n[other]\r\nflag=true");
+        let unset_out = edit::unset_value(crlf, &["tools", "claude"], "args").unwrap();
+        assert_eq!(unset_out, "[tools.claude]\r\n[other]\r\nflag=true");
+        // Final-line insert/append/unset preserve LF vs CRLF and presence/absence of trailing newline.
+        let b = toml::Value::Boolean(false);
+        assert_eq!(edit::set_value("[ime]", &["ime"], "auto", &b).unwrap(), "[ime]\nauto = false");
+        assert_eq!(edit::set_value("[ime]\n", &["ime"], "auto", &b).unwrap(), "[ime]\nauto = false\n");
+        assert_eq!(edit::set_value("[ime]\r\n", &["ime"], "auto", &b).unwrap(), "[ime]\r\nauto = false\r\n");
+        assert_eq!(edit::set_value("[other]\r\n[ime]", &["ime"], "auto", &b).unwrap(), "[other]\r\n[ime]\r\nauto = false");
+        assert_eq!(
+            edit::set_value("[other]\r\nflag=true", &["ime"], "auto", &b).unwrap(),
+            "[other]\r\nflag=true\r\n\r\n[ime]\r\nauto = false"
+        );
+        assert_eq!(
+            edit::set_value("[other]\r\nflag=true\r\n", &["ime"], "auto", &b).unwrap(),
+            "[other]\r\nflag=true\r\n\r\n[ime]\r\nauto = false\r\n"
+        );
+        assert_eq!(edit::set_value("[other]\nflag=true", &["ime"], "auto", &b).unwrap(), "[other]\nflag=true\n\n[ime]\nauto = false");
+        assert_eq!(edit::set_value("[other]\nflag=true\n", &["ime"], "auto", &b).unwrap(), "[other]\nflag=true\n\n[ime]\nauto = false\n");
+        assert_eq!(edit::unset_value("[ime]\r\nauto=true", &["ime"], "auto").unwrap(), "[ime]");
+        assert_eq!(edit::unset_value("[ime]\r\nauto=true\r\n", &["ime"], "auto").unwrap(), "[ime]\r\n");
+        assert_eq!(edit::unset_value("[ime]\nauto=true", &["ime"], "auto").unwrap(), "[ime]");
+        assert_eq!(edit::unset_value("[ime]\nauto=true\n", &["ime"], "auto").unwrap(), "[ime]\n");
+    }
+
+    #[test]
+    fn validate_all_reports_malformed_and_parse_ro_errors() {
+        let errs = validate_all("[broken\n");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("config.toml"), "{errs:?}");
+        let errs = validate_all("[trust]\nfolder = \"yes\"\n");
+        assert!(!errs.is_empty(), "parse_ro structural error must be reported");
+    }
+
+    #[test]
+    fn validate_all_checks_theme_ui_and_context_sections() {
+        let errs = validate_all("[theme]\nname = 1\nextra = \"x\"\n[ui]\nlang = \"\"\nmenu = \"bad\"\nhide = [1]\n[context]\nenabled = \"yes\"\n");
+        assert!(errs.iter().any(|e| e.contains("[theme] name")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[theme] extra")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[ui] lang")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[ui] menu")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[ui] hide")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("[context]")), "{errs:?}");
+        // TUI validate_sections intentionally skips [theme] to avoid duplicating theme::problems().
+        let sec = validate_sections("[theme]\nname = 1\n");
+        assert!(sec.is_empty(), "{sec:?}");
+        assert!(!validate_sections("[ui]\nlang = \"fr\"\n").is_empty());
+        assert!(validate_sections("[ui]\nlang = \"zh_CN\"\nmenu = [\"claude\"]\nhide = []\n").is_empty());
+    }
+
+    #[test]
+    fn validate_all_checks_backend_ime_paths_login_idle_and_inbox() {
+        let errs = validate_all(
+            "[backend]\nkind = \"zellij\"\n[ime]\nauto = \"no\"\n[new_group]\ndefault_path = 1\n\
+             [scratch]\ndir = 2\n[login]\nremote = \"maybe\"\n[idle]\nstop_after = \"soon\"\n\
+             [inbox]\nnotify = [\"done\", \"bogus\"]\n",
+        );
+        for needle in ["[backend]", "[ime]", "[new_group]", "[scratch]", "[login]", "[idle]", "[inbox]"] {
+            assert!(errs.iter().any(|e| e.contains(needle)), "missing {needle} in {errs:?}");
+        }
+        assert!(validate_all("[backend]\nkind = 1\n").iter().any(|e| e.contains("[backend]")));
+        assert!(validate_all("[backend]\nkind = \"auto\"\n[inbox]\nnotify = [\"done\", \"failed\", \"exited\", \"waiting\", \"all\"]\n").is_empty());
+    }
+
+    #[test]
+    fn validate_all_checks_router_tool_kind_and_dedupes_compact_at() {
+        let errs = validate_all("[router]\ntool = \"shell\"\ncompact_at = 200\n");
+        assert!(errs.iter().any(|e| e.contains("[router] tool")), "{errs:?}");
+        assert_eq!(errs.iter().filter(|e| e.contains("compact_at")).count(), 1, "{errs:?}");
+        let custom_bad = "[tools.mytool]\nkind = \"pi\"\n[router]\ntool = \"mytool\"\n";
+        assert!(validate_all(custom_bad).iter().any(|e| e.contains("[router] tool")));
+        let custom_ok = "[tools.ccx]\nkind = \"claude\"\n[router]\ntool = \"ccx:work\"\n";
+        assert!(validate_all(custom_ok).is_empty());
+        let cw_bad = "[tools.ccx]\nkind = \"claude\"\ncontext_window = 0\n";
+        assert!(validate_all(cw_bad).iter().any(|e| e.contains("context_window")));
+    }
+
+    #[test]
+    fn validate_all_checks_keys_hotkey_and_same_key_conflict() {
+        let bad_key = validate_all("[keys]\nnext = \"n\"\nref = \"C-q\"\n");
+        assert!(bad_key.iter().any(|e| e.contains("[keys] next")), "{bad_key:?}");
+        assert!(bad_key.iter().any(|e| e.contains("[keys] ref")), "{bad_key:?}");
+        // Same key as default next ("C-M-n") triggers conflict.
+        let dup_default = validate_all("[keys]\nref = \"C-M-n\"\n");
+        assert!(dup_default.iter().any(|e| e.contains("[keys] ref") && e.contains("C-M-n")), "{dup_default:?}");
+        // Explicit identical keys trigger conflict.
+        let dup_explicit = validate_all("[keys]\nnext = \"M-k\"\nref = \"M-k\"\n");
+        assert!(dup_explicit.iter().any(|e| e.contains("[keys] ref") && e.contains("M-k")), "{dup_explicit:?}");
+        // Unbinding both with "" is valid and conflict-free.
+        assert!(validate_all("[keys]\nnext = \"\"\nref = \"\"\n").is_empty());
+    }
+
+    #[test]
+    fn validate_all_includes_capability_diagnostics_and_accepts_full_valid_config() {
+        let bad_cap = validate_all("[skills.bad]\npath = \"\"\n[mcps.bad]\ncommand = \"x\"\nvia = \"secret-token\"\n");
+        assert!(bad_cap.iter().any(|e| e.contains("[skills.bad]")), "{bad_cap:?}");
+        assert!(bad_cap.iter().any(|e| e.contains("[mcps.bad]")), "{bad_cap:?}");
+        assert!(!bad_cap.join(" ").contains("secret-token"));
+
+        let full_ok = r#"
+[theme]
+name = "latte"
+[ui]
+lang = "en"
+menu = ["claude", "codex"]
+hide = []
+[ime]
+auto = false
+[new_group]
+default_path = "~/code"
+[scratch]
+dir = "~/scratch"
+[backend]
+kind = "auto"
+[trust]
+folder = true
+[idle]
+stop_after = "3h"
+history_after = "5d"
+[router]
+tool = "claude"
+model = "sonnet"
+effort = "high"
+idle = "1h"
+compact_at = 50
+[inbox]
+notify = ["done", "failed"]
+[keys]
+next = "C-M-n"
+ref = "prefix b"
+[login]
+remote = "auto"
+browsers = ["Firefox"]
+[context]
+enabled = true
+tools = ["codex"]
+presets = ["mermaid"]
+tern = ""
+extra = "brief"
+[accounts.claude]
+work = "~/.claude-work"
+[tools.claude]
+mod = true
+[sandbox.work]
+ssh = "work"
+[skills.good]
+path = "~/skills/good"
+[mcps.web]
+command = "web"
+"#;
+        assert!(validate_all(full_ok).is_empty(), "{:?}", validate_all(full_ok));
+    }
+
+    #[test]
+    fn validate_all_strict_inbox_whitespace_no_false_router_and_no_dup_sync_failed() {
+        // `inbox::wanted` compares notify entries verbatim without trimming: `" done "` must be rejected.
+        let ws_notify = "[inbox]\nnotify = [\" done \"]\n";
+        assert!(validate_sections(ws_notify).iter().any(|e| e.contains("[inbox] notify")));
+        assert!(validate_all(ws_notify).iter().any(|e| e.contains("[inbox] notify")));
+
+        // An unrelated strict error (`[trust] folder = 1`) fails `parse_ro`, yet `[tools.alt] kind = "codex"`
+        // with `[router] tool = "alt"` must NOT trigger a false-positive unsupported router tool diagnostic.
+        let unrelated = "[trust]\nfolder = 1\n[tools.alt]\nkind = \"codex\"\n[router]\ntool = \"alt\"\n";
+        assert!(!validate_sections(unrelated).iter().any(|e| e.contains("[router] tool")), "{:?}", validate_sections(unrelated));
+        assert!(!validate_all(unrelated).iter().any(|e| e.contains("[router] tool")), "{:?}", validate_all(unrelated));
+
+        // Strict type errors in `[keys]` or `[inbox]` are reported once by `problem_in`/`parse_ro`,
+        // never duplicated by `validate_sections`.
+        for bad in ["[keys]\nnext = 4\n", "[inbox]\nnotify = 1\n", "[inbox]\nnotify = [1]\n"] {
+            assert!(problem_in(bad).is_some(), "{bad}");
+            assert!(validate_sections(bad).is_empty(), "{bad}: {:?}", validate_sections(bad));
+            assert_eq!(validate_all(bad).len(), 1, "{bad}: {:?}", validate_all(bad));
+        }
     }
 }

@@ -18,11 +18,12 @@
 //! Accounts (`[accounts.*]`) and tools (`[tools.*]`) are in this file too; those two sections are read by aca-core's config.rs.
 //! Read fresh on each use, so edits need no restart. The `^S` settings page edits this same file (`set`, touching only that line).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use toml::Value;
 
-use aca_core::{t, tr};
+use aca_core::config::edit;
+use aca_core::t;
 
 pub use aca_core::config::new_group_dir;
 #[cfg(test)]
@@ -34,7 +35,7 @@ pub fn path() -> PathBuf {
 }
 
 fn read() -> String {
-    std::fs::read_to_string(path()).unwrap_or_default()
+    edit::read_strict(&path()).unwrap_or_default()
 }
 
 /// Where sessions that belong to no project start (`[scratch] dir`), as an absolute path; empty = not set: there's no such
@@ -54,24 +55,42 @@ fn ime_auto_in(text: &str) -> bool {
     t.as_ref().and_then(|t| t.get("ime")?.get("auto")?.as_bool()).unwrap_or(true)
 }
 
-/// The line (counted from 1) of the `[section]` heading in this text (a comment after it is fine); None = it isn't there
+/// The line (counted from 1) of the `[section]` heading in this text (a comment after it is fine); None = it isn't there.
+/// Delegates to the lexical scanner in `aca_core::config::edit` so multiline strings and quoted headers are handled safely.
 pub fn section_line(text: &str, section: &str) -> Option<usize> {
-    let head = format!("[{section}]");
-    text.lines().position(|l| l.split('#').next().unwrap_or("").trim() == head).map(|i| i + 1)
+    let path = edit::parse_section_path(section)?;
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    edit::section_line(text, &refs)
+}
+
+fn table_has_path(t: &toml::Table, path: &[String]) -> bool {
+    let Some((first, rest)) = path.split_first() else { return false };
+    let mut cur = match t.get(first.as_str()) {
+        Some(v) => v,
+        None => return false,
+    };
+    for part in rest {
+        match cur.as_table().and_then(|tbl| tbl.get(part.as_str())) {
+            Some(v) => cur = v,
+            None => return false,
+        }
+    }
+    true
 }
 
 /// Where to open the config at `[section]`: (the new text to write first, if it has to change; the line). At its heading
-/// when there is one; written another way (`ui.lang = …`, `ui = { … }`, `[ui.x]`), at that line, unchanged; missing, the
-/// heading is added at the end (after a blank line). A file that doesn't read as TOML (or wouldn't after adding) is left
-/// alone and opened at the top
+/// when there is one; written another way (`ui.lang = …`, `ui = { … }`, `[ui.x]`), at that line via the lexical scanner
+/// (never landing inside multiline strings or comments), unchanged; missing, the heading is added at the end (after a blank
+/// line). A file that doesn't read as TOML (or wouldn't after adding) is left alone and opened at the top
 pub fn open_at(text: &str, section: &str) -> (Option<String>, usize) {
     if let Some(n) = section_line(text, section) {
         return (None, n);
     }
     let Ok(t) = text.parse::<toml::Table>() else { return (None, 1) };
-    if t.contains_key(section) {
-        let starts = [format!("{section}."), format!("{section} "), format!("{section}="), format!("[{section}.")];
-        let n = text.lines().position(|l| starts.iter().any(|s| l.trim_start().starts_with(s.as_str()))).map_or(1, |i| i + 1);
+    let Some(path) = edit::parse_section_path(section) else { return (None, 1) };
+    if table_has_path(&t, &path) {
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let n = edit::open_at_line(text, &refs).unwrap_or(1);
         return (None, n);
     }
     let gap = match () {
@@ -87,6 +106,26 @@ pub fn open_at(text: &str, section: &str) -> (Option<String>, usize) {
     (Some(all), n)
 }
 
+/// Prepares `config.toml` before handing it to `$EDITOR`: creates it atomically (`0600`) with `template` only if missing,
+/// preserves valid symlinks by writing atomically to their resolved targets, refuses dangling symlinks / directories /
+/// non-`NotFound` read errors instead of overwriting, and appends any missing section heading atomically.
+pub(crate) fn prepare_external_config(p: &Path, template: &str, section: Option<&str>) -> Result<Option<usize>, String> {
+    if edit::resolve_existing_file(p).map_err(|e| e.to_string())?.is_none() {
+        edit::write_config(p, template).map_err(|e| e.to_string())?;
+    }
+    match section {
+        None => Ok(None),
+        Some(s) => {
+            let text = edit::read_strict(p).map_err(|e| e.to_string())?;
+            let (new, line) = open_at(&text, s);
+            if let Some(all) = new {
+                edit::write_config(p, &all).map_err(|e| e.to_string())?;
+            }
+            Ok(Some(line))
+        }
+    }
+}
+
 /// The list of strings at `[section] key` (`[ui] menu = ["a", "b"]`); unset / not of this shape = empty
 pub fn list(section: &str, key: &str) -> Vec<String> {
     list_in(&read(), section, key)
@@ -99,90 +138,87 @@ pub(crate) fn list_in(text: &str, section: &str, key: &str) -> Vec<String> {
 }
 
 /// Items managed here that are written wrong (treated as unset), for the settings page to list. A file that doesn't parse at
-/// all is reported by theme, not repeated here
+/// all (or `[theme]`) is reported by theme / `sync_failed`, not repeated here
 pub fn problems() -> Vec<String> {
     problems_in(&read())
 }
 
 fn problems_in(text: &str) -> Vec<String> {
-    let Ok(t) = text.parse::<toml::Table>() else { return vec![] };
-    let mut bad = vec![];
-    if t.get("ime").and_then(|s| s.get("auto")).is_some_and(|v| !v.is_bool()) {
-        bad.push(t!("config.toml [ime] auto:只能是 true 或 false", "config.toml [ime] auto: only true / false").into());
-    }
-    if t.get("new_group").and_then(|s| s.get("default_path")).is_some_and(|v| !v.is_str()) {
-        bad.push(
-            t!("config.toml [new_group] default_path:应写成 \"目录\"", "config.toml [new_group] default_path: write it as \"<dir>\"")
-                .into(),
-        );
-    }
-    if t.get("scratch").and_then(|s| s.get("dir")).is_some_and(|v| !v.is_str()) {
-        bad.push(t!("config.toml [scratch] dir:应写成 \"目录\"", "config.toml [scratch] dir: write it as \"<dir>\"").into());
-    }
-    if let Some(e) = aca_core::config::login_problem_in(text) {
-        bad.push(tr!("config.toml [login] 已忽略:{e}", "config.toml [login] is ignored: {e}"));
-    }
-    if let Some(e) = aca_core::config::router_problem_in(text) {
-        bad.push(e);
-    }
-    if let Some(e) = aca_core::config::idle_problem_in(text) {
-        bad.push(tr!("config.toml [idle] 已忽略,不会自动停止:{e}", "config.toml [idle] is ignored, nothing is auto-stopped: {e}"));
-    }
-    bad
+    aca_core::config::validate_sections(text)
+}
+
+/// Set one item at a structured `section` path in `file`, failing closed on non-`NotFound` read errors or unsupported syntax.
+pub fn set_path_in(file: &Path, section: &[&str], key: &str, value: Value) -> Result<(), String> {
+    edit::edit_file(file, |text| edit::set_value(text, section, key, &value)).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Remove one item at a structured `section` path in `file` so it falls back to its default.
+pub fn unset_path_in(file: &Path, section: &[&str], key: &str) -> Result<(), String> {
+    edit::edit_file(file, |text| edit::unset_value(text, section, key)).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Set one item at a structured `section` path in `config.toml`.
+pub fn set_path(section: &[&str], key: &str, value: Value) -> Result<(), String> {
+    set_path_in(&path(), section, key, value)
+}
+
+/// Remove one item at a structured `section` path in `config.toml`.
+pub fn unset_path(section: &[&str], key: &str) -> Result<(), String> {
+    unset_path_in(&path(), section, key)
 }
 
 /// Set one item: `[section] key = value`, leaving other content and comments as they are (see `with_value`). Err is one
 /// sentence for the bottom bar (what wasn't saved mostly wasn't applied either: language, input method and launch args only
 /// switch once saved, so no "using it for now")
 pub fn set(section: &str, key: &str, value: Value) -> Result<(), String> {
-    let path = path();
-    let text = read();
-    let new = with_value(&text, section, key, &value).ok_or(t!("config.toml 格式有误,未保存", "config.toml is malformed; not saved"))?;
-    aca_records::paths::write_atomic(&path, &new).map_err(|e| tr!("未保存:{e}", "not saved: {e}"))
+    let segs = edit::parse_section_path(section)
+        .ok_or_else(|| t!("config.toml 格式有误,未保存", "config.toml is malformed; not saved").to_string())?;
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    set_path(&refs, key, value)
 }
 
-/// Set key under `[section]` to value: replace the line if there is one (indent kept); if the section is there but the line
-/// isn't, add it under the header; if neither, append a section at the end.
-/// section may be nested (`conductor.discord`).
+/// Remove one item: `[section] key`, restoring its default while leaving other content and comments intact.
+pub fn unset(section: &str, key: &str) -> Result<(), String> {
+    let segs = edit::parse_section_path(section)
+        .ok_or_else(|| t!("config.toml 格式有误,未保存", "config.toml is malformed; not saved").to_string())?;
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    unset_path(&refs, key)
+}
+
+/// Atomically remove multiple `(section, key)` items from `file` in a single read-validate-write
+/// pass. If any target fails (e.g. unsupported multiline or inline table), the file stays unchanged.
+pub fn unset_many_in(file: &Path, targets: &[(&str, &str)]) -> Result<(), String> {
+    edit::edit_file(file, |text| {
+        let mut cur = text.to_string();
+        for &(section, key) in targets {
+            let segs = edit::parse_section_path(section).ok_or_else(|| {
+                edit::EditError::Malformed(
+                    t!("config.toml 格式有误,未保存", "config.toml is malformed; not saved").to_string(),
+                )
+            })?;
+            let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            cur = edit::unset_value(&cur, &refs, key)?;
+        }
+        Ok(cur)
+    })
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Atomically remove multiple `(section, key)` items from `config.toml`.
+pub fn unset_many(targets: &[(&str, &str)]) -> Result<(), String> {
+    unset_many_in(&path(), targets)
+}
+
+/// Set key under `[section]` to value: replace the line if there is one (indent and trailing `#` comment kept); if the
+/// section is there but the line isn't, add it under the header; if neither, append a section at the end.
+/// section may be nested (`conductor.discord` or `tools."a.b"`).
 /// If the original doesn't parse, or reading back after the change doesn't match (an unusual style, e.g. dotted
 /// `section.key = …`), return None and leave it alone
 pub fn with_value(text: &str, section: &str, key: &str, value: &Value) -> Option<String> {
-    if !text.trim().is_empty() && text.parse::<toml::Table>().is_err() {
-        return None;
-    }
-    let line = format!("{key} = {value}");
-    let head = format!("[{section}]");
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let bare = |l: &str| l.split('#').next().unwrap_or("").trim().to_string();
-    match lines.iter().position(|l| bare(l) == head) {
-        Some(h) => {
-            let end = lines[h + 1..].iter().position(|l| bare(l).starts_with('[')).map_or(lines.len(), |i| h + 1 + i);
-            let is_key = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == key);
-            let indent = |l: &str| l[..l.len() - l.trim_start().len()].to_string();
-            match lines[h + 1..end].iter().position(|l| is_key(l)) {
-                Some(i) => lines[h + 1 + i] = indent(&lines[h + 1 + i]) + &line,
-                // The new line takes the indent of the next line in this section
-                None => {
-                    let pad = lines[h + 1..end].first().filter(|l| !bare(l).is_empty()).map(|l| indent(l)).unwrap_or_default();
-                    lines.insert(h + 1, pad + &line);
-                }
-            }
-        }
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push(head);
-            lines.push(line);
-        }
-    }
-    let out = lines.join("\n") + "\n";
-    let back = out.parse::<toml::Table>().ok()?;
-    let mut at = &back;
-    for part in section.split('.') {
-        at = at.get(part)?.as_table()?;
-    }
-    (at.get(key)? == value).then_some(out)
+    let segs = edit::parse_section_path(section)?;
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    edit::set_value(text, &refs, key, value).ok()
 }
 
 #[cfg(test)]
@@ -270,7 +306,7 @@ mod tests {
         let cfg = "# 我的设置\n[new_group]\ndefault_path = \"~/code\"  # 注释\n\n[accounts.claude]\nwork = \"~/.claude-work\"\n";
         assert_eq!(with_value(cfg, "ime", "auto", &v).unwrap(), format!("{cfg}\n[ime]\nauto = false\n"));
         let out = with_value(cfg, "new_group", "default_path", &Value::String("~/work".into())).unwrap();
-        assert_eq!(out, cfg.replace("\"~/code\"  # 注释", "\"~/work\""));
+        assert_eq!(out, cfg.replace("\"~/code\"", "\"~/work\""));
         // Section present, key missing: added under the header
         let out = with_value("[ime] # 输入法\n\n[x]\nauto = 1\n", "ime", "auto", &v).unwrap();
         assert_eq!(out, "[ime] # 输入法\nauto = false\n\n[x]\nauto = 1\n");
@@ -285,5 +321,118 @@ mod tests {
         // Dotted style can't be edited (reading back gives a duplicate definition), left alone
         assert!(with_value("ime.auto = true\n", "ime", "auto", &v).is_none());
         assert!(with_value("[ime\nbroken", "ime", "auto", &v).is_none());
+    }
+
+    #[test]
+    fn config_safe_io_rejects_non_not_found_read_errors_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("aca-tui-cfg-{}", aca_core::paths::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Directory path: read fails with EISDIR and must not be touched.
+        let as_dir = dir.join("config.toml");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(set_path_in(&as_dir, &["ui"], "lang", Value::String("en".into())).is_err());
+        assert!(unset_path_in(&as_dir, &["ui"], "lang").is_err());
+        assert!(as_dir.is_dir());
+        // Invalid UTF-8 bytes: read fails with InvalidData and original bytes remain untouched.
+        let bad_bytes = dir.join("bad.toml");
+        let raw = [0xffu8, 0xfe, 0x00, 0x61];
+        std::fs::write(&bad_bytes, raw).unwrap();
+        assert!(set_path_in(&bad_bytes, &["ui"], "lang", Value::String("en".into())).is_err());
+        assert!(unset_path_in(&bad_bytes, &["ui"], "lang").is_err());
+        assert_eq!(std::fs::read(&bad_bytes).unwrap(), raw);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_safe_io_set_and_unset_preserve_comments_permissions_and_guide_unsupported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aca-tui-cfg-{}", aca_core::paths::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        set_path_in(&file, &["idle"], "stop_after", Value::String("3h".into())).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(&file, "[idle]\nstop_after = \"3h\" # keep\nhistory_after = \"5d\"\n").unwrap();
+        set_path_in(&file, &["idle"], "stop_after", Value::String("1h".into())).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[idle]\nstop_after = \"1h\" # keep\nhistory_after = \"5d\"\n");
+        unset_path_in(&file, &["idle"], "stop_after").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[idle]\nhistory_after = \"5d\"\n");
+        // Multiline syntax fails closed and points user to `e`.
+        let ml = "[context]\nextra = \"\"\"\nline1\n\"\"\"\n";
+        std::fs::write(&file, ml).unwrap();
+        let err = set_path_in(&file, &["context"], "extra", Value::String("x".into())).unwrap_err();
+        assert!(err.contains(" e "), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), ml);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_safe_io_open_at_skips_multiline_fake_headers_and_implicit_parent_strings() {
+        // Explicit section target must skip fake `[ui]` inside multiline strings.
+        let cfg = "[context]\nextra = \"\"\"\n[ui]\n\"\"\"\n[ui]\nlang = \"en\"\n";
+        assert_eq!(open_at(cfg, "ui"), (None, 5));
+        // Implicit parent fallback (no explicit `[tools]`, only `[tools.codex]`) must skip fake `[tools.fake]`
+        // inside `"""..."""` and `'''...'''` and `#` comments.
+        let implicit = "[context]\nextra = \"\"\"\n[tools.fake]\ntools.fake = 1\n\"\"\"\nraw = '''\n[tools.\"fake.sub\"]\n'''\n# [tools.comment]\n[tools.codex]\nhook_trust = \"bypass\"\n";
+        assert_eq!(open_at(implicit, "tools"), (None, 10));
+        // TOML 1.1 escaped quoted headers match actual TOML parser keys.
+        assert_eq!(open_at("# hi\n[\"\\x74ools\".\"a.b\"]\n", "tools"), (None, 2));
+        assert_eq!(section_line("# hi\n[\"\\x75i\"]\n", "ui"), Some(2));
+        assert_eq!(open_at("# hi\n[\"\\x75i\"]\n", "ui"), (None, 2));
+    }
+
+    #[test]
+    fn config_safe_io_problems_in_covers_extra_sections_without_duplicating_theme() {
+        let cfg = "[theme]\nname = 1\n[backend]\nkind = \"unknown\"\n[keys]\nnext = \"M-k\"\nref = \"M-k\"\n[inbox]\nnotify = [\"bogus\"]\n[router]\ntool = \"shell\"\n[tools.ccx]\ncontext_window = 0\n[skills.bad]\npath = \"\"\n";
+        let probs = problems_in(cfg);
+        assert!(!probs.iter().any(|p| p.contains("[theme]")), "{probs:?}");
+        for needle in ["[backend]", "[keys]", "[inbox]", "[router] tool", "context_window", "[skills.bad]"] {
+            assert!(probs.iter().any(|p| p.contains(needle)), "missing {needle} in {probs:?}");
+        }
+        // Combined with `config::problem_in` (as `load_settings` merges `config_bad()` + `sync_failed`),
+        // strict type errors in `[keys]` or `[inbox]` appear exactly once.
+        for bad in ["[keys]\nnext = 4\n", "[inbox]\nnotify = 1\n"] {
+            let mut merged = problems_in(bad);
+            merged.extend(aca_core::config::problem_in(bad));
+            assert_eq!(merged.len(), 1, "{bad}: {merged:?}");
+        }
+    }
+
+    #[test]
+    fn config_safe_io_external_config_prep_refuses_bad_read_and_creates_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("aca-tui-ext-{}", aca_core::paths::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let line = prepare_external_config(&file, "# tmpl\n", Some("ui")).unwrap();
+        assert_eq!(line, Some(3));
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# tmpl\n\n[ui]\n");
+        // Valid symlink stays intact and updates target preserving permissions.
+        let target = dir.join("actual.toml");
+        std::fs::write(&target, "[ime]\nauto = true\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("link.toml");
+        symlink(&target, &link).unwrap();
+        assert_eq!(prepare_external_config(&link, "# tmpl\n", Some("ui")).unwrap(), Some(4));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "[ime]\nauto = true\n\n[ui]\n");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+        // Dangling symlink fails closed for both None and Some(section), keeping link intact.
+        let missing = dir.join("missing.toml");
+        let dangling = dir.join("dangling.toml");
+        symlink(&missing, &dangling).unwrap();
+        assert!(prepare_external_config(&dangling, "# tmpl\n", None).is_err());
+        assert!(prepare_external_config(&dangling, "# tmpl\n", Some("ui")).is_err());
+        assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+        assert!(!missing.exists());
+        // Unreadable / non-UTF-8 file fails closed and is never overwritten.
+        let bad = dir.join("bad.toml");
+        let raw = [0xffu8, 0xfe];
+        std::fs::write(&bad, raw).unwrap();
+        assert!(prepare_external_config(&bad, "# tmpl\n", Some("ui")).is_err());
+        assert_eq!(std::fs::read(&bad).unwrap(), raw);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

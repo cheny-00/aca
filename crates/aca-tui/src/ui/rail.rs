@@ -295,7 +295,7 @@ impl App {
             // A search or a state/backend filter goes first, as in the list; then a rail laid over is put away
             KeyCode::Esc if self.filter.is_empty() && self.status.is_none() && self.backend_filter.is_none() && self.rail_back() => {}
             KeyCode::Esc => return false,
-            KeyCode::Char(c) if c.is_ascii_digit() || " i/?qwOFaSb$MPLnN".contains(c) => {
+            KeyCode::Char(c) if c.is_ascii_digit() || " i/?qwOFaSb$MPLnN,".contains(c) => {
                 // The ones that act on the list of sessions: on a group showing another of its pages, its sessions come back
                 // first. Not Space on a rail laid over the list, which covers the sessions' letters: the groups' own show on it
                 let covered = c == ' ' && !rail_shown(self.screen);

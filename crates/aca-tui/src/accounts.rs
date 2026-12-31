@@ -841,26 +841,13 @@ pub(crate) fn set_args_in(path: &Path, a: Agent, name: &str, args: &[String]) ->
 /// end; not a character else changes. Unrecognized styles aren't changed
 fn with_common_args(text: &str, fam: &str, args: &[String]) -> Result<String, String> {
     let list = Value::Array(args.iter().cloned().map(Value::String).collect());
-    let new = crate::config::with_value(text, &format!("tools.{fam}"), "args", &list).ok_or(t!(
-        "无法识别 config.toml 的写法,未修改(请手动修改)",
-        "can't make out how config.toml is written; nothing changed (edit those lines yourself)"
-    ))?;
-    Ok(keep_comment(text, new))
-}
-
-fn keep_comment(text: &str, new: String) -> String {
-    // with_value replaces that line in place: with the same line count, the line that differs is it, so re-attach the
-    // original line's comment
-    let (old, got): (Vec<&str>, Vec<&str>) = (text.lines().collect(), new.lines().collect());
-    let Some(i) = (old.len() == got.len()).then(|| (0..old.len()).find(|&i| old[i] != got[i])).flatten() else { return new };
-    let rest = old[i].split_once('=').map_or("", |(_, r)| r);
-    // A `#` inside a string doesn't count: the part up to it must parse as a value, and only what follows is the comment
-    let cut = rest.match_indices('#').map(|(j, _)| j).find(|&j| format!("x = {}", &rest[..j]).parse::<Table>().is_ok());
-    let Some(cut) = cut else { return new };
-    let mut lines: Vec<String> = got.iter().map(|l| l.to_string()).collect();
-    lines[i].push_str(&rest[rest[..cut].trim_end().len()..]);
-    let out = lines.join("\n") + "\n";
-    if out.parse::<Table>().ok() == new.parse::<Table>().ok() { out } else { new }
+    crate::config::with_value(text, &format!("tools.{fam}"), "args", &list).ok_or_else(|| {
+        t!(
+            "无法识别 config.toml 的写法,未修改(请手动修改)",
+            "can't make out how config.toml is written; nothing changed (edit those lines yourself)"
+        )
+        .to_string()
+    })
 }
 
 /// Replace the launch args every account of this family gets (the previous file saved as config.toml.bak-aca). false =
@@ -959,7 +946,7 @@ fn write_move(path: &Path, text: &str, all: Vec<crate::tools::Tool>, name: &str,
         names.remove(0);
     }
     let value = Value::Array(names.into_iter().map(Value::String).collect());
-    let new = keep_comment(text, crate::config::with_value(text, "ui", "menu", &value).ok_or(hand)?);
+    let new = crate::config::with_value(text, "ui", "menu", &value).ok_or(hand)?;
     if !write(path, text, &new).map_err(|e| tr!("写入 config.toml 失败:{e}", "writing config.toml failed: {e}"))? {
         return Err(t!("config.toml 已被修改,请重试", "config.toml just changed; move it again").into());
     }
@@ -1397,5 +1384,32 @@ mod tests {
         std::fs::create_dir_all(d.join(".claude-cx")).unwrap();
         assert!(!add_in(&path, &home, Agent::Claude, "cx", "~/.claude-cx").unwrap().created);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn standalone_account_table_and_common_args_keep_single_trailing_comment() {
+        let args = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Standalone account table keeps its trailing `#` comment exactly once (no duplication).
+        let table = "[accounts.codex.labs]\nhome = \"~/.labs\"\nargs = [\"-p\", \"old\"]  # keep labs\n";
+        let out = with_args(table, "codex", "labs", &args(&["-p", "new"])).unwrap();
+        assert_eq!(out, "[accounts.codex.labs]\nhome = \"~/.labs\"\nargs = [\"-p\", \"new\"]  # keep labs\n");
+        assert_eq!(out.matches("# keep labs").count(), 1);
+        // Inline table semantics remain unchanged and keep single trailing comment.
+        let inline_cfg = "[accounts.codex]\nlabs = { home = \"~/.labs\", args = [\"-a\"] }  # inline note\n";
+        let out = with_args(inline_cfg, "codex", "labs", &args(&["-b"])).unwrap();
+        assert_eq!(out, "[accounts.codex]\nlabs = { home = \"~/.labs\", args = [\"-b\"] }  # inline note\n");
+        assert_eq!(out.matches("# inline note").count(), 1);
+        // Common args and menu move preserve single trailing comments, CRLF, and missing trailing newline.
+        let common = "[tools.claude]\r\nargs = [\"a\"] # keep\r\n[other]\r\nflag=true";
+        let out = with_common_args(common, "claude", &args(&["b"])).unwrap();
+        assert_eq!(out, "[tools.claude]\r\nargs = [\"b\"] # keep\r\n[other]\r\nflag=true");
+        assert_eq!(out.matches("# keep").count(), 1);
+        let root = tmp("single-comment");
+        let path = root.join("config.toml");
+        std::fs::write(&path, "[tools.mine]\n[ui]\nmenu = [\"codex\", \"mine\"]  # menu note\n").unwrap();
+        assert_eq!(move_next_to(&path, "mine", "codex", true, |_| false), Ok(true));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("# menu note").count(), 1, "{saved}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
