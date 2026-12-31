@@ -5,7 +5,8 @@
 //! thread and the interface doesn't stall.
 
 use aca_core::answer::Unanswered;
-use aca_core::session::{self, HistoryMode, ToHistoryOutcome, Unsent};
+use aca_core::session::{self, HistoryMode, Refused, ToHistoryOutcome, Unsent};
+use aca_core::store::naming::{Clash, Naming, TitleError};
 use aca_core::store::{GroupMounts, Store};
 use aca_core::{t, tr};
 
@@ -95,6 +96,8 @@ pub enum Job {
     /// undoing them starts them again / moves them back), see `many`.
     /// Not aimed at any session
     Many(Vec<Job>),
+    /// One of the jobs that bring a session back, under another name: its own was taken ([`Outcome::TitleConflict`])
+    Named { to: String, job: Box<Job> },
 }
 
 /// What the tasks page does to a task ticket, all of it in your name (see `aca_core::task`)
@@ -174,14 +177,24 @@ pub enum Outcome {
         msg: String,
         snapshot: Box<crate::groups::Deleted>,
     },
+    /// Nothing was done: another session has the name. Doing it as a [`Job::Named`] goes through
+    TitleConflict(Clash),
     /// Independent results in job order. History moves instead return their successful subset together.
     Many(Vec<Outcome>),
 }
 
 impl Job {
+    /// What is done, whatever name it is done under
+    pub fn inner(&self) -> &Job {
+        match self {
+            Job::Named { job, .. } => job.inner(),
+            job => job,
+        }
+    }
+
     /// The session it's aimed at; reordering groups has none
     pub fn target(&self) -> Option<&Target> {
-        Some(match self {
+        Some(match self.inner() {
             Job::Restart { t, .. }
             | Job::Rename { t, .. }
             | Job::Move { t, .. }
@@ -214,7 +227,8 @@ impl Job {
             | Job::Plugins(_)
             | Job::Task(_)
             | Job::Basket(_)
-            | Job::Many(_) => {
+            | Job::Many(_)
+            | Job::Named { .. } => {
                 return None;
             }
         })
@@ -254,6 +268,7 @@ impl Job {
             Job::Plugins(a) => a.doing(),
             Job::Task(a) => a.doing(),
             Job::Basket(a) => a.doing(),
+            Job::Named { job, .. } => job.doing(),
             Job::Many(jobs) => {
                 let n = jobs.len();
                 match jobs.first() {
@@ -341,16 +356,41 @@ fn short(s: &str) -> String {
     out
 }
 
+/// Whether a session may be given this name (`id`: the one asking, whose own name is no obstacle); the reason when not
+pub fn check_title(title: &str, id: Option<&str>) -> Result<(), String> {
+    Store::open_scoped()?.check_title(title, id, true).map(drop).map_err(TitleError::into_string)
+}
+
+/// A taken name is told apart from what `say` puts in words
+fn refused(e: Refused, say: impl FnOnce(String) -> String) -> Outcome {
+    match e {
+        Refused::Title(c) => Outcome::TitleConflict(c),
+        Refused::Other(why) => Outcome::Failed(say(why)),
+    }
+}
+
 pub fn run(job: &Job) -> Outcome {
+    match job {
+        Job::Named { to, job } => run_as(job, &Naming::As(to.clone())),
+        job => run_as(job, &Naming::Refuse),
+    }
+}
+
+fn run_as(job: &Job, naming: &Naming) -> Outcome {
+    // What it goes by afterwards
+    let called = |was: &str| match naming {
+        Naming::As(to) => to.clone(),
+        _ => was.to_string(),
+    };
     let store = match Store::open_scoped() {
         Ok(s) => s,
         Err(e) => return Outcome::Failed(e),
     };
     let cfg = aca_core::config::load();
     match job {
-        Job::Restart { t, .. } => match session::restart(&store, &cfg, &t.id, false) {
-            Ok(()) => Outcome::Done(tr!("已重启「{}」", "restarted “{}”", short(&t.title))),
-            Err(e) => Outcome::Failed(tr!("重启失败:{e}", "restart failed: {e}")),
+        Job::Restart { t, .. } => match session::restart_as(&store, &cfg, &t.id, false, naming) {
+            Ok(()) => Outcome::Done(tr!("已重启「{}」", "restarted “{}”", short(&called(&t.title)))),
+            Err(e) => refused(e, |e| tr!("重启失败:{e}", "restart failed: {e}")),
         },
         Job::Rename { t, to, unlock } => {
             if t.id.is_empty() {
@@ -457,6 +497,19 @@ pub fn run(job: &Job) -> Outcome {
             let mode = HistoryMode::Auto { min_stopped_secs: *after };
             history_result(mode, ts.iter().map(|t| (t, move_to_history(&store, &cfg, &t.id, mode))))
         }
+        // One by itself can be asked about; several list what went wrong with each
+        Job::FromHistory { entries } if entries.len() == 1 => {
+            let (t, running, token) = &entries[0];
+            let failed = |e: String| tr!("{} 恢复失败:{e}", "couldn't restore {}: {e}", t.title);
+            if let Err(e) = session::from_history_as(&store, &t.id, Some(token), naming) {
+                return refused(e, failed);
+            }
+            let mut msg = tr!("已恢复 {} 个会话", "restored {} sessions", 1);
+            if *running && let Err(e) = crate::create::start(&t.id) {
+                msg += &tr!(" · {} 启动失败:{e}", " · couldn't start {}: {e}", called(&t.title));
+            }
+            Outcome::Done(msg)
+        }
         Job::FromHistory { entries } => {
             let mut back = 0;
             let mut problems = vec![];
@@ -498,7 +551,7 @@ pub fn run(job: &Job) -> Outcome {
         Job::Order { t, by, after } => order(&store, t, by, *after),
         Job::GroupOrder { group, by, after } => group_order(&store, group, by, *after),
         Job::Handoff { from, req, .. } => crate::handoff::run_within(from, req, None),
-        Job::Rehome { t, to, label } => match session::rehome(&store, &cfg, &t.id, to) {
+        Job::Rehome { t, to, label } => match session::rehome_as(&store, &cfg, &t.id, to, naming) {
             Ok(r) => {
                 let mut msg = match r.copied {
                     0 => tr!("已切换到 {label}", "moved to {label}"),
@@ -509,11 +562,11 @@ pub fn run(job: &Job) -> Outcome {
                 }
                 Outcome::Done(msg)
             }
-            Err(e) => Outcome::Failed(tr!("换账号失败:{e}", "switching accounts failed: {e}")),
+            Err(e) => refused(e, |e| tr!("换账号失败:{e}", "switching accounts failed: {e}")),
         },
-        Job::Hop { t, from, to } => match session::hop_checked(&store, &cfg, &t.id, Some(from), *to) {
-            Ok(_) => Outcome::Done(tr!("已将「{}」切到 {}", "moved “{}” to {}", short(&t.title), to.as_str())),
-            Err(e) => Outcome::Failed(tr!("切换后端失败:{e}", "switching backend failed: {e}")),
+        Job::Hop { t, from, to } => match session::hop_checked_as(&store, &cfg, &t.id, Some(from), *to, naming) {
+            Ok(_) => Outcome::Done(tr!("已将「{}」切到 {}", "moved “{}” to {}", short(&called(&t.title)), to.as_str())),
+            Err(e) => refused(e, |e| tr!("切换后端失败:{e}", "switching backend failed: {e}")),
         },
         Job::Adopt { plan, .. } => match aca_core::adopt::apply(&store, plan) {
             // The process was left alone and doesn't carry aca's hooks yet: only a restart gives it unread (finished, not seen)
@@ -521,15 +574,15 @@ pub fn run(job: &Job) -> Outcome {
                 msg: tr!(
                     "已接管「{}」 · R 重启后才能识别任务完成",
                     "adopted “{}” · restart (R) so aca can tell when it finishes",
-                    short(plan.title())
+                    short(&s.title)
                 ),
                 id: s.id,
             },
             Err(e) => Outcome::Failed(tr!("接管失败:{e}", "adopt failed: {e}")),
         },
-        Job::Revive { t } => match crate::create::start(&t.id) {
-            Ok(()) => Outcome::Done(tr!("已撤销停止:「{}」已重新启动", "undid the stop: “{}” started again", short(&t.title))),
-            Err(e) => Outcome::Failed(tr!("撤销失败:{e}", "undo failed: {e}")),
+        Job::Revive { t } => match crate::create::start_on_as(&t.id, Some(crate::create::start_backend_for(&t.id)), naming) {
+            Ok(()) => Outcome::Done(tr!("已撤销停止:「{}」已重新启动", "undid the stop: “{}” started again", short(&called(&t.title)))),
+            Err(e) => refused(e, |e| tr!("撤销失败:{e}", "undo failed: {e}")),
         },
         // Store keys can match prefixes and titles. A stale card must never start or restore another session.
         Job::Start { id, .. } | Job::PutBack { id, .. }
@@ -537,22 +590,22 @@ pub fn run(job: &Job) -> Outcome {
         {
             Outcome::Failed(t!("会话已不在历史中", "session is no longer in History").into())
         }
-        Job::Start { id, .. } => match session::start_on(&store, &cfg, id, crate::create::start_backend_for(id)) {
+        Job::Start { id, .. } => match session::start_on_as(&store, &cfg, id, crate::create::start_backend_for(id), naming) {
             Ok(msg) => Outcome::Done(msg.into()),
-            Err(e) => Outcome::Failed(e),
+            Err(e) => refused(e, |e| e),
         },
         Job::StartMain { id, .. }
             if !store.get(id).is_ok_and(|s| s.id == *id && s.history == 0 && s.archived == 0) =>
         {
             Outcome::Failed(t!("会话状态已变化", "session state changed").into())
         }
-        Job::StartMain { id, .. } => match session::start_on(&store, &cfg, id, crate::create::start_backend_for(id)) {
+        Job::StartMain { id, .. } => match session::start_on_as(&store, &cfg, id, crate::create::start_backend_for(id), naming) {
             Ok(msg) => Outcome::Done(msg.into()),
-            Err(e) => Outcome::Failed(e),
+            Err(e) => refused(e, |e| e),
         },
-        Job::PutBack { id, title } => match session::from_history(&store, id, None) {
-            Ok(()) => Outcome::Done(tr!("已将「{title}」放回主列表", "restored “{title}” to the main list")),
-            Err(e) => Outcome::Failed(e),
+        Job::PutBack { id, title } => match session::from_history_as(&store, id, None, naming) {
+            Ok(()) => Outcome::Done(tr!("已将「{}」放回主列表", "restored “{}” to the main list", called(title))),
+            Err(e) => refused(e, |e| e),
         },
         Job::DropHistory { id, title } => match session::drop_history(&store, &cfg, id) {
             Err(e) => Outcome::Failed(e),
@@ -572,6 +625,7 @@ pub fn run(job: &Job) -> Outcome {
         Job::Task(a) => a.run(&store, &cfg),
         Job::Basket(a) => a.run(&store, &cfg),
         Job::Many(jobs) => many(jobs),
+        Job::Named { .. } => run(job),
     }
 }
 
@@ -637,6 +691,14 @@ fn history_result<'a>(mode: HistoryMode, results: impl IntoIterator<Item = (&'a 
     Outcome::Historied { msg, moved }
 }
 
+/// One of several: there's no box to ask for a name in, so a taken one is what went wrong with it
+fn one_of_many(job: &Job) -> Outcome {
+    match run(job) {
+        Outcome::TitleConflict(c) => Outcome::Failed(c.message()),
+        out => out,
+    }
+}
+
 fn many(jobs: &[Job]) -> Outcome {
     if !jobs.is_empty() && jobs.iter().all(|j| matches!(j, Job::ToHistory { mode: HistoryMode::Manual, .. })) {
         let cfg = aca_core::config::load();
@@ -658,10 +720,10 @@ fn many(jobs: &[Job]) -> Outcome {
     if jobs.iter().any(|j| {
         matches!(j, Job::Move { .. } | Job::Plugins(_) | Job::PutBack { .. } | Job::DropHistory { .. } | Job::SessionMcpOff { .. })
     }) {
-        return Outcome::Many(jobs.iter().map(run).collect());
+        return Outcome::Many(jobs.iter().map(one_of_many).collect());
     }
     Outcome::Many(std::thread::scope(|sc| {
-        let hs: Vec<_> = jobs.iter().map(|j| sc.spawn(move || run(j))).collect();
+        let hs: Vec<_> = jobs.iter().map(|j| sc.spawn(move || one_of_many(j))).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Outcome::Failed("panic".into()))).collect()
     }))
 }

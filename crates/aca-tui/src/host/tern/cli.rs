@@ -1445,6 +1445,10 @@ fn op(args: &[String]) -> Res<Value> {
             Ok(json!({ "msg": msg, "undo": format!("group:{}", snapshot.undo_key) }))
         }
         Outcome::Failed(e) => Err(e),
+        Outcome::TitleConflict(c) => {
+            let id = job.target().map_or("", |t| t.id.as_str());
+            Err(session::Refused::Title(c).said(&format!("aca restart {id}")))
+        }
         Outcome::Many(_) => Ok(json!({ "msg": "" })),
     }
 }

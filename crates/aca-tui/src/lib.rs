@@ -545,7 +545,7 @@ pub fn handoff(id: &str, to: &str, also: &str, within: Option<std::time::Duratio
     };
     let req = create::NewReq {
         dir: s.dir, group: s.group, tool: pick.tool, account: pick.account, args: vec![],
-        create_dir: false, bind: false, by_dir: false, router: false, backend: None,
+        create_dir: false, bind: false, by_dir: false, router: false, backend: None, title: String::new(),
     };
     let mut out = handoff::run_within(&from, &req, by);
     from.finish(&mut kept, &mut out);

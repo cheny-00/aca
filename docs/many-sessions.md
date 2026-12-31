@@ -183,7 +183,7 @@ history_after = "5d"    # move stopped sessions to History after this long (defa
 
 While the interface is open, aca checks every 5 minutes. For ordinary sessions it skips those in the middle
 of a turn, waiting for you, unread, attached, or has unsent text in its input box or something scheduled
-(the full list is in `aca help stop`). `Enter` restarts a `☾` session. Claude routers use their own idle limit and start with a handoff. Stopped sessions moved to History keep their records and can be searched or restored later (`aca history restore <id>`); pinned sessions and sessions with a note stay in the main list. `aca stop --idle 3h` does
+(the full list is in `aca help stop`). `Enter` restarts a `☾` session. Claude routers use their own idle limit and start with a handoff. Stopped sessions moved to History keep their records and can be searched or restored later (`aca history restore <id>`, with `-t <name>` when another session has taken the name); pinned sessions and sessions with a note stay in the main list. `aca stop --idle 3h` does
 the same once, by hand.
 
 ## More

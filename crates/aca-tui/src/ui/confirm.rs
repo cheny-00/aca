@@ -115,7 +115,17 @@ pub(super) struct Prompt {
     pub(super) hint: String,
 }
 
+/// What waits for a session to get another name ([`Ask::ResolveConflict`])
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Blocked {
+    Job(Box<Job>),
+    /// ⏎ on a stopped session in the main list: start it and go in
+    Open(Target),
+}
+
 pub(super) enum Ask {
+    /// Another session has the name of the one being brought back. `undo`: it was a ^Z — the step, and what to say once done
+    ResolveConflict { blocked: Blocked, undo: Option<(crate::undo::Undo, Option<String>)> },
     /// Optional instruction for this handoff only.
     HandoffGoal,
     /// `r`: new title
@@ -1097,7 +1107,12 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                self.prompt = None;
+                if let Some(Prompt { ask: Ask::ResolveConflict { undo, .. }, .. }) = self.prompt.take() {
+                    // Not undone after all: ^Z can still do it
+                    self.undo.extend(undo.map(|(u, _)| u));
+                    self.recall.stay = false;
+                    return;
+                }
                 if self.settings_back.is_some() {
                     return self.back_to_settings();
                 }
@@ -1135,7 +1150,11 @@ impl App {
                 if to.is_empty() {
                     self.prompt = Some(Prompt { ask: Ask::Rename(t), text, hint: t!("标题不能为空", "the title is empty").into() });
                 } else if to != t.title {
-                    self.job = Some(Job::Rename { t, to, unlock: false });
+                    // A plain tmux session isn't in the registry: any name will do
+                    match if t.id.is_empty() { Ok(()) } else { (self.title_check)(&to, Some(&t.id)) } {
+                        Ok(()) => self.job = Some(Job::Rename { t, to, unlock: false }),
+                        Err(hint) => self.prompt = Some(Prompt { ask: Ask::Rename(t), text, hint }),
+                    }
                 }
             }
             Ask::Fork { t, backend } => {
@@ -1146,9 +1165,13 @@ impl App {
                 } else {
                     // Unchanged: use the default (not locked, Claude can still change it later); changed: lock it
                     let title = (to != fork_title(&t.title)).then_some(to);
-                    self.job = Some(Job::Fork { t, title, backend });
+                    match title.as_deref().map_or(Ok(()), |title| (self.title_check)(title, None)) {
+                        Ok(()) => self.job = Some(Job::Fork { t, title, backend }),
+                        Err(hint) => self.prompt = Some(Prompt { ask: Ask::Fork { t, backend }, text, hint }),
+                    }
                 }
             }
+            Ask::ResolveConflict { blocked, undo } => self.another_name_given(blocked, undo, text),
             // Enter in a note is a newline, in a reply it sends: neither gets here
             Ask::Note { .. } | Ask::Reply { .. } => {}
             Ask::GroupDir => {
@@ -1647,6 +1670,9 @@ pub(super) fn draw_prompt(f: &mut Frame, p: &Prompt) {
     let (title, keys): (String, &[(&str, &str)]) = match &p.ask {
         Ask::HandoffGoal => (t!("接下来做什么（可选）", "Next step (optional)").into(), &[("⏎", t!("确定", "apply"))]),
         Ask::Rename(_) => (t!("重命名", "Rename").into(), &[("⏎", t!("确定", "ok"))]),
+        Ask::ResolveConflict { .. } => {
+            (t!("名称已被占用 · 改名后继续", "Name taken · rename to go on").into(), &[("⏎", t!("改名并继续", "rename, go on"))])
+        }
         Ask::NewGroup { .. } => (t!("新建分组", "New group").into(), &[("⏎", t!("下一步", "next"))]),
         // A note's Esc means done (not cancel): like the bottom bar when writing a note in the preview, first in the key line
         Ask::Note { title, key, .. } => (
@@ -2448,6 +2474,7 @@ mod tests {
             pid: 1,
             transcript: String::new(),
             auto_title: "修登录".into(),
+            title_given: false,
             deck: Some(("default".into(), "ad-1".into())),
             notes: vec![],
         })

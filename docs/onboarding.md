@@ -123,6 +123,7 @@ Press `?` in the interface for the full list. These cover most days:
 | `Enter` | Go into the session (starts it first if it is not running) |
 | `Ctrl+Q` | Come back from a session |
 | `n` / `N` | New / new with the current settings (same tool, account and directory as the selected session) |
+| `Ctrl+R` | In the new-session box: move between the directory and the name. Left empty, the session is named automatically |
 | `i` | Jump to the next session that needs you |
 | `z` | Read the session's output full screen without going in |
 | `x` | See what it changed (the git diff of its working directory) |

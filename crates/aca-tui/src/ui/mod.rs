@@ -575,6 +575,8 @@ pub struct App {
     pub reader_load: bool,
     /// N pressed, editing the new session's path
     new_draft: Option<Draft>,
+    /// The one just sent, until the new session is there: back in its box when it can't be made
+    sent_draft: Option<Draft>,
     list_area: Rect,
     preview_area: Rect,
     /// Preview scrolled back: how many lines, for which session, the most possible (computed when drawing); a new session goes to latest
@@ -593,6 +595,8 @@ pub struct App {
     pub focus: Option<String>,
     /// ⏎ on a stopped session: the run loop starts it first, attaches once it's up. bool = it's a shell session (no waiting for a program)
     pub start: Option<Target>,
+    /// The name to start it under, when its own was taken (see [`App::started`])
+    pub start_name: Option<String>,
     /// ⏎ on a cell stopped with D: the run loop first restarts it in place (see park.rs), then attaches to it
     pub respawn: Option<(String, crate::park::Pane)>,
     /// When each session last had activity (seen while it was alive). After a stop tmux's activity time is gone, so this keeps
@@ -670,6 +674,9 @@ pub struct App {
     /// and how the settings page makes sure a group works in the one just set (returns that group)
     scratch_dir: fn() -> String,
     scratch_ensure: fn(&str) -> Result<String, String>,
+    /// Whether a session (the id; none = a new one) may have this name (`with_title_check`); any will do by default, unit
+    /// tests don't touch the real registry
+    title_check: fn(&str, Option<&str>) -> Result<(), String>,
     /// The scratch group: the one that works in that directory (found again on every refresh, see `apply_pins`). It sits right
     /// under all groups on the rail, its sessions come first in the list, and it can't be deleted
     scratch: Option<String>,
@@ -809,6 +816,7 @@ impl App {
             agents_open: HashSet::new(),
             reader_load: false,
             new_draft: None,
+            sent_draft: None,
             list_area: Rect::default(),
             preview_area: Rect::default(),
             preview_up: 0,
@@ -820,6 +828,7 @@ impl App {
             relaunch: false,
             attach: None,
             start: None,
+            start_name: None,
             respawn: None,
             focus: None,
             last_live: HashMap::new(),
@@ -858,6 +867,7 @@ impl App {
             new_group_dir: || "~/workspace".into(),
             scratch_dir: String::new,
             scratch_ensure: |_| Err(t!("这里不建分组", "no group making here").into()),
+            title_check: |_, _| Ok(()),
             scratch: None,
             ime_auto: || true,
             config_bad: Vec::new,
@@ -904,6 +914,11 @@ impl App {
 
     pub fn with_adopt(mut self, f: fn(&str) -> Result<aca_core::adopt::Plan, String>) -> Self {
         self.adopt_planner = f;
+        self
+    }
+
+    pub fn with_title_check(mut self, f: fn(&str, Option<&str>) -> Result<(), String>) -> Self {
+        self.title_check = f;
         self
     }
 

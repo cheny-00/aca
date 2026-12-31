@@ -13,8 +13,9 @@ use std::thread;
 
 use aca_core::agent::{self, ModelChoice};
 use aca_core::i18n::Tr;
-use aca_core::session;
+use aca_core::session::{self, Refused};
 use aca_core::store::Store;
+use aca_core::store::naming::{Naming, TitleError};
 use aca_core::{t, tr};
 use aca_records::words::tilde;
 use unicode_width::UnicodeWidthStr;
@@ -50,6 +51,10 @@ pub(crate) fn expand(text: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub text: String,
+    /// The name typed for it (`^R` moves the cursor there); empty = named automatically, as ever
+    pub title: String,
+    /// The cursor is in the name, not the path
+    pub naming: bool,
     /// For picking the group (`group()`): the group follows the typed path
     pub hints: GroupHints,
     /// The selected session's directory (the input box's initial value) and group: while the path is unchanged it stays in this group —
@@ -129,6 +134,8 @@ impl Draft {
         let label = s.map(|s| s.agent_label()).unwrap_or_default();
         Draft {
             text,
+            title: String::new(),
+            naming: false,
             hints,
             origin,
             tool,
@@ -244,7 +251,44 @@ impl Draft {
             by_dir,
             router: self.router,
             backend: self.backend,
+            title: if self.router { String::new() } else { self.title.trim().to_string() },
         })
+    }
+
+    /// [`Draft::finish`], once the name typed is looked at again: other sessions may have taken it meanwhile. When it can't be
+    /// had, the cursor goes to it
+    pub fn finish_named(&mut self, check: fn(&str, Option<&str>) -> Result<(), String>) -> Result<NewReq, String> {
+        if let Err(e) = self.name_ok(check) {
+            self.naming = true;
+            return Err(e);
+        }
+        self.finish()
+    }
+
+    fn name_ok(&self, check: fn(&str, Option<&str>) -> Result<(), String>) -> Result<(), String> {
+        match self.title.trim() {
+            "" => Ok(()),
+            _ if self.router => Ok(()),
+            title => check(title, None),
+        }
+    }
+
+    /// The name changed: say at once when it can't be had
+    pub fn name_edited(&mut self, check: fn(&str, Option<&str>) -> Result<(), String>) {
+        self.edited();
+        self.hint = self.name_ok(check).err().unwrap_or_default();
+    }
+
+    /// `^R`: between the path and the name. A router is named after its group
+    pub fn swap_field(&mut self) {
+        self.naming = !self.naming && !self.router;
+    }
+
+    /// It couldn't be made: back as it was, saying why
+    pub fn failed(mut self, why: &str) -> Self {
+        self.edited();
+        self.hint = why.to_string();
+        self
     }
 
     /// The group was inferred from the path (no ^N name, path changed): on creation claim it as `aca new -g .` does and record the default
@@ -299,6 +343,9 @@ impl Draft {
 
     pub fn push(&mut self, c: char) {
         // Typing / = after cycling to a candidate takes it (it already ends in /), then Tab completes inside it
+        if self.naming {
+            return self.title.push(c);
+        }
         let accept = c == '/' && self.sel.is_some() && self.text.ends_with('/');
         if !accept {
             self.text.push(c);
@@ -307,11 +354,18 @@ impl Draft {
     }
 
     pub fn backspace(&mut self) {
+        if self.naming {
+            self.title.pop();
+            return;
+        }
         self.text.pop();
         self.edited();
     }
 
     pub fn clear(&mut self) {
+        if self.naming {
+            return self.title.clear();
+        }
         self.text.clear();
         self.edited();
     }
@@ -328,8 +382,13 @@ impl Draft {
         self.edited();
     }
 
-    /// Delete the last directory level: ~/code/proj → ~/code/
+    /// Delete the last directory level: ~/code/proj → ~/code/ (in the name: the last word)
     pub fn kill_segment(&mut self) {
+        if self.naming {
+            let kept = self.title.trim_end();
+            let cut = kept.rfind(char::is_whitespace).map_or(0, |i| i + kept[i..].chars().next().map_or(0, char::len_utf8));
+            return self.title.truncate(cut);
+        }
         let t = self.text.trim_end_matches('/');
         self.text = match t.rfind('/') {
             Some(i) => t[..=i].to_string(),
@@ -808,6 +867,8 @@ pub struct NewReq {
     pub router: bool,
     /// Optional explicit backend override (None uses `data::default_new_backend()`).
     pub backend: Option<aca_core::backend::Kind>,
+    /// The name typed for it; empty = named automatically (a router always is)
+    pub title: String,
 }
 
 impl NewReq {
@@ -871,10 +932,14 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
     } else {
         None
     };
+    let store = Store::open_scoped()?;
+    // A name that is taken: found out before the directory is made
+    if !req.title.is_empty() && !req.router {
+        store.check_title(&req.title, None, true).map_err(TitleError::into_string)?;
+    }
     if req.create_dir {
         std::fs::create_dir_all(&req.dir).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", tilde(&req.dir)))?;
     }
-    let store = Store::open_scoped()?;
     let target_backend = Some(resolved_backend(req.backend));
     if let Some(agent) = router {
         let scratch = crate::groups::scratch(&store).unwrap_or_default();
@@ -909,6 +974,7 @@ pub fn create(req: &NewReq) -> Result<Created, String> {
     let n = session::New {
         tool: req.spec(),
         dir: req.dir.clone(),
+        title: req.title.clone(),
         group,
         args: req.args.clone(),
         parent: "-".into(),
@@ -940,16 +1006,17 @@ pub fn start_backend_for(id: &str) -> aca_core::backend::Kind {
 
 /// Start a registered session (⏎ / ^Z / undo): resumes on its recorded backend when known, else the active host's default.
 pub fn start(id: &str) -> Result<(), String> {
-    start_on(id, Some(start_backend_for(id)))
+    start_on_as(id, Some(start_backend_for(id)), &Naming::Refuse).map_err(|e| e.said(&format!("aca start {id}")))
 }
 
-/// Start a registered session on an explicit target backend when given (or the default backend when None).
-pub fn start_on(id: &str, target: Option<aca_core::backend::Kind>) -> Result<(), String> {
+/// Start a registered session on an explicit target backend when given (or the default backend when None), under the name
+/// `naming` gives.
+pub fn start_on_as(id: &str, target: Option<aca_core::backend::Kind>, naming: &Naming) -> Result<(), Refused> {
     let store = Store::open_scoped()?;
     let cfg = aca_core::config::load();
     match target {
-        Some(k) => session::start_on(&store, &cfg, id, k).map(drop),
-        None => session::start(&store, &cfg, id).map(drop),
+        Some(k) => session::start_on_as(&store, &cfg, id, k, naming).map(drop),
+        None => session::start_as(&store, &cfg, id, naming).map(drop),
     }
 }
 
@@ -970,6 +1037,7 @@ mod tests {
             by_dir: false,
             router: false,
             backend: None,
+            title: String::new(),
         };
         assert_eq!(r.spec(), "claude"); // nothing to carry over: the default tool
         assert_eq!(NewReq { tool: "codex".into(), account: "team".into(), ..r.clone() }.spec(), "codex:team");
@@ -991,6 +1059,8 @@ mod tests {
     fn draft(text: &str) -> Draft {
         Draft {
             text: text.into(),
+            title: String::new(),
+            naming: false,
             hints: GroupHints::default(),
             origin: None,
             tool: String::new(),

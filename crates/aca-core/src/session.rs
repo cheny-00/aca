@@ -20,13 +20,14 @@ use crate::paths::{self, Res};
 use crate::proc;
 use crate::runtime::{self, Attempt, Confirmation, Run};
 use crate::status::{self, State};
+use crate::store::naming::{Clash, Naming, TitleError};
 use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
 use crate::{t, tr};
 
 mod history;
 pub(crate) mod location;
-pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, observe_stopped, to_history};
+pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, from_history_as, observe_stopped, to_history};
 use location::{LocalSlot, locate_local};
 
 /// Sweep both caches independently. A missing receipt must never make a running copy look unused.
@@ -206,7 +207,151 @@ pub struct New {
     pub backend: Option<backend::Kind>,
 }
 
+/// Why a session wasn't started, restarted, moved or brought back. Always before anything was stopped, copied or written
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refused {
+    /// Another session goes by its name: another name is all it takes
+    Title(Clash),
+    Other(String),
+}
+
+impl Refused {
+    /// For people: `command` with `-t` and a free name after it does it
+    pub fn said(self, command: &str) -> String {
+        match self {
+            Self::Title(c) => c.message_with_hint(&format!("{command} -t {}", agent::sh_quote(&c.suggested))),
+            Self::Other(why) => why,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+impl From<TitleError> for Refused {
+    fn from(e: TitleError) -> Self {
+        match e {
+            TitleError::Clash(c) => Self::Title(c),
+            TitleError::Invalid(why) => Self::Other(why),
+        }
+    }
+}
+
+/// A name just written to the registry; the runtime state takes it with [`Named::apply`]
+struct Named {
+    title: String,
+    by_hand: bool,
+}
+
+impl Named {
+    fn apply(&self, r: &mut Run) {
+        r.locked |= self.by_hand;
+        if r.locked {
+            if r.agy.is_some() {
+                r.named.clone_from(&self.title);
+            }
+        } else if !r.auto_title.is_empty() {
+            r.auto_title.clone_from(&self.title);
+        }
+    }
+}
+
+/// [`Store::edit`], keeping what a name clashed with
+fn edit_named<T>(store: &Store, edit: impl FnOnce() -> Result<T, Refused>) -> Result<T, Refused> {
+    let mut clash = None;
+    let done = store.edit(|| {
+        edit().map_err(|e| match e {
+            Refused::Title(c) => {
+                let why = c.message();
+                clash = Some(c);
+                why
+            }
+            Refused::Other(why) => why,
+        })
+    });
+    done.map_err(|why| clash.map_or(Refused::Other(why), Refused::Title))
+}
+
+/// Checks the name `id` goes by, and writes another when `naming` gives one. Writes only inside the caller's transaction
+fn name_in(store: &Store, id: &str, naming: &Naming) -> Result<Option<Named>, Refused> {
+    let s = store.raw_get_exact(id)?.ok_or_else(|| tr!("没有会话 {id}", "no session {id}"))?;
+    let now = store.effective_title(&s);
+    let by_hand = matches!(naming, Naming::As(_));
+    if now.is_empty() && !by_hand {
+        return Ok(None);
+    }
+    let title = store.pick_title(&now, Some(id), naming)?;
+    if title == now && !by_hand {
+        return Ok(None);
+    }
+    store.set_title(id, &title, by_hand || s.title_locked)?;
+    Ok(Some(Named { title, by_hand }))
+}
+
+fn not_archived(s: &Session) -> Res<()> {
+    match s.archived {
+        0 => Ok(()),
+        _ => Err(tr!("{} 已归档,先运行 aca unarchive {}", "{} is archived, run aca unarchive {} first", s.id, s.id)),
+    }
+}
+
+/// Makes sure no other session has the name `s` is about to run under. The caller holds the lifecycle lock and hasn't stopped
+/// anything yet. Numbering a name ([`Naming::Auto`]) never keeps a session from starting: a failure is only logged
+fn settle_name(store: &Store, s: &Session, naming: &Naming) -> Result<Session, Refused> {
+    not_archived(s)?;
+    let named = match naming {
+        // Nothing to write
+        Naming::Refuse => name_in(store, &s.id, naming),
+        _ => edit_named(store, || {
+            let named = name_in(store, &s.id, naming)?;
+            if let Some(n) = &named {
+                runtime::try_update(&s.id, |r| n.apply(r))?;
+            }
+            Ok(named)
+        }),
+    };
+    let log = |text: String| crate::plugin::log_line("aca.session", &format!("{} {text}", s.id));
+    let named = match named {
+        Err(e) if *naming == Naming::Auto => {
+            log(format!("name not checked: {}", e.said("aca start")));
+            None
+        }
+        named => named?,
+    };
+    let Some(n) = named else { return Ok(s.clone()) };
+    if !n.by_hand {
+        log(format!("renamed, its name was taken: {}", n.title));
+    }
+    // A pane it is started in again keeps the name it has
+    let name = rename_backend(&s.id, &n.title);
+    event::emit("session.renamed", &s.id, json!({ "title": n.title, "tmux": name }));
+    Ok(Session { title: n.title, title_locked: s.title_locked || n.by_hand, ..s.clone() })
+}
+
+/// `-t` on a session that has nothing to be brought back from
+fn rename_instead(id: &str) -> Refused {
+    Refused::Other(tr!("{id} 无需恢复,改名请用 aca rename {id} <新名>", "{id} has nothing to come back from; to rename it: aca rename {id} <NAME>"))
+}
+
 pub(crate) fn fresh_id(store: &Store) -> String {
+    let titles = store.all_effective_titles().unwrap_or_default();
+    let mut fallback = None;
+    for _ in 0..64 {
+        let id = paths::short_id();
+        if store.raw_session_exists(&id).unwrap_or(false) {
+            continue;
+        }
+        if !titles.iter().any(|t| id.starts_with(t.as_str())) {
+            return id;
+        }
+        fallback = Some(id);
+    }
+    if let Some(id) = fallback {
+        return id;
+    }
     loop {
         let id = paths::short_id();
         match store.raw_session_exists(&id) {
@@ -277,6 +422,12 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
     if !n.group.is_empty() && requested_group != BY_DIR {
         store.can_create_in_group(requested_group)?;
     }
+    // A name you gave that is taken is refused before anything is made for it: no worktree, no group. A router isn't given its
+    // name by hand
+    let naming = if n.title.trim().is_empty() || n.router { Naming::Auto } else { Naming::Refuse };
+    if naming == Naming::Refuse {
+        store.check_title(&n.title, None, true).map_err(TitleError::into_string)?;
+    }
     let dir = if n.worktree.is_empty() { dir } else { crate::worktree::make(&dir, n.worktree.trim())? };
     // Created from inside a session: becomes its child and joins the same group
     let parent = match n.parent.as_str() {
@@ -300,7 +451,7 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
         store.can_create_in_group(&group)?;
     }
     let title = n.title.trim();
-    let s = Session {
+    let mut s = Session {
         id: fresh_id(store),
         title: if title.is_empty() {
             dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "aca".into())
@@ -323,7 +474,13 @@ fn make(store: &Store, cfg: &Config, n: New, say: Option<&str>) -> Res<(Session,
     };
     // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
     let guard = crate::router::lock_shift(&s.id)?;
-    store.insert(&s)?;
+    if n.router && s.title == crate::router::title(&s.group) {
+        // Another group's router may have the same last level: the whole path tells them apart
+        let whole = format!("{} router", s.group);
+        store.register_or(&mut s, &whole)?;
+    } else {
+        store.register(&mut s, &naming)?;
+    }
     if n.router {
         if let Err(e) = store.claim_router(&s) {
             store.remove(&s.id)?;
@@ -1057,15 +1214,17 @@ fn prepare_launch(
     say: Option<&str>,
     reset: bool,
     target: backend::Kind,
-) -> Res<(Attempt, agent::Launch, Run)> {
+) -> Res<(Attempt, agent::Launch, String)> {
     reconcile_start(store, &s.id)?;
+    // Every start gets here, the ones nobody watches too. What had to be asked about was refused earlier, before stopping it
+    let s = &settle_name(store, s, &Naming::Auto).map_err(|e| e.said("aca start"))?;
     let key = Attempt::next(&s.id)?;
     let mut rendered = crate::launch::render(cfg, s, how, say, target.as_str(), &key)?;
     let run = prepare_start(store, s, pane, &key, &rendered, reset, target)?;
     if target != backend::Kind::Tmux {
         rendered.launch.env.push(("ACA_ATTEMPT_ID".into(), key.id.clone()));
     }
-    Ok((key, rendered.launch, run))
+    Ok((key, rendered.launch, status::title(s, &run)))
 }
 
 /// [`launch_on`], with the opening prompt. Returns whether the launch has already sent it.
@@ -1102,8 +1261,7 @@ fn launch_saying_on(
             }
         }
     };
-    let (key, l, prepared) = prepare_launch(store, cfg, s, pane, &how, say, reset, target)?;
-    let title = status::title(s, &prepared);
+    let (key, l, title) = prepare_launch(store, cfg, s, pane, &how, say, reset, target)?;
     let run = backend::Spawn { dir: &s.dir, env: &l.env, argv: &l.argv };
     let spawned = match pane {
         Some(p) => b.respawn_as(&p.pane, &backend::New { title: &title, id: &s.id, group: &s.group, run }),
@@ -1281,8 +1439,14 @@ fn new_shift_on(store: &Store, cfg: &Config, s: &Session, pane: Option<&Pane>, t
 pub(crate) fn wake_shift(store: &Store, cfg: &Config, s: &Session) -> Res<bool> {
     let (target, slot) = location::owned(&s.id)?;
     let pane = slot.as_ref();
-    if let Some(p) = pane.filter(|p| !p.dead) {
-        let Some(idle) = expired_shift(cfg, s) else { return Ok(false) };
+    let live = pane.filter(|p| !p.dead);
+    let idle = live.map(|_| expired_shift(cfg, s));
+    if idle == Some(None) {
+        return Ok(false);
+    }
+    // Before the old shift is stopped
+    let s = &settle_name(store, s, &Naming::Auto).map_err(|e| e.said("aca start"))?;
+    if let (Some(p), Some(idle)) = (live, idle.flatten()) {
         halt_on(target, p);
         event::emit("session.stopped", &s.id, json!({ "idle": idle }));
     }
@@ -1292,26 +1456,50 @@ pub(crate) fn wake_shift(store: &Store, cfg: &Config, s: &Session) -> Res<bool> 
 
 /// Starts it if not running on `target`; returns what was done.
 pub fn start_on(store: &Store, cfg: &Config, key: &str, target: backend::Kind) -> Res<&'static str> {
-    start_with_target(store, cfg, key, Some(target))
+    start_on_as(store, cfg, key, target, &Naming::Refuse).map_err(|e| e.said(&format!("aca start {key}")))
+}
+
+/// [`start_on`], under the name `naming` gives
+pub fn start_on_as(store: &Store, cfg: &Config, key: &str, target: backend::Kind, naming: &Naming) -> Result<&'static str, Refused> {
+    start_with_target(store, cfg, key, Some(target), naming)
 }
 
 /// An implicit start may resume a stopped registration on its recorded backend.
 /// Starting an already live session from elsewhere still requires an explicit handover.
-fn start_with_target(store: &Store, cfg: &Config, key: &str, requested: Option<backend::Kind>) -> Res<&'static str> {
+fn start_with_target(
+    store: &Store,
+    cfg: &Config,
+    key: &str,
+    requested: Option<backend::Kind>,
+    naming: &Naming,
+) -> Result<&'static str, Refused> {
     let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
-    start_locked(store, cfg, s, router_shift, requested)
+    start_locked(store, cfg, s, router_shift, requested, naming)
 }
 
 // A handover keeps the same lifecycle lock through source retirement and destination launch.
-fn start_locked(store: &Store, cfg: &Config, s: Session, router_shift: bool, requested: Option<backend::Kind>) -> Res<&'static str> {
+fn start_locked(
+    store: &Store,
+    cfg: &Config,
+    s: Session,
+    router_shift: bool,
+    requested: Option<backend::Kind>,
+    naming: &Naming,
+) -> Result<&'static str, Refused> {
     let run = runtime::try_load(&s.id)?;
     let caller = requested.unwrap_or_else(backend::current_kind);
     let target = requested.unwrap_or_else(|| location::preferred(&run, caller));
     let pane = match location::View::default().resolve(&s.id, target, &run)? {
-        LocalSlot::Live(loc) if loc.kind == caller => return Ok(t!("已在运行", "already running")),
-        LocalSlot::Live(loc) => return Err(already_elsewhere(&s.id, loc.kind.as_str())),
+        LocalSlot::Live(loc) if loc.kind == caller => {
+            return match naming {
+                Naming::As(_) => Err(rename_instead(&s.id)),
+                _ => Ok(t!("已在运行", "already running")),
+            };
+        }
+        LocalSlot::Live(loc) => return Err(already_elsewhere(&s.id, loc.kind.as_str()).into()),
         LocalSlot::Stopped(dead) => dead,
     };
+    let s = settle_name(store, &s, naming)?;
     if router_shift {
         new_shift_on(store, cfg, &s, pane.as_ref(), target)?;
         return Ok(t!("已启动,开始新对话", "started, with a new conversation"));
@@ -1331,7 +1519,12 @@ fn start_locked(store: &Store, cfg: &Config, s: Session, router_shift: bool, req
 
 /// Starts it if not running; returns what was done
 pub fn start(store: &Store, cfg: &Config, key: &str) -> Res<&'static str> {
-    start_with_target(store, cfg, key, None)
+    start_as(store, cfg, key, &Naming::Refuse).map_err(|e| e.said(&format!("aca start {key}")))
+}
+
+/// [`start`], under the name `naming` gives
+pub fn start_as(store: &Store, cfg: &Config, key: &str, naming: &Naming) -> Result<&'static str, Refused> {
+    start_with_target(store, cfg, key, None, naming)
 }
 
 /// Waits for `gone` to become true, at most 3 seconds; still not true by then = false
@@ -1528,54 +1721,76 @@ pub struct HopSource {
 
 /// Verify the user's selection under the lifecycle lock before stopping anything.
 pub fn hop_checked(store: &Store, cfg: &Config, key: &str, expected: Option<&HopSource>, to: backend::Kind) -> Res<&'static str> {
+    hop_checked_as(store, cfg, key, expected, to, &Naming::Refuse).map_err(|e| e.said(&format!("aca start --take {key}")))
+}
+
+/// [`hop_checked`], under the name `naming` gives
+pub fn hop_checked_as(
+    store: &Store,
+    cfg: &Config,
+    key: &str,
+    expected: Option<&HopSource>,
+    to: backend::Kind,
+    naming: &Naming,
+) -> Result<&'static str, Refused> {
     let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
     let run = runtime::try_load(&s.id)?;
     let owner = location::View::default().resolve(&s.id, backend::current_kind(), &run)?.live();
     if let Some(source) = expected {
         let kind = owner.as_ref().map_or_else(|| location::preferred(&run, source.kind), |loc| loc.kind);
         if key != s.id || kind != source.kind || owner.as_ref().map(|loc| &loc.pane.pane) != source.live_pane.as_ref() {
-            return Err(t!("会话位置已变化，请重新选择", "session location changed, select it again").into());
+            return Err(t!("会话位置已变化，请重新选择", "session location changed, select it again").to_string().into());
         }
     }
     let Some(owner) = owner.filter(|loc| loc.kind != to) else {
-        return start_locked(store, cfg, s, router_shift, Some(to));
+        return start_locked(store, cfg, s, router_shift, Some(to), naming);
     };
     let kind_name = owner.kind.as_str();
     if store.router_role(&s.id)?.is_some() {
         return Err(tr!(
             "留在 {kind_name}:路由会话不转,在这里启动会开新的一班",
             "stays in {kind_name}: a router isn't brought over, starting it here would begin a new shift"
-        ));
+        )
+        .into());
     }
     if crate::sandbox::of_session(cfg, &s).is_some() {
         return Err(tr!(
             "留在 {kind_name}:沙箱里的会话不转,还没在这边验过",
             "stays in {kind_name}: a sandboxed session isn't brought over, untested here"
-        ));
+        )
+        .into());
     }
     backend::of(to).reachable()?;
     if how_to_resume(cfg, &s, &runtime::load(&s.id)).0 == How::Fresh {
         return Err(tr!(
             "留在 {kind_name}:没有可以接着的对话(终端,或还没说过话),要用就新建一个",
             "stays in {kind_name}: no conversation to resume (a terminal, or never spoken to); make a new one instead"
-        ));
+        )
+        .into());
     }
+    let s = settle_name(store, &s, naming)?;
     hand_over_locked(store, cfg, &s, &owner)
         .map_err(|why| tr!("无法从 {kind_name} 移交:{why}", "could not hand over from {kind_name}: {why}"))?;
     // SessionEnd may have updated the conversation while stopping.
-    start_locked(store, cfg, store.get(&s.id)?, router_shift, Some(to)).map_err(|e| {
-        tr!(
+    start_locked(store, cfg, store.get(&s.id)?, router_shift, Some(to), &Naming::Auto).map_err(|e| {
+        let e = e.said("aca start");
+        Refused::Other(tr!(
             "{} 已在 {kind_name} 那边停下,但没能在这里启动:{e}。对话还在,aca start {} 再启动",
             "{} was stopped in {kind_name} but didn't start here: {e}. Its conversation is intact: aca start {} starts it",
             s.id,
             s.id
-        )
+        ))
     })
 }
 
 /// Brings session `key` to the backend in use and starts it here.
 pub fn take(store: &Store, cfg: &Config, key: &str) -> Res<&'static str> {
     hop(store, cfg, key, backend::current_kind())
+}
+
+/// [`take`], under the name `naming` gives
+pub fn take_as(store: &Store, cfg: &Config, key: &str, naming: &Naming) -> Result<&'static str, Refused> {
+    hop_checked_as(store, cfg, key, None, backend::current_kind(), naming)
 }
 
 /// One session stopped for sitting idle
@@ -1789,8 +2004,14 @@ fn written(r: &Run) -> (u64, u64) {
 
 /// Restarts in place, resuming the old conversation; `fresh` = start a new one
 pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
+    restart_as(store, cfg, key, fresh, &Naming::Refuse).map_err(|e| e.said(&format!("aca restart {key}")))
+}
+
+/// [`restart`], under the name `naming` gives
+pub fn restart_as(store: &Store, cfg: &Config, key: &str, fresh: bool, naming: &Naming) -> Result<(), Refused> {
     let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
     let (target, pane) = location::owned(&s.id)?;
+    let s = settle_name(store, &s, naming)?;
     // Where the backend can, the pane waits for the agent started next (Rex, Tern: the same block, the runner kept)
     if let Some(p) = &pane
         && !backend::of(target).pause(&p.pane)?
@@ -1798,11 +2019,12 @@ pub fn restart(store: &Store, cfg: &Config, key: &str, fresh: bool) -> Res<()> {
         halt_on(target, p);
     }
     if router_shift {
-        return new_shift_on(store, cfg, &s, pane.as_ref(), target);
+        return Ok(new_shift_on(store, cfg, &s, pane.as_ref(), target)?);
     }
     let (how, conv) = how_to_resume(cfg, &s, &runtime::load(&s.id));
     let (how, conv) = if fresh { (How::Fresh, agent::of(cfg, &s)?.0.new_conv()) } else { (how, conv) };
-    launch_saying_on(store, cfg, &Session { conv, ..s }, pane.as_ref(), how, None, fresh, target).map(drop)
+    launch_saying_on(store, cfg, &Session { conv, ..s }, pane.as_ref(), how, None, fresh, target)?;
+    Ok(())
 }
 
 /// What switching accounts and carrying on ([`rehome`]) did
@@ -1837,6 +2059,12 @@ fn rehome_spec(cfg: &Config, s: &Session, to: &str) -> String {
 /// means handing off with `H` in the interface. The turn running now is interrupted (as with a restart); a session never
 /// spoken to is just restarted on the other account
 pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> {
+    rehome_as(store, cfg, key, to, &Naming::Refuse)
+        .map_err(|e| e.said(&format!("aca restart {key} --as {}", agent::sh_quote(to))))
+}
+
+/// [`rehome`], under the name `naming` gives
+pub fn rehome_as(store: &Store, cfg: &Config, key: &str, to: &str, naming: &Naming) -> Result<Rehomed, Refused> {
     let (_guard, s, router_shift) = lock_session(store, cfg, key)?;
     let (agent, _) = agent::of(cfg, &s)?;
     let p = agent::pick(cfg, &rehome_spec(cfg, &s, to))?;
@@ -1846,19 +2074,21 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
             "{} isn't a {} tool: accounts can only be switched within one family (their conversations don't mix); use H in the UI to hand off",
             p.tool,
             agent.name()
-        ));
+        )
+        .into());
     }
     let label = |tool: &str, account: &str| if account.is_empty() { tool.to_string() } else { format!("{tool}:{account}") };
     let target = label(&p.tool, &p.account);
     if p.tool == s.tool && p.account == s.account {
-        return Err(tr!("已是 {target}", "it's already on {target}"));
+        return Err(tr!("已是 {target}", "it's already on {target}").into());
     }
     for (tool, account) in [(&s.tool, &s.account), (&p.tool, &p.account)] {
         if let Some((name, _)) = agent::resolve(cfg, tool).ok().and_then(|(a, _)| crate::sandbox::cage_of(cfg, a.name(), account)) {
             return Err(tr!(
                 "账号 {account} 只在沙箱 {name} 中使用,沙箱是封闭的:对话不能换到别的账号,也不能从别的账号换进来",
                 "account {account} is only used inside sandbox {name}, which is closed: its conversations don't move to another account, nor others' into it"
-            ));
+            )
+            .into());
         }
     }
     let (from, dest) = (agent::home(cfg, &s.tool, &s.account)?, agent::home(cfg, &p.tool, &p.account)?);
@@ -1884,7 +2114,8 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
                     "{} 中找不到对话 {carry} 的记录,无法继续",
                     "can't find the record of conversation {carry} under {}, so it can't move",
                     a.display()
-                ));
+                )
+                .into());
             }
             f
         }
@@ -1898,6 +2129,7 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     // Stop first (so the record stops changing), then copy; if copying fails, stop here: the registration is still on the
     // old account, and ⏎ starts it as before
     let (target_kind, pane) = location::owned(&s.id)?;
+    let s = settle_name(store, &s, naming)?;
     // Where the backend can, the pane waits for the agent on the new account (Rex, Tern: the same block, the runner kept)
     if let Some(x) = &pane
         && !backend::of(target_kind).pause(&x.pane)?
@@ -2032,7 +2264,9 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
     if !agent.can_fork() || conv.is_empty() {
         return Err(t!("该会话没有可分叉的对话", "this session has no conversation to fork").into());
     }
-    let s = Session {
+    // The name offered is numbered when it's taken; one you typed is refused
+    let naming = if title.trim().is_empty() { Naming::Auto } else { Naming::Refuse };
+    let mut s = Session {
         id: fresh_id(store),
         title: if title.trim().is_empty() { tr!("{} (分叉)", "{} (fork)", status::title(&from, &r)) } else { title.trim().to_string() },
         title_locked: !title.trim().is_empty(),
@@ -2047,7 +2281,7 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
     };
     // Lock the canonical id before registration is visible so concurrent `start` calls cannot double-launch it.
     let _guard = crate::router::lock_shift(&s.id)?;
-    store.insert(&s)?;
+    store.register(&mut s, &naming)?;
     // If placing fails it doesn't matter: it stays at the end of the group and starts all the same
     let _ = store.place_after(&s.id, &after.id);
     runtime::update(&s.id, |r| {
@@ -2066,37 +2300,80 @@ pub fn fork_on(store: &Store, cfg: &Config, key: &str, title: &str, target: Opti
     Ok(s)
 }
 
+/// The name its place in the backend goes by from now on; empty when it has none
+fn rename_backend(id: &str, title: &str) -> String {
+    let kind = locate_live(id).ok().flatten().map_or_else(backend::current_kind, |(k, _)| k);
+    backend::of(kind).rename(id, title).unwrap_or_default()
+}
+
 /// Rename: the registry, the tmux session name and the window name change together; it no longer follows the agent's own
 /// title
 pub fn rename(store: &Store, key: &str, title: &str) -> Res<String> {
-    let title = title.trim();
-    if title.is_empty() {
+    let norm = crate::store::naming::normalize_title(title);
+    if norm.is_empty() {
         return Err(t!("名称不能为空", "the name can't be empty").into());
     }
-    let s = store.get(key)?;
-    store.set_title(&s.id, title, true)?;
+    let (s, title) = store.edit(|| {
+        let s = store.get(key)?;
+        let title = store.check_title(&norm, Some(&s.id), true).map_err(TitleError::into_string)?;
+        store.set_title(&s.id, &title, true)?;
+        Ok((s, title))
+    })?;
     runtime::update(&s.id, |r| {
         r.locked = true;
         if r.agy.is_some() {
-            r.named = title.to_string();
+            r.named = title.clone();
         }
     });
-    let kind = locate_live(&s.id).ok().flatten().map_or_else(backend::current_kind, |(k, _)| k);
-    let name = backend::of(kind).rename(&s.id, title).unwrap_or_default();
+    let name = rename_backend(&s.id, &title);
     event::emit("session.renamed", &s.id, json!({ "title": title, "tmux": name }));
     Ok(name)
 }
 
 /// Releases the rename lock: the title follows the agent's own again
 pub fn unlock(store: &Store, key: &str) -> Res<()> {
-    let s = store.get(key)?;
-    store.set_title(&s.id, &s.title, false)?;
-    let (_, r) = runtime::update(&s.id, |r| r.locked = false);
-    if !r.auto_title.is_empty() {
-        let kind = locate_live(&s.id).ok().flatten().map_or_else(backend::current_kind, |(k, _)| k);
-        backend::of(kind).rename(&s.id, &r.auto_title);
+    let id = store.get(key)?.id;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let released = loop {
+        let mut busy = false;
+        store.wait_at_most(deadline.saturating_duration_since(Instant::now()))?;
+        let tried = store.edit(|| unlock_once(store, &id, &mut busy));
+        if !busy || Instant::now() >= deadline {
+            break tried;
+        }
+        // Outside the transaction: whoever holds the run lock may be waiting for the registry
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    store.wait_at_most(Duration::from_secs(3))?;
+    if let Some(title) = released? {
+        rename_backend(&id, &title);
     }
     Ok(())
+}
+
+/// One try at [`unlock`], inside its transaction; `busy` = the runtime state is being changed right now, worth another try.
+/// Returns the name to give the backend, if it may have changed
+fn unlock_once(store: &Store, id: &str, busy: &mut bool) -> Res<Option<String>> {
+    let s = store.get(id)?;
+    let auto = runtime::try_load(id)?.auto_title;
+    let own = crate::store::naming::normalize_title(&auto);
+    let title = store.free_title(if own.is_empty() { &s.title } else { &own }, Some(id))?;
+    store.set_title(id, &title, false)?;
+    let written = runtime::try_update_nonblocking(id, |r| {
+        if r.auto_title != auto {
+            return Ok(false);
+        }
+        r.locked = false;
+        if !own.is_empty() {
+            r.auto_title.clone_from(&title);
+        }
+        Ok(true)
+    })?;
+    if !written.is_some_and(|(_, _, done)| done) {
+        *busy = true;
+        return Err(tr!("{id} 的运行状态正忙,请重试", "the runtime state of {id} is busy, try again"));
+    }
+    Ok((!own.is_empty() || title != s.title).then_some(title))
 }
 
 /// Moves it to another group (created if missing); `.` means the group picked from its directory (see [`BY_DIR`]).
@@ -2203,28 +2480,51 @@ fn kill_live(kind: backend::Kind, p: &Pane) -> Res<()> {
 /// Archive: closes the tmux session, keeps the registration (`unarchive` + `start` brings it back, with the conversation
 /// intact)
 pub fn archive(store: &Store, key: &str, on: bool) -> Res<()> {
-    let (_guard, s) = lock_registered(store, key)?;
-    if on {
-        if s.history != 0 {
-            return Err(tr!("{} 已在历史中", "{} is already in history", s.id));
-        }
-        store.may_detach(&s.id)?;
-        let live = close_target(&s.id)?;
-        if live.is_none() && out_of_sight_on(&s, backend::Kind::Tern) {
-            return Err(t!("会话仍在另一个 Tern 窗口运行", "session is still open in another Tern window").into());
-        }
-        try_sync_conv(store, &s)?;
-        if let Some((kind, p)) = live {
-            kill_live(kind, &p)?;
-        }
-        revoke_mount(&s.id)?;
+    if !on {
+        return unarchive_as(store, key, &Naming::Refuse).map_err(|e| e.said(&format!("aca unarchive {key}")));
     }
-    store.set_archived(&s.id, if on { paths::now() } else { 0 })?;
-    if on {
-        disconnect_legacy(&s.id);
-        event::emit("session.archived", &s.id, json!({}));
-    } else {
-        runtime::update(&s.id, |r| r.restored = paths::now());
+    let (_guard, s) = lock_registered(store, key)?;
+    if s.history != 0 {
+        return Err(tr!("{} 已在历史中", "{} is already in history", s.id));
+    }
+    store.may_detach(&s.id)?;
+    let live = close_target(&s.id)?;
+    if live.is_none() && out_of_sight_on(&s, backend::Kind::Tern) {
+        return Err(t!("会话仍在另一个 Tern 窗口运行", "session is still open in another Tern window").into());
+    }
+    try_sync_conv(store, &s)?;
+    if let Some((kind, p)) = live {
+        kill_live(kind, &p)?;
+    }
+    revoke_mount(&s.id)?;
+    store.set_archived(&s.id, paths::now())?;
+    disconnect_legacy(&s.id);
+    event::emit("session.archived", &s.id, json!({}));
+    Ok(())
+}
+
+/// Back from the archive, stopped, under the name `naming` gives. One that isn't archived stays as it is
+pub fn unarchive_as(store: &Store, key: &str, naming: &Naming) -> Result<(), Refused> {
+    let (_guard, s) = lock_registered(store, key)?;
+    if s.archived == 0 && matches!(naming, Naming::As(_)) {
+        return Err(rename_instead(&s.id));
+    }
+    let named = match s.archived {
+        0 => None,
+        _ => edit_named(store, || {
+            let named = name_in(store, &s.id, naming)?;
+            store.set_archived(&s.id, 0)?;
+            Ok(named)
+        })?,
+    };
+    runtime::update(&s.id, |r| {
+        if let Some(n) = &named {
+            n.apply(r);
+        }
+        r.restored = paths::now();
+    });
+    if let Some(n) = named {
+        event::emit("session.renamed", &s.id, json!({ "title": n.title, "tmux": "" }));
     }
     Ok(())
 }
@@ -2554,7 +2854,8 @@ fn start_to_compact(store: &Store, cfg: &Config, s: &Session, agent: &dyn agent:
         return Err(tr!("{} 还没有对话:没有可压缩的上下文", "{} has no conversation yet: there's nothing to compact", s.id));
     }
     runtime::update(&s.id, |r| r.compact_pending = paths::now());
-    start(store, cfg, &s.id)?;
+    // Asked for by a script or a router: nobody is there to give it another name
+    start_as(store, cfg, &s.id, &Naming::Auto).map_err(|e| e.said("aca start"))?;
     let t = Instant::now();
     let mut last: Vec<String> = vec![];
     loop {
@@ -2878,6 +3179,74 @@ pub fn seen(store: &Store, key: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn title_lab(titles: [&str; 2]) -> (std::path::PathBuf, Store, [String; 2]) {
+        let dir = std::env::temp_dir().join(format!("aca-unlock-{}", paths::short_id()));
+        let st = Store::open_at(&dir.join("aca.db")).unwrap();
+        let ids = titles.map(|title| {
+            let s = Session { id: paths::short_id(), title: title.into(), tool: "claude".into(), dir: "/work".into(), created: 1, ..Default::default() };
+            st.insert(&s).unwrap();
+            s.id
+        });
+        (dir, st, ids)
+    }
+
+    fn title_lab_done(dir: &Path, ids: &[String]) {
+        ids.iter().for_each(|id| runtime::remove(id));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_sync_unlocking_into_a_taken_name_numbers_it() {
+        let (dir, st, ids) = title_lab(["shared", "mine"]);
+        let [_, id] = &ids;
+        // The agent's title is on record already
+        rename(&st, id, "kept").unwrap();
+        runtime::update(id, |r| (r.auto_title, r.auto_title_raw) = ("shared".into(), "shared".into()));
+        unlock(&st, id).unwrap();
+        let (s, r) = (st.get(id).unwrap(), runtime::load(id));
+        assert_eq!((s.title.as_str(), s.title_locked, r.locked), ("shared (2)", false, false));
+        assert_eq!((r.auto_title.as_str(), r.auto_title_raw.as_str()), ("shared (2)", "shared"));
+
+        // It never had one: the name it has is what it goes by, and two that ended up the same are told apart
+        runtime::update(id, |r| *r = runtime::Run { locked: true, ..Default::default() });
+        st.set_title(id, "shared", true).unwrap();
+        unlock(&st, id).unwrap();
+        let (s, r) = (st.get(id).unwrap(), runtime::load(id));
+        assert_eq!((s.title.as_str(), s.title_locked, r.locked, r.auto_title.as_str()), ("shared (2)", false, false, ""));
+        title_lab_done(&dir, &ids);
+    }
+
+    #[test]
+    fn title_sync_unlocking_waits_outside_the_registry_and_changes_nothing_when_it_gives_up() {
+        let (dir, st, ids) = title_lab(["other", "app"]);
+        let [other, id] = &ids;
+        rename(&st, id, "mine").unwrap();
+        let (held, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                runtime::update(id, |_| {
+                    held.wait();
+                    release.wait();
+                })
+            });
+            held.wait();
+            let start = Instant::now();
+            let trying = sc.spawn(|| unlock(&Store::open_at(&dir.join("aca.db")).unwrap(), id));
+            std::thread::sleep(Duration::from_millis(200));
+            let wrote = st.set_order(other, 7);
+            let wrote_in = start.elapsed();
+            let gave_up = trying.join().unwrap();
+            let took = start.elapsed();
+            release.wait();
+            assert!(wrote.is_ok() && wrote_in < Duration::from_millis(900), "{wrote:?} after {wrote_in:?}");
+            assert!(gave_up.is_err() && took < Duration::from_secs(5), "{gave_up:?} after {took:?}");
+        });
+        assert_eq!((st.get(id).unwrap().title_locked, runtime::load(id).locked), (true, true));
+        unlock(&st, id).unwrap();
+        assert_eq!((st.get(id).unwrap().title_locked, runtime::load(id).locked), (false, false));
+        title_lab_done(&dir, &ids);
+    }
 
     #[test]
     fn tern_focus_verification_checks_front_instance_block_and_ownership() {

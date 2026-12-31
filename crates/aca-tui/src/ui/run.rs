@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::host::ReturnOrigin;
+use aca_core::store::naming::Naming;
 use crate::host::control::{ControlEvent, Status, Wake};
 
 /// How long the startup quiet period is. by_hand = opened by your own keypress (in a tmux popup, ^L restart): no Moshi is connecting then,
@@ -794,6 +795,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
+        .with_title_check(ops::check_title)
         .with_scratch(crate::config::scratch_dir, scratch_group)
         .with_tools(|| Ok(crate::tools::load()))
         .with_accounts(|o| Box::new(crate::acctpage::Page::real(o)))
@@ -1303,6 +1305,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                 };
                 match result {
                     Ok(made) => {
+                        app.create_done();
                         app.adopt(&made.id);
                         app.created(&req, &made);
                         if let Some((_, text)) = draft {
@@ -1312,7 +1315,7 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                             app.attach = Some(made.id);
                         }
                     }
-                    Err(e) => app.flash(&tr!("新建失败:{e}", "creating failed: {e}")),
+                    Err(e) => app.create_failed(&e, draft),
                 }
                 // Keys held up while waiting weren't meant for the new session
                 while input_ready()? {
@@ -1332,13 +1335,9 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                         let def = crate::data::default_new_backend();
                         (def != aca_core::backend::current_kind()).then_some(def)
                     });
-                match create::start_on(&t.id, start_backend) {
-                    Ok(()) => {
-                        launched = Some(t.id);
-                        app.attach = Some(t.name);
-                    }
-                    Err(e) => app.flash(&tr!("启动失败:{e}", "start failed: {e}")),
-                }
+                let name = app.start_name.take();
+                let got = create::start_on_as(&t.id, start_backend, &name.clone().map_or(Naming::Refuse, Naming::As));
+                launched = app.started(t, name, got).or(launched);
                 while input_ready()? {
                     let _ = event::read()?;
                 }
@@ -1575,6 +1574,7 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
         .with_group_hints(crate::data::group_hints)
         .with_adopt(adopt_plan)
         .with_new_group_dir(crate::config::new_group_dir)
+        .with_title_check(ops::check_title)
         // Read only: a scratch directory with no group yet doesn't get one made here
         .with_scratch(crate::config::scratch_dir, |_| Err(t!("快照不建分组", "a snapshot makes no group").into()))
         .with_tools(|| Ok(crate::tools::load()))

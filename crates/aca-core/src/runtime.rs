@@ -449,6 +449,10 @@ pub struct Run {
     pub seen: u64,
     /// The title the agent set itself; `locked` = renamed by a person, no longer followed
     pub auto_title: String,
+    /// The normalized title as the agent reported it, before aca numbered it to keep names unique (`auto_title` has the number).
+    /// Empty with an `auto_title` = recorded before this field existed, not matched with the registry yet
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_title_raw: String,
     /// The title reported in the hook (the protocol's `title`). Whether it's reported, and whether `auto_title` follows it, depends on
     /// each tool's `Agent::title`
     pub hook_title: String,
@@ -889,7 +893,28 @@ fn update_at(path: &std::path::Path, f: impl FnOnce(&mut Run)) -> (Run, Run) {
     .unwrap_or_default()
 }
 
+/// Like [`try_update_with`], but never waits: `None` when someone else holds this session's lock. The only way to change the
+/// runtime state inside a registry transaction without holding the session lock.
+pub(crate) fn try_update_nonblocking<T>(id: &str, f: impl FnOnce(&mut Run) -> paths::Res<T>) -> paths::Res<Option<(Run, Run, T)>> {
+    check_id(id)?;
+    let path = paths::run_file(id);
+    let (lock, lock_path) = open_lock(&path)?;
+    match lock.try_lock() {
+        Ok(()) => change_locked(&path, f).map(Some),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(crate::tr!("无法锁定运行状态 {}:{e}", "can't lock runtime state {}: {e}", lock_path.display()))
+        }
+    }
+}
+
 fn try_update_at<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::Res<T>) -> paths::Res<(Run, Run, T)> {
+    let (lock, lock_path) = open_lock(path)?;
+    lock.lock().map_err(|e| crate::tr!("无法锁定运行状态 {}:{e}", "can't lock runtime state {}: {e}", lock_path.display()))?;
+    change_locked(path, f)
+}
+
+fn open_lock(path: &std::path::Path) -> paths::Res<(File, std::path::PathBuf)> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| crate::tr!("无法创建运行状态目录 {}:{e}", "can't create runtime state directory {}: {e}", parent.display()))?;
@@ -901,7 +926,11 @@ fn try_update_at<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::R
         .append(true)
         .open(&lock_path)
         .map_err(|e| crate::tr!("无法打开运行状态锁 {}:{e}", "can't open runtime state lock {}: {e}", lock_path.display()))?;
-    lock.lock().map_err(|e| crate::tr!("无法锁定运行状态 {}:{e}", "can't lock runtime state {}: {e}", lock_path.display()))?;
+    Ok((lock, lock_path))
+}
+
+/// The caller holds the lock from [`open_lock`] until this returns
+fn change_locked<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::Res<T>) -> paths::Res<(Run, Run, T)> {
     let before = try_load_from(path)?;
     let mut after = before.clone();
     let out = f(&mut after)?;
@@ -911,7 +940,6 @@ fn try_update_at<T>(path: &std::path::Path, f: impl FnOnce(&mut Run) -> paths::R
         paths::write_atomic(path, &json)
             .map_err(|e| crate::tr!("无法写入运行状态 {}:{e}", "can't write runtime state {}: {e}", path.display()))?;
     }
-    drop(lock);
     Ok((before, after, out))
 }
 

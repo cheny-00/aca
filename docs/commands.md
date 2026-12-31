@@ -25,6 +25,12 @@ aca cost                                  # usage and cost
 aca help                                  # every command on one screen; aca help <command> for details
 ```
 
+No two sessions share a name, whether they are in the main list, in History or archived. A name you give (`-t`, `aca rename`) is refused when it is taken. An automatic one is numbered, like `app (2)`. A session whose name was taken meanwhile comes back under another one: `-t` works with `aca start`, `aca restart`, `aca history restore` and `aca unarchive`.
+
+```sh
+aca history restore 3f2a -t "login page, old"
+```
+
 A Claude router starts a new conversation with a handoff on both `aca start <id>` and `aca restart <id>`.
 `aca msg <id> '…'` wakes a stopped Claude router. `aca stop --idle 3h` uses the router's own
 `[router] idle` setting for it. A Codex router stays up when idle, holds messages while stopped and resumes on start.
@@ -57,7 +63,7 @@ If Rex is unreachable or ownership is ambiguous, the list shows `state: "unknown
 In `aca ui`, registered sessions in the same workspace share a list. Ordinary terminals keep the current host's visibility rules. Press `F` then `r`, `t` or `m` to filter by Rex, Tern or tmux. Press `Esc` to clear the filter.
 
 - **Open** with `Enter` to visit a session on its current backend. The resident Rex overview creates or reuses a dedicated Rex block for tmux. Press `Ctrl+Q` to return. To jump into Rex from another terminal, connect a single Rex.app client and enable Remote Control.
-- **Create** with `n` or `N`. The current host supplies the default backend. To change it for this session, press `←` in the tool menu or directory field, choose with `↑↓` and press Enter. Esc keeps the previous choice.
+- **Create** with `n` or `N`. The current host supplies the default backend. To change it for this session, press `←` in the tool menu or directory field, choose with `↑↓` and press Enter. Esc keeps the previous choice. Press `Ctrl+R` in the directory field to give the session a name. Left empty, it is named automatically.
 - **Move** a registered session with `B`. Select the destination with `↑↓` or `Tab` and confirm with `y`. A running session must be idle and have a resumable conversation. ACA resumes it on the destination with the same session ID. To move into Rex from the command line, run `ACA_BACKEND=rex aca start --take <id>`.
 - **Adopt** a supported agent started manually in a Rex block. Select its block in the Rex overview, press `A`, review the detected agent and press `y`. Use `aca release <id>` to leave it running independently. Stopping an adopted agent keeps its original shell open.
 

@@ -128,13 +128,8 @@ pub fn follow_titles(cfg: &Config, sessions: &[Session], panes: &[Pane]) -> bool
     for s in sessions {
         let Some(p) = backend::agent_pane(panes, &s.id).filter(|p| !p.dead) else { continue };
         let Some(agent) = agent_of(cfg, s) else { continue };
-        let r = runtime::load(&s.id);
-        if agent.live_title(&r, &p.title).is_none_or(|t| t == r.auto_title) {
-            continue;
-        }
-        // Only now take the lock and ask again: the hook may be changing it at the same moment
-        let (_, events) = hook::retitle(&s.id, |r| agent.live_title(r, &p.title));
-        for (name, data) in events {
+        // Takes no lock unless the title differs from the recorded one
+        for (name, data) in hook::retitle(&s.id, |r| agent.live_title(r, &p.title)) {
             event::emit(name, &s.id, data);
             renamed = true;
         }

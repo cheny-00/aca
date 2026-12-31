@@ -6,6 +6,7 @@
 //! to each session's own file (runtime.rs): hooks run on every event, and a dozen sessions writing one database would wait on
 //! each other's locks.
 
+pub mod naming;
 pub mod references;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -343,7 +344,7 @@ impl Store {
         Self::open_at(&paths::db())
     }
 
-    fn open_at(path: &std::path::Path) -> Res<Store> {
+    pub(crate) fn open_at(path: &std::path::Path) -> Res<Store> {
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| tr!("无法创建 {}:{e}", "can't create {}: {e}", path.display()))?;
         let mut store = Store::at(Connection::open(path).map_err(e)?)?;
         store.disk = true;
@@ -995,9 +996,14 @@ impl Store {
         let mut hit = filter(one(&format!("select {COLS} from sessions where id = ?1"), key)?);
         if hit.is_empty() {
             hit = filter(one(&format!("select {COLS} from sessions where substr(id, 1, length(?1)) = ?1"), key)?);
-        }
-        if hit.is_empty() {
-            hit = filter(one(&format!("select {COLS} from sessions where title = ?1 and archived_at = 0 and history_at = 0"), key)?);
+            let norm = naming::normalize_title(key);
+            if !norm.is_empty() {
+                for s in filter(self.raw_sessions(false)?) {
+                    if !hit.iter().any(|h| h.id == s.id) && self.effective_title(&s) == norm {
+                        hit.push(s);
+                    }
+                }
+            }
         }
         match hit.len() {
             0 => Ok(None),
@@ -1062,15 +1068,38 @@ impl Store {
     }
 
     pub fn set_title(&self, id: &str, title: &str, locked: bool) -> Res<()> {
-        self.set(id, "title", &title)?;
-        self.set(id, "title_locked", &(locked as i64))
+        if !self.viewer.is_owner() {
+            self.ensure_visible_session(id)?;
+        }
+        let n = self
+            .conn
+            .execute("update sessions set title = ?2, title_locked = ?3 where id = ?1", params![id, title, locked as i64])
+            .map_err(e)?;
+        if n == 1 { Ok(()) } else { Err(tr!("没有会话 {id}", "no session {id}")) }
     }
 
-    pub(crate) fn attach_import(&self, previous: &Session, s: &Session) -> Res<()> {
-        let tx = self.conn.unchecked_transaction().map_err(e)?;
+    /// Records the title the agent gave itself; fails when a person has named the session meanwhile.
+    pub(crate) fn follow_title(&self, id: &str, title: &str) -> Res<()> {
+        let n = self
+            .conn
+            .execute("update sessions set title = ?2 where id = ?1 and title_locked = 0", params![id, title])
+            .map_err(e)?;
+        if n == 1 { Ok(()) } else { Err(tr!("没有会话 {id}", "no session {id}")) }
+    }
+
+    /// How long this connection waits for another writer (3 seconds unless changed)
+    pub(crate) fn wait_at_most(&self, wait: std::time::Duration) -> Res<()> {
+        self.conn.busy_timeout(wait).map_err(e)
+    }
+
+    /// Takes back a registered session found running outside aca; `s.title` is the name it got
+    pub(crate) fn attach_import(&self, previous: &Session, s: &mut Session, naming: &naming::Naming) -> Res<()> {
+        let tx = self.write_tx()?;
         if &self.get(&s.id)? != previous {
             return Err(t!("接管目标已改变", "adoption target changed").into());
         }
+        s.title = self.pick_title(&s.title, Some(&s.id), naming).map_err(naming::TitleError::into_string)?;
+        self.set_title(&s.id, &s.title, s.title_locked)?;
         self.set_account(&s.id, &s.tool, &s.account)?;
         self.set_conv(&s.id, &s.conv)?;
         self.set_args(&s.id, &s.args)?;

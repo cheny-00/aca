@@ -193,7 +193,8 @@ For an ACA-managed agent, use aca new codex . --backend rex -g app.",
   rex            在 Rex 分组中创建标签页和终端窗格
   tern           在 Tern 中创建标签页
   tmux           在 tmux 中创建会话
-  -t 标题        默认为目录名,之后跟随 agent 自己起的标题;指定了就锁定,不再跟随
+  -t 标题        默认为目录名,之后跟随 agent 自己起的标题;指定了就锁定,不再跟随。
+                 名称不能与其他会话重复(含历史和归档):指定的重名会报错,自动起的会加编号,如「app (2)」
   -g 分组        可以带层级(work/app),不存在时自动创建。写 . 表示按目录定(见 aca help group)。
                  不写时:在某个会话里新建的进入它所在的组,否则不分组
   -w 分支        在这个分支的 git worktree 里启动:仓库的 .worktrees/<分支>(已写入 .git/info/exclude,主仓库的
@@ -227,7 +228,9 @@ Prints the new session's id (the only line on standard output).
   rex             open a tab with a terminal block in Rex
   tern            open a tab in Tern
   tmux            start a tmux session
-  -t TITLE        default: the directory name, then it follows the title the agent gives itself; given: locked
+  -t TITLE        default: the directory name, then it follows the title the agent gives itself; given: locked.
+                  No two sessions share a name (history and archive included): a given one that is taken is
+                  refused, an automatic one is numbered, like \"app (2)\"
   -g GROUP        can be nested (work/app), created if missing. . = decided by directory (see aca help group).
                   Default: run inside a session, the same group as that session; otherwise no group
   -w BRANCH       start in a git worktree on this branch: the repo's .worktrees/<BRANCH> (listed in .git/info/exclude,
@@ -498,7 +501,7 @@ kept as [keys] next in config.toml; to change it: aca tmux key next <key>.
                     "start / stop (the agent exits) / bring back after a restart",
                 ),
                 usage: &[
-                    Tr::same("start <id>"),
+                    Tr::new("start <id> [-t 新名]", "start <id> [-t NAME]"),
                     Tr::same("stop <id>"),
                     Tr::new("stop --idle <时长>", "stop --idle <DURATION>"),
                     Tr::same("restore [--all]"),
@@ -520,6 +523,7 @@ kept as [keys] next in config.toml; to change it: aca tmux key next <key>.
                  等回答或有人连着时不停。Codex router 不因空闲停止
   start          未运行时在原地启动,窗格不存在就重建。Claude router 每次启动都是新对话,第一句话是交接;
                  其他会话能恢复时继续原对话
+  -t 新名        启动前改名:名称已被其他会话(含历史和归档)占用时,不改名就不会启动
 
 自动停止:在 config.toml 里写
   [idle]
@@ -556,6 +560,8 @@ agy 自己设的定时、在盯远端任务这类 aca 看不出来,会列在「�
                  messages allow a shift change. Waiting for an answer or attached, they stay up. Codex routers stay up when idle
   start          start a stopped session in place, recreating its pane if needed. A Claude router opens a new
                  conversation with a handoff on every start. Other sessions resume when possible
+  -t NAME        rename it first. When another session has its name (history and archive included), it only starts
+                 under another one
 
 To stop them automatically, put in config.toml
   [idle]
@@ -590,8 +596,8 @@ those are listed as waiting; look at aca output <id> before deciding.
                 ),
                 usage: &[
                     Tr::new(
-                        "restart <id> [--fresh] [--as 工具[:账号]] [--wait 秒]",
-                        "restart <id> [--fresh] [--as TOOL[:ACCOUNT]] [--wait SECS]",
+                        "restart <id> [--fresh] [--as 工具[:账号]] [-t 新名] [--wait 秒]",
+                        "restart <id> [--fresh] [--as TOOL[:ACCOUNT]] [-t NAME] [--wait SECS]",
                     ),
                     Tr::new(
                         "handoff <id> <--to 工具[:账号]> [--also 话] [--wait 秒] [--json]",
@@ -606,6 +612,7 @@ those are listed as waiting; look at aca output <id> before deciding.
                     "Claude router 每次重启都以交接开始新对话。其他会话默认继续原来的对话。
 
   --fresh          开始新的对话
+  -t 新名          重启前改名(名称已被其他会话占用时必须改,否则不会停止它)
   --as 工具[:账号] 换一个账号重启。Claude router 在新账号上开新对话。其他会话继续原对话时,对话记录从原账号的配置目录复制到
                    新账号的相同位置,上下文完整带过去,列表行、tmux 会话、标题都不变;原账号的那份保留,之前几轮
                    的费用仍算在原账号上。只写一个词时:是这个工具的账号就当账号,否则当工具名(用它的默认账号)。
@@ -633,6 +640,7 @@ context:只在 localhost 组合已登记会话的明确轮次与工作区 Diff,�
                     "A Claude router opens a new conversation with a handoff on every restart. Other sessions resume by default.
 
   --fresh              don't resume the conversation, start a new one
+  -t NAME              rename it first (needed when another session has its name: it isn't stopped otherwise)
   --as TOOL[:ACCOUNT]  restart on another account. A Claude router starts a fresh shift. For a session resuming its conversation,
                        the record is copied from the old account's config directory to the same place in the new
                        one, so the context comes along whole and the row, tmux session and title stay; the old
@@ -1043,12 +1051,14 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
                     ),
                     Tr::same("history add <id>…"),
                     Tr::same("history restore <id>…"),
+                    Tr::new("history restore <id> -t <新名>", "history restore <id> -t <NAME>"),
                 ],
                 more: Tr::new(
                     "  ls               按最近活动或收起时间列出历史会话(默认操作)
   search           在历史卡片中搜索,每个关键词都要匹配。只在所有者调用时搜索本地便签
   add              停止会话并收进历史,保留登记和对话
   restore          移回主列表,保持停止。用 aca start <id> 启动,可续聊的会话会接着原对话
+  -t 新名          恢复时改名,一次一个会话。名称已被其他会话占用时必须改
   -g 分组名        只看这个分组
   --group 分组名   同 -g
   -n 条数          最多返回多少条(正整数,ls 默认 30,search 默认 20)
@@ -1062,6 +1072,7 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
   search              match every keyword across card fields. Only the owner can search local notes
   add                 stop sessions and move them to history, keeping their records and conversations
   restore             return sessions to the main list, still stopped. Use aca start <id> to resume when possible
+  -t NAME             restore one session under this name, needed when another session has its own
   -g GROUP-NAME       show only this exact group
   --group GROUP-NAME  same as -g
   -n N                positive result limit (default 30 for ls, 20 for search)
@@ -1080,10 +1091,12 @@ Only Claude's, Codex's and Antigravity's conversation records can be read.",
                     "归档(关闭 tmux 会话,保留登记,不再显示在列表里)/ 恢复",
                     "archive (tmux session closed, row kept, unlisted) / restore",
                 ),
-                usage: &[Tr::same("archive <id>"), Tr::same("unarchive <id>")],
+                usage: &[Tr::same("archive <id>"), Tr::new("unarchive <id> [-t 新名]", "unarchive <id> [-t NAME]")],
                 more: Tr::new(
-                    "恢复后处于已停止状态,用 aca start <id> 启动。",
-                    "Restored sessions are stopped. Use aca start <id> to start one.",
+                    "恢复后处于已停止状态,用 aca start <id> 启动。
+  -t 新名   恢复时改名(名称已被其他会话占用时必须改)",
+                    "Restored sessions are stopped. Use aca start <id> to start one.
+  -t NAME   restore it under this name (needed when another session has its own)",
                 ),
             },
             Cmd {
