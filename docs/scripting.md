@@ -121,6 +121,11 @@ confirms that batch. A failed queue attempt stays unconfirmed without a second a
 paste fallback. Untagged legacy queue entries require manual review. A missing state file
 after creation of the receipt marker blocks collection until the ledger is restored.
 
+When delivery is temporarily blocked (for example, by a draft or busy screen), aca keeps at most one retry
+lock per session (`<ACA_HOME>/state/inbox/retry/<id>.lock`) and backs off from 5s up to 60s for at most 30
+minutes (`retry_ttl_expired`), stopping early if the pane dies or the session is stopped, restarted, removed
+or released. Messages marked `unconfirmed` are never auto-replayed.
+
 ```sh
 aca msg 3f2a 'the API spec changed, see docs/api.md'
 aca msg --in 1h30m 3f2a 'check whether CI passed'   # deliver it later (at most 7 days ahead)
@@ -178,11 +183,17 @@ aca new codex . -t worker --notify done,failed --say '…'
 notify = ["done", "failed"]    # also "exited", "waiting"; "all" for everything
 ```
 
-Then the child's own hooks put a short message in the parent's inbox when it finishes a turn, fails, exits
-or waits for a confirmation, and the parent is woken: who it is, what happened, its last sentence, and
-`aca output <id>` for the rest. Watched tickets notify their dispatcher independently of these parent settings. When the parent has
-already waited for a child with `aca wait`, that child's messages are marked delivered so it is not woken
-twice.
+Then the child's own hooks put a message in the parent's inbox when it finishes a turn, fails, exits
+or waits for a confirmation, and the parent is woken: who it is, what happened, its reply (up to 4 KiB
+inline; longer turn-bounded replies from non-cage sessions are saved as `0600` snapshots under
+`<ACA_HOME>/state/inbox/notices/<parent_id>/<msg_id>.txt` with a `sha256` digest, capped at 1 MiB and
+keeping up to 64 files per parent while protecting pending/unconfirmed snapshots, leaving the workspace
+clean), and `aca output <id>` for anything further. Cage/remote sandbox sessions are excluded from fulltext
+snapshots and keep short notices. Watched tickets notify their dispatcher independently of these parent
+settings. When the parent has already waited for a child with `aca wait`, that child's messages are marked
+delivered so it is not woken twice. For zero-control-plane paired collaboration across `claude`, `codex`
+and `agy`, install `aca.peer` and use `aca plugin peer bind|reset|list` (see
+[Peer collaboration](plugins.md#peer-collaboration-acapeer)).
 
 ## Versioned local work
 

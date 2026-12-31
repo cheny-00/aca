@@ -208,7 +208,7 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
                 s.apply(r, &paths::home(), now)
             }
             None => {
-                let events = if agent.name() == "codex" { codex::hook(agent, r, &v, pid, now) } else { agent.on_hook(r, &v, now) };
+                let events = if agent.name() == "codex" { codex::hook(&id, agent, r, &v, pid, now) } else { agent.on_hook(r, &v, now) };
                 vec![(v, events)]
             }
         };
@@ -295,7 +295,7 @@ fn handle(tool: &str, record: Option<RecordLimits>) -> Option<String> {
         if confirmation {
             events.retain(|(name, data)| !(*name == "agent.waiting" && data["kind"] == "permission"));
         }
-        settle(&cfg, &id, agent, &v, events);
+        settle(&cfg, &id, agent, &v, events, true);
     }
     if confirmation {
         let token = after.agy_confirmation;
@@ -346,7 +346,7 @@ fn agy_question(r: &mut Run, token: u64, command: Option<&str>) -> Option<Value>
 
 fn finish_agy_question(id: &str, source_gen: SourceGen, token: u64, command: Option<&str>) {
     // Recheck under the run lock after capture: this box may already be answered or replaced.
-    feed_if_gen(&config::load(), id, source_gen, &agent::agy::Agy, |r| agy_question(r, token, command));
+    feed_if_gen(&config::load(), id, source_gen, &agent::agy::Agy, true, |r| agy_question(r, token, command));
 }
 
 /// agy can finish drawing the box after its title command exits. Only the detached reader waits for the screen.
@@ -414,7 +414,7 @@ fn take_in(id: &str, source_gen: SourceGen, agent: &dyn Agent, now: u64) {
 }
 
 /// The second half of an event: inbox, event stream, notices
-fn settle(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value, events: Events) {
+fn settle(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value, events: Events, turn_bounded: bool) {
     // The receiving end: the text aca typed in is marked delivered; if the turn finished and there's still undelivered mail,
     // deliver it again
     let ev = v["hook_event_name"].as_str().unwrap_or("");
@@ -432,7 +432,7 @@ fn settle(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value, events: 
         }
         event::emit(name, id, data);
         // Delegated: tell the session that delegated it
-        inbox::notify(id, name, cfg);
+        inbox::notify_with_event(id, name, cfg, v, turn_bounded);
     }
     // A compaction asked for while the turn ran
     if ev == "Interrupt" || terminal_emitted {
@@ -449,7 +449,7 @@ pub fn feed(cfg: &config::Config, id: &str, agent: &dyn Agent, v: &Value) {
 }
 
 pub(crate) fn feed_if(cfg: &config::Config, id: &str, agent: &dyn Agent, pick: impl FnOnce(&mut Run) -> Option<Value>) -> Run {
-    feed_if_gen(cfg, id, SourceGen::Legacy, agent, pick)
+    feed_if_gen(cfg, id, SourceGen::Legacy, agent, true, pick)
 }
 
 fn feed_if_gen(
@@ -457,6 +457,7 @@ fn feed_if_gen(
     id: &str,
     source_gen: SourceGen,
     agent: &dyn Agent,
+    turn_bounded: bool,
     pick: impl FnOnce(&mut Run) -> Option<Value>,
 ) -> Run {
     let Ok(Some((_, after, turn))) = commit(id, source_gen, false, |r| {
@@ -473,7 +474,7 @@ fn feed_if_gen(
         return runtime::load(id);
     };
     if let Some((v, events)) = turn {
-        settle(cfg, id, agent, &v, events);
+        settle(cfg, id, agent, &v, events, turn_bounded);
     }
     after
 }
@@ -492,7 +493,7 @@ pub(crate) fn record_gen(id: &str, source_gen: SourceGen, mut ps: Program) {
         let mut turn = None;
         if let Some(a) = local {
             let pane = backend::find(id).filter(|p| !p.dead && p.pid == ps.pid)?;
-            turn = codex::report(a, r, &mut ps);
+            turn = codex::report(id, a, r, &mut ps);
             if !r.is_migrated() && pane.seen.attached > 0 && turn.as_ref().is_some_and(|(v, evs)| turn_ended(v) && !evs.is_empty()) {
                 r.seen = ps.at;
             }
@@ -516,7 +517,7 @@ pub(crate) fn record_gen(id: &str, source_gen: SourceGen, mut ps: Program) {
     let Some(ps) = after.ps else { return };
     event::emit("agent.status", id, json!({ "state": ps.state, "kind": ps.kind, "msg": ps.msg }));
     if let (Some(a), Some((v, events))) = (local, turn) {
-        settle(&cfg, id, a, &v, events);
+        settle(&cfg, id, a, &v, events, true);
     } else if caged && let (Some(s), Some(a)) = (&s, &agent) {
         sandbox_report(&cfg, s, source_gen, &**a, &ps.state, &ps.kind, &ps.msg);
     } else if let Some(a) = agent.as_deref().filter(|a| !caged && a.asks_in_status()) {
@@ -528,7 +529,7 @@ pub(crate) fn record_gen(id: &str, source_gen: SourceGen, mut ps: Program) {
 /// question), `working` right after is it going on. Its turns start and end through its hooks, so nothing else is filled in
 fn dialog_report(cfg: &config::Config, id: &str, source_gen: SourceGen, agent: &dyn Agent, state: &str, kind: &str, msg: &str) {
     if matches!(state, "blocked" | "working") {
-        feed_if_gen(cfg, id, source_gen, agent, |r| dialog_event(r, state, kind, msg));
+        feed_if_gen(cfg, id, source_gen, agent, true, |r| dialog_event(r, state, kind, msg));
     }
 }
 
@@ -574,7 +575,7 @@ fn sandbox_report(cfg: &config::Config, s: &Session, source_gen: SourceGen, agen
         }
         _ => v,
     };
-    feed_if_gen(cfg, id, source_gen, agent, |r| stands_for(r, state, kind, msg).map(|_| v));
+    feed_if_gen(cfg, id, source_gen, agent, false, |r| stands_for(r, state, kind, msg).map(|_| v));
 }
 
 /// The hook event a report stands for, given the state the hook side has recorded so far ([`reported`]). Going by that state
@@ -784,5 +785,77 @@ mod tests {
         assert_eq!(name_for(&s("aca", false), &r("Fix login", "Fix login"), "我起的"), None);
         // After /clear the new conversation has no name yet: it keeps the old one
         assert_eq!(name_for(&s("aca", false), &r("Fix login", "Fix login"), "").as_deref(), Some("Fix login"));
+    }
+
+    #[test]
+    fn notify_fulltext_sandbox_report_excludes_cage_from_f10_snapshot() {
+        let name = "hook::tests::notify_fulltext_sandbox_report_excludes_cage_from_f10_snapshot";
+        if std::env::var_os("ACA_TEST_SANDBOX_F10").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-sb-f10-{}", paths::short_id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_SANDBOX_F10", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        struct LongReplyStub(String);
+        impl Agent for LongReplyStub {
+            fn name(&self) -> &str { "claude" }
+            fn argv(&self, _: &config::Tool, _: &Session, _: &agent::How, _: &str) -> paths::Res<Vec<String>> { Ok(vec![]) }
+            fn resume(&self, _: &str, _: &Run) -> agent::How { agent::How::Fresh }
+            fn on_hook(&self, r: &mut Run, v: &Value, now: u64) -> Events { agent::lifecycle::apply(r, v, now) }
+            fn last_reply(&self, _: &Run) -> Option<String> { Some(self.0.clone()) }
+        }
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open().unwrap();
+        let parent = Session {
+            id: "sbpar".into(),
+            title: "parent".into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: ws.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let worker = Session {
+            id: "sbwrk".into(),
+            title: "worker".into(),
+            group: "g".into(),
+            tool: "claude".into(),
+            dir: ws.to_string_lossy().into_owned(),
+            parent: "sbpar".into(),
+            ..Default::default()
+        };
+        store.insert(&parent).unwrap();
+        store.insert(&worker).unwrap();
+        runtime::update(&worker.id, |r| {
+            r.status = "running".into();
+            r.notify = "all".into();
+        });
+        let cfg = config::load();
+        let long_reply = "C".repeat(8_500);
+        sandbox_report(&cfg, &worker, SourceGen::Legacy, &LongReplyStub(long_reply.clone()), "done", "", "");
+        assert!(!runtime::load(&worker.id).last.is_empty(), "sandbox_report must keep r.last compatibility");
+        let msgs = inbox::all(&parent.id).unwrap();
+        assert_eq!(msgs.len(), 1, "expected 1 turn.done notice, got {msgs:?}");
+        assert_eq!(msgs[0].what, "turn.done");
+        assert!(!paths::notice_dir(&parent.id).exists(), "cage sandbox_report must NOT create F10 snapshot");
+        assert!(
+            !msgs[0].text.contains("sha256:") && !msgs[0].text.contains("全文:\n") && !msgs[0].text.contains("Full reply:\n"),
+            "cage sandbox_report must NOT emit F10 fulltext: {}",
+            msgs[0].text
+        );
     }
 }

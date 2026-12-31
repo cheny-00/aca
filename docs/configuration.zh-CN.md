@@ -93,5 +93,6 @@ extra = "..."                    # 追加到所有后端的额外文案
 
 ## Codex 沙箱可写目录与宿主 tmux 边界
 
-- 非 bare 模式启动 Codex 时,aca 会保留用户原有的 `sandbox_workspace_write.writable_roots`,并加入 `<ACA_HOME>/state/inbox`(同时过滤 `CODEX_HOME`、`data/`、`cache/`、`state/hooks`、`state/run` 等敏感目录),便于沙箱内写收件箱并向宿主发起投递。
+- 非 bare 模式启动 Codex 时,aca 会保留用户原有的 `sandbox_workspace_write.writable_roots`,并加入 `<ACA_HOME>/state/inbox`(同时过滤 `CODEX_HOME`、`data/`、`cache/`、`state/hooks`、`state/run`、`state/peer-caps` 等敏感目录),便于沙箱内写收件箱并向宿主发起投递。仅在会话启用了可选插件 `aca.peer` 时,才会额外放行 `<ACA_HOME>/state/peer`。全部注入均走当次启动的临时 `-c` 参数,不修改 `~/.codex*` 或项目配置。
 - 若环境中设置了有效的 `TMUX_TMPDIR`,aca 会将其传入启动环境并加入 `writable_roots`,使沙箱内程序可以连接该目录下的宿主 tmux socket(相当于能请求宿主执行投递命令);挂载副本 `.mcp.json` 的 `MCP_ENV` 仍仅包含 8 个 `ACA_*` 键,不包含 `TMUX_TMPDIR`。
+- 对等协作状态沿用 SQLite v8:首次绑定时按需创建 `pair_bindings`(不创建空的 `session_caps` 表)。范围与默认轮次(`[plugins."aca.peer"]` 的 `agents` 与 `settings.max_rounds`)保存在 `plugins.toml`,详见[对等协作](plugins.zh-CN.md#对等协作acapeer)。

@@ -107,6 +107,10 @@ aca wait "$id" && aca output "$id"
 排队失败时保留未确认状态,不会自动重试或改用粘贴。旧版没有标记的队列记录需要人工核对。
 已有回执标记时丢失状态文件会停止取件,请先恢复状态文件。
 
+当投递因草稿或忙碌等暂时受阻时,aca 对每个会话仅维护唯一一把重试锁(`<ACA_HOME>/state/inbox/retry/<id>.lock`),
+按 5 秒起指数退避至 60 秒封顶,最长重试 30 分钟(到期记录 `retry_ttl_expired`),并在窗格退出或执行
+`start`、`stop`、`rm`、`release` 时主动停止清理。标为 `unconfirmed` 的消息绝不会自动重发。
+
 ```sh
 aca msg 3f2a 'API 文档改了,看 docs/api.md'
 aca msg --in 1h30m 3f2a '看看 CI 过了没有'   # 过一段时间再送(最长 7 天)
@@ -158,9 +162,12 @@ aca new codex . -t worker --notify done,failed --say '…'
 notify = ["done", "failed"]    # 还有 "exited"、"waiting";"all" 表示全部
 ```
 
-这样子会话完成一轮、出错、退出或等待确认时,它自己的 hook 会往父会话的收件箱里放一条简短的消息,并唤醒父会话:
-是谁、发生了什么、它最后一句话,以及查看全文的 `aca output <id>`。盯单通知另按单上的设置。
-父会话已经用 `aca wait` 等过的子会话,它的消息会标为已送达,不会再唤醒一次。
+这样子会话完成一轮、出错、退出或等待确认时,它自己的 hook 会往父会话的收件箱里放一条消息并唤醒父会话:
+是谁、发生了什么、回复内容(不超过 4 KiB 直接内联;非 cage 会话超过 4 KiB 的当轮回复会以 `0600` 写入宿主受控目录
+`<ACA_HOME>/state/inbox/notices/<父会话id>/<消息id>.txt`,附带 `sha256`,单文件 1 MiB 封顶,每个父会话最多保留 64 份并保护未结案通知快照,
+不污染工作树),以及查看全文的 `aca output <id>`。cage 远端/容器沙箱会话不生成全文快照,保持短通知。盯单通知另按单上的设置。
+父会话已经用 `aca wait` 等过的子会话,它的消息会标为已送达,不会再唤醒一次。如需在配对的 `claude`、`codex`、`agy` 会话间使用零控制面四窄动词协作,
+可安装 `aca.peer` 并使用 `aca plugin peer bind|reset|list`(见[对等协作](plugins.zh-CN.md#对等协作acapeer))。
 
 ## 本机版本任务
 

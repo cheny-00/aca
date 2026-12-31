@@ -9,6 +9,7 @@ use crate::plugin::{self, Entry, decl};
 use crate::store::{GroupMounts, RouterRole, Session, Store};
 
 pub(crate) const GATEWAY_PLUGIN: &str = "aca.gateway";
+pub(crate) const PEER_PLUGIN: &str = "aca.peer";
 
 #[derive(Default)]
 pub struct Catalog {

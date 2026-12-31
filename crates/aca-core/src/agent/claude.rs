@@ -208,8 +208,7 @@ fn secs(c: &regex::Captures) -> u64 {
 /// stays on after Claude rereads the settings file it just wrote; `--advisor <model>` in the arguments still starts with it
 /// (tested on 2.1.331)
 fn settings(aca: &str) -> String {
-    let q = super::sh_quote(aca);
-    let command = format!("{q} hook claude");
+    let command = super::soft_hook_cmd(aca, "hook claude");
     let mut hooks: serde_json::Map<String, Value> = EVENTS
         .iter()
         .map(|(ev, matcher)| {
@@ -221,25 +220,45 @@ fn settings(aca: &str) -> String {
         })
         .collect();
     if let Some(list) = hooks["SessionStart"][0]["hooks"].as_array_mut() {
-        list.push(json!({ "type": "command", "command": format!("{q} inbox watch"), "timeout": 10 }));
+        list.push(json!({ "type": "command", "command": super::soft_hook_cmd(aca, "inbox watch"), "timeout": 10 }));
     }
     // On startup and on every prompt, hand it the session's name to use as its own (see hook::name_cmd)
     for ev in ["SessionStart", "UserPromptSubmit"] {
         if let Some(list) = hooks[ev][0]["hooks"].as_array_mut() {
-            list.push(json!({ "type": "command", "command": format!("{q} hook-name"), "timeout": 10 }));
+            list.push(json!({ "type": "command", "command": super::soft_hook_cmd(aca, "hook-name"), "timeout": 10 }));
         }
     }
     if let Some(list) = hooks["SessionStart"][0]["hooks"].as_array_mut() {
-        list.push(json!({ "type": "command", "command": format!("{q} hook-context"), "timeout": 10 }));
+        list.push(json!({ "type": "command", "command": super::soft_hook_cmd(aca, "hook-context"), "timeout": 10 }));
     }
     let take = json!({
-        "type": "command", "command": format!("{q} inbox take"), "timeout": 30,
+        "type": "command", "command": super::soft_hook_cmd(aca, "inbox take"), "timeout": 30,
         "asyncRewake": true, "rewakeMessage": "[aca]", "rewakeSummary": BELL_SUMMARY,
     });
     hooks.insert("FileChanged".into(), json!([{ "hooks": [take] }]));
-    let watch = json!({ "type": "command", "command": format!("{q} inbox watch"), "timeout": 10 });
+    let watch = json!({ "type": "command", "command": super::soft_hook_cmd(aca, "inbox watch"), "timeout": 10 });
     hooks.insert("CwdChanged".into(), json!([{ "hooks": [watch] }]));
     serde_json::to_string_pretty(&json!({ "advisorModel": "", "hooks": hooks })).unwrap()
+}
+
+pub(crate) fn settings_for_session(aca: &str, sid: &str, peer_enabled: bool) -> String {
+    let mut obj: Value = serde_json::from_str(&settings(aca)).unwrap();
+    if !sid.is_empty() {
+        let notice_dir = paths::notice_dir(sid);
+        let notice_str = notice_dir.to_string_lossy().into_owned();
+        let read_rule = format!("Read(//{}/**)", notice_str.trim_start_matches('/'));
+        let mut allow = vec![read_rule];
+        if peer_enabled {
+            for tool in ["peer_submit", "peer_read", "peer_ack", "peer_reply"] {
+                allow.push(format!("mcp__aca_peer__{tool}"));
+            }
+        }
+        obj["permissions"] = json!({
+            "additionalDirectories": [notice_str],
+            "allow": allow,
+        });
+    }
+    serde_json::to_string_pretty(&obj).unwrap()
 }
 
 /// Pull out the `--settings` you passed yourself (in the tool's, account's or session's arguments). Claude only honors the
@@ -255,8 +274,26 @@ fn take_settings(extra: &mut Vec<String>) -> Option<String> {
 fn merge(ours: &str, theirs: &str, dir: &str) -> Res<String> {
     let mut obj = super::settings_object(theirs, dir)?;
     let ours: Value = serde_json::from_str(ours).unwrap();
-    for (k, v) in ours.as_object().unwrap().iter().filter(|(k, _)| *k != "hooks") {
+    for (k, v) in ours.as_object().unwrap().iter().filter(|(k, _)| *k != "hooks" && *k != "permissions") {
         obj.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    if let Some(our_perms) = ours.get("permissions").and_then(Value::as_object) {
+        if let Some(user_perms) = obj.get_mut("permissions").and_then(Value::as_object_mut) {
+            for field in ["allow", "additionalDirectories"] {
+                if let Some(items) = our_perms.get(field).and_then(Value::as_array) {
+                    let target = user_perms.entry(field.to_string()).or_insert_with(|| json!([]));
+                    if let Some(arr) = target.as_array_mut() {
+                        for item in items {
+                            if !arr.contains(item) {
+                                arr.push(item.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            obj.entry("permissions".to_string()).or_insert_with(|| Value::Object(our_perms.clone()));
+        }
     }
     let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks.as_object_mut().ok_or(t!("--settings 中的 hooks 不是对象", "hooks in the --settings you passed isn't an object"))?;
@@ -566,25 +603,22 @@ impl Agent for Claude {
         if tool.bare {
             return Ok(plan(&Tool { bindings: Default::default(), ..tool.clone() }, s, how, None, None, None));
         }
-        let ours = settings(aca);
+        let ours = settings_for_session(aca, &s.id, tool.bindings.peer_enabled);
         let theirs = take_settings(&mut extra(tool, s));
-        let file = match (&theirs, &tool.router_dirs) {
-            (None, None) => super::hook_file("claude.json", &ours)?,
-            _ => {
-                let mut all = match &theirs {
-                    Some(t) => merge(&ours, t, &s.dir)?,
-                    None => ours,
-                };
-                if let Some((project, account)) = &tool.router_dirs {
-                    all = router_settings(&all, project, Path::new(&s.dir), account)?;
-                }
-                let mut h = DefaultHasher::new();
-                all.hash(&mut h);
-                let file = super::hook_file(&format!("claude-{:016x}.json", h.finish()), &all)?;
-                // It holds all of your settings (possibly with keys): readable only by us
-                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-                file
+        let file = {
+            let mut all = match &theirs {
+                Some(t) => merge(&ours, t, &s.dir)?,
+                None => ours,
+            };
+            if let Some((project, account)) = &tool.router_dirs {
+                all = router_settings(&all, project, Path::new(&s.dir), account)?;
             }
+            let mut h = DefaultHasher::new();
+            all.hash(&mut h);
+            let file = super::hook_file(&format!("claude-{:016x}/hooks/claude.json", h.finish()), &all)?;
+            // It holds all of your settings (possibly with keys): readable only by us
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+            file
         };
         let mods = if tool.router_dirs.is_some() {
             Some(super::claude_mod::write().ok_or_else(|| tr!("无法写入 aca 插件", "Could not write the aca plugin"))?)
@@ -594,10 +628,15 @@ impl Agent for Claude {
         .map(|d| d.to_string_lossy().into_owned());
         // Plugins' MCP servers: one --mcp-config named by its content (the session id is in the environment, not the file: sessions
         // with the same plugins share one)
-        let mcp = match tool.bindings.mcp.is_empty() {
+        let peer_bin = tool
+            .bindings
+            .peer_enabled
+            .then(|| crate::paths::peer_bin_path().or_else(|| Path::new(aca).parent().map(|p| p.join("aca-peer"))))
+            .flatten();
+        let mcp = match tool.bindings.mcp.is_empty() && peer_bin.is_none() {
             true => None,
             false => {
-                let text = claude_mcp_config(aca, &tool.bindings.mcp);
+                let text = claude_mcp_config_with_peer(aca, &tool.bindings.mcp, peer_bin.as_deref().and_then(|p| p.to_str()));
                 let mut h = DefaultHasher::new();
                 text.hash(&mut h);
                 Some(super::hook_file(&format!("mcp-{:016x}.json", h.finish()), &text)?.to_string_lossy().into_owned())
@@ -767,9 +806,18 @@ impl Agent for Claude {
 }
 
 /// The content of Claude's `--mcp-config`
+#[cfg(test)]
 pub fn claude_mcp_config(aca: &str, mcp: &[(String, Vec<String>)]) -> String {
-    let servers: serde_json::Map<String, serde_json::Value> =
+    claude_mcp_config_with_peer(aca, mcp, None)
+}
+
+/// The content of Claude's `--mcp-config`, optionally coexisting with the standalone `aca-peer mcp` server.
+pub(crate) fn claude_mcp_config_with_peer(aca: &str, mcp: &[(String, Vec<String>)], peer_bin: Option<&str>) -> String {
+    let mut servers: serde_json::Map<String, serde_json::Value> =
         mcp.iter().map(|(name, args)| (name.clone(), serde_json::json!({ "type": "stdio", "command": aca, "args": args }))).collect();
+    if let Some(peer) = peer_bin {
+        servers.insert("aca_peer".into(), serde_json::json!({ "type": "stdio", "command": peer, "args": ["mcp"] }));
+    }
     serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": servers })).unwrap()
 }
 
@@ -1002,7 +1050,7 @@ mod tests {
         let stop = all["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(
             (stop.len(), stop[0]["hooks"][0]["command"].as_str(), stop[1]["hooks"][0]["command"].as_str()),
-            (2, Some("say done"), Some("'/bin/aca' hook claude"))
+            (2, Some("say done"), Some("[ -x '/bin/aca' ] || exit 0; exec '/bin/aca' hook claude"))
         );
         // The events the state needs, plus the doorbell's two (FileChanged, CwdChanged)
         assert_eq!(all["hooks"].as_object().unwrap().len(), EVENTS.len() + 2);
@@ -1031,21 +1079,27 @@ mod tests {
         assert_eq!(v["advisorModel"], "");
         let h = v["hooks"].as_object().unwrap();
         assert_eq!(h.len(), EVENTS.len() + 2);
-        assert_eq!(h["Stop"][0]["hooks"][0]["command"], r#"'/a b/it'\''s/aca' hook claude"#);
+        assert_eq!(h["Stop"][0]["hooks"][0]["command"], r#"[ -x '/a b/it'\''s/aca' ] || exit 0; exec '/a b/it'\''s/aca' hook claude"#);
         assert_eq!(h["PreToolUse"][0]["matcher"], "AskUserQuestion");
         assert!(h["Stop"][0].get("matcher").is_none());
         // Doorbell: on startup report the file to watch; when it changes fetch the mail in the background and exit 2 to wake it
         let start = h["SessionStart"][0]["hooks"].as_array().unwrap();
-        assert_eq!((start.len(), start[1]["command"].as_str()), (4, Some(r#"'/a b/it'\''s/aca' inbox watch"#)));
+        assert_eq!(
+            (start.len(), start[1]["command"].as_str()),
+            (4, Some(r#"[ -x '/a b/it'\''s/aca' ] || exit 0; exec '/a b/it'\''s/aca' inbox watch"#))
+        );
         // Name: handed to it on startup and on every prompt; backend context: handed at SessionStart
-        assert_eq!(start[2]["command"], r#"'/a b/it'\''s/aca' hook-name"#);
-        assert_eq!(start[3]["command"], r#"'/a b/it'\''s/aca' hook-context"#);
-        assert_eq!(h["UserPromptSubmit"][0]["hooks"][1]["command"], r#"'/a b/it'\''s/aca' hook-name"#);
+        assert_eq!(start[2]["command"], r#"[ -x '/a b/it'\''s/aca' ] || exit 0; exec '/a b/it'\''s/aca' hook-name"#);
+        assert_eq!(start[3]["command"], r#"[ -x '/a b/it'\''s/aca' ] || exit 0; exec '/a b/it'\''s/aca' hook-context"#);
+        assert_eq!(h["UserPromptSubmit"][0]["hooks"][1]["command"], r#"[ -x '/a b/it'\''s/aca' ] || exit 0; exec '/a b/it'\''s/aca' hook-name"#);
         let take = &h["FileChanged"][0]["hooks"][0];
-        assert_eq!((take["command"].as_str(), take["asyncRewake"].as_bool()), (Some(r#"'/a b/it'\''s/aca' inbox take"#), Some(true)));
+        assert_eq!(
+            (take["command"].as_str(), take["asyncRewake"].as_bool()),
+            (Some(r#"[ -x '/a b/it'\''s/aca' ] || exit 0; exec '/a b/it'\''s/aca' inbox take"#), Some(true))
+        );
         assert!(h["FileChanged"][0].get("matcher").is_none());
         // A change of working directory drops the watch unless CwdChanged reports the file again
-        assert_eq!(h["CwdChanged"][0]["hooks"][0]["command"], r#"'/a b/it'\''s/aca' inbox watch"#);
+        assert_eq!(h["CwdChanged"][0]["hooks"][0]["command"], r#"[ -x '/a b/it'\''s/aca' ] || exit 0; exec '/a b/it'\''s/aca' inbox watch"#);
     }
 
     #[test]

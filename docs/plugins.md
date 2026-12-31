@@ -678,6 +678,7 @@ these "built-in", `aca plugin ls` "ships with aca").
 | `aca.router` | Twelve dispatch tools for a project router, plus `groups` for the desk. Its `compact` starts a stopped session first, resuming its conversation; messages sent to a session compacting, or about to, wait until it's done. Also supplies the Claude role files. Disabling the plugin prevents router startup until you run `aca plugin enable aca.router`. |
 | `aca.core` | aca's core abilities as agent tools (for both agents): `sessions` to look at sessions, `dispatch` to dispatch a worker (under the caller, optionally on a worktree branch), `message` to pass a message, `wait` to wait (up to 240 seconds per call), `answer` to answer for it, `interrupt` to stop it, `wakeup` to wake itself later (a scheduled message to itself, `aca msg --in`). Only workers the caller dispatched itself can be answered for or stopped. Codex also gets a `wakeup` skill: end the turn instead of waiting minutes inside it, and have aca wake it to check back |
 | `aca.gateway` | the MCP gateway, see the next section |
+| `aca.peer` | optional zero-control-plane peer collaboration for paired `claude`, `codex` and `agy` sessions, see [Peer collaboration](#peer-collaboration-acapeer) |
 | `aca.remote` | remote tasks, entirely in the plugin's script (sh + jq + curl + ssh): runs a long task on another machine in the background; when it ends, the result arrives as a message in the inbox of the session that sent it. In the list's `?`: `r` sends one, `t` lists them (⏎ copies the command to read its log, `x` cancels, `r` collects now), and an entry to test the server; agents get two tools, `run` and `list`. Callbacks first land on a server that's always on ([jobhook](https://github.com/cheny-00/jobhook)); settings: `url`, `token`. A timer that collects every 5 minutes is on only while something is waiting |
 | `aca.tailnet` | tailnet mounts, entirely in the plugin's script (sh + jq; needs `jq`): `m` in the list's `?` is a list with one `tailscale serve` per row (and whether its target is listening); ⏎ copies the URL, `x` removes it (and says how to add it back), `a` mounts a local port, `p` turns publishing on or off (with tpub installed). Agents can list; mounting a port is `agent?`, given only when you opt in (`aca plugin allow aca.tailnet add`) |
 | `aca.bark` | pushes "finished", "waiting for you to confirm" and "error" to your phone with Bark (not while someone is attached to that session). Settings: `url` (the push URL), `workers` (push for dispatched workers too), `group`; `aca plugin run aca.bark.test` sends a test push |
@@ -791,6 +792,50 @@ switches, or `P` then `m` on the gateway for instance controls.
 Use `aca mcp bind <name> <group>` or `unbind` for group changes. SQLite v8 stores these with skill
 bindings in `groups.mounts`. The automatic migration also adds `v1_forbidden` and `group_restores`
 for legacy connection checks and safe restore retries. See [upgrading](configuration.md#upgrading-and-recovering).
+
+## Peer collaboration (`aca.peer`)
+
+[`aca.peer`](../plugins/peer) is **off by default**. Ordinary sessions and unsupported agents (`pi`, `omp`,
+`opencode`, and external clients) pay zero token overhead and receive no peer MCP server, no peer rules, no
+`.cap` token, and no `state/peer` write root.
+
+```sh
+aca plugin install aca.peer
+aca plugin peer bind <session-a> <session-b> [--max-rounds N]
+aca plugin peer list [--rows | --json]
+aca plugin peer reset <session>
+```
+
+- **Owner-only host commands.** `aca plugin peer bind|reset|list` and `aca plugin run/view aca.peer.*`
+  enforce `store.is_owner()`, rejecting calls from sessions carrying `ACA_SESSION_ID`. In the interface, press
+  `p` to open the `pairs` view and `x` to confirm unbinding (the owner menu wrapper works even while a
+  session row is highlighted).
+- **Bind without restart.** Sessions launched while `aca.peer` is enabled for a supported built-in agent
+  (`claude`, `codex`, `agy`) mount the sibling `aca-peer` binary upfront. Calling `aca-peer` before binding
+  fails with `NOT_PAIRED`; once bound, the four narrow verbs (`submit`, `read`, `ack`, `reply`) work
+  immediately without restarting either session.
+- **Scope and settings in `plugins.toml`.** Limit which agents receive peer access with `agents` and set the
+  default round cap with `settings.max_rounds` (default `3`):
+
+  ```toml
+  [plugins."aca.peer"]
+  agents = ["claude", "codex", "agy"]
+  settings = { max_rounds = 3 }
+  ```
+
+  Disabling `aca.peer` or removing a running session's agent from `agents` makes peer calls fail closed
+  immediately with `PLUGIN_DISABLED` and marks that session stale until restarted. `list` and `reset` remain
+  usable while disabled.
+- **Zero-control-plane binary and graceful degradation.** The standalone `aca-peer` executable exposes only
+  `submit`, `read`, `ack`, `reply` and `mcp` (unknown/control-plane verbs exit `2` with `UNKNOWN_COMMAND`).
+  If `aca-peer` is missing beside `aca`, ordinary startup is unaffected (`aca.peer:missing-bin`, not marked
+  stale until the binary appears). A version mismatch between `aca` and `aca-peer` or `.cap` fails with
+  `VERSION_MISMATCH`.
+- **Zero global config pollution.** Peer mounts are injected strictly via per-launch CLI flags (`--mcp-config`
+  coexisting with `aca.gateway` and `--settings` for Claude, `--add-dir <ACA_HOME>/cache/peer-agy` plus
+  `--settings` for agy, and temporary `-c` `writable_roots` for Codex). `aca` never modifies `~/.claude*`,
+  `~/.codex*`, `~/.gemini*`, or project config files. `aca plugin remove` and `unlink` sweep
+  `<ACA_HOME>/cache/peer-agy/` safely.
 
 ## plugins.toml: which plugins you want
 

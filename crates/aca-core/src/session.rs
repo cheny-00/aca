@@ -174,6 +174,7 @@ fn revoke_mount(id: &str) -> Res<()> {
         }
         Ok(identities)
     })?;
+    crate::peer::revoke_cap(id)?;
     for (run_gen, instance_token) in revoked {
         notify_mount_change(MountChange::SessionRevoked { session: id.into(), run_gen, instance_token });
     }
@@ -1043,7 +1044,10 @@ pub(crate) fn prepare_start(
         disconnect_legacy(id);
     }
     match prepared {
-        Ok((_, after, ())) => Ok(after),
+        Ok((_, after, ())) => {
+            let _ = crate::inbox::stop_retry_chain(id);
+            Ok(after)
+        }
         Err(e) => {
             rollback_start(key, id, store)?;
             Err(e)
@@ -1436,6 +1440,7 @@ fn record_stop(store: &Store, s: &Session, idle: Option<u64>) -> Res<()> {
         r.stopped_at = now;
         r.idle_stopped = if idle.is_some() { now } else { 0 };
     })?;
+    let _ = crate::inbox::stop_retry_chain(&s.id);
     try_sync_conv(store, s)?;
     event::emit("session.stopped", &s.id, idle.map_or_else(|| json!({}), |secs| json!({ "idle": secs })));
     Ok(())
@@ -2284,6 +2289,7 @@ fn remove_resolved(store: &Store, s: Session) -> Res<(String, Option<String>)> {
     })?;
     runtime::remove_mount_record(&s.id)?;
     runtime::remove(&s.id);
+    let _ = crate::inbox::stop_retry_chain(&s.id);
     crate::inbox::remove(&s.id);
     event::emit("session.removed", &s.id, json!({ "title": title }));
     let worktree = crate::worktree::note(Path::new(&s.dir)).map(|note| tr!("已保留 {note}", "kept {note}"));
@@ -2348,6 +2354,9 @@ pub fn release(store: &Store, key: &str) -> Res<(String, String)> {
     }
     // A backend can refuse release (for example, a native runner that owns its block).
     revoke_mount(&s.id)?;
+    let _ = crate::inbox::stop_retry_chain(&s.id);
+    crate::inbox::remove_retry_lock(&s.id);
+    crate::inbox::remove_notice_artifacts(&s.id);
     disconnect_legacy(&s.id);
     crate::gateway::clear_off(&s.id)?;
     runtime::remove_mount_record(&s.id)?;
@@ -3442,5 +3451,59 @@ mod tests {
         // Other tools (e.g. Claude) retain the dim-only single-line draft rule through `agent.composer_draft`.
         assert!(composer_is_empty(claude, &l(&["❯ previous", "❯ \x1b[2mTry \"fix\"\x1b[0m"])));
         assert!(has_unsent_draft(claude, &l(&["❯ \x1b[90mgray text not dim\x1b[39m"])));
+    }
+
+    #[test]
+    fn record_stop_revokes_peer_cap_and_rejects_old_gen() {
+        use sha2::{Digest, Sha256};
+
+        let name = "session::tests::record_stop_revokes_peer_cap_and_rejects_old_gen";
+        if std::env::var_os("ACA_TEST_STOP_REVOKE").is_none() {
+            let dir = std::env::temp_dir().join(format!("aca-stop-revoke-{}", paths::short_id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("ACA_TEST_STOP_REVOKE", "1")
+                .env("HOME", &dir)
+                .env("ACA_HOME", &dir)
+                .env("ACA_TMUX_SOCKET", dir.file_name().unwrap())
+                .env_remove("ACA_ROUTER_SHIFT")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let ws = paths::home().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let artifact = ws.join("note.md");
+        let body = b"stop revoke check\n";
+        std::fs::write(&artifact, body).unwrap();
+        let digest = format!("{:x}", Sha256::digest(body));
+
+        let store = Store::open().unwrap();
+        let s1 = Session { id: "stops1".into(), title: "S1".into(), tool: "claude".into(), dir: ws.to_string_lossy().into_owned(), ..Default::default() };
+        let s2 = Session { id: "stops2".into(), title: "S2".into(), tool: "codex".into(), dir: ws.to_string_lossy().into_owned(), ..Default::default() };
+        store.insert(&s1).unwrap();
+        store.insert(&s2).unwrap();
+        crate::plugin::install("aca.peer", None).unwrap();
+        store.bind_pair(&s1.id, &s2.id, 3).unwrap();
+        runtime::update(&s1.id, |r| r.run_gen = 2);
+
+        let cap_path = crate::peer::issue_cap(&s1.id, 2, "tok-stop", "claude").unwrap();
+        assert!(cap_path.exists());
+        let before = crate::peer::submit_with_env(crate::peer::Port::Mcp, Some(&s1.id), Some("2"), Some("tok-stop"), "note.md", &digest);
+        assert!(before.ok, "expected submit before stop to succeed: {before:?}");
+
+        record_stop(&store, &s1, None).unwrap();
+        assert!(!paths::peer_cap_file(&s1.id).exists(), "record_stop must revoke peer cap file");
+        let after = crate::peer::submit_with_env(crate::peer::Port::Mcp, Some(&s1.id), Some("2"), Some("tok-stop"), "note.md", &digest);
+        assert!(!after.ok);
+        assert_eq!(after.error_code.as_deref(), Some("STALE_GEN"));
     }
 }

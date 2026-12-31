@@ -14,8 +14,14 @@ use crate::{backend, paths, proc};
 /// plugins with only event hooks don't
 pub fn signature(catalog: &Catalog, ctx: &ResolveCtx<'_>) -> String {
     let kind = ctx.kind;
+    let peer_enabled = ctx.role.is_none()
+        && crate::plugin::PEER_AGENTS.contains(&kind)
+        && catalog.eligible(ctx).any(|e| e.id == super::PEER_PLUGIN);
+    let peer_part = peer_enabled.then(|| {
+        if super::peer_bin_available() { "aca.peer:enabled" } else { "aca.peer:missing-bin" }
+    });
     if !MCP_AGENTS.contains(&kind) {
-        return String::new();
+        return peer_part.unwrap_or_default().to_string();
     }
     let mut parts = vec![];
     for e in catalog.eligible(ctx) {
@@ -48,6 +54,9 @@ pub fn signature(catalog: &Catalog, ctx: &ResolveCtx<'_>) -> String {
                 .filter(|e| e.skill_exports.as_ref().is_some_and(|s| s.targets.iter().any(|k| k == kind)))
                 .map(|e| format!("skills:{}", e.id)),
         );
+    }
+    if let Some(pp) = peer_part {
+        parts.push(pp.into());
     }
     parts.join(" ")
 }

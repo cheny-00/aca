@@ -30,10 +30,10 @@ pub(crate) mod agy;
 pub use agy::Limits as AgyLimits;
 pub(crate) use agy::configure_router as configure_agy_router;
 pub use agy::transcript_of as agy_transcript;
-mod claude;
+pub(crate) mod claude;
 pub(crate) use claude::{BELL_SUMMARY, configure_router, paste_text};
 pub mod claude_mod;
-mod codex;
+pub(crate) mod codex;
 pub mod context;
 pub mod declared;
 pub mod lifecycle;
@@ -723,6 +723,12 @@ pub(crate) fn without(vars: &[&[&str]], set: &[(String, String)], mut cmd: Vec<S
 /// Hook commands (and the popup `aca ui --ref` opens) run through a shell: spaces and quotes in the program path are fine
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Wraps a temporary hook command so uninstalling/removing `aca` degrades silently to exit 0 while preserving real exit codes.
+pub fn soft_hook_cmd(aca: &str, subargs: &str) -> String {
+    let q = sh_quote(aca);
+    format!("[ -x {q} ] || exit 0; exec {q} {subargs}")
 }
 
 /// Find the command's full path in PATH: the tmux server's PATH isn't necessarily this terminal's

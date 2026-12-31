@@ -52,7 +52,7 @@ use crate::{paths, plugin};
 pub use cache::{MCP_ENV, codex_mcp_copy, gc_sweep, materialize};
 pub(crate) use cache::{lease, note};
 pub use catalog::Catalog;
-pub(crate) use catalog::{GATEWAY_PLUGIN, server_names};
+pub(crate) use catalog::{GATEWAY_PLUGIN, PEER_PLUGIN, server_names};
 pub use claude::{claude_copy, claude_root};
 pub use codex::{codex_copy, codex_link, codex_root};
 pub use exec::exec_mcp;
@@ -65,6 +65,10 @@ pub use stale::{signature, stale, stale_in};
 
 /// Both the gateway relay and the direct commands server use this tool prefix.
 pub const RELAY_SERVER: &str = "aca";
+
+pub(crate) use crate::paths::peer_bin_available;
+#[cfg(test)]
+pub(crate) use crate::paths::with_peer_bin_for_test;
 
 /// Recognize aca's plugin directories when adopting an existing launch.
 pub fn owns_path(path: &Path) -> bool {

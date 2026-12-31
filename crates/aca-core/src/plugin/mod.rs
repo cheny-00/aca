@@ -50,8 +50,8 @@ use serde_json::json;
 
 pub use manifest::{
     AGENTS, ARG_TYPES, Action, AgentPart, AgentSpec, CONTEXTS, Channel, EXPOSE, Hook, INPUTS, Key, MANIFEST, MCP_AGENTS, MENU_KEYS_TAKEN,
-    Manifest, McpSpec, PaneDef, ROW_KEYS_TAKEN, RowKey, SKILL_AGENTS, Setting, SkillSpec, Timer, View, cond_matches, missing_note, parse,
-    parse_user, read_manifest,
+    Manifest, McpSpec, PEER_AGENTS, PaneDef, ROW_KEYS_TAKEN, RowKey, SKILL_AGENTS, Setting, SkillSpec, Timer, View, cond_matches,
+    missing_note, parse, parse_user, read_manifest,
 };
 
 use crate::backend::{Fill, Here, Hotkey, Open, Opened, Place, Program, Size, Want};
@@ -606,6 +606,12 @@ fn sweep(id: &str) {
     }
     for dir in [config_dir(id), state_dir(id)] {
         let _ = std::fs::remove_dir(dir);
+    }
+    if id == "aca.peer" {
+        let dir = paths::peer_agy_cache_dir();
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

@@ -44,6 +44,15 @@ pub struct Session {
     pub history: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairBinding {
+    pub session_a: String,
+    pub session_b: String,
+    pub max_rounds: u32,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupMounts {
@@ -270,6 +279,16 @@ const TASK_COLS: &str =
 /// Registry version (`pragma user_version`). 2: adds `fork_of`. 3: adds the notes table. 4: adds a group's `router`.
 /// 5: adds the tasks table. 6: opt-in notifications for individual tickets. 7: session history. 8: mounts, restore receipts and v1 exclusions.
 const VERSION: i64 = 8;
+const PAIR_BINDINGS_SQL: &str = "
+create table if not exists pair_bindings(
+  session_a text not null unique,
+  session_b text not null unique,
+  max_rounds integer not null check(max_rounds >= 1),
+  created_at integer not null,
+  updated_at integer not null,
+  check(session_a <> session_b)
+);
+";
 const ADD_HISTORY: &str = "alter table sessions add column history_at integer not null default 0
     check (history_at >= 0 and (history_at = 0 or archived_at = 0))";
 const ADD_WATCH: &str = "alter table tasks add column watch integer not null default 0";
@@ -1405,6 +1424,114 @@ impl Store {
         tx.commit().map_err(e)
     }
 
+    pub fn bind_pair(&self, a: &str, b: &str, max_rounds: u32) -> Res<PairBinding> {
+        if a.is_empty() || b.is_empty() || a == b {
+            return Err(t!("配对需要两个不同的会话", "pairing requires two distinct sessions").into());
+        }
+        if max_rounds == 0 {
+            return Err(t!("max_rounds 必须大于 0", "max_rounds must be greater than 0").into());
+        }
+        if self.raw_get_exact(a)?.is_none() {
+            return Err(tr!("没有会话 {a}", "no session {a}"));
+        }
+        if self.raw_get_exact(b)?.is_none() {
+            return Err(tr!("没有会话 {b}", "no session {b}"));
+        }
+        let (lo, hi) = if a < b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) };
+        let now = crate::paths::now();
+        self.edit(|| {
+            self.conn.execute_batch(PAIR_BINDINGS_SQL).map_err(e)?;
+            let existing_lo = self.pair_for(&lo)?;
+            let existing_hi = self.pair_for(&hi)?;
+            if let Some(ref cur) = existing_lo
+                && !(cur.session_a == lo && cur.session_b == hi)
+            {
+                return Err(tr!("会话 {lo} 已与其他会话配对", "session {lo} is already paired with another session"));
+            }
+            if let Some(ref cur) = existing_hi
+                && !(cur.session_a == lo && cur.session_b == hi)
+            {
+                return Err(tr!("会话 {hi} 已与其他会话配对", "session {hi} is already paired with another session"));
+            }
+            if let Some(mut cur) = existing_lo {
+                self.conn
+                    .execute(
+                        "update pair_bindings set max_rounds = ?3, updated_at = ?4 where session_a = ?1 and session_b = ?2",
+                        params![lo, hi, i64::from(max_rounds), now as i64],
+                    )
+                    .map_err(e)?;
+                cur.max_rounds = max_rounds;
+                cur.updated_at = now;
+                Ok(cur)
+            } else {
+                self.conn
+                    .execute(
+                        "insert into pair_bindings(session_a, session_b, max_rounds, created_at, updated_at) values(?1, ?2, ?3, ?4, ?4)",
+                        params![lo, hi, i64::from(max_rounds), now as i64],
+                    )
+                    .map_err(e)?;
+                Ok(PairBinding { session_a: lo, session_b: hi, max_rounds, created_at: now, updated_at: now })
+            }
+        })
+    }
+
+    pub fn unbind_pair(&self, session: &str) -> Res<Option<PairBinding>> {
+        if !self.conn.table_exists(None, "pair_bindings").map_err(e)? {
+            return Ok(None);
+        }
+        self.edit(|| {
+            let Some(b) = self.pair_for(session)? else { return Ok(None) };
+            self.conn
+                .execute("delete from pair_bindings where session_a = ?1 or session_b = ?1", [session])
+                .map_err(e)?;
+            Ok(Some(b))
+        })
+    }
+
+    pub fn pair_for(&self, session: &str) -> Res<Option<PairBinding>> {
+        if !self.conn.table_exists(None, "pair_bindings").map_err(e)? {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "select session_a, session_b, max_rounds, created_at, updated_at from pair_bindings where session_a = ?1 or session_b = ?1",
+                [session],
+                |r| {
+                    Ok(PairBinding {
+                        session_a: r.get(0)?,
+                        session_b: r.get(1)?,
+                        max_rounds: r.get::<_, i64>(2)?.max(1) as u32,
+                        created_at: r.get::<_, i64>(3)?.max(0) as u64,
+                        updated_at: r.get::<_, i64>(4)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(e)
+    }
+
+    pub fn list_pairs(&self) -> Res<Vec<PairBinding>> {
+        if !self.conn.table_exists(None, "pair_bindings").map_err(e)? {
+            return Ok(vec![]);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("select session_a, session_b, max_rounds, created_at, updated_at from pair_bindings order by created_at, session_a")
+            .map_err(e)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PairBinding {
+                    session_a: r.get(0)?,
+                    session_b: r.get(1)?,
+                    max_rounds: r.get::<_, i64>(2)?.max(1) as u32,
+                    created_at: r.get::<_, i64>(3)?.max(0) as u64,
+                    updated_at: r.get::<_, i64>(4)?.max(0) as u64,
+                })
+            })
+            .map_err(e)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e)
+    }
+
     pub fn remove(&self, id: &str) -> Res<()> {
         if !self.viewer.is_owner() {
             let policy = self.visibility_policy()?;
@@ -1413,6 +1540,11 @@ impl Store {
             {
                 return Ok(());
             }
+        }
+        if self.conn.table_exists(None, "pair_bindings").map_err(e)? {
+            self.conn
+                .execute("delete from pair_bindings where session_a = ?1 or session_b = ?1", [id])
+                .map_err(e)?;
         }
         self.conn.execute("delete from sessions where id = ?1", [id]).map(|_| ()).map_err(e)
     }

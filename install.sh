@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install / upgrade aca. It does one thing: put the one aca program at <prefix>/bin/aca.
+# Install / upgrade aca. It puts the aca and aca-peer binaries at <prefix>/bin/.
 # Installs nothing else (tmux, Rust, fzf, yazi, lazygit … if missing, it only says so), changes no shell config, and leaves
 # your tmux.conf alone.
 #
@@ -33,7 +33,7 @@ die() { say "$1" "$2" >&2; exit 1; }
 usage() {
   if [ "$zh" = yes ]; then
     cat <<EOF
-安装或升级 aca:只把 aca 这一个程序放到 <prefix>/bin/aca,不安装其他软件,也不修改任何配置。
+安装或升级 aca:把 aca 与 aca-peer 两个程序放到 <prefix>/bin/,不安装其他软件,也不修改任何配置。
 
   curl -fsSL https://raw.githubusercontent.com/$repo/main/install.sh | sh
                          下载预编译版本(macOS / Linux,arm64 / x86_64)
@@ -50,7 +50,7 @@ usage() {
 EOF
   else
     cat <<EOF
-Install or upgrade aca: puts the single aca binary at <prefix>/bin/aca. Installs and changes nothing else.
+Install or upgrade aca: puts the aca and aca-peer binaries in <prefix>/bin/. Installs and changes nothing else.
 
   curl -fsSL https://raw.githubusercontent.com/$repo/main/install.sh | sh
                          download a prebuilt binary (macOS / Linux, arm64 / x86_64)
@@ -148,8 +148,9 @@ fi
 if [ -n "$here" ]; then
   need_cargo
   cd "$here"
-  cargo build --release --locked -p aca
+  cargo build --release --locked -p aca --bins
   built=${CARGO_TARGET_DIR:-target}/release/aca
+  built_peer=${CARGO_TARGET_DIR:-target}/release/aca-peer
 elif [ "$from_source" = yes ]; then
   need_cargo
   tmp=$(mktemp -d)
@@ -162,6 +163,7 @@ elif [ "$from_source" = yes ]; then
     cargo install --git "$source_url" --locked --root "$tmp" aca
   fi
   built=$tmp/bin/aca
+  built_peer=$tmp/bin/aca-peer
 else
   t=$(target) ||
     die "没有适用于 $(uname -sm) 的预编译版本。已安装 Rust(1.89 以上)时,可以加上 --from-source 从源码编译" \
@@ -184,6 +186,7 @@ else
   fi
   tar -xzf "$tmp/$file" -C "$tmp"
   built=$tmp/aca
+  built_peer=$tmp/aca-peer
 fi
 
 dest=$prefix/bin/aca
@@ -195,6 +198,12 @@ mkdir -p "$prefix/bin"
 cp "$built" "$dest.new.$$"
 chmod 755 "$dest.new.$$"
 mv -f "$dest.new.$$" "$dest"
+if [ -f "$built_peer" ]; then
+  peer_dest=$prefix/bin/aca-peer
+  cp "$built_peer" "$peer_dest.new.$$"
+  chmod 755 "$peer_dest.new.$$"
+  mv -f "$peer_dest.new.$$" "$peer_dest"
+fi
 v=$("$dest" --version)
 say "已安装 $v:$dest" "Installed $v at $dest"
 

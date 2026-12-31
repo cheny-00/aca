@@ -1,0 +1,62 @@
+id = "aca.peer"
+name = "Peer collaboration"
+version = "0.1.0"
+api = 1
+description = "可选的对等协作插件:为配对的两个会话提供零控制面四窄动词(submit/read/ack/reply)"
+description_en = "Optional peer collaboration plugin: provides four zero-control-plane narrow verbs (submit/read/ack/reply) for paired sessions."
+
+# Off by default; only sessions launched while enabled for a supported built-in agent mount the sibling aca-peer binary.
+# Host commands: aca plugin peer bind|reset|list (owner only).
+
+[settings.max_rounds]
+label = "最大轮次"
+label_en = "Max rounds"
+default = 3
+desc = "每对绑定会话默认允许的最大往返轮次"
+desc_en = "Default maximum exchange rounds allowed for a bound session pair."
+
+[[commands]]
+id = "bind"
+title = "绑定配对会话"
+title_en = "Bind paired sessions"
+contexts = ["global"]
+args = { a = "string", b = "string", max_rounds = "int?" }
+expose = ["cli", "menu"]
+command = ["sh", "peer.sh", "bind"]
+
+[[commands]]
+id = "reset"
+title = "解除配对会话"
+title_en = "Reset paired session"
+contexts = ["global"]
+args = { session = "string" }
+expose = ["cli", "menu"]
+command = ["sh", "peer.sh", "reset"]
+
+[[commands]]
+id = "list"
+title = "列出配对会话"
+title_en = "List paired sessions"
+contexts = ["global"]
+expose = ["cli", "menu"]
+command = ["sh", "peer.sh", "list"]
+
+[[views]]
+id = "pairs"
+title = "配对会话"
+title_en = "Paired sessions"
+contexts = ["global"]
+rows = true
+command = ["sh", "peer.sh", "rows"]
+
+[[views.keys]]
+key = "x"
+title = "解除配对"
+title_en = "Unbind pair"
+run = "reset"
+args = { session = "{session}" }
+confirm = true
+
+[[keys]]
+key = "p"
+run = "pairs"

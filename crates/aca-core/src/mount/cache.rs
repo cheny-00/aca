@@ -57,12 +57,26 @@ impl Plan<'_> {
     /// Resolve the same immutable paths for launch and stale checks. Only a launch publishes them.
     pub(crate) fn receipt(&self, catalog: &Catalog, kind: &str, launch: Option<(&mut LaunchBindings, Option<&Path>)>) -> MountReceipt {
         let mut receipt = MountReceipt { version: 1, state: MountState::Committed, ..Default::default() };
-        if !plugin::MCP_AGENTS.contains(&kind) {
-            return receipt;
-        }
         let build = launch.is_some();
         let mut dry = LaunchBindings::default();
         let (out, home) = launch.unwrap_or((&mut dry, None));
+        if self.peer_enabled {
+            if super::peer_bin_available() {
+                out.peer_enabled = true;
+                receipt.plugins.push(super::PEER_PLUGIN.to_string());
+            } else {
+                receipt.notes.push("aca.peer:missing-bin".into());
+                if build {
+                    note(&tr!(
+                        "aca.peer:未找到同级 aca-peer 执行档,本次不挂载",
+                        "aca.peer: sibling aca-peer binary not found; not mounted"
+                    ));
+                }
+            }
+        }
+        if !plugin::MCP_AGENTS.contains(&kind) {
+            return receipt;
+        }
         let conflicts = self.conflicts();
         if build {
             for detail in self.notes.iter().chain(&conflicts.notes) {
@@ -169,6 +183,7 @@ impl Plan<'_> {
         // Only settings of statically selected providers are part of the launch identity.
         for (id, want) in &catalog.wants {
             if id != super::GATEWAY_PLUGIN
+                && id != super::PEER_PLUGIN
                 && !want.settings.is_empty()
                 && (receipt.plugins.contains(id)
                     || receipt.direct_mcps.contains(id)
