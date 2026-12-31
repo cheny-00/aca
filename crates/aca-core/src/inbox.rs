@@ -757,6 +757,40 @@ pub fn diagnostics_for(store: &Store, target: &Session, msg_id: Option<&str>) ->
     Ok(out)
 }
 
+/// Strictly read-only, zero-`flock` warning when a background fallback retry hit the 30m TTL
+/// and at least one wake-eligible deliverable pending message predates that expiry.
+pub fn retry_ttl_expired_warning(store: &Store, target: &Session, items: &[(Msg, Stage)]) -> Option<String> {
+    if !store.is_owner() || target.history != 0 || target.archived != 0 {
+        return None;
+    }
+    let r = runtime::load(&target.id);
+    if r.status == "ended" || r.idle_stopped != 0 {
+        return None;
+    }
+    let events = read_diag(&target.id).ok()?;
+    let expired_ms = events
+        .iter()
+        .rev()
+        .find(|ev| ev.msg_id == SESSION_DIAG_ID && ev.channel == "retry" && ev.phase == "retry_ttl_expired")?
+        .ts;
+    let expired_secs = expired_ms / 1000;
+    if r.started >= expired_secs {
+        return None;
+    }
+    let policy = store.visibility_policy().ok()?;
+    let has_stale_pending = items.iter().any(|(m, st)| {
+        *st == Stage::Pending && m.wake && m.at.max(m.ts) < expired_secs && is_deliverable(store, &policy, target, m)
+    });
+    if !has_stale_pending {
+        return None;
+    }
+    Some(tr!(
+        "⚠ 曾有后台保底重试达 30 分钟上限停止,仍有未送达消息待处理(用 aca inbox {} --diag 查看诊断)",
+        "! a background fallback retry stopped at the 30m limit with undelivered mail still pending (run: aca inbox {} --diag)",
+        target.id
+    ))
+}
+
 // While replacing a mirror, name the only two SQLite snapshots it may
 // correspond to. Never infer delivery from the candidate or from file order.
 #[derive(Serialize, Deserialize)]
@@ -2630,17 +2664,27 @@ pub(crate) fn connected_bell(cfg: &Config, s: &Session) -> bool {
     runtime::load(&s.id).bell && agent::of(cfg, s).is_ok_and(|(a, _)| a.delivery() == Delivery::Bell)
 }
 
-/// Running / waiting for a confirmation: don't deliver yet, usually wait for its own end-of-turn hook. If the screen looks
-/// like running but no hook said a turn is running (just started and loading, the startup gates), that hook never comes:
-/// look again by itself after a while
-fn wait_turn(id: &str, retry: bool, why: &str) -> Res<Sent> {
-    wait_turn_after(id, retry, why, RETRY_SECS)
+/// Running / waiting for a confirmation: don't deliver yet; its own end-of-turn hook stays the primary 1s flush path,
+/// while `schedule_on_hold` also arms the single-locked fallback backoff chain unless the caller handles wake-up itself
+/// (e.g. a connected doorbell).
+fn wait_turn(id: &str, schedule_on_hold: bool, why: &str) -> Res<Sent> {
+    wait_turn_after(id, schedule_on_hold, why, RETRY_SECS)
 }
 
-fn wait_turn_after(id: &str, _retry: bool, why: &str, secs: u64) -> Res<Sent> {
-    if !matches!(runtime::load(id).status.as_str(), "running" | "waiting") {
+fn wait_turn_after(id: &str, schedule_on_hold: bool, why: &str, secs: u64) -> Res<Sent> {
+    wait_turn_after_with(id, schedule_on_hold, why, secs, schedule_hold_retry_after)
+}
+
+fn wait_turn_after_with<F: FnOnce(&str, Option<u64>, bool)>(
+    id: &str,
+    schedule_on_hold: bool,
+    why: &str,
+    secs: u64,
+    schedule: F,
+) -> Res<Sent> {
+    if schedule_on_hold {
         let initial = (secs < RETRY_BACKOFF_SECS[0]).then_some(secs.max(1));
-        schedule_hold_retry_after(id, initial, false);
+        schedule(id, initial, false);
     }
     Ok(Sent::Held(why.into()))
 }
@@ -3187,13 +3231,13 @@ fn deliver_inner(store: &Store, cfg: &Config, id: &str, retry: bool, bell_check:
             match status::one_in(cfg, &s, backend::of(loc.kind), Some(&loc.pane), true).state {
                 State::Running => {
                     log_queue_hold(&pending_ids, "busy_running", Some(&r.conv));
-                    return wait_turn(&s.id, retry, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
+                    return wait_turn(&s.id, true, t!("它正在运行:本轮结束后再排入", "it's running: queued after this turn"));
                 }
                 State::Ask => {
                     log_queue_hold(&pending_ids, "busy_asking", Some(&r.conv));
                     return wait_turn(
                         &s.id,
-                        retry,
+                        true,
                         t!(
                             "它正在等待确认:确认后、本轮结束时再排入",
                             "it's waiting for a confirmation: queued once that's answered and the turn ends"
@@ -4018,7 +4062,7 @@ fn type_in_locked(
     if let Some((block, wait_secs)) = check_type_ready() {
         record_batch_diag(&s.id, &ids, &attempt_id, "type", None, "held", "held", "none", Some(block.error_class), None, None, thread);
         if matches!(block.error_class, "busy_running" | "busy_asking") {
-            return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+            return wait_turn_after(&s.id, schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
         }
         if schedule_on_hold {
             schedule_hold_retry(&s.id, false);
@@ -4089,7 +4133,7 @@ fn type_in_locked(
         }
         if let Some((block, wait_secs)) = post_block {
             if matches!(block.error_class, "busy_running" | "busy_asking") {
-                return wait_turn_after(&s.id, !schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
+                return wait_turn_after(&s.id, schedule_on_hold, block.text, wait_secs.unwrap_or(RETRY_SECS)).map(TypeResult::Done);
             }
             if schedule_on_hold {
                 schedule_hold_retry(&s.id, false);
@@ -7018,6 +7062,310 @@ mod tests {
         assert!(!paths::retry_lock_file(&s.id).exists());
         assert!(!paths::notice_dir(&s.id).exists());
         assert!(!paths::notice_pending_file(&s.id).exists());
+    }
+
+    #[test]
+    fn busy_fallback_retry_wait_turn_after_with_covers_status_flag_and_secs() {
+        run_isolated_inbox_test(
+            "inbox::tests::busy_fallback_retry_wait_turn_after_with_covers_status_flag_and_secs",
+            "ACA_TEST_BUSY_FALLBACK_WITH",
+            || {
+                let id = "busywith";
+                for st in ["running", "waiting", "idle"] {
+                    runtime::update(id, |r| {
+                        r.run_gen = 1;
+                        r.status = st.into();
+                    });
+                    for (schedule_on_hold, secs, expected) in [
+                        (true, 20, Some((id.to_string(), None, false))),
+                        (true, 3, Some((id.to_string(), Some(3), false))),
+                        (true, 0, Some((id.to_string(), Some(1), false))),
+                        (false, 20, None),
+                        (false, 3, None),
+                        (false, 0, None),
+                    ] {
+                        let mut seen = None;
+                        let res = wait_turn_after_with(id, schedule_on_hold, "busy", secs, |sid, initial, sandbox_ro| {
+                            seen = Some((sid.to_string(), initial, sandbox_ro));
+                        });
+                        assert_eq!(res.unwrap(), Sent::Held("busy".into()));
+                        assert_eq!(seen, expected, "status={st} schedule_on_hold={schedule_on_hold} secs={secs}");
+                    }
+                }
+                remove(id);
+            },
+        );
+    }
+
+    #[test]
+    fn busy_fallback_retry_wait_turn_real_path_sets_reschedule_only_when_allowed() {
+        run_isolated_inbox_test(
+            "inbox::tests::busy_fallback_retry_wait_turn_real_path_sets_reschedule_only_when_allowed",
+            "ACA_TEST_BUSY_FALLBACK_REAL",
+            || {
+                let id = "busyreal";
+                let _guard = RetryLockGuard::acquire(id, 1, paths::now()).expect("retry lock must be acquired");
+                for st in ["running", "waiting"] {
+                    runtime::update(id, |r| {
+                        r.run_gen = 1;
+                        r.status = st.into();
+                    });
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn(id, true, "busy").unwrap(), Sent::Held("busy".into()));
+                    assert!(RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn(true) must reschedule while {st}");
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn(id, false, "busy").unwrap(), Sent::Held("busy".into()));
+                    assert!(!RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn(false) must not reschedule while {st}");
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn_after(id, true, "busy", 3).unwrap(), Sent::Held("busy".into()));
+                    assert!(RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn_after(true) must reschedule while {st}");
+
+                    RETRY_RESCHEDULE.with(|c| c.set(false));
+                    assert_eq!(wait_turn_after(id, false, "busy", 3).unwrap(), Sent::Held("busy".into()));
+                    assert!(!RETRY_RESCHEDULE.with(|c| c.get()), "wait_turn_after(false) must not reschedule while {st}");
+                }
+                drop(_guard);
+                remove(id);
+            },
+        );
+    }
+
+    #[test]
+    fn busy_fallback_retry_ttl_warning_checks_all_six_conditions_and_bilingual_text() {
+        run_isolated_inbox_test(
+            "inbox::tests::busy_fallback_retry_ttl_warning_checks_all_six_conditions_and_bilingual_text",
+            "ACA_TEST_BUSY_TTL_WARN_CONDS",
+            || {
+                let store = Store::open().unwrap();
+                let target = Session {
+                    id: "ttlwarn1".into(),
+                    title: "worker".into(),
+                    group: "team".into(),
+                    tool: "claude".into(),
+                    ..Default::default()
+                };
+                let other_sender = Session {
+                    id: "othsrc1".into(),
+                    title: "other".into(),
+                    group: "other".into(),
+                    tool: "claude".into(),
+                    ..Default::default()
+                };
+                store.insert(&target).unwrap();
+                store.insert(&other_sender).unwrap();
+                store.group_set_visibility("team", crate::acl::Visibility::Private).unwrap();
+
+                let expired_secs: u64 = 2_000;
+                let expired_ms: u64 = expired_secs * 1000 + 750;
+                let diag_entry = DeliveryDiag {
+                    ts: expired_ms,
+                    msg_id: SESSION_DIAG_ID.into(),
+                    attempt_id: "rttl1".into(),
+                    channel: "retry".into(),
+                    mode: None,
+                    phase: "retry_ttl_expired".into(),
+                    outcome: "held".into(),
+                    effect: "none".into(),
+                    error_class: Some("retry_ttl_expired".into()),
+                    exit_code: None,
+                    signal: None,
+                    thread: None,
+                    batch_size: None,
+                };
+                try_record_diag(&target.id, &[diag_entry]).unwrap();
+
+                runtime::update(&target.id, |r| {
+                    r.run_gen = 1;
+                    r.status = "running".into();
+                    r.started = expired_secs - 10;
+                    r.idle_stopped = 0;
+                });
+
+                let make_msg = |id: &str, from: &str, ts: u64, at: u64, wake: bool| Msg {
+                    id: id.into(),
+                    ts,
+                    from: from.into(),
+                    who: from.into(),
+                    to: target.id.clone(),
+                    kind: "msg".into(),
+                    what: String::new(),
+                    wake,
+                    text: "ping".into(),
+                    at,
+                    via: String::new(),
+                    quoted: false,
+                    target_thread: String::new(),
+                    target_launch: String::new(),
+                    type_target: None,
+                    peer: None,
+                };
+
+                let good = vec![(make_msg("m1", "you", expired_secs - 1, 0, true), Stage::Pending)];
+
+                // Positive case: bilingual text check (Zh + En)
+                let zh = crate::i18n::with(crate::i18n::Lang::Zh, || retry_ttl_expired_warning(&store, &target, &good));
+                assert_eq!(
+                    zh.as_deref(),
+                    Some("⚠ 曾有后台保底重试达 30 分钟上限停止,仍有未送达消息待处理(用 aca inbox ttlwarn1 --diag 查看诊断)")
+                );
+                let en = crate::i18n::with(crate::i18n::Lang::En, || retry_ttl_expired_warning(&store, &target, &good));
+                assert_eq!(
+                    en.as_deref(),
+                    Some("! a background fallback retry stopped at the 30m limit with undelivered mail still pending (run: aca inbox ttlwarn1 --diag)")
+                );
+
+                // Scheduled message due strictly before expiry still warns
+                let sched_due_before = vec![(make_msg("m2", "you", expired_secs - 20, expired_secs - 1, true), Stage::Pending)];
+                assert!(retry_ttl_expired_warning(&store, &target, &sched_due_before).is_some());
+
+                // Same-second negatives: r.started == expired_secs, m.ts == expired_secs, m.at == expired_secs
+                runtime::update(&target.id, |r| r.started = expired_secs);
+                assert!(retry_ttl_expired_warning(&store, &target, &good).is_none());
+                runtime::update(&target.id, |r| r.started = expired_secs + 1);
+                assert!(retry_ttl_expired_warning(&store, &target, &good).is_none());
+                runtime::update(&target.id, |r| r.started = expired_secs - 10);
+
+                let same_sec_ts = vec![(make_msg("m3", "you", expired_secs, 0, true), Stage::Pending)];
+                assert!(retry_ttl_expired_warning(&store, &target, &same_sec_ts).is_none());
+                let same_sec_at = vec![(make_msg("m4", "you", expired_secs - 10, expired_secs, true), Stage::Pending)];
+                assert!(retry_ttl_expired_warning(&store, &target, &same_sec_at).is_none());
+
+                // Scheduled message due after expiry or still future scheduled
+                let sched_after = vec![(make_msg("m5", "you", expired_secs - 10, expired_secs + 5, true), Stage::Pending)];
+                assert!(retry_ttl_expired_warning(&store, &target, &sched_after).is_none());
+                let future_sched = vec![(make_msg("m6", "you", expired_secs - 10, expired_secs + 60, true), Stage::Scheduled)];
+                assert!(retry_ttl_expired_warning(&store, &target, &future_sched).is_none());
+
+                // Delivered / non-pending stages
+                for st in [Stage::Got, Stage::Queued, Stage::Unconfirmed] {
+                    let items = vec![(make_msg("m7", "you", expired_secs - 5, 0, true), st)];
+                    assert!(retry_ttl_expired_warning(&store, &target, &items).is_none(), "stage={st:?}");
+                }
+
+                // Non-wake message
+                let non_wake = vec![(make_msg("m8", "you", expired_secs - 5, 0, false), Stage::Pending)];
+                assert!(retry_ttl_expired_warning(&store, &target, &non_wake).is_none());
+
+                // Undeliverable message (target group is private; cross-group sender cannot deliver)
+                let undeliverable = vec![(make_msg("m9", &other_sender.id, expired_secs - 5, 0, true), Stage::Pending)];
+                assert!(retry_ttl_expired_warning(&store, &target, &undeliverable).is_none());
+
+                // Non-owner store
+                let scoped = Store::open().unwrap().scoped_to_session(&target.id).unwrap();
+                assert!(retry_ttl_expired_warning(&scoped, &target, &good).is_none());
+
+                // Stopped / idle_stopped / history / archived
+                runtime::update(&target.id, |r| r.status = "ended".into());
+                assert!(retry_ttl_expired_warning(&store, &target, &good).is_none());
+                runtime::update(&target.id, |r| {
+                    r.status = "running".into();
+                    r.idle_stopped = 1;
+                });
+                assert!(retry_ttl_expired_warning(&store, &target, &good).is_none());
+                runtime::update(&target.id, |r| r.idle_stopped = 0);
+
+                let mut hist_s = target.clone();
+                hist_s.history = 1;
+                assert!(retry_ttl_expired_warning(&store, &hist_s, &good).is_none());
+                let mut arch_s = target.clone();
+                arch_s.archived = 1;
+                assert!(retry_ttl_expired_warning(&store, &arch_s, &good).is_none());
+
+                remove(&target.id);
+                remove(&other_sender.id);
+            },
+        );
+    }
+
+    #[test]
+    fn busy_fallback_retry_ttl_warning_is_zero_lock_readonly_under_held_retry_lock() {
+        run_isolated_inbox_test(
+            "inbox::tests::busy_fallback_retry_ttl_warning_is_zero_lock_readonly_under_held_retry_lock",
+            "ACA_TEST_BUSY_TTL_WARN_NOLOCK",
+            || {
+                let store = Store::open().unwrap();
+                let target = Session {
+                    id: "ttlwarn2".into(),
+                    title: "worker".into(),
+                    group: "team".into(),
+                    tool: "claude".into(),
+                    ..Default::default()
+                };
+                store.insert(&target).unwrap();
+
+                let expired_secs: u64 = 3_000;
+                let diag_entry = DeliveryDiag {
+                    ts: expired_secs * 1000 + 200,
+                    msg_id: SESSION_DIAG_ID.into(),
+                    attempt_id: "rttl2".into(),
+                    channel: "retry".into(),
+                    mode: None,
+                    phase: "retry_ttl_expired".into(),
+                    outcome: "held".into(),
+                    effect: "none".into(),
+                    error_class: Some("retry_ttl_expired".into()),
+                    exit_code: None,
+                    signal: None,
+                    thread: None,
+                    batch_size: None,
+                };
+                try_record_diag(&target.id, &[diag_entry]).unwrap();
+                runtime::update(&target.id, |r| {
+                    r.run_gen = 1;
+                    r.status = "running".into();
+                    r.started = expired_secs - 5;
+                    r.idle_stopped = 0;
+                });
+
+                let items = vec![(
+                    Msg {
+                        id: "m1".into(),
+                        ts: expired_secs - 2,
+                        from: "you".into(),
+                        who: "you".into(),
+                        to: target.id.clone(),
+                        kind: "msg".into(),
+                        what: String::new(),
+                        wake: true,
+                        text: "ping".into(),
+                        at: 0,
+                        via: String::new(),
+                        quoted: false,
+                        target_thread: String::new(),
+                        target_launch: String::new(),
+                        type_target: None,
+                        peer: None,
+                    },
+                    Stage::Pending,
+                )];
+
+                // Must not create retry/<id>.lock when absent
+                let lock_path = paths::retry_lock_file(&target.id);
+                assert!(!lock_path.exists());
+                assert!(retry_ttl_expired_warning(&store, &target, &items).is_some());
+                assert!(!lock_path.exists(), "warning lookup must not create retry lock file");
+
+                // Must return Some immediately without blocking while RetryLockGuard holds flock
+                let guard = RetryLockGuard::acquire(&target.id, 1, paths::now()).expect("acquire retry lock");
+                let t0 = Instant::now();
+                assert!(retry_ttl_expired_warning(&store, &target, &items).is_some());
+                assert!(t0.elapsed() < Duration::from_millis(200), "must not block on held retry lock");
+                drop(guard);
+
+                // Also verify with a raw OS flock not registered in HELD_RETRY_LOCKS
+                let raw_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
+                raw_lock.try_lock().unwrap();
+                let t1 = Instant::now();
+                assert!(retry_ttl_expired_warning(&store, &target, &items).is_some());
+                assert!(t1.elapsed() < Duration::from_millis(200), "must not block on external OS retry flock");
+                drop(raw_lock);
+
+                remove(&target.id);
+            },
+        );
     }
 
     fn run_isolated_inbox_test(name: &str, env_key: &str, body: impl FnOnce()) {

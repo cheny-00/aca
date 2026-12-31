@@ -124,7 +124,7 @@ after creation of the receipt marker blocks collection until the ledger is resto
 When delivery is temporarily blocked (for example, by a draft or busy screen), aca keeps at most one retry
 lock per session (`<ACA_HOME>/state/inbox/retry/<id>.lock`) and backs off from 5s up to 60s for at most 30
 minutes (`retry_ttl_expired`), stopping early if the pane dies or the session is stopped, restarted, removed
-or released. Messages marked `unconfirmed` are never auto-replayed.
+or released. Busy-turn holds use the same single-locked fallback chain alongside end-of-turn hooks; if the 30-minute limit expires with undelivered mail still pending, `aca inbox` shows a warning. Messages marked `unconfirmed` are never auto-replayed.
 
 ```sh
 aca msg 3f2a 'the API spec changed, see docs/api.md'
