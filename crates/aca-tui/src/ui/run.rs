@@ -913,6 +913,8 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
     let (history_tx, history_rx) = mpsc::channel();
     let history_gen = Arc::new(std::sync::atomic::AtomicU64::new(app.history.generation));
     let (trace_tx, trace_rx) = mpsc::channel::<(String, Result<crate::trace::Trace, String>)>();
+    // Copy-all (`c -> a`): transcript reading and screen capture run off the UI thread; OSC 52 writes stay on the UI thread.
+    let (clip_tx, clip_rx) = mpsc::channel::<(&'static str, String)>();
     // Billing panel: the child process aca ui --cost-json does the reading (it needs a hundred-odd MB of memory while reading, returned
     // when the child exits); this thread waits for its result
     let (bill_tx, bill_rx) = mpsc::channel::<Result<aca_records::usage::Report, String>>();
@@ -1233,35 +1235,58 @@ pub fn run(filter: String, restarted: Option<String>, accounts: Option<&str>) ->
                     Err(e) => app.flash(&tr!("无法插入:{e}", "couldn't insert: {e}")),
                 }
             }
+            while let Ok((what, text)) = clip_rx.try_recv() {
+                app.flash(&finish_copy(what, &text));
+            }
             if let Some(c) = app.clip.take() {
-                let (_, what, text) = match c {
-                    Clip::Last { id, title, screen, agent, asking, backend, pane, stale, .. } => {
-                        let got = (!id.is_empty()).then(|| create::last_response(&id)).flatten();
-                        let what =
-                            if got.is_some() { t!("最后一条回复", "the last reply") } else { t!("屏幕上的内容", "the screen") };
-                        let fallback = if got.is_none() && stale && !pane.is_empty() {
-                            let kind = backend.unwrap_or_else(aca_core::backend::current_kind);
-                            let lines = crate::data::capture_screen_on(kind, &pane);
-                            clean_screen(&lines, agent, asking).iter().map(ansi::plain).collect::<Vec<_>>().join("\n")
-                        } else {
-                            screen
+                match c {
+                    Clip::All { id, title, info, screen, fallback_prompt, fallback_reply, agent, asking, backend, pane, stale } => {
+                        app.flash(t!("正在打包复制…", "preparing copy…"));
+                        let tx = clip_tx.clone();
+                        thread::spawn(move || {
+                            let text = assemble_copy_all(
+                                &id,
+                                &title,
+                                &info,
+                                &screen,
+                                &fallback_prompt,
+                                &fallback_reply,
+                                agent,
+                                asking,
+                                backend,
+                                &pane,
+                                stale,
+                            );
+                            let _ = tx.send((t!("全部信息", "all info"), text));
+                            wake();
+                        });
+                    }
+                    other => {
+                        let (_, what, text) = match other {
+                            Clip::Last { id, title, screen, agent, asking, backend, pane, stale, .. } => {
+                                let got = (!id.is_empty()).then(|| create::last_response(&id)).flatten();
+                                let what = if got.is_some() {
+                                    t!("最后一条回复", "the last reply")
+                                } else {
+                                    t!("屏幕上的内容", "the screen")
+                                };
+                                let fallback = if got.is_none() && stale && !pane.is_empty() {
+                                    let kind = backend.unwrap_or_else(aca_core::backend::current_kind);
+                                    let lines = crate::data::capture_screen_on(kind, &pane);
+                                    clean_screen(&lines, agent, asking).iter().map(ansi::plain).collect::<Vec<_>>().join("\n")
+                                } else {
+                                    screen
+                                };
+                                (title, what, got.unwrap_or(fallback))
+                            }
+                            Clip::Info { title, text } => (title, t!("会话信息", "session info"), text),
+                            Clip::Ref { title, text } => (title, t!("引用", "the reference"), text),
+                            Clip::Text(text) => (String::new(), "", text),
+                            Clip::All { .. } => unreachable!(),
                         };
-                        (title, what, got.unwrap_or(fallback))
+                        app.flash(&finish_copy(what, &text));
                     }
-                    Clip::Info { title, text } => (title, t!("会话信息", "session info"), text),
-                    Clip::Ref { title, text } => (title, t!("引用", "the reference"), text),
-                    Clip::Text(text) => (String::new(), "", text),
-                };
-                let m = if text.trim().is_empty() {
-                    t!("没有可复制的内容", "nothing to copy").to_string()
-                } else {
-                    match crate::clip::copy(&text) {
-                        Ok(_) if what.is_empty() => tr!("已复制 {text}", "copied {text}"),
-                        Ok(_) => tr!("已复制{what}({} 行)", "copied {what} ({} lines)", text.lines().count()),
-                        Err(e) => tr!("复制失败:{e}", "copy failed: {e}"),
-                    }
-                };
-                app.flash(&m);
+                }
             }
             // Save the view as soon as it changes (when the connection drops aca is killed outright, never reaching exit)
             let now_view = app.view_state();
@@ -1686,6 +1711,102 @@ pub fn snapshot(w: u16, h: u16, keys: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
+fn finish_copy(what: &str, text: &str) -> String {
+    if text.trim().is_empty() {
+        return t!("没有可复制的内容", "nothing to copy").to_string();
+    }
+    match crate::clip::copy(text) {
+        Ok(via) if what.is_empty() => tr!("已复制 {text} ({via})", "copied {text} ({via})"),
+        Ok(via) => tr!("已复制{what}({} 行 · {via})", "copied {what} ({} lines · {via})", text.lines().count()),
+        Err(e) => tr!("复制失败:{e}", "copy failed: {e}"),
+    }
+}
+
+/// Extracts `(section_label, body)` from `aca_records::dialog::read_view(..., View::Recent, ...)`,
+/// dropping the redundant `where_now` first line and trailing CLI hint flags.
+fn split_recent_dialog(raw: &str) -> Option<(String, String)> {
+    let (first, rest) = raw.split_once('\n')?;
+    if first.contains("仅有最后回复") || first.contains("last reply only") {
+        let body = rest.trim();
+        return (!body.is_empty()).then(|| (t!("最后回复", "Last reply").to_string(), body.to_string()));
+    }
+    let (label_line, body) = rest.split_once('\n')?;
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let summary = label_line.split(" · --").next().unwrap_or(label_line).trim();
+    let section = if summary.is_empty() {
+        t!("对话内容", "Conversation").to_string()
+    } else {
+        tr!("对话内容 · {summary}", "Conversation · {summary}")
+    };
+    Some((section, body.to_string()))
+}
+
+fn format_fallback_turn(prompt: &str, reply: &str) -> Option<(String, String)> {
+    let (prompt, reply) = (prompt.trim(), reply.trim());
+    match (prompt.is_empty(), reply.is_empty()) {
+        (false, false) => Some((
+            t!("最近对话", "Latest turn").to_string(),
+            format!("{}\n{prompt}\n\n{}\n{reply}", t!("=== 用户 ===", "=== User ==="), t!("=== 回复 ===", "=== Reply ===")),
+        )),
+        (true, false) => Some((t!("最后回复", "Last reply").to_string(), reply.to_string())),
+        (false, true) => Some((t!("用户输入", "User prompt").to_string(), prompt.to_string())),
+        (true, true) => None,
+    }
+}
+
+fn assemble_copy_all(
+    id: &str,
+    title: &str,
+    info: &str,
+    screen: &str,
+    fallback_prompt: &str,
+    fallback_reply: &str,
+    agent: Agent,
+    asking: bool,
+    backend: Option<aca_core::backend::Kind>,
+    pane: &str,
+    stale: bool,
+) -> String {
+    let header = crate::copies::build_header(title, id, info);
+    let full_hint = (!id.is_empty()).then(|| format!("aca output {} --file", aca_core::agent::sh_quote(id)));
+    let from_dialog = (!id.is_empty())
+        .then(|| {
+            let store = aca_core::store::Store::open_scoped().ok()?;
+            let session = store.get(id).ok()?;
+            let cfg = aca_core::config::load();
+            let raw = aca_records::dialog::read_view(&cfg, &session, aca_records::dialog::View::Recent, true, true).ok()?;
+            split_recent_dialog(&raw)
+        })
+        .flatten();
+    let from_screen = || {
+        let text = if stale && !pane.is_empty() {
+            let kind = backend.unwrap_or_else(aca_core::backend::current_kind);
+            let lines = crate::data::capture_screen_on(kind, pane);
+            clean_screen(&lines, agent, asking).iter().map(ansi::plain).collect::<Vec<_>>().join("\n")
+        } else {
+            screen.to_string()
+        };
+        let text = text.trim().to_string();
+        (!text.is_empty()).then(|| (t!("屏幕内容", "Screen").to_string(), text))
+    };
+    let from_turn = || {
+        if !id.is_empty() {
+            let turn = diff::last_turn(id);
+            if let Some(got) = format_fallback_turn(&turn.prompt, &turn.reply) {
+                return Some(got);
+            }
+        }
+        format_fallback_turn(fallback_prompt, fallback_reply)
+    };
+    let Some((section, body)) = from_dialog.or_else(from_screen).or_else(from_turn) else {
+        return header;
+    };
+    crate::copies::pack_all(&header, &section, &body, crate::copies::ALL_CONTENT_MAX, full_hint.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1970,5 +2091,25 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(view_file(None), aca_records::paths::state_file("view"));
         assert_ne!(Some(first), view_file(None));
+    }
+
+    #[test]
+    fn split_recent_dialog_and_fallback_turn_format_clean_sections() {
+        aca_core::i18n::with(aca_core::i18n::Lang::Zh, || {
+            let recent = "14d72a31「修复」· Claude · 空闲 · ~/app\n最近 5 轮（共 12 轮） · --first N · --search 关键词\n\n=== 用户 · 12-24 01:05 ===\n\n修 bug\n\n=== Claude · 12-24 01:06 ===\n\n已修\n";
+            let (section, body) = split_recent_dialog(recent).unwrap();
+            assert_eq!(section, "对话内容 · 最近 5 轮（共 12 轮）");
+            assert!(body.starts_with("=== 用户 · 12-24 01:05 ===") && body.ends_with("已修"), "{body}");
+
+            let last_only = "14d72a31 · 仅有最后回复（可能截断）\n最后一条答案\n";
+            assert_eq!(split_recent_dialog(last_only), Some(("最后回复".into(), "最后一条答案".into())));
+
+            let (sec, text) = format_fallback_turn("帮我查一下", "已定位根因").unwrap();
+            assert_eq!(sec, "最近对话");
+            assert_eq!(text, "=== 用户 ===\n帮我查一下\n\n=== 回复 ===\n已定位根因");
+            assert_eq!(format_fallback_turn("", "只有回复"), Some(("最后回复".into(), "只有回复".into())));
+            assert_eq!(format_fallback_turn("只有问题", ""), Some(("用户输入".into(), "只有问题".into())));
+            assert_eq!(format_fallback_turn("  ", "\n"), None);
+        });
     }
 }

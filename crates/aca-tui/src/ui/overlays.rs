@@ -162,6 +162,22 @@ impl App {
                     }
                 });
             }
+            'a' => {
+                let info = history::copy_info(&c);
+                self.clip = Some(Clip::All {
+                    id: c.id,
+                    title: c.title,
+                    info,
+                    screen: String::new(),
+                    fallback_prompt: c.first_prompt,
+                    fallback_reply: c.last_reply,
+                    agent,
+                    asking: false,
+                    backend: None,
+                    pane: String::new(),
+                    stale: false,
+                });
+            }
             _ => match crate::copies::pick(key, &c.id, &history::copy_info(&c)) {
                 Some(Ok(text)) => self.clip = Some(Clip::Text(text)),
                 Some(Err(why)) => self.flash(&why),
@@ -1226,10 +1242,19 @@ mod tests {
             keys(&mut app, "g");
             assert_eq!(app.history.current().unwrap().card.id, "h1");
 
-            // Copy (ci) works. Unrelated main-list commands must never fall through to the live cursor.
+            // Copy (ci and ca) works. Unrelated main-list commands must never fall through to the live cursor.
             keys(&mut app, "ci");
             assert!(matches!(&app.clip, Some(Clip::Text(s)) if s == "h1"));
             app.clip = None;
+            keys(&mut app, "ca");
+            match app.clip.take() {
+                Some(Clip::All { id, title, info, .. }) => {
+                    assert_eq!(id, "h1");
+                    assert!(!title.is_empty());
+                    assert!(info.contains("Path: "), "{info}");
+                }
+                other => panic!("{other:?}"),
+            }
             for ch in ["m", "e", "t", "y"] {
                 keys(&mut app, ch);
             }
