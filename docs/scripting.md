@@ -23,6 +23,8 @@ A session id can be shortened to its first few characters, or replaced by the se
 | `aca msg <id> <text>` | Leave a message in its inbox, delivered when it is convenient (see [below](#messages-that-wait-for-a-good-moment)) |
 | `aca ls [-g GROUP]` | List sessions. With `-g`, list only sessions directly in that group. Text rows include open ticket numbers and mark its router. Add `--json` for the filtered array |
 | `aca show <id>` | Everything about one session |
+| `aca chdir <id> <dir> [--fresh] [--no-restart] [--json]` | Change a session's working directory while keeping its registration and group (restarts only if already running; `--no-restart` requires stopped; `--fresh` starts a new conversation) |
+| `aca restart <id> --dir <dir> [--fresh] [--wait secs]` | Change directory and always start in the new directory (mutually exclusive with `--as`) |
 | `aca rm <id>…` | Remove sessions and keep their Git worktrees, files and branches. All targets are resolved before the first removal. Ambiguous, duplicate or missing targets cause a nonzero exit, but other valid targets are still removed |
 
 For example, if two sessions have the title `review`, `aca rm <first-id> review` removes only the first session and reports the ambiguous title. The second session keeps its original ID. Check `git worktree list` before cleaning up retained directories, including any ignored files.
@@ -76,8 +78,9 @@ answer: aca answer 3f2a9c1d <NUMBER>
 In a terminal, output is laid out and colored. Piped into another program it is plain text with full ids.
 For programs:
 
-- `--json` on `aca ls`, `aca show`, `aca new`, `aca adopt` and `aca group ls`. For example, the ids of the
+- `--json` on `aca ls`, `aca show`, `aca new`, `aca adopt`, `aca chdir` and `aca group ls`. For example, the ids of the
   sessions waiting for you: `aca ls --json | jq -r '.[] | select(.state == "ask") | .id'`
+- `aca chdir <id> <dir> --json`: returns `{"id","dir","from","copied","restarted"}` as pure JSON on stdout (any warnings or notes go to stderr). Only the directory changes, not the group; `pi`, `omp`, `opencode` and custom tools require `--fresh` once they have a conversation; relative `--settings` and Codex `-C`/`--cd` are validated before stopping; relative peer `artifact_ref` paths resolve against the new directory.
 - `aca group ls --json`: each group's `path`, `order` and `default_path`, and `router` when it names one. The
   scratch group (where sessions that belong to no project start, set by `[scratch] dir`) also has
   `"scratch": true`; no other group has the field. Its router is the desk that `aca msg desk` reaches.

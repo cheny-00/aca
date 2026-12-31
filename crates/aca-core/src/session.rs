@@ -24,8 +24,10 @@ use crate::store::{Session, Store};
 use crate::backend::{self, Pane};
 use crate::{t, tr};
 
+mod chdir;
 mod history;
 pub(crate) mod location;
+pub use chdir::{ChdirOpts, ChdirResult, ChdirStart, chdir};
 pub use history::{HistoryMode, ToHistoryOutcome, drop_history, from_history, observe_stopped, to_history};
 use location::{LocalSlot, locate_local};
 
@@ -420,7 +422,7 @@ fn inside_record(cfg: &Config, s: &Session, conv: &str, r: &Run) -> Option<Run> 
     crate::sandbox::cage_of_session(cfg, s)?;
     let (agent, _) = agent::of(cfg, s).ok()?;
     let home = agent::home(cfg, &s.tool, &s.account).ok()??;
-    let (conv, file) = match agent.conv_files(&home, conv).first() {
+    let (conv, file) = match agent.conv_files_near(&home, conv, r, &s.dir).first() {
         Some(f) => (conv.to_string(), home.join(f)),
         None if conv.is_empty() => agent.conv_started_in(&home, Path::new(&s.dir), s.created)?,
         None => return None,
@@ -933,6 +935,14 @@ fn unconfirmed(id: &str) -> String {
     tr!("{id} 的启动尚未确认,请稍后查看状态", "launch of {id} is still unconfirmed, check its status later")
 }
 
+/// Shared reset for starting a fresh conversation (both live restart/chdir and stopped `--fresh`).
+pub(crate) fn reset_fresh_run(r: &mut Run) {
+    r.conv.clear();
+    r.transcript.clear();
+    r.user_words = None;
+    r.fork_from.clear();
+}
+
 fn stage_run(r: &mut Run, s: &Session, rendered: &crate::launch::Rendered, reset: bool, generation: u64) {
     r.run_gen = generation;
     r.mounts.clone_from(&rendered.signature);
@@ -960,8 +970,7 @@ fn stage_run(r: &mut Run, s: &Session, rendered: &crate::launch::Rendered, reset
         r.started = paths::now();
     } else {
         if reset {
-            r.conv.clear();
-            r.transcript.clear();
+            reset_fresh_run(r);
         }
         if !r.shift.is_empty() {
             r.shift.clear();
@@ -1878,7 +1887,7 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     let (how, conv) = if in_copy { (How::Fork(carry.clone()), agent.new_conv()) } else { (how, conv) };
     let files = match &moving {
         Some((a, _)) => {
-            let f = agent.conv_files(a, &carry);
+            let f = agent.conv_files_near(a, &carry, &r, &s.dir);
             if f.is_empty() {
                 return Err(tr!(
                     "{} 中找不到对话 {carry} 的记录,无法继续",
@@ -1948,6 +1957,28 @@ pub fn rehome(store: &Store, cfg: &Config, key: &str, to: &str) -> Res<Rehomed> 
     Ok(Rehomed { to: target, copied, note })
 }
 
+/// Copies the conversation files for a directory change using the agent's copy plan.
+/// Never touches `Run::moves` (which belongs solely to account rehome).
+pub(crate) fn copy_for_chdir(
+    agent: &dyn agent::Agent,
+    home: &Path,
+    conv: &str,
+    r: &Run,
+    old_dir: &str,
+    new_dir: &str,
+) -> Res<(usize, Option<std::path::PathBuf>)> {
+    let plan = agent.chdir_copy_plan(home, conv, r, old_dir, new_dir);
+    if plan.is_empty() {
+        return Ok((0, None));
+    }
+    let mut copied = 0;
+    for (src_rel, dst_rel) in &plan {
+        copied += copy_over(&home.join(src_rel), &home.join(dst_rel))
+            .map_err(|e| tr!("对话记录复制失败({}):{e}", "couldn't copy the conversation ({}): {e}", src_rel.display()))?;
+    }
+    Ok((copied, Some(home.join(&plan[0].1))))
+}
+
 /// Whether two directories are the same (written differently or reached through a link counts too)
 fn same_dir(a: &Path, b: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -1957,7 +1988,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// Copies `from` (a file or directory) to `to`, directories recursively, overwriting same names; returns how many files
 /// were copied. For append-only files like conversation records: if the other side already has one that isn't the
 /// beginning of this side's (not copied over from here earlier), keep a `.bak-<time>` first, then overwrite
-fn copy_over(from: &Path, to: &Path) -> std::io::Result<usize> {
+pub(crate) fn copy_over(from: &Path, to: &Path) -> std::io::Result<usize> {
     if from.is_dir() {
         std::fs::create_dir_all(to)?;
         let mut n = 0;
@@ -2878,6 +2909,7 @@ pub fn seen(store: &Store, key: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn tern_focus_verification_checks_front_instance_block_and_ownership() {
@@ -3181,5 +3213,307 @@ mod tests {
         assert!(stirred(&p, &hooked, 500, now + 120) >= now);
         assert_eq!(written(&Run::default()), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn conv_scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("aca-conv-src-{name}-{}", paths::short_id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_p(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn conv_source_prefers_runtime_transcript_in_home() {
+        let root = conv_scratch("rt");
+        let home = root.join("claude");
+        let (dir_a, dir_b) = (root.join("aaa-old"), root.join("zzz-new"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let (key_a, key_b) = (agent::claude_project_key(&dir_a.to_string_lossy()), agent::claude_project_key(&dir_b.to_string_lossy()));
+        let old_log = home.join("projects").join(&key_a).join("c1.jsonl");
+        let new_log = home.join("projects").join(&key_b).join("c1.jsonl");
+        write_p(&old_log, "old\n");
+        write_p(&new_log, "new\n");
+        std::fs::create_dir_all(home.join("projects").join(&key_b).join("c1")).unwrap();
+        std::fs::create_dir_all(home.join("file-history/c1")).unwrap();
+        std::fs::create_dir_all(home.join("tasks/c1")).unwrap();
+
+        let claude = agent::builtin("claude").unwrap();
+        let r = Run { transcript: new_log.display().to_string(), ..Default::default() };
+        let got = claude.conv_files_near(&home, "c1", &r, &dir_a.to_string_lossy());
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from(format!("projects/{key_b}/c1.jsonl")),
+                PathBuf::from(format!("projects/{key_b}/c1")),
+                PathBuf::from("file-history/c1"),
+                PathBuf::from("tasks/c1"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conv_source_prefers_dir_project_key_when_transcript_empty() {
+        let root = conv_scratch("dir");
+        let home = root.join("claude");
+        let (dir_a, dir_b) = (root.join("aaa-old"), root.join("zzz-new"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let (key_a, key_b) = (agent::claude_project_key(&dir_a.to_string_lossy()), agent::claude_project_key(&dir_b.to_string_lossy()));
+        write_p(&home.join("projects").join(&key_a).join("c1.jsonl"), "old\n");
+        write_p(&home.join("projects").join(&key_b).join("c1.jsonl"), "new\n");
+
+        let claude = agent::builtin("claude").unwrap();
+        let got = claude.conv_files_near(&home, "c1", &Run::default(), &dir_b.to_string_lossy());
+        assert_eq!(got, vec![PathBuf::from(format!("projects/{key_b}/c1.jsonl"))]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conv_source_ignores_mismatched_or_foreign_transcript() {
+        let root = conv_scratch("mismatch");
+        let (home, other_home) = (root.join("claude"), root.join("other-claude"));
+        let (dir_a, dir_b) = (root.join("aaa-old"), root.join("zzz-new"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let (key_a, key_b) = (agent::claude_project_key(&dir_a.to_string_lossy()), agent::claude_project_key(&dir_b.to_string_lossy()));
+        let wrong_name = home.join("projects").join(&key_a).join("other.jsonl");
+        let foreign_log = other_home.join("projects").join(&key_a).join("c1.jsonl");
+        write_p(&wrong_name, "wrong\n");
+        write_p(&foreign_log, "foreign\n");
+        write_p(&home.join("projects").join(&key_a).join("c1.jsonl"), "old\n");
+        write_p(&home.join("projects").join(&key_b).join("c1.jsonl"), "new\n");
+
+        let claude = agent::builtin("claude").unwrap();
+        let r_wrong = Run { transcript: wrong_name.display().to_string(), ..Default::default() };
+        assert_eq!(
+            claude.conv_files_near(&home, "c1", &r_wrong, &dir_b.to_string_lossy()),
+            vec![PathBuf::from(format!("projects/{key_b}/c1.jsonl"))]
+        );
+        let r_foreign = Run { transcript: foreign_log.display().to_string(), ..Default::default() };
+        assert_eq!(
+            claude.conv_files_near(&home, "c1", &r_foreign, &dir_b.to_string_lossy()),
+            vec![PathBuf::from(format!("projects/{key_b}/c1.jsonl"))]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conv_source_unspoken_fork_uses_fork_from_and_skips_history_tasks() {
+        let root = conv_scratch("fork");
+        let home = root.join("claude");
+        let (old_dir, new_dir) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let (old_key, new_key) =
+            (agent::claude_project_key(&old_dir.to_string_lossy()), agent::claude_project_key(&new_dir.to_string_lossy()));
+        write_p(&home.join("projects").join(&old_key).join("orig.jsonl"), "orig\n");
+        write_p(&home.join("projects").join(&old_key).join("orig/sub.jsonl"), "sub\n");
+        write_p(&home.join("file-history/orig/snap"), "fh\n");
+        write_p(&home.join("tasks/orig/task.json"), "{}\n");
+
+        let cfg = Config::default();
+        let s = Session { tool: "claude".into(), conv: "child-conv".into(), dir: old_dir.display().to_string(), ..Default::default() };
+        let r = Run { fork_from: "orig".into(), ..Default::default() };
+        let (how, _) = how_to_resume(&cfg, &s, &r);
+        assert_eq!(how, How::Fork("orig".into()));
+        let carry = match &how {
+            How::Resume(c) | How::Fork(c) => c.as_str(),
+            How::Fresh => "",
+        };
+        let claude = agent::builtin("claude").unwrap();
+        let plan = claude.chdir_copy_plan(&home, carry, &r, &s.dir, &new_dir.to_string_lossy());
+        assert_eq!(
+            plan,
+            vec![
+                (PathBuf::from(format!("projects/{old_key}/orig.jsonl")), PathBuf::from(format!("projects/{new_key}/orig.jsonl"))),
+                (PathBuf::from(format!("projects/{old_key}/orig")), PathBuf::from(format!("projects/{new_key}/orig"))),
+            ]
+        );
+        let (copied, dst) = copy_for_chdir(claude, &home, carry, &r, &s.dir, &new_dir.to_string_lossy()).unwrap();
+        assert_eq!(copied, 2);
+        assert_eq!(dst, Some(home.join("projects").join(&new_key).join("orig.jsonl")));
+        assert!(home.join("projects").join(&new_key).join("orig/sub.jsonl").is_file());
+        assert!(home.join("projects").join(&old_key).join("orig.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conv_source_round_trip_diverged_content_creates_bak() {
+        let root = conv_scratch("roundtrip");
+        let home = root.join("claude");
+        let (dir_a, dir_b) = (root.join("dir-a"), root.join("dir-b"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let (key_a, key_b) = (agent::claude_project_key(&dir_a.to_string_lossy()), agent::claude_project_key(&dir_b.to_string_lossy()));
+        let log_a = home.join("projects").join(&key_a).join("c1.jsonl");
+        let log_b = home.join("projects").join(&key_b).join("c1.jsonl");
+        write_p(&log_a, "line1\nbranch-a\n");
+
+        let claude = agent::builtin("claude").unwrap();
+        let r = Run { transcript: log_a.display().to_string(), ..Default::default() };
+        let (n1, _) = copy_for_chdir(claude, &home, "c1", &r, &dir_a.to_string_lossy(), &dir_b.to_string_lossy()).unwrap();
+        assert_eq!(n1, 1);
+        // Content diverges in B relative to what remained in A.
+        std::fs::write(&log_b, "line1\nbranch-b-diverged\n").unwrap();
+        let r_b = Run { transcript: log_b.display().to_string(), ..Default::default() };
+        let (n2, dst_a) = copy_for_chdir(claude, &home, "c1", &r_b, &dir_b.to_string_lossy(), &dir_a.to_string_lossy()).unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(dst_a, Some(log_a.clone()));
+        assert_eq!(std::fs::read_to_string(&log_a).unwrap(), "line1\nbranch-b-diverged\n");
+        let baks: Vec<_> = std::fs::read_dir(log_a.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("c1.jsonl.bak-"))
+            .collect();
+        assert_eq!(baks.len(), 1);
+        assert_eq!(std::fs::read_to_string(baks[0].path()).unwrap(), "line1\nbranch-a\n");
+        assert!(r_b.moves.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conv_source_same_project_key_produces_zero_copies() {
+        let root = conv_scratch("samekey");
+        let home = root.join("claude");
+        let (dir1, dir2) = (root.join("a.b"), root.join("a_b"));
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        let key = agent::claude_project_key(&dir1.to_string_lossy());
+        assert_eq!(key, agent::claude_project_key(&dir2.to_string_lossy()));
+        let log = home.join("projects").join(&key).join("c1.jsonl");
+        write_p(&log, "same\n");
+
+        let claude = agent::builtin("claude").unwrap();
+        let r = Run { transcript: log.display().to_string(), ..Default::default() };
+        assert!(claude.chdir_copy_plan(&home, "c1", &r, &dir1.to_string_lossy(), &dir2.to_string_lossy()).is_empty());
+        assert_eq!(copy_for_chdir(claude, &home, "c1", &r, &dir1.to_string_lossy(), &dir2.to_string_lossy()).unwrap(), (0, None));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conv_source_agent_chdir_conv_classification() {
+        use crate::agent::ChdirConv;
+        assert_eq!(agent::builtin("claude").unwrap().chdir_conv(), ChdirConv::Copy);
+        assert_eq!(agent::builtin("codex").unwrap().chdir_conv(), ChdirConv::Global);
+        assert_eq!(agent::builtin("agy").unwrap().chdir_conv(), ChdirConv::Global);
+        assert_eq!(agent::builtin("shell").unwrap().chdir_conv(), ChdirConv::None);
+        for name in ["pi", "omp", "opencode"] {
+            assert_eq!(agent::builtin(name).unwrap().chdir_conv(), ChdirConv::Unknown, "{name}");
+        }
+        let cfg = crate::config::parse("[tools.custom]\ncmd = [\"custom\"]\n");
+        let (custom, _) = agent::resolve(&cfg, "custom").unwrap();
+        assert_eq!(custom.chdir_conv(), ChdirConv::Unknown);
+    }
+
+    #[test]
+    fn conv_source_rehome_copies_selected_new_file_and_records_moves() {
+        if std::env::var_os("ACA_TEST_CONV_REHOME").is_none() {
+            use std::os::unix::fs::MetadataExt;
+            let root = conv_scratch("rehome-iso");
+            let sock = format!("aca-rh-{}", paths::short_id());
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
+                .env("ACA_TEST_CONV_REHOME", "1")
+                .env("HOME", &root)
+                .env("ACA_HOME", &root)
+                .env("ACA_TMUX_SOCKET", &sock)
+                .output()
+                .unwrap();
+            let _ = std::process::Command::new("tmux").args(["-L", &sock, "kill-server"]).output();
+            if let Ok(meta) = std::fs::metadata(&root) {
+                let tmp = std::env::var("TMUX_TMPDIR").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".into());
+                let _ = std::fs::remove_file(Path::new(&tmp).join(format!("tmux-{}", meta.uid())).join(&sock));
+            }
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let home = paths::home();
+        let (acct_a, acct_b) = (home.join("acct-a"), home.join("acct-b"));
+        let (old_dir, new_dir) = (home.join("aaa-old"), home.join("zzz-new"));
+        for d in [&acct_a, &acct_b, &old_dir, &new_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (key_old, key_new) =
+            (agent::claude_project_key(&old_dir.to_string_lossy()), agent::claude_project_key(&new_dir.to_string_lossy()));
+        let old_log = acct_a.join("projects").join(&key_old).join("c1.jsonl");
+        let new_log = acct_a.join("projects").join(&key_new).join("c1.jsonl");
+        write_p(&old_log, "stale-old-content\n");
+        write_p(&new_log, "fresh-new-content\n");
+
+        let cfg = crate::config::parse(&format!(
+            "[tools.fake]\nkind = \"claude\"\ncmd = [\"/bin/sh\", \"-c\", \"sleep 5\"]\n\
+             [accounts.claude]\na = \"{}\"\nb = \"{}\"\n",
+            acct_a.display(),
+            acct_b.display()
+        ));
+        let store = Store::open().unwrap();
+        let s = Session {
+            id: "rh01".into(),
+            title: "rehome-src".into(),
+            tool: "fake".into(),
+            account: "a".into(),
+            dir: new_dir.display().to_string(),
+            conv: "c1".into(),
+            ..Default::default()
+        };
+        store.insert(&s).unwrap();
+        runtime::try_update(&s.id, |r| {
+            r.conv = "c1".into();
+            r.transcript = new_log.display().to_string();
+        })
+        .unwrap();
+
+        let res = rehome(&store, &cfg, &s.id, "b").unwrap();
+        assert_eq!(res.copied, 1);
+        let copied_dst = acct_b.join("projects").join(&key_new).join("c1.jsonl");
+        assert_eq!(std::fs::read_to_string(&copied_dst).unwrap(), "fresh-new-content\n");
+        assert!(!acct_b.join("projects").join(&key_old).join("c1.jsonl").exists());
+        let r = runtime::load(&s.id);
+        assert_eq!(r.moves.len(), 1);
+        assert_eq!(r.moves[0].conv, "c1");
+    }
+
+    #[test]
+    fn conv_source_inside_record_prefers_dir_project_key() {
+        let root = conv_scratch("inside");
+        let ws = root.join("cage-ws");
+        let home = ws.join("claude");
+        let (dir_a, dir_b) = (root.join("aaa-old"), root.join("zzz-new"));
+        for d in [&home, &dir_a, &dir_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (key_a, key_b) = (agent::claude_project_key(&dir_a.to_string_lossy()), agent::claude_project_key(&dir_b.to_string_lossy()));
+        write_p(&home.join("projects").join(&key_a).join("c1.jsonl"), "old\n");
+        let new_log = home.join("projects").join(&key_b).join("c1.jsonl");
+        write_p(&new_log, "new\n");
+
+        let cfg = crate::config::parse(&format!(
+            "[sandbox.box1]\nworkspace = \"{}\"\nssh = \"box@host\"\n[accounts.claude]\ncaged = {{ sandbox = \"box1\" }}\n",
+            ws.display()
+        ));
+        let s = Session {
+            id: "in01".into(),
+            tool: "claude".into(),
+            account: "caged".into(),
+            dir: dir_b.display().to_string(),
+            conv: "c1".into(),
+            ..Default::default()
+        };
+        let found = inside_record(&cfg, &s, "c1", &Run::default()).unwrap();
+        assert_eq!(found.transcript, new_log.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

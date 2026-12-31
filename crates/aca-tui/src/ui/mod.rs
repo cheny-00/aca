@@ -575,6 +575,12 @@ pub struct App {
     pub reader_load: bool,
     /// N pressed, editing the new session's path
     new_draft: Option<Draft>,
+    /// C pressed, editing a registered session's new working directory
+    chdir_draft: Option<crate::chdir::ChdirDraft>,
+    /// In-flight C draft kept until `Job::Chdir` completes so a core error preserves user input
+    chdir_pending: Option<crate::chdir::ChdirDraft>,
+    /// ↓ / ^F pressed inside `C`: the run loop opens fzf via `create::pick_dir` and fills the result back
+    pub pick_chdir: Option<crate::chdir::ChdirPick>,
     list_area: Rect,
     preview_area: Rect,
     /// Preview scrolled back: how many lines, for which session, the most possible (computed when drawing); a new session goes to latest
@@ -809,6 +815,9 @@ impl App {
             agents_open: HashSet::new(),
             reader_load: false,
             new_draft: None,
+            chdir_draft: None,
+            chdir_pending: None,
+            pick_chdir: None,
             list_area: Rect::default(),
             preview_area: Rect::default(),
             preview_up: 0,
@@ -1149,6 +1158,8 @@ impl App {
             || self.reader.is_some()
             || self.trace.is_some()
             || self.new_draft.is_some()
+            || self.chdir_draft.is_some()
+            || self.pick_chdir.is_some()
             || self.prompt.is_some()
             || self.tool_menu.is_some()
             || !self.overlays.is_empty()

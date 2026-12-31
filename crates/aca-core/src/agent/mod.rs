@@ -31,6 +31,7 @@ pub use agy::Limits as AgyLimits;
 pub(crate) use agy::configure_router as configure_agy_router;
 pub use agy::transcript_of as agy_transcript;
 mod claude;
+pub use claude::project_key as claude_project_key;
 pub(crate) use claude::{BELL_SUMMARY, configure_router, paste_text};
 pub mod claude_mod;
 mod codex;
@@ -94,6 +95,19 @@ pub enum Delivery {
     Keep,
 }
 
+/// How a tool carries its conversation when the session's working directory changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChdirConv {
+    /// Conversation files live under a directory-keyed folder and must be copied to the new key (Claude).
+    Copy,
+    /// Conversation files are keyed globally rather than by working directory (Codex, agy).
+    Global,
+    /// No conversation state to carry (shell).
+    None,
+    /// Cross-directory resume behavior is unsupported or unverified (pi, omp, opencode, declared tools).
+    Unknown,
+}
+
 pub trait Agent: Sync {
     /// Built-in: the word written as `kind` in config.toml; declared: the tool name. `[accounts.<it>]` is looked up by this too
     fn name(&self) -> &str;
@@ -113,6 +127,23 @@ pub trait Agent: Sync {
     /// Copied as-is to the new account's config directory when resuming under another account
     /// ([`crate::session::rehome`]). Not found / this tool can't resume = empty
     fn conv_files(&self, _home: &Path, _conv: &str) -> Vec<PathBuf> {
+        vec![]
+    }
+
+    /// Like [`Agent::conv_files`], preferring the active transcript record and the given working directory when multiple copies
+    /// of the same conversation id exist.
+    fn conv_files_near(&self, home: &Path, conv: &str, _r: &Run, _dir: &str) -> Vec<PathBuf> {
+        self.conv_files(home, conv)
+    }
+
+    /// How this tool carries its conversation when the session's working directory changes.
+    fn chdir_conv(&self) -> ChdirConv {
+        ChdirConv::Unknown
+    }
+
+    /// Pairs of `(src_rel, dst_rel)` under `home` to copy when changing working directory from `old_dir` to `new_dir`.
+    /// Empty when no copy is needed (for example, same destination key, non-Copy agent, or source not found).
+    fn chdir_copy_plan(&self, _home: &Path, _conv: &str, _r: &Run, _old_dir: &str, _new_dir: &str) -> Vec<(PathBuf, PathBuf)> {
         vec![]
     }
 

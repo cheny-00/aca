@@ -109,6 +109,30 @@ impl Args {
     }
 }
 
+fn print_chdir_result(r: &session::ChdirResult) {
+    let rev = format!("aca chdir {} {}", r.id, agent::sh_quote(&r.from));
+    match (r.restarted, r.copied) {
+        (true, 0) => println!("{}", tr!("目录已更改为 {},已重启(退回:{rev})", "directory changed to {}, restarted (undo: {rev})", r.dir)),
+        (true, n) => println!(
+            "{}",
+            tr!(
+                "目录已更改为 {},已重启(对话记录已复制,共 {n} 个文件;退回:{rev})",
+                "directory changed to {}, restarted ({n} conversation files copied; undo: {rev})",
+                r.dir
+            )
+        ),
+        (false, 0) => println!("{}", tr!("目录已更改为 {}(退回:{rev})", "directory changed to {} (undo: {rev})", r.dir)),
+        (false, n) => println!(
+            "{}",
+            tr!(
+                "目录已更改为 {}(对话记录已复制,共 {n} 个文件;退回:{rev})",
+                "directory changed to {} ({n} conversation files copied; undo: {rev})",
+                r.dir
+            )
+        ),
+    }
+}
+
 /// Which session is meant when none is given: in a window you opened inside one of aca's tmux sessions, it's that session (read
 /// from the `@aca_id` there).
 /// Only fills in an id that wasn't given; it isn't "who am I" — that's `ACA_SESSION_ID` in the agent's own environment (what
@@ -2868,17 +2892,21 @@ fn run(mut a: Args) -> Res<i32> {
         "restart" => {
             let fresh = a.flag("--fresh");
             let to = a.opt("--as")?;
+            let dir = a.opt("--dir")?;
             // A limit for the whole command: waiting for the agent to stop and for it to start again end there
             if let Some(w) = a.opt("--wait")? {
                 let w = w.parse::<u64>().map_err(|_| tr!("--wait 应为秒数", "--wait takes seconds"))?;
                 backend::done_by(std::time::Instant::now() + Duration::from_secs(w));
             }
             let key = a.next(ID)?;
-            match to {
-                Some(_) if fresh => {
+            match (to, dir) {
+                (Some(_), Some(_)) => {
+                    return Err(t!("--as 和 --dir 不能同时使用", "--as and --dir cannot be used together").into());
+                }
+                (Some(_), None) if fresh => {
                     return Err(t!("--as 和 --fresh 只能选一个", "choose one of --as and --fresh").into());
                 }
-                Some(to) => {
+                (Some(to), None) => {
                     let r = session::rehome(&store, &cfg, &key, &to)?;
                     match r.copied {
                         0 => println!("{}", tr!("已切换到 {},已原地重启", "moved to {}, restarted in place", r.to)),
@@ -2895,7 +2923,46 @@ fn run(mut a: Args) -> Res<i32> {
                         println!("{}", r.note);
                     }
                 }
-                None => session::restart(&store, &cfg, &key, fresh)?,
+                (None, Some(dir)) => {
+                    let r = session::chdir(&store, &cfg, &key, &dir, session::ChdirOpts { fresh, start: session::ChdirStart::Always })?;
+                    for note in &r.notes {
+                        eprintln!("{note}");
+                    }
+                    print_chdir_result(&r);
+                }
+                (None, None) => session::restart(&store, &cfg, &key, fresh)?,
+            }
+        }
+        "chdir" => {
+            let fresh = a.flag("--fresh");
+            let no_restart = a.flag("--no-restart");
+            if let Some(w) = a.opt("--wait")? {
+                let w = w.parse::<u64>().map_err(|_| tr!("--wait 应为秒数", "--wait takes seconds"))?;
+                backend::done_by(std::time::Instant::now() + Duration::from_secs(w));
+            }
+            let key = a.next(ID)?;
+            let dir = a.next(Tr::new("目录", "a directory"))?;
+            if !a.0.is_empty() {
+                return Err(tr!("多余的参数:{}", "unexpected arguments: {}", a.0.join(" ")));
+            }
+            let start = if no_restart { session::ChdirStart::Never } else { session::ChdirStart::IfRunning };
+            let r = session::chdir(&store, &cfg, &key, &dir, session::ChdirOpts { fresh, start })?;
+            for note in &r.notes {
+                eprintln!("{note}");
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "id": r.id,
+                        "dir": r.dir,
+                        "from": r.from,
+                        "copied": r.copied,
+                        "restarted": r.restarted,
+                    })
+                );
+            } else {
+                print_chdir_result(&r);
             }
         }
         "fork" => {

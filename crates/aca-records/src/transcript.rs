@@ -73,8 +73,13 @@ fn cwd_matches_dir(cwd: &str, canon_src_dir: &Path) -> bool {
     c == canon_src_dir || c.starts_with(canon_src_dir) || canon_src_dir.starts_with(&c)
 }
 
-fn claude_project_key(dir: &str) -> String {
-    dir.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+fn cwd_matches_former(cwd: &str, former: &str) -> bool {
+    if cwd.is_empty() || former.is_empty() {
+        return false;
+    }
+    let expanded = paths::expand(former);
+    let base = std::fs::canonicalize(&expanded).unwrap_or_else(|_| PathBuf::from(&expanded));
+    cwd_matches_dir(cwd, &base)
 }
 
 /// Verifies tool, account config directory, current conversation id, canonical transcript
@@ -233,13 +238,15 @@ fn check_runtime_transcript(
     Err(t!("对话记录路径不在当前账号目录内,拒绝读取", "conversation record path is outside the current account directory").into())
 }
 
-/// Checks JSONL metadata (`sessionId`/`id` and `cwd`) against `(conv, canon_src_dir)`.
-/// Returns `(compatible, has_matching_cwd)`.
+/// Checks JSONL metadata (`sessionId`/`id` and `cwd`) against `(conv, canon_src_dir, former_dirs)`.
+/// Returns `(compatible, has_matching_cwd)`. `former_dirs` only relaxes `compatible`, never `cwd_ok`,
+/// and never populates `VerifiedHeader`.
 fn check_record_meta(
     path: &Path,
     agent: Agent,
     conv: &str,
     canon_src_dir: &Path,
+    former_dirs: &[String],
     header: &mut Option<VerifiedHeader>,
 ) -> Result<(bool, bool), String> {
     let meta = path.metadata().map_err(|e| tr!("无法读取对话记录({e})", "cannot read conversation record ({e})"))?;
@@ -281,11 +288,14 @@ fn check_record_meta(
         }
     }
     if !ids.is_empty() && !ids.iter().any(|id| id == conv) {
+        *header = None;
         return Ok((false, false));
     }
     let cwd_ok = cwds.iter().any(|c| cwd_matches_dir(c, canon_src_dir));
-    let compatible = cwds.is_empty() || cwd_ok;
-    if compatible {
+    let direct_ok = cwds.is_empty() || cwd_ok;
+    let former_ok = !direct_ok && cwds.iter().any(|c| former_dirs.iter().any(|d| cwd_matches_former(c, d)));
+    let compatible = direct_ok || former_ok;
+    if direct_ok {
         *header = Some(VerifiedHeader {
             agent,
             conv: conv.to_owned(),
@@ -295,6 +305,8 @@ fn check_record_meta(
             changed: (meta.ctime(), meta.ctime_nsec()),
             cwd_matches: cwd_ok,
         });
+    } else {
+        *header = None;
     }
     Ok((compatible, cwd_ok))
 }
@@ -318,19 +330,22 @@ fn resolve_claude_transcript(
         p.file_name().and_then(|n| n.to_str()) == Some(file_name.as_str())
     })?;
 
-    let (key_canon, key_raw) = (claude_project_key(&canon_src_dir.to_string_lossy()), claude_project_key(&src.dir));
+    let (key_canon, key_raw) = (
+        aca_core::agent::claude_project_key(&canon_src_dir.to_string_lossy()),
+        aca_core::agent::claude_project_key(&src.dir),
+    );
     let folder_ok = |folder: &str| folder == key_canon || folder == key_raw;
 
     let warm = header.is_some();
     let mut attributed_rt = false;
     if let Some(rt) = &verified_rt {
-        let (ok, cwd_ok) = check_record_meta(rt, Agent::Claude, conv, canon_src_dir, header)?;
+        let (ok, cwd_ok) = check_record_meta(rt, Agent::Claude, conv, canon_src_dir, &r.former_dirs, header)?;
         if !ok {
             return Err(t!("对话记录与当前会话归属不匹配", "conversation record does not match source session attribution").into());
         }
         let rt_folder = rt.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
         attributed_rt = folder_ok(rt_folder) || cwd_ok;
-        if warm && attributed_rt {
+        if warm && header.is_some() && attributed_rt {
             return Ok(verified_rt);
         }
     }
@@ -360,6 +375,7 @@ fn resolve_claude_transcript(
     }
     if verified_rt.is_some() {
         if !attributed_rt && candidates.iter().map(|(_, p)| p).collect::<HashSet<_>>().len() > 1 {
+            *header = None;
             return Err(t!("存在多个同名对话记录且归属不明确", "multiple same-name conversation records with ambiguous attribution").into());
         }
         return Ok(verified_rt);
@@ -370,12 +386,26 @@ fn resolve_claude_transcript(
 
     let (mut attributed, mut seen) = (Vec::new(), HashSet::new());
     for (folder, path) in candidates {
-        let (ok, cwd_ok) = check_record_meta(&path, Agent::Claude, conv, canon_src_dir, header)?;
+        let mut cand_header = header.clone();
+        let (ok, cwd_ok) = check_record_meta(&path, Agent::Claude, conv, canon_src_dir, &r.former_dirs, &mut cand_header)?;
         if ok && (folder_ok(&folder) || cwd_ok) && seen.insert(path.clone()) {
-            attributed.push(path);
+            attributed.push((folder, path, cand_header));
         }
     }
-    pick_unique_candidate(attributed)
+    if attributed.len() > 1 {
+        let here: Vec<_> = attributed.iter().filter(|(folder, _, _)| folder_ok(folder)).cloned().collect();
+        if !here.is_empty() {
+            attributed = here;
+        }
+    }
+    if attributed.len() == 1 {
+        let (_, path, chosen_header) = attributed.remove(0);
+        *header = chosen_header;
+        Ok(Some(path))
+    } else {
+        *header = None;
+        pick_unique_candidate(attributed.into_iter().map(|(_, p, _)| p).collect())
+    }
 }
 
 fn resolve_codex_transcript(
@@ -416,7 +446,7 @@ fn resolve_codex_transcript(
         }
     }
     if let Some(rt) = verified_rt {
-        let (ok, _) = check_record_meta(&rt, Agent::Codex, conv, canon_src_dir, header)?;
+        let (ok, _) = check_record_meta(&rt, Agent::Codex, conv, canon_src_dir, &r.former_dirs, header)?;
         if !ok {
             return Err(t!("对话记录与当前会话归属不匹配", "conversation record does not match source session attribution").into());
         }
@@ -429,15 +459,23 @@ fn resolve_codex_transcript(
 
     let (mut valid, mut seen) = (Vec::new(), HashSet::new());
     for path in candidates {
-        let (ok, cwd_ok) = check_record_meta(&path, Agent::Codex, conv, canon_src_dir, header)?;
+        let mut cand_header = header.clone();
+        let (ok, cwd_ok) = check_record_meta(&path, Agent::Codex, conv, canon_src_dir, &r.former_dirs, &mut cand_header)?;
         if ok && seen.insert(path.clone()) {
-            valid.push((path, cwd_ok));
+            valid.push((path, cwd_ok, cand_header));
         }
     }
     if valid.len() > 1 {
-        valid.retain(|(_, cwd_ok)| *cwd_ok);
+        valid.retain(|(_, cwd_ok, _)| *cwd_ok);
     }
-    pick_unique_candidate(valid.into_iter().map(|(p, _)| p).collect())
+    if valid.len() == 1 {
+        let (path, _, chosen_header) = valid.remove(0);
+        *header = chosen_header;
+        Ok(Some(path))
+    } else {
+        *header = None;
+        pick_unique_candidate(valid.into_iter().map(|(p, _, _)| p).collect())
+    }
 }
 
 fn pick_unique_candidate(mut matched: Vec<PathBuf>) -> Result<Option<PathBuf>, String> {
@@ -476,4 +514,391 @@ fn collect_codex_candidates(dir: &Path, canon_root: &Path, tail: &str, depth: us
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::process::Command;
+
+    use aca_core::agent::claude_project_key;
+    use aca_core::runtime;
+    use aca_core::store::{Session, Store};
+    use serde_json::json;
+
+    use crate::{context, dialog, history};
+
+    fn isolated() -> bool {
+        if std::env::var_os("ACA_TEST_MOVED_DIR").is_some() {
+            return false;
+        }
+        let root = std::env::temp_dir().join(format!("aca-moved-{}", paths::short_id()));
+        fs::create_dir_all(&root).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
+            .env("ACA_TEST_MOVED_DIR", "1")
+            .env("HOME", &root)
+            .env("ACA_HOME", &root)
+            .env("ACA_TMUX_SOCKET", root.file_name().unwrap())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        true
+    }
+
+    fn write_file(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn claude_lines(conv: &str, cwd: &Path, count: usize) -> String {
+        let mut out = String::new();
+        for i in 0..count {
+            let line = if i % 2 == 0 {
+                json!({"type":"user","sessionId":conv,"cwd":cwd,"message":{"content":format!("turn prompt {i}")}})
+            } else {
+                json!({"type":"assistant","sessionId":conv,"cwd":cwd,"message":{"content":format!("turn reply {i}")}})
+            };
+            out.push_str(&line.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    fn codex_lines(conv: &str, cwd: &Path, count: usize) -> String {
+        let mut out = String::new();
+        out.push_str(&json!({"type":"session_meta","payload":{"id":conv,"cwd":cwd}}).to_string());
+        out.push('\n');
+        for i in 1..count {
+            let line = match i % 3 {
+                1 => json!({"type":"turn_context","payload":{"cwd":cwd}}),
+                2 => json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("prompt {i}")}]}}),
+                _ => json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("reply {i}")}]}}),
+            };
+            out.push_str(&line.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    fn register_session(st: &Store, id: &str, tool: &str, dir: &Path, conv: &str, group: &str) -> Session {
+        let s = Session {
+            id: id.into(),
+            title: id.into(),
+            tool: tool.into(),
+            group: group.into(),
+            dir: dir.display().to_string(),
+            conv: conv.into(),
+            created: 1,
+            history: 3,
+            ..Default::default()
+        };
+        st.insert(&s).unwrap();
+        s
+    }
+
+    #[test]
+    fn moved_dir_claude_600_lines_sibling_card_has_turns() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let (old_dir, new_dir) = (home.join("old-sibling"), home.join("new-sibling"));
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let st = Store::memory();
+        let cfg = Config::default();
+        let conv = "c-600";
+        let s = register_session(&st, "cc600", "claude", &new_dir, conv, "team");
+        let new_log = home.join(".claude/projects").join(claude_project_key(&new_dir.to_string_lossy())).join(format!("{conv}.jsonl"));
+        write_file(&new_log, &claude_lines(conv, &old_dir, 600));
+        runtime::try_update(&s.id, |r| {
+            r.ts = 10;
+            r.conv = conv.into();
+            r.transcript = new_log.display().to_string();
+            r.note_former_dir(&old_dir.to_string_lossy());
+        })
+        .unwrap();
+        let r = runtime::load(&s.id);
+        let mut header = None;
+        let (agent, got_conv, path) = session_record(&cfg, &s, &r, &mut header).unwrap();
+        assert_eq!((agent, got_conv.as_str(), path), (Agent::Claude, conv, new_log.canonicalize().unwrap()));
+        assert!(header.is_none());
+        let card = history::refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+        assert!(card.turn_count > 0, "expected turns > 0, got {}", card.turn_count);
+        assert!(card.fingerprint.header.is_none());
+    }
+
+    #[test]
+    fn moved_dir_codex_600_lines_sibling_card_has_turns() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let (old_dir, new_dir) = (home.join("old-codex"), home.join("new-codex"));
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let st = Store::memory();
+        let cfg = Config::default();
+        let conv = "cx-600";
+        let s = register_session(&st, "cx600", "codex", &new_dir, conv, "team");
+        let log = home.join(format!(".codex/sessions/2026/12/28/rollout-2026-12-28T00-00-00-{conv}.jsonl"));
+        write_file(&log, &codex_lines(conv, &old_dir, 600));
+        runtime::try_update(&s.id, |r| {
+            r.ts = 10;
+            r.conv = conv.into();
+            r.transcript = log.display().to_string();
+            r.note_former_dir(&old_dir.to_string_lossy());
+        })
+        .unwrap();
+        let r = runtime::load(&s.id);
+        let mut header = None;
+        let (agent, got_conv, path) = session_record(&cfg, &s, &r, &mut header).unwrap();
+        assert_eq!((agent, got_conv.as_str(), path), (Agent::Codex, conv, log.canonicalize().unwrap()));
+        assert!(header.is_none());
+        let card = history::refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+        assert!(card.turn_count > 0, "expected turns > 0, got {}", card.turn_count);
+        assert!(card.fingerprint.header.is_none());
+    }
+
+    #[test]
+    fn moved_dir_unrelated_dir_is_rejected() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let (other_dir, new_dir, former_dir) = (home.join("other"), home.join("current"), home.join("former"));
+        for d in [&other_dir, &new_dir, &former_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let cfg = Config::default();
+        let claude_s = Session { id: "c1".into(), tool: "claude".into(), dir: new_dir.display().to_string(), conv: "cc1".into(), ..Default::default() };
+        let claude_log = home.join(".claude/projects").join(claude_project_key(&new_dir.to_string_lossy())).join("cc1.jsonl");
+        write_file(&claude_log, &claude_lines("cc1", &other_dir, 4));
+        let mut r = Run { conv: "cc1".into(), transcript: claude_log.display().to_string(), ..Default::default() };
+        r.note_former_dir(&former_dir.to_string_lossy());
+        assert!(session_record(&cfg, &claude_s, &r, &mut None).is_err());
+
+        let codex_s = Session { id: "x1".into(), tool: "codex".into(), dir: new_dir.display().to_string(), conv: "cx1".into(), ..Default::default() };
+        let codex_log = home.join(".codex/sessions/2026/12/28/rollout-2026-12-28T00-00-00-cx1.jsonl");
+        write_file(&codex_log, &codex_lines("cx1", &other_dir, 6));
+        let mut xr = Run { conv: "cx1".into(), transcript: codex_log.display().to_string(), ..Default::default() };
+        xr.note_former_dir(&former_dir.to_string_lossy());
+        assert!(session_record(&cfg, &codex_s, &xr, &mut None).is_err());
+    }
+
+    #[test]
+    fn moved_dir_claude_sibling_dual_files_empty_transcript_picks_new_key() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let (old_dir, new_dir) = (home.join("aaa-old"), home.join("zzz-new"));
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let conv = "dual-sib";
+        let old_log = home.join(".claude/projects").join(claude_project_key(&old_dir.to_string_lossy())).join(format!("{conv}.jsonl"));
+        let new_log = home.join(".claude/projects").join(claude_project_key(&new_dir.to_string_lossy())).join(format!("{conv}.jsonl"));
+        write_file(&old_log, &claude_lines(conv, &old_dir, 4));
+        write_file(&new_log, &claude_lines(conv, &old_dir, 6));
+        let s = Session { id: "sib".into(), tool: "claude".into(), dir: new_dir.display().to_string(), conv: conv.into(), ..Default::default() };
+        let mut r = Run { conv: conv.into(), ..Default::default() };
+        r.note_former_dir(&old_dir.to_string_lossy());
+        let (_, _, got) = session_record(&Config::default(), &s, &r, &mut None).unwrap();
+        assert_eq!(got, new_log.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn moved_dir_claude_nested_dual_files_empty_transcript_picks_new_key() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let main_dir = home.join("repo");
+        let wt_dir = main_dir.join(".worktrees/feat");
+        fs::create_dir_all(&wt_dir).unwrap();
+        let conv = "dual-nest";
+        let wt_log = home.join(".claude/projects").join(claude_project_key(&wt_dir.to_string_lossy())).join(format!("{conv}.jsonl"));
+        let main_log = home.join(".claude/projects").join(claude_project_key(&main_dir.to_string_lossy())).join(format!("{conv}.jsonl"));
+        write_file(&wt_log, &claude_lines(conv, &wt_dir, 4));
+        write_file(&main_log, &claude_lines(conv, &wt_dir, 6));
+        let s = Session { id: "nest".into(), tool: "claude".into(), dir: main_dir.display().to_string(), conv: conv.into(), ..Default::default() };
+        let mut r = Run { conv: conv.into(), ..Default::default() };
+        r.note_former_dir(&wt_dir.to_string_lossy());
+        let (_, _, got) = session_record(&Config::default(), &s, &r, &mut None).unwrap();
+        assert_eq!(got, main_log.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn moved_dir_claude_dual_files_neither_in_new_key_remains_ambiguous() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let parent = home.join("ws");
+        let cur = parent.join("app");
+        let child = cur.join("sub");
+        let unrelated = home.join("other");
+        for d in [&parent, &cur, &child, &unrelated] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let conv = "ambig";
+        let parent_log = home.join(".claude/projects").join(claude_project_key(&parent.to_string_lossy())).join(format!("{conv}.jsonl"));
+        let child_log = home.join(".claude/projects").join(claude_project_key(&child.to_string_lossy())).join(format!("{conv}.jsonl"));
+        write_file(&parent_log, &claude_lines(conv, &cur, 2));
+        write_file(&child_log, &claude_lines(conv, &cur, 2));
+        let s = Session { id: "amb".into(), tool: "claude".into(), dir: cur.display().to_string(), conv: conv.into(), ..Default::default() };
+        let r = Run { conv: conv.into(), ..Default::default() };
+        assert!(session_record(&Config::default(), &s, &r, &mut None).is_err());
+
+        // An unattributed file sitting in the current directory key must not bypass attribution.
+        let cur_log = home.join(".claude/projects").join(claude_project_key(&cur.to_string_lossy())).join(format!("{conv}.jsonl"));
+        write_file(&cur_log, &claude_lines(conv, &unrelated, 2));
+        assert!(session_record(&Config::default(), &s, &r, &mut None).is_err());
+    }
+
+    #[test]
+    fn moved_dir_clearing_former_dirs_rejects_and_invalidates_card() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let (old_dir, new_dir) = (home.join("old-clear"), home.join("new-clear"));
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let st = Store::memory();
+        let cfg = Config::default();
+
+        for (id, tool, conv) in [("cc-clr", "claude", "c-clr"), ("cx-clr", "codex", "x-clr")] {
+            let s = register_session(&st, id, tool, &new_dir, conv, "team");
+            let log = if tool == "claude" {
+                let p = home.join(".claude/projects").join(claude_project_key(&new_dir.to_string_lossy())).join(format!("{conv}.jsonl"));
+                write_file(&p, &claude_lines(conv, &old_dir, 4));
+                p
+            } else {
+                let p = home.join(format!(".codex/sessions/2026/12/28/rollout-2026-12-28T00-00-00-{conv}.jsonl"));
+                write_file(&p, &codex_lines(conv, &old_dir, 6));
+                p
+            };
+            runtime::try_update(&s.id, |r| {
+                r.ts = 20;
+                r.conv = conv.into();
+                r.transcript = log.display().to_string();
+                r.note_former_dir(&old_dir.to_string_lossy());
+            })
+            .unwrap();
+            let first = history::refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+            assert!(first.turn_count > 0, "{tool}");
+            assert!(first.fingerprint.header.is_none(), "{tool}");
+
+            runtime::try_update(&s.id, |r| {
+                r.former_dirs.clear();
+            })
+            .unwrap();
+            let r = runtime::load(&s.id);
+            assert!(session_record(&cfg, &s, &r, &mut None).is_err(), "{tool}");
+            let second = history::refresh_card(&st, &cfg, &s.id).unwrap().unwrap();
+            assert_eq!(second.turn_count, 0, "{tool}: card must not be reused after clearing former_dirs");
+            assert_eq!(second.fingerprint.transcript_len, 0, "{tool}");
+        }
+    }
+
+    #[test]
+    fn moved_dir_former_dir_does_not_set_cwd_ok_or_cache_header() {
+        let root = std::env::temp_dir().join(format!("aca-meta-{}", paths::short_id()));
+        let new_dir = root.join("new");
+        let gone_dir = root.join("gone-worktree");
+        let gone_sub = gone_dir.join("sub");
+        fs::create_dir_all(&new_dir).unwrap();
+        let log = root.join("c-gone.jsonl");
+        write_file(&log, &claude_lines("c-gone", &gone_sub, 4));
+        let canon_new = new_dir.canonicalize().unwrap();
+        let meta = log.metadata().unwrap();
+        let mut stale = Some(VerifiedHeader {
+            agent: Agent::Claude,
+            conv: "c-gone".into(),
+            project: root.join("other"),
+            device: meta.dev(),
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            cwd_matches: true,
+        });
+        let former = vec![gone_dir.to_string_lossy().into_owned()];
+        let (compat, cwd_ok) = check_record_meta(&log, Agent::Claude, "c-gone", &canon_new, &former, &mut stale).unwrap();
+        assert_eq!((compat, cwd_ok), (true, false));
+        assert!(stale.is_none(), "former_dirs match must clear any incoming VerifiedHeader");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moved_dir_dialog_context_and_search_use_former_dirs() {
+        if isolated() {
+            return;
+        }
+        let home = paths::home();
+        let (old_dir, new_dir) = (home.join("old-vis"), home.join("new-vis"));
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let st = Store::memory();
+        let cfg = Config::default();
+        let conv = "vis-1";
+        let s = register_session(&st, "vis1", "claude", &new_dir, conv, "team");
+        let log = home.join(".claude/projects").join(claude_project_key(&new_dir.to_string_lossy())).join(format!("{conv}.jsonl"));
+        write_file(
+            &log,
+            &[
+                json!({"type":"user","sessionId":conv,"cwd":old_dir,"message":{"content":"unique-moved-phrase"}}).to_string(),
+                json!({"type":"assistant","sessionId":conv,"cwd":old_dir,"message":{"content":"unique-moved-reply"}}).to_string(),
+            ]
+            .join("\n"),
+        );
+        runtime::try_update(&s.id, |r| {
+            r.ts = 30;
+            r.conv = conv.into();
+            r.transcript = log.display().to_string();
+            r.note_former_dir(&old_dir.to_string_lossy());
+        })
+        .unwrap();
+
+        let dst = register_session(&st, "vis2", "claude", &new_dir, "vis-dst", "team");
+        let non_owner = st.scoped_to_session(&dst.id).unwrap();
+        let visible = non_owner.get(&s.id).unwrap();
+        let out = dialog::turns(&cfg, &visible, 1).unwrap();
+        assert!(out.contains("unique-moved-phrase") && out.contains("unique-moved-reply"), "{out}");
+
+        let ctx_req = context::Request {
+            target: context::Target::Session(dst.id.clone()),
+            items: vec![context::Selection::Turns { session: s.id.clone(), start: 1, end: 1 }],
+            budget: 4000,
+        };
+        let pv = context::preview(&non_owner, &cfg, &ctx_req).unwrap();
+        assert!(pv.content.contains("unique-moved-phrase"), "{}", pv.content);
+
+        let q = history::Query { text: "unique-moved-phrase", scope: history::Scope::History, group: None, full: true, limit: None };
+        let hits = history::search(&non_owner, &cfg, &q, &HashMap::new()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].card.id, s.id);
+    }
+
+    #[test]
+    fn moved_dir_claude_project_key_utf16_matches_emoji_and_cjk() {
+        assert_eq!(claude_project_key("/a/專案 測試"), "-a------");
+        // Emoji occupies 2 UTF-16 code units, so it produces two dashes rather than one.
+        assert_eq!(claude_project_key("/a/p😀q"), "-a-p--q");
+        assert_eq!(claude_project_key("/a/a.b_c"), "-a-a-b-c");
+        let dir200 = format!("/{}", "a".repeat(199));
+        assert_eq!(claude_project_key(&dir200).len(), 200);
+        let dir_emoji = format!("/{}😀", "a".repeat(197));
+        assert_eq!(claude_project_key(&dir_emoji).len(), 200);
+    }
 }

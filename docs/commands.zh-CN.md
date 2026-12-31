@@ -18,6 +18,8 @@ aca wait 3f2a                             # 等待它完成这一轮、提出问
 aca answer 3f2a 2                         # 替它选第 2 个选项
 aca interrupt 3f2a                        # 方向不对时:中断它正在运行的这一轮
 aca stop 3f2a && aca start 3f2a           # 停止,再在原处启动
+aca chdir 3f2a ~/code/app-v2              # 更改会话工作目录并保留原对话
+aca restart 3f2a --dir ~/code/app-v2      # 更改目录并在新目录直接启动
 aca fork 3f2a -t "试试另一个方案"         # 从它当前的对话分出一个新会话
 aca rename 3f2a "登录页改版"              # tmux 会话名也一起修改
 aca cost                                  # 用量和花费
@@ -38,7 +40,28 @@ aca new claude --task 9 --no-watch       # 改交给新会话,取消盯单
 ```
 
 输出到终端时会排版并着色;通过管道传给其他程序时是纯文本。
-`ls`、`show`、`new`、`adopt` 加上 `--json` 输出供程序读取的 JSON。
+`ls`、`show`、`new`、`adopt`、`chdir` 加上 `--json` 输出供程序读取的 JSON。
+
+## 更改会话目录
+
+把已登记会话改到新目录并保留登记与原对话，旧目录已被删除的停止会话同样可以救回：
+
+```sh
+# 清理 git worktree 后，把会话搬回主仓库目录并续接
+git worktree remove ~/code/app-wt
+aca restart 3f2a --dir ~/code/app
+
+# 重命名项目目录后，把会话改指向新路径
+mv ~/code/old-name ~/code/new-name
+aca chdir 3f2a ~/code/new-name            # 运行中的会话会重启；已停止的保持停止
+```
+
+加 `--no-restart` 只改停止会话的登记而不启动，加 `--fresh` 在新目录开始新对话。在 `aca ui` 中选中已登记会话按 `C`（`^T` 切换保留对话 / `--fresh`）。
+
+- **不改分组**：`chdir` 只改工作目录，换分组请用 `aca move`。
+- **工具支持**：Claude 会把对话记录复制到新项目键下，Codex 在新目录续接，Antigravity 与 shell 照常可用。`pi`、`omp`、`opencode` 与自订声明工具在已有对话时仅支持 `--fresh`（从未说过话的会话不受限制）。
+- **相对路径参数**：会话自身的相对 `--settings` 在旧目录文件仍在时改写为绝对路径，否则按新目录校验；工具／账号层的相对 `--settings` 只校验不改写；Codex 指向旧目录的 `-C`/`--cd` 会被拒绝；其他疑似相对路径参数会输出提示。改目录后，跨会话相对 `artifact_ref` 路径按新目录解析。
+- **受限目录**：非 Owner 不能把会话搬入或搬出受限目录。Owner 把会话搬出受限目录后，看得到该会话的人也能读取它搬移前的旧对话记录。
 
 ## 在 Rex 里创建会话和窗格
 

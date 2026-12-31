@@ -102,6 +102,7 @@ pub const ACTS: &[Act] = &[
     act(3, "R", "重启", "restart", S),
     act(3, "D", "停止", "stop", S),
     act(3, "m", "移到分组", "move to a group", S),
+    act(3, "C", "更改目录", "change directory", S),
     act(3, "Q", "移动到工作区", "send to a workspace", S),
     act(3, "⇧↑", "上移", "move up", SG),
     act(3, "⇧↓", "下移", "move down", SG),

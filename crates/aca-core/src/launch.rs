@@ -603,7 +603,7 @@ mod tests {
         let l = launch(&cfg, &cx, &How::Fresh, None).unwrap();
         assert_eq!(l.argv[l.argv.len() - 1], format!("cd '{}' && exec 'codex'", app.display()));
         let l = launch(&cfg, &cx, &How::Resume("th-1".into()), None).unwrap();
-        assert!(l.argv[l.argv.len() - 1].ends_with("exec 'codex' 'resume' 'th-1'"));
+        assert!(l.argv[l.argv.len() - 1].ends_with(r#"exec 'codex' 'resume' 'th-1' '-c' 'tui.resume_cwd="current"'"#));
         // Logging in inside: the browser here finishes it, its callback forwarded in; nobody at this machine, a device code
         let login =
             |cfg: &Config, args: &[&str]| direct(cfg, "codex:cx", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap().argv;

@@ -117,6 +117,7 @@ impl App {
             || self.history.page.as_ref().is_some_and(|p| p.typing || p.finder.groups.is_some())
             || self.recall.typing()
             || self.new_draft.is_some()
+            || self.chdir_draft.is_some()
             || self.prompt.is_some()
             || self.term_on.is_some()
             || self.overlays.last().is_some_and(|o| o.typing())
@@ -196,6 +197,104 @@ impl App {
             KeyCode::Char(c) if !ctrl => d.push(c),
             _ => {}
         }
+    }
+
+    pub(super) fn ask_chdir(&mut self) {
+        let Some(t) = self.deck_target(t!("更改目录", "change directory")) else { return };
+        let Some(s) = self.current() else { return };
+        self.chdir_draft = Some(crate::chdir::ChdirDraft::new(t, s));
+    }
+
+    pub fn chdir_dir_pick(&self, req: &crate::chdir::ChdirPick, width: u16, height: u16) -> DirPick {
+        self.chdir_dir_pick_from(req, create::dir_candidates(None, &self.dir_hints()), width, height)
+    }
+
+    pub(super) fn chdir_dir_pick_from(
+        &self,
+        req: &crate::chdir::ChdirPick,
+        cands: Vec<(String, Src)>,
+        width: u16,
+        height: u16,
+    ) -> DirPick {
+        let kept_group = self
+            .chdir_draft
+            .as_ref()
+            .and_then(|d| self.all.iter().find(|s| s.sub.is_none() && s.deck_id == d.t.id))
+            .map(|s| s.group.clone())
+            .filter(|g| g != crate::data::UNGROUPED)
+            .unwrap_or_default();
+        let rows = cands
+            .into_iter()
+            .map(|(dir, src)| {
+                let here: Vec<&Session> =
+                    self.all.iter().filter(|s| s.space == self.space && !s.dir.is_empty() && words::tilde(&s.dir) == dir).collect();
+                let mark = match src {
+                    _ if !here.is_empty() => '●',
+                    Src::Known => '◇',
+                    Src::Zoxide => '↗',
+                    Src::Near => ' ',
+                };
+                DirRow {
+                    group: (kept_group.clone(), false),
+                    sessions: here.iter().map(|s| (session_icon(s).0.to_string(), s.title.clone())).collect(),
+                    dir,
+                    mark,
+                }
+            })
+            .collect();
+        DirPick { rows, what: req.what.clone(), backend: String::new(), query: req.query.clone(), width, height }
+    }
+
+    /// fzf returned for `C`: fill the picked path back into the modal, keep user input on Esc, show error below box.
+    pub fn chdir_picked(&mut self, got: Result<Option<Picked>, String>) {
+        let Some(d) = self.chdir_draft.as_mut() else { return };
+        match got {
+            Ok(Some(Picked::Edit(dir))) => d.set_dir(&dir),
+            Ok(Some(Picked::Open(dir))) => d.set_dir_exact(&dir),
+            Ok(None) => {}
+            Err(e) => d.hint = e,
+        }
+    }
+
+    fn chdir_interrupt_reason(&self, t: &Target) -> String {
+        self.all
+            .iter()
+            .find(|s| s.sub.is_none() && s.deck_id == t.id && s.profile == t.profile)
+            .map_or_else(String::new, |s| crate::chdir::interrupt_reason(s.state))
+    }
+
+    pub(super) fn on_chdir_key(&mut self, k: KeyEvent) {
+        let Some(mut d) = self.chdir_draft.take() else { return };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Enter => match d.expanded_dir() {
+                Ok(dir) => {
+                    d.why = self.chdir_interrupt_reason(&d.t);
+                    if d.why.is_empty() {
+                        let job = Job::Chdir { t: d.t.clone(), dir, fresh: d.fresh };
+                        self.chdir_pending = Some(d);
+                        self.job = Some(job);
+                    } else {
+                        self.confirm = Some(Confirm::Chdir { draft: Box::new(d), dir });
+                    }
+                    return;
+                }
+                Err(e) => d.hint = e,
+            },
+            KeyCode::Esc => return,
+            KeyCode::Tab => d.complete(),
+            KeyCode::BackTab => d.complete_back(),
+            KeyCode::Right => d.accept(),
+            KeyCode::Down => self.pick_chdir = Some(d.pick_request()),
+            KeyCode::Char('f') if ctrl => self.pick_chdir = Some(d.pick_request()),
+            KeyCode::Backspace => d.backspace(),
+            KeyCode::Char('u') if ctrl => d.clear(),
+            KeyCode::Char('w') if ctrl => d.kill_segment(),
+            KeyCode::Char('t') if ctrl => d.toggle_fresh(),
+            KeyCode::Char(c) if !ctrl => d.push(c),
+            _ => {}
+        }
+        self.chdir_draft = Some(d);
     }
 }
 
@@ -399,6 +498,78 @@ pub(super) fn draw_draft(f: &mut Frame, d: &Draft) {
         }
         keys.push(("↓", "fzf"));
         out.push(keys_line(&keys, vec![button(t!("⏎ 新建", "⏎ create"), theme::pal().accent)], w));
+        out
+    });
+}
+
+/// `C`'s change-directory popup: old directory (noting if missing), keep-conversation / start-fresh toggle,
+/// new directory input box with Tab completion and fzf (`↓` / `^F`), and core error hint.
+pub(super) fn draw_chdir(f: &mut Frame, d: &crate::chdir::ChdirDraft) {
+    let room = usize::from(f.area().height.saturating_sub(screen::modal_chrome(f.area())));
+    modal(f, 78, theme::pal().accent, |w| {
+        let lab = |s: &str| Span::styled(format!("{s}{}", " ".repeat(8usize.saturating_sub(s.width()).max(2))), dim());
+        let field = w.saturating_sub(8);
+        let old_shown = if d.old_dir.is_empty() { "-".to_string() } else { words::tilde(&d.old_dir) };
+        let gone_tag = if d.old_gone { t!("  (已不存在)", "  (missing)") } else { "" };
+        let old_room = field.saturating_sub(gone_tag.width());
+        let mut old_spans = vec![
+            lab(t!("原目录", "from")),
+            Span::styled(clip(&old_shown, old_room).trim_end().to_string(), if d.old_gone { theme::warn() } else { Style::new() }),
+        ];
+        if !gone_tag.is_empty() {
+            old_spans.push(Span::styled(gone_tag, theme::warn()));
+        }
+        let (mode_label, mode_style, swap_hint) = if d.fresh {
+            (
+                t!("开新对话 (--fresh)", "start fresh (--fresh)"),
+                theme::warn().add_modifier(Modifier::BOLD),
+                t!("^T 保留对话", "^T keep"),
+            )
+        } else {
+            (t!("保留对话", "keep conversation"), Style::new().add_modifier(Modifier::BOLD), t!("^T 开新对话", "^T fresh"))
+        };
+        let mut out = vec![
+            modal_title(t!("更改目录", "Change directory"), theme::accent(), esc_hint(t!("取消", "cancel")), w),
+            Line::raw(""),
+            Line::from(vec![
+                lab(t!("会话", "session")),
+                Span::styled(clip(&d.t.title, field).trim_end().to_string(), Style::new().add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(old_spans),
+            spread(vec![lab(t!("对话", "conv")), Span::styled(mode_label, mode_style)], vec![Span::styled(swap_hint, dim())], w),
+            Line::raw(""),
+        ];
+        let mut input = input_row(&d.text, vec![], field);
+        input.spans.insert(0, lab(t!("新目录", "dir")));
+        out.push(input);
+        out.push(Line::from(vec![Span::raw(" ".repeat(8)), Span::styled("─".repeat(field), dim())]));
+        if !d.menu.is_empty() {
+            let sel = d.sel.unwrap_or(0);
+            let start = (sel + 1).saturating_sub(DRAFT_ROWS).min(d.menu.len().saturating_sub(DRAFT_ROWS));
+            for (i, m) in d.menu.iter().enumerate().skip(start).take(DRAFT_ROWS) {
+                let mut line = Line::from(vec![Span::raw(" ".repeat(8)), Span::raw(clip(m, field).trim_end().to_string())]);
+                if d.sel == Some(i) {
+                    let pad = w.saturating_sub(line.width());
+                    line.spans.push(Span::raw(" ".repeat(pad)));
+                    line = line.patch_style(Style::new().bg(theme::pal().sel).add_modifier(Modifier::BOLD));
+                }
+                out.push(line);
+            }
+            let more = d.menu.len().saturating_sub(DRAFT_ROWS);
+            if more > 0 {
+                out.push(Line::styled(tr!("{}… 还有 {more} 项", "{}… {more} more", " ".repeat(8)), dim()));
+            }
+        } else if !d.hint.is_empty() {
+            for line in wrap_width(&d.hint, field).into_iter().take(2) {
+                out.push(Line::styled(format!("{}{line}", " ".repeat(8)), theme::warn()));
+            }
+        }
+        if out.len() + 1 < room {
+            out.push(Line::raw(""));
+        }
+        let toggle = if d.fresh { t!("保留对话", "keep") } else { t!("开新对话", "fresh") };
+        let keys = vec![("Tab", t!("补全", "complete")), ("↓", "fzf"), ("^T", toggle)];
+        out.push(keys_line(&keys, vec![button(t!("⏎ 确认", "⏎ apply"), theme::pal().accent)], w));
         out
     });
 }
@@ -791,5 +962,372 @@ mod tests {
         let p = app.dir_pick_from(vec![("/p/fun".into(), Src::Known), ("/p/work".into(), Src::Known)], 40, 16).unwrap();
         assert!(p.rows[0].sessions.is_empty() && p.rows[0].mark == '◇', "{:?}", p.rows[0].sessions);
         assert!(p.rows[1].sessions.iter().any(|(_, t)| t == "工作"));
+    }
+
+    #[test]
+    fn chdir_key_opens_modal_and_toggles_fresh() {
+        i18n::with(Lang::Zh, || {
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            let d = app.chdir_draft.as_ref().expect("C opens chdir modal");
+            assert_eq!((d.t.id.as_str(), d.old_dir.as_str(), d.text.as_str(), d.fresh), ("id-闲", "/p/work", "/p/work", false));
+            assert!(app.modal_open() && app.typing());
+            shows(&reader_rows(&mut app, 80, 20), &["更改目录", "原目录", "保留对话", "新目录"]);
+            ctrl(&mut app, 't');
+            assert!(app.chdir_draft.as_ref().unwrap().fresh);
+            shows(&reader_rows(&mut app, 80, 20), &["开新对话 (--fresh)"]);
+            ctrl(&mut app, 't');
+            assert!(!app.chdir_draft.as_ref().unwrap().fresh);
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/new-place");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.chdir_draft.is_none() && app.confirm.is_none());
+            assert_eq!(app.job, Some(Job::Chdir { t: target("闲"), dir: "/p/new-place".into(), fresh: false }));
+        });
+    }
+
+    #[test]
+    fn chdir_key_ignores_group_window_and_unmanaged_rows() {
+        i18n::with(Lang::Zh, || {
+            // 1. Group heading / rail row.
+            let mut app = fixture();
+            press(&mut app, KeyCode::Char('h'));
+            press(&mut app, KeyCode::Char('j'));
+            press(&mut app, KeyCode::Char('C'));
+            assert!(app.chdir_draft.is_none() && app.job.is_none() && app.confirm.is_none());
+
+            // 2. Window / split pane inside a session.
+            let mut app = with_windows();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Down);
+            assert!(app.current().unwrap().sub.is_some());
+            press(&mut app, KeyCode::Char('C'));
+            assert!(app.chdir_draft.is_none() && app.job.is_none() && app.confirm.is_none());
+
+            // 3. Unmanaged ordinary tmux session (empty deck_id).
+            let mut v = sessions();
+            v.push(Session { deck_id: String::new(), profile: String::new(), ..mk("裸窗格", "-", State::Idle, 50) });
+            let mut app = App::new(String::new(), v);
+            select(&mut app, "裸窗格");
+            assert!(app.current().unwrap().deck_id.is_empty());
+            press(&mut app, KeyCode::Char('C'));
+            assert!(app.chdir_draft.is_none() && app.job.is_none() && app.confirm.is_none());
+        });
+    }
+
+    #[test]
+    fn chdir_key_missing_old_dir_marks_missing_and_submits_without_local_gates() {
+        i18n::with(Lang::Zh, || {
+            let mut v = sessions();
+            v[3].dir = "/tmp/aca-definitely-missing-old-dir-99999".into();
+            let mut app = App::new(String::new(), v);
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            let d = app.chdir_draft.as_ref().unwrap();
+            assert!(d.old_gone);
+            shows(&reader_rows(&mut app, 90, 20), &["已不存在"]);
+            // Even when the target dir doesn't exist locally, TUI submits directly to core (no local gate checks).
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/tmp/aca-new-dir-delegated-to-core");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(
+                app.job,
+                Some(Job::Chdir { t: target("闲"), dir: "/tmp/aca-new-dir-delegated-to-core".into(), fresh: false })
+            );
+        });
+    }
+
+    #[test]
+    fn chdir_key_running_and_asking_sessions_require_interrupt_confirm() {
+        i18n::with(Lang::Zh, || {
+            for name in ["跑", "问"] {
+                let mut app = fixture();
+                select(&mut app, name);
+                press(&mut app, KeyCode::Char('C'));
+                ctrl(&mut app, 'u');
+                typ(&mut app, "/p/next");
+                press(&mut app, KeyCode::Enter);
+                assert!(app.job.is_none(), "{name} must confirm first");
+                assert!(matches!(app.confirm, Some(Confirm::Chdir { .. })), "{name}");
+                shows(&reader_rows(&mut app, 80, 20), &["更改会话目录", "将被中断", "/p/next"]);
+
+                // Non-y cancels without dispatching a job.
+                press(&mut app, KeyCode::Char('n'));
+                assert!(app.confirm.is_none() && app.job.is_none() && app.chdir_draft.is_none());
+
+                // Confirming with y dispatches Job::Chdir carrying fresh toggle.
+                press(&mut app, KeyCode::Char('C'));
+                ctrl(&mut app, 'u');
+                typ(&mut app, "/p/next");
+                ctrl(&mut app, 't');
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(app.confirm, Some(Confirm::Chdir { .. })));
+                press(&mut app, KeyCode::Char('y'));
+                assert!(app.confirm.is_none());
+                assert_eq!(app.job, Some(Job::Chdir { t: target(name), dir: "/p/next".into(), fresh: true }));
+            }
+        });
+    }
+
+    #[test]
+    fn chdir_key_esc_cancels_modal_and_confirm_with_zero_side_effects() {
+        let mut app = fixture();
+        select(&mut app, "跑");
+        press(&mut app, KeyCode::Char('C'));
+        ctrl(&mut app, 'u');
+        typ(&mut app, "/p/changed");
+        ctrl(&mut app, 't');
+        press(&mut app, KeyCode::Esc);
+        assert!(
+            app.chdir_draft.is_none()
+                && app.chdir_pending.is_none()
+                && app.pick_chdir.is_none()
+                && app.job.is_none()
+                && app.confirm.is_none()
+                && app.undo.is_empty()
+                && !app.quit
+        );
+        // Esc from running confirm also leaves zero side effects.
+        press(&mut app, KeyCode::Char('C'));
+        ctrl(&mut app, 'u');
+        typ(&mut app, "/p/changed");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.confirm, Some(Confirm::Chdir { .. })));
+        press(&mut app, KeyCode::Esc);
+        assert!(
+            app.confirm.is_none()
+                && app.chdir_draft.is_none()
+                && app.chdir_pending.is_none()
+                && app.job.is_none()
+                && app.msg.is_none()
+                && app.undo.is_empty()
+        );
+    }
+
+    #[test]
+    fn chdir_key_fzf_pick_open_edit_cancel_and_error() {
+        let mut app = fixture();
+        select(&mut app, "闲");
+        press(&mut app, KeyCode::Char('C'));
+        press(&mut app, KeyCode::Down);
+        let req = app.pick_chdir.take().expect("Down triggers pick_chdir");
+        assert_eq!((req.what.as_str(), req.query.as_str()), ("闲", ""));
+        let pick = app.chdir_dir_pick_from(&req, vec![("/p/other".into(), Src::Known)], 120, 30);
+        assert_eq!((pick.rows.len(), pick.rows[0].dir.as_str(), pick.rows[0].group.0.as_str()), (1, "/p/other", "work"));
+
+        // Ctrl+F also triggers pick_chdir.
+        ctrl(&mut app, 'f');
+        assert!(app.pick_chdir.take().is_some());
+
+        // Cancel preserves text and fresh flag.
+        ctrl(&mut app, 't');
+        app.chdir_picked(Ok(None));
+        let d = app.chdir_draft.as_ref().unwrap();
+        assert_eq!((d.text.as_str(), d.fresh), ("/p/work", true));
+
+        // Error shows in hint while preserving input.
+        app.chdir_picked(Err("fzf missing".into()));
+        assert_eq!(app.chdir_draft.as_ref().unwrap().hint, "fzf missing");
+        assert_eq!(app.chdir_draft.as_ref().unwrap().text, "/p/work");
+
+        // Right-arrow pick fills directory with trailing slash for further editing.
+        app.chdir_picked(Ok(Some(Picked::Edit("/p/other".into()))));
+        assert_eq!(app.chdir_draft.as_ref().unwrap().text, "/p/other/");
+        assert!(app.chdir_draft.as_ref().unwrap().hint.is_empty());
+
+        // Enter pick fills exact directory back into modal without bypassing user review.
+        app.chdir_picked(Ok(Some(Picked::Open("/p/final".into()))));
+        let d = app.chdir_draft.as_ref().unwrap();
+        assert_eq!((d.text.as_str(), d.fresh), ("/p/final", true));
+        assert!(app.job.is_none());
+    }
+
+    #[test]
+    fn chdir_key_failure_preserves_input_and_displays_core_error() {
+        i18n::with(Lang::Zh, || {
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/bad-target");
+            ctrl(&mut app, 't');
+            press(&mut app, KeyCode::Enter);
+            let job = app.take_job().expect("Job::Chdir queued");
+            app.job_done(&job, Outcome::Failed("更改目录失败:目标目录不存在".into()), sessions());
+
+            // Modal reopens with input + fresh flag preserved and error visible in hint & status bar.
+            let d = app.chdir_draft.as_ref().expect("chdir modal kept open on failure");
+            assert_eq!((d.text.as_str(), d.fresh), ("/p/bad-target", true));
+            assert!(d.hint.contains("目标目录不存在"), "{}", d.hint);
+            assert!(app.msg.as_ref().unwrap().0.contains("目标目录不存在"));
+            shows(&reader_rows(&mut app, 90, 20), &["/p/bad-target", "目标目录不存在"]);
+
+            // User can edit the preserved path and resubmit cleanly.
+            ctrl(&mut app, 'w');
+            typ(&mut app, "good-target");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.job, Some(Job::Chdir { t: target("闲"), dir: "/p/good-target".into(), fresh: true }));
+        });
+    }
+
+    #[test]
+    fn chdir_key_success_keeps_selection_flashes_undo_cmd_and_does_not_push_ctrl_z() {
+        i18n::with(Lang::Zh, || {
+            let mut app = fixture();
+            select(&mut app, "闲");
+            // Perform a prior undoable action (pin).
+            press(&mut app, KeyCode::Char('p'));
+            assert_eq!(app.undo.len(), 1);
+            assert!(app.pins.rank("闲").is_some());
+
+            // Run C and complete successfully (simulating tmux session name change on restart).
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/relocated");
+            press(&mut app, KeyCode::Enter);
+            let job = app.take_job().unwrap();
+            let mut fresh = sessions();
+            fresh[3].name = "闲-renamed".into();
+            fresh[3].dir = "/p/relocated".into();
+            app.job_done(
+                &job,
+                Outcome::Done("已将「闲」目录改为 /p/relocated · 退回:aca chdir id-闲 '/p/work'".into()),
+                fresh,
+            );
+
+            assert!(app.chdir_draft.is_none() && app.chdir_pending.is_none());
+            assert_eq!(app.current().unwrap().deck_id, "id-闲");
+            assert_eq!(app.current().unwrap().name, "闲-renamed");
+            assert!(app.msg.as_ref().unwrap().0.contains("aca chdir id-闲"));
+            // ^Z must NOT have recorded Chdir; pressing ^Z undoes the earlier pin!
+            assert_eq!(app.undo.len(), 1);
+            ctrl(&mut app, 'z');
+            assert!(app.undo.is_empty());
+            assert!(app.pins.rank("闲-renamed").is_none());
+        });
+    }
+
+    #[test]
+    fn chdir_key_path_editing_tab_empty_and_acts_docs_sync() {
+        let mut app = fixture();
+        select(&mut app, "闲");
+        press(&mut app, KeyCode::Char('C'));
+        // Typing `q` types into the path box, never quits.
+        typ(&mut app, "q");
+        assert!(!app.quit);
+        assert_eq!(app.chdir_draft.as_ref().unwrap().text, "/p/workq");
+        // Empty path rejected with hint before dispatch.
+        ctrl(&mut app, 'u');
+        press(&mut app, KeyCode::Enter);
+        assert!(app.job.is_none() && app.chdir_draft.is_some());
+        assert!(!app.chdir_draft.as_ref().unwrap().hint.is_empty());
+        // English rendering works cleanly too.
+        i18n::with(Lang::En, || {
+            shows(&reader_rows(&mut app, 80, 20), &["Change directory", "keep conversation", "⏎ apply"]);
+        });
+        // Job::target / Job::doing, ACTS entry, and bilingual keys docs all include C.
+        let job = Job::Chdir { t: target("闲"), dir: "/p/new".into(), fresh: false };
+        assert_eq!(job.target().unwrap().id, "id-闲");
+        assert!(!job.doing().is_empty());
+        let act = crate::acts::ACTS.iter().find(|a| a.key == "C").expect("C in ACTS");
+        assert!(act.fits("session") && !act.fits("group") && !act.fits("global"));
+        assert!(crate::KEYS.zh.contains("  C         ") && crate::KEYS.en.contains("  C         "));
+    }
+
+    #[test]
+    fn chdir_key_tab_completion_and_ops_run_delegates_to_core() {
+        let base = std::env::temp_dir().join(format!("aca-tui-chdir-tab-{}", aca_core::paths::short_id()));
+        let alpha = base.join("alpha");
+        let alpine = base.join("alpine");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&alpine).unwrap();
+
+        let mut app = fixture();
+        select(&mut app, "闲");
+        press(&mut app, KeyCode::Char('C'));
+        ctrl(&mut app, 'u');
+        typ(&mut app, &format!("{}/al", base.display()));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.chdir_draft.as_ref().unwrap().menu, ["alpha", "alpine"]);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.chdir_draft.as_ref().unwrap().text, format!("{}/alpha/", base.display()));
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.chdir_draft.as_ref().unwrap().text, format!("{}/alpine/", base.display()));
+        press(&mut app, KeyCode::Right);
+        assert!(app.chdir_draft.as_ref().unwrap().menu.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        // `ops::run(Job::Chdir)` delegates directly to `aca_core::session::chdir`.
+        let out = crate::ops::run(&Job::Chdir {
+            t: Target { name: "ghost".into(), title: "ghost".into(), profile: "default".into(), id: "no-such-id-zz99".into() },
+            dir: "/tmp".into(),
+            fresh: false,
+        });
+        assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+    }
+
+    #[test]
+    fn chdir_key_rechecks_live_state_on_submit_not_open() {
+        i18n::with(Lang::Zh, || {
+            // 1. Idle -> Running while modal is open (even if list selection changed): must confirm.
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/next-run");
+            let mut updated = sessions();
+            updated[3].state = State::Running;
+            app.set_sessions(updated);
+            select(&mut app, "问"); // move selection away to prove lookup uses `d.t.{id,profile}`, not `current()`
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.is_none());
+            assert!(matches!(&app.confirm, Some(Confirm::Chdir { draft, .. }) if draft.t.id == "id-闲" && draft.why.contains("正在运行")));
+            press(&mut app, KeyCode::Char('y'));
+            assert_eq!(app.job, Some(Job::Chdir { t: target("闲"), dir: "/p/next-run".into(), fresh: false }));
+
+            // 2. Idle -> Ask while modal is open: must confirm.
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/next-ask");
+            let mut updated = sessions();
+            updated[3].state = State::Ask;
+            app.set_sessions(updated);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.is_none());
+            assert!(matches!(&app.confirm, Some(Confirm::Chdir { draft, .. }) if draft.t.id == "id-闲" && draft.why.contains("等待回应")));
+
+            // 3. Reopened after failure, then session becomes Running before retry: must confirm.
+            let mut app = fixture();
+            select(&mut app, "闲");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/retry-dir");
+            press(&mut app, KeyCode::Enter);
+            let job = app.take_job().unwrap();
+            let mut busy_fresh = sessions();
+            busy_fresh[3].state = State::Running;
+            app.job_done(&job, Outcome::Failed("更改目录失败:临时错误".into()), busy_fresh);
+            assert!(app.chdir_draft.is_some());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.is_none());
+            assert!(matches!(&app.confirm, Some(Confirm::Chdir { draft, .. }) if draft.t.id == "id-闲" && draft.why.contains("正在运行")));
+
+            // 4. Busy (Running) -> Idle while modal is open: submits directly without stale confirmation.
+            let mut app = fixture();
+            select(&mut app, "跑");
+            press(&mut app, KeyCode::Char('C'));
+            ctrl(&mut app, 'u');
+            typ(&mut app, "/p/now-idle");
+            let mut settled = sessions();
+            settled[2].state = State::Idle;
+            app.set_sessions(settled);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.confirm.is_none());
+            assert_eq!(app.job, Some(Job::Chdir { t: target("跑"), dir: "/p/now-idle".into(), fresh: false }));
+        });
     }
 }

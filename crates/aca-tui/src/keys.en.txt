@@ -224,6 +224,11 @@ On sessions
             The new group goes under the session's group and works in a directory of that name under that group's
             (made if missing; none when that group has no directory); this is written above the list before you press
             Enter, and Tab changes the directory first. A name with a / in it is the whole path from the top (/name = at the top)
+  C         change working directory: move a registered session to another directory (keeping its group), resuming its
+            conversation by default; running sessions restart in the new directory (asking first when running or waiting
+            for your choice), and stopped sessions whose old directory is gone work too. Input keys match N (Tab completes,
+            ↓ / ^F picks with fzf, ^W deletes a level, ^U clears), ^T toggles keep conversation / start fresh (--fresh),
+            Esc cancels with zero side effects. Shows the undo command on completion; ^Z doesn't undo it. Same as aca chdir
   O         switch between manual order (default) and most recently active first within groups. The choice is saved
   ⇧↑ ⇧↓     move a session up / down in manual order. On a group, move the whole group in either mode (on a rail group row, K / J also move it up / down)
   d         move a registered session to History. Only y confirms. The registration and conversation are kept.
@@ -247,7 +252,7 @@ On sessions
             to its draft without sending. c b copies a reference, c c the last reply, c i the ID.
   ^Z        undo the last step (up to 10, cleared on exit). d moves to History (what was open starts again) / D stop
             (starts again) / m move / r rename / M attach-detach MCP / p pin / u seen-unread /
-            Q send to workspace / e draft / r on a group / a batch done with v (all in one step); R restart, s reply,
+            Q send to workspace / e draft / r on a group / a batch done with v (all in one step); R restart, C change dir, s reply,
             f fork, A adopt aren't undone
   M         On a group, manage its skill and MCP bindings. P manages plugins. On a session, inspect launch mounts,
             current settings and live gateway instances. [ ] marks editable rows and · marks read-only rows.
@@ -275,7 +280,7 @@ On sessions
             or ordinary tmux sessions); filtered-out ones stay selected. With just one selected
             it's the same as pressing the key on it
 
-  Windows opened inside a session / split panes: d closes only that pane, D stops only that pane; R / r / m don't apply.
+  Windows opened inside a session / split panes: d closes only that pane, D stops only that pane; R / r / m / C don't apply.
   Ordinary tmux sessions (unregistered): you can open, look, D / d; renaming, restarting, forking, moving need A first.
 
 Drafts (the next thing to say to this session)

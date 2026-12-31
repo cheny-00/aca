@@ -121,6 +121,7 @@ fn ours(v: &str) -> bool {
         || (v.starts_with("mcp_servers.") && v.contains("ACA_INSTANCE_TOKEN") && v.contains(r#"["mcp", "exec","#))
         || v.starts_with("shell_environment_policy.set.ACA_")
         || v.strip_prefix("shell_environment_policy.set.").and_then(|s| s.split_once('=')).is_some_and(|(k, _)| TERN_VARS.contains(&k))
+        || v == r#"tui.resume_cwd="current""#
 }
 
 /// Not carried over when adopting: a leading subcommand saying which conversation to resume (`resume <id>` / `fork <id>`),
@@ -314,6 +315,10 @@ impl Agent for Codex {
 
     fn default_home(&self) -> Option<&str> {
         Some("~/.codex")
+    }
+
+    fn chdir_conv(&self) -> super::ChdirConv {
+        super::ChdirConv::Global
     }
 
     /// The conversation record `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`
@@ -967,5 +972,66 @@ mod tests {
         std::fs::write(d.join("config.toml"), format!("sqlite_home = \"{}\"\n", moved.display())).unwrap();
         assert_eq!(live_in(&d, 1).map(|l| l.2).as_deref(), Some("别的"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resume_cwd_fresh_omits_override() {
+        let s = Session { id: "s1".into(), ..Default::default() };
+        for bare in [false, true] {
+            let argv = plan(&Tool { bare, ..Default::default() }, &s, &How::Fresh, "aca");
+            assert!(!argv.iter().any(|a| a.contains("tui.resume_cwd")), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn resume_cwd_resume_and_fork_emit_override_before_bare_return() {
+        let s = Session { id: "s1".into(), args: vec!["--search".into()], ..Default::default() };
+        for (how, sub) in [(How::Resume("th-1".into()), "resume"), (How::Fork("th-1".into()), "fork")] {
+            for bare in [false, true] {
+                let argv = plan(&Tool { bare, ..Default::default() }, &s, &how, "aca");
+                assert_eq!(
+                    argv[..5],
+                    ["codex", sub, "th-1", "-c", r#"tui.resume_cwd="current""#],
+                    "bare={bare} argv={argv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resume_cwd_user_override_comes_after_ours() {
+        let s = Session {
+            id: "s1".into(),
+            args: vec!["-c".into(), r#"tui.resume_cwd="original""#.into()],
+            ..Default::default()
+        };
+        for bare in [false, true] {
+            let argv = plan(&Tool { bare, ..Default::default() }, &s, &How::Resume("th-1".into()), "aca");
+            let ours_at = argv.iter().position(|a| a == r#"tui.resume_cwd="current""#).expect("our override");
+            let user_at = argv.iter().position(|a| a == r#"tui.resume_cwd="original""#).expect("user override");
+            assert!(ours_at < user_at, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn resume_cwd_adoption_drops_ours_and_keeps_user_override() {
+        let live = |words: &[&str]| {
+            Codex.live(1, Some("/nonexistent/aca-test"), &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &|_| false)
+        };
+        let some = |words: &[&str]| Some(words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        let l = live(&[
+            "codex",
+            "resume",
+            "th-1",
+            "-c",
+            r#"tui.resume_cwd="current""#,
+            "-c",
+            r#"tui.resume_cwd="original""#,
+            "--search",
+        ]);
+        assert_eq!(l.conv, "th-1");
+        assert_eq!(l.args, some(&["-c", r#"tui.resume_cwd="original""#, "--search"]));
+        assert!(ours(r#"tui.resume_cwd="current""#));
+        assert!(!ours(r#"tui.resume_cwd="original""#));
     }
 }

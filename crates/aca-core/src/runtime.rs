@@ -94,13 +94,13 @@ pub struct SessionMountRecord {
 
 // Keep the before and staged values together. A hook can take ownership of any one field during spawn.
 macro_rules! start_fields {
-    ($($field:ident: $ty:ty),+ $(,)?) => {
+    ($($(#[$meta:meta])* $field:ident: $ty:ty),+ $(,)?) => {
         #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
         pub struct PreStartSnapshot {
             pub had_store_conv: bool,
             pub store_conv: String,
             pub staged_conv: String,
-            $(pub $field: ($ty, $ty),)+
+            $($(#[$meta])* pub $field: ($ty, $ty),)+
         }
 
         impl PreStartSnapshot {
@@ -130,6 +130,7 @@ start_fields! {
     ask: String, ask_kind: String, ask_opts: Vec<String>, ask_multi: bool, ask_seq: u64, error: String, error_kind: String,
     ps: Option<Program>, compacting: u64, bg: u32, started_file: String, started_len: u64, turn: u64, done: u64, peer: String,
     started: u64, idle_stopped: u64, codex_submit_pid: Option<u32>, agy: Option<AgyTitle>, agy_quota: Option<u64>,
+    #[serde(default)] fork_from: String,
 }
 
 pub fn new_instance_token() -> String {
@@ -530,6 +531,9 @@ pub struct Run {
     /// directories; billing uses this to assign them back to the original one
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<Move>,
+    /// Previous registered directories kept so moved conversations remain attributable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_dirs: Vec<String>,
     /// What the agent last reported about itself over the program status protocol, relayed by `aca pty` ([`crate::relay`]); None =
     /// nothing ever reported
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -722,6 +726,12 @@ impl Run {
             self.convs.push(conv.to_string());
         }
         self.conv = conv.to_string();
+    }
+
+    pub fn note_former_dir(&mut self, dir: &str) {
+        if !dir.is_empty() && !self.former_dirs.iter().any(|d| d == dir) {
+            self.former_dirs.push(dir.to_string());
+        }
     }
 
     /// Whether this runtime state has been migrated to sequence-based read/unread tracking.

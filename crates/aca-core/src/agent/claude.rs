@@ -444,9 +444,14 @@ fn said_in(content: &Value) -> String {
     }
 }
 
-/// Claude turns the project directory into a folder name under projects: every non-alphanumeric character becomes -
-fn project_key(dir: &str) -> String {
-    dir.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+/// Claude turns the project directory into a folder name under projects: every non-alphanumeric UTF-16 code unit becomes -
+pub fn project_key(dir: &str) -> String {
+    dir.encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() => b as char,
+            _ => '-',
+        })
+        .collect()
 }
 
 /// On the command line: the "which conversation to resume" arguments, plus the hooks, mod and aca plugin directories aca
@@ -503,6 +508,40 @@ fn live_in(conf: &Path, pid: u32, argv: &[String], ours: &dyn Fn(&str) -> bool) 
     }
 }
 
+fn conv_files_in(home: &Path, folder: &std::ffi::OsStr, conv: &str) -> Vec<PathBuf> {
+    let project = Path::new("projects").join(folder);
+    let mut out = vec![project.join(format!("{conv}.jsonl"))];
+    let extra = [project.join(conv), Path::new("file-history").join(conv), Path::new("tasks").join(conv)];
+    out.extend(extra.into_iter().filter(|p| home.join(p).is_dir()));
+    out
+}
+
+fn valid_conv_name(conv: &str) -> bool {
+    !conv.is_empty() && !conv.contains(['/', '\\', '\0']) && conv != "." && conv != ".."
+}
+
+fn transcript_project_folder(home: &Path, transcript: &str, file: &str) -> Option<std::ffi::OsString> {
+    if transcript.is_empty() {
+        return None;
+    }
+    let t = Path::new(transcript);
+    if t.file_name().and_then(|n| n.to_str()) != Some(file) || !t.is_file() {
+        return None;
+    }
+    let projects = home.join("projects");
+    let rel = t.strip_prefix(&projects).map(Path::to_path_buf).ok().or_else(|| {
+        let canon_t = std::fs::canonicalize(t).ok()?;
+        let canon_p = std::fs::canonicalize(&projects).ok()?;
+        canon_t.strip_prefix(&canon_p).ok().map(Path::to_path_buf)
+    })?;
+    let mut comps = rel.components();
+    let folder = match (comps.next(), comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(dir)), Some(std::path::Component::Normal(name)), None) if name == file => dir,
+        _ => return None,
+    };
+    projects.join(folder).join(file).is_file().then(|| folder.to_os_string())
+}
+
 impl Agent for Claude {
     fn name(&self) -> &str {
         "claude"
@@ -519,7 +558,7 @@ impl Agent for Claude {
     /// The conversation record `projects/<project>/<id>.jsonl`, the directory of the same name next to it (subagent records,
     /// large tool outputs saved out), plus `file-history/<id>` used by `/rewind` and the task list `tasks/<id>` (when present)
     fn conv_files(&self, home: &Path, conv: &str) -> Vec<PathBuf> {
-        if conv.is_empty() || conv.contains('/') {
+        if !valid_conv_name(conv) {
             return vec![];
         }
         let file = format!("{conv}.jsonl");
@@ -527,11 +566,58 @@ impl Agent for Claude {
         else {
             return vec![];
         };
-        let project = Path::new("projects").join(dir.file_name());
-        let mut out = vec![project.join(&file)];
-        let extra = [project.join(conv), Path::new("file-history").join(conv), Path::new("tasks").join(conv)];
-        out.extend(extra.into_iter().filter(|p| home.join(p).is_dir()));
-        out
+        conv_files_in(home, &dir.file_name(), conv)
+    }
+
+    fn conv_files_near(&self, home: &Path, conv: &str, r: &Run, dir: &str) -> Vec<PathBuf> {
+        if !valid_conv_name(conv) {
+            return vec![];
+        }
+        let file = format!("{conv}.jsonl");
+        if let Some(folder) = transcript_project_folder(home, &r.transcript, &file) {
+            return conv_files_in(home, &folder, conv);
+        }
+        if !dir.is_empty() {
+            let projects = home.join("projects");
+            let key = project_key(dir);
+            if projects.join(&key).join(&file).is_file() {
+                return conv_files_in(home, std::ffi::OsStr::new(&key), conv);
+            }
+            if let Ok(canon) = std::fs::canonicalize(dir) {
+                let canon_key = project_key(&canon.to_string_lossy());
+                if canon_key != key && projects.join(&canon_key).join(&file).is_file() {
+                    return conv_files_in(home, std::ffi::OsStr::new(&canon_key), conv);
+                }
+            }
+        }
+        self.conv_files(home, conv)
+    }
+
+    fn chdir_conv(&self) -> super::ChdirConv {
+        super::ChdirConv::Copy
+    }
+
+    fn chdir_copy_plan(&self, home: &Path, conv: &str, r: &Run, old_dir: &str, new_dir: &str) -> Vec<(PathBuf, PathBuf)> {
+        if new_dir.is_empty() {
+            return vec![];
+        }
+        let files = self.conv_files_near(home, conv, r, old_dir);
+        let Some(src_folder) = files.first().and_then(|p| p.parent()).and_then(Path::file_name).and_then(|n| n.to_str()) else {
+            return vec![];
+        };
+        let dst_key = project_key(new_dir);
+        if src_folder == dst_key {
+            return vec![];
+        }
+        let dst_project = Path::new("projects").join(&dst_key);
+        files
+            .into_iter()
+            .filter(|rel| rel.starts_with("projects"))
+            .filter_map(|rel| {
+                let name = rel.file_name()?.to_os_string();
+                Some((rel, dst_project.join(name)))
+            })
+            .collect()
     }
 
     fn new_conv(&self) -> String {

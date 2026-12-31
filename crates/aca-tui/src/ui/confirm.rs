@@ -15,6 +15,11 @@ pub(super) enum Confirm {
         why: String,
         force: bool,
     },
+    /// C on a running or asking session: same interrupt confirmation as R before changing directory
+    Chdir {
+        draft: Box<crate::chdir::ChdirDraft>,
+        dir: String,
+    },
     /// D: attached = connected from elsewhere, will be disconnected
     Stop {
         t: Target,
@@ -1352,6 +1357,25 @@ pub(super) fn draw_confirm(f: &mut Frame, c: &Confirm, all: &[Session]) {
                 String::new(),
                 notes,
                 if *force { t!("强制重启", "force restart") } else { t!("重启", "restart") },
+            )
+        }
+        Confirm::Chdir { draft, dir } => {
+            let mut notes = vec![];
+            if !draft.why.is_empty() {
+                notes.push(draft.why.clone());
+            }
+            notes.push(tr!("新目录:{}", "new dir: {}", words::tilde(dir)));
+            if draft.fresh {
+                notes.push(t!("将以新对话启动 (--fresh)", "will start a fresh conversation (--fresh)").into());
+            }
+            (
+                draft.t.name.as_str(),
+                draft.t.title.as_str(),
+                theme::pal().accent,
+                t!("更改会话目录？", "Change session directory?"),
+                String::new(),
+                notes,
+                t!("更改目录", "change dir"),
             )
         }
         Confirm::Stop { t, attached } => {

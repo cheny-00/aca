@@ -37,6 +37,7 @@ Press `?` on any page of the interface for that page's keys: press a key there a
 | `w` / `b` | [Recent and History](many-sessions.md). `F` searches groups, `W` locates one, `;` opens launch and reference actions |
 | `h` / `l` | Fold or expand groups and parent sessions. `-` folds dispatched sessions and `+` expands all |
 | `m` / `p` | Move to another group / pin to the top |
+| `C` | Change working directory (keeps group; `^T` toggles keep conversation / `--fresh`; `↓` or `^F` picks with fzf; works when the old directory is gone; not undone by `Ctrl+Z`) |
 | `v` `V` | Select several (as in yazi): `v` then move to stretch a range (`Esc` ends it), `V` stretches one that unselects, `Space` selects one; then `d` `D` `R` `m` `u` `p` `Q` act on all of them, `Ctrl+Z` undoes the batch in one step |
 | `h` | Onto the rail down the left, to pick a group to show, or all of them (under 130 columns it is laid over the left); on a rail group row, `Shift+↑` / `Shift+↓` or `K` / `J` move the group up / down |
 | `o` | On a group's row: into the group's router (the session that hands the group's work to the right sessions; an `@` leads the group's name), or start one when it has none. The exchange with it is beside the list, and `s` there says something to it. On the rail's All row: into the desk (the scratch group's router, which passes on what you don't know whom to give to), and `s` says something to it the same way. On a session's row, and on a group's tasks and notes pages: that group's router (another group's: `` ` ``, its letter, then `o`) |
